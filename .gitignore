@@ -1,1 +1,35 @@
-target/
+# Build output
+/target/
+*.pdb
+*.rs.bk
+
+# Secrets and signing keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+
+# Logs, crash dumps and profiles
+*.log
+*.dmp
+core.[0-9]*
+*.profraw
+
+# Local settings
+.claude/settings.local.json
+CLAUDE.local.md
+.idea/
+.vscode/
+*.code-workspace
+*.swp
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
+desktop.ini
