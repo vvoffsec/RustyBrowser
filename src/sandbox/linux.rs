@@ -8,13 +8,10 @@
 //! that one call finish.
 
 use std::error::Error;
-use std::ffi::OsString;
 use std::io;
 use std::mem::{size_of, zeroed};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
 
 use landlock::{
     ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, Ruleset, RulesetAttr,
@@ -25,19 +22,17 @@ use seccompiler::{
     SeccompRule, apply_filter, apply_filter_all_threads,
 };
 
-/// Environment variables a content process may see. Others can hold passwords or access keys.
+use super::environment;
+
+/// Environment variables a content process may see, besides those for the language.
 const ALLOWED_ENVIRONMENT: &[&str] = &[
     "HOME",
-    "LANG",
     "LANGUAGE",
     "RUST_BACKTRACE",
     "RUST_LOG",
     "TZ",
     "XDG_DATA_HOME",
 ];
-
-/// Set once the environment has been cleaned, so that the process restarts only once.
-const CLEAN_MARKER: &str = "RUSTYBROWSER_CLEAN_ENVIRONMENT";
 
 /// What a content process may read. It may not write anywhere.
 const READABLE_PATHS: &[&str] = &[
@@ -80,30 +75,10 @@ pub fn check() -> Result<(), Box<dyn Error>> {
 ///
 /// The lock-down is complete once the process makes its first `connect` call. If any part of it
 /// can't be applied, this returns an error or ends the process.
-pub fn enter() -> Result<(), Box<dyn Error>> {
-    clean_environment()?;
+pub fn enter(_token: &str) -> Result<(), Box<dyn Error>> {
+    environment::clean(ALLOWED_ENVIRONMENT)?;
     restrict_files()?;
     restrict_system_calls()
-}
-
-/// Restarts the process with only the harmless part of its environment. Removing variables from
-/// a running process would leave their values in its memory.
-fn clean_environment() -> io::Result<()> {
-    if std::env::var_os(CLEAN_MARKER).is_some() {
-        return Ok(());
-    }
-    let kept = std::env::vars_os().filter(|(name, _)| {
-        name.to_str()
-            .is_some_and(|name| ALLOWED_ENVIRONMENT.contains(&name) || name.starts_with("LC_"))
-    });
-    let kept: Vec<(OsString, OsString)> = kept.collect();
-    // `exec` returns only if it fails.
-    Err(Command::new(std::env::current_exe()?)
-        .args(std::env::args_os().skip(1))
-        .env_clear()
-        .envs(kept)
-        .env(CLEAN_MARKER, "1")
-        .exec())
 }
 
 fn restrict_files() -> Result<(), Box<dyn Error>> {
@@ -486,6 +461,3 @@ const ALLOWED_SYSTEM_CALLS: &[i64] = &[
     #[cfg(target_arch = "x86_64")]
     libc::SYS_time,
 ];
-
-#[cfg(test)]
-mod tests;
