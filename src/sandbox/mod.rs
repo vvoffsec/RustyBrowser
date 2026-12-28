@@ -27,4 +27,4 @@ pub use linux::{check, enter};
 #[cfg(target_os = "macos")]
 pub use macos::{check, enter};
 #[cfg(windows)]
-pub use windows::{check, enter};
+pub use windows::{check, enter, load_only_trusted_libraries};

@@ -34,6 +34,9 @@ use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOBOBJECT_BASIC_LIMIT_INFORMATION,
     JobObjectBasicLimitInformation, SetInformationJobObject,
 };
+use windows_sys::Win32::System::LibraryLoader::{
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, DETACHED_PROCESS,
     DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
@@ -67,6 +70,15 @@ const MITIGATIONS: u64 = 1 << 8 // FORCE_RELOCATE_IMAGES
     | 1 << 52 // IMAGE_LOAD_NO_REMOTE
     | 1 << 56 // IMAGE_LOAD_NO_LOW_LABEL
     | 1 << 60; // IMAGE_LOAD_PREFER_SYSTEM32
+
+/// Called in every process before anything else. Makes sure that no library is loaded from the
+/// current folder or the PATH, where someone else may have put one with the same name.
+pub fn load_only_trusted_libraries() -> io::Result<()> {
+    // SAFETY: the call takes no pointers.
+    succeeded(unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)
+    })
+}
 
 /// Called in the browser process at startup, before it creates any channel.
 pub fn check() -> Result<(), Box<dyn Error>> {
