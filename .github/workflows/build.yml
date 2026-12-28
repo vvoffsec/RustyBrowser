@@ -41,8 +41,8 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: xvfb-run -a cargo test --locked --test page -- --ignored
 
-      - name: Open a page on macOS
-        if: ${{ !cancelled() && runner.os == 'macOS' }}
+      - name: Open a page on macOS or Windows
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
         run: cargo test --locked --test page -- --ignored
 
       - name: Show what the macOS sandbox refused
