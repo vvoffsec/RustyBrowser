@@ -32,7 +32,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
 
-# See build.rs. The features are the ones that Servo uses, so that it's built only once.
+# For build.rs. The features are the ones that Servo uses, so that it's built only once.
 [target.'cfg(windows)'.build-dependencies]
 mozangle = { version = "0.7", features = ["build_dlls", "egl"] }
 
