@@ -1,0 +1,37 @@
+name: Build
+
+# Started by hand: each run compiles the whole engine, and minutes on macOS and Windows runners
+# count several times over in a private repository.
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: System to build on
+        type: choice
+        options: [ubuntu-24.04, windows-2022, macos-15]
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake libclang-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libharfbuzz-dev libudev-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-0 llvm-dev nasm pkg-config
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build
+        run: cargo build --locked
