@@ -56,6 +56,8 @@ Servo's processes send each other channels and shared memory through the `ipc-ch
 
 `vendor/ipc-channel` is version 0.23.2 with two changes for Windows. The first is a broker in the browser process that passes handles on. A sender gives its handle to the broker and gets a random ticket, and the receiver trades the ticket for the handle. The second is that a sandboxed process makes its channels as pipes without a name, because Windows refuses the usual names there. Other systems don't have these problems and use the code unchanged. The changes should be offered to the Servo project, so that we can drop our copy.
 
+The other changed copy, `vendor/surfman`, has nothing to do with the sandbox: it makes sure that computers with only Intel graphics don't draw in software.
+
 Known limits:
 
 - A sandboxed process can still make window system calls, which are a large part of the Windows kernel. Browsers like Chrome turn those off for pages. That needs a program that doesn't load the window libraries.
