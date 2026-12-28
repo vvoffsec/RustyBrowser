@@ -23,7 +23,7 @@ There is no address bar, tabs, downloads or settings yet.
 
 ## Build and run
 
-Install Rust 1.88 or later with [rustup](https://rustup.rs/), then the tools for your system:
+Install Rust 1.89 or later with [rustup](https://rustup.rs/), then the tools for your system:
 
 | System | Also needed |
 | --- | --- |
