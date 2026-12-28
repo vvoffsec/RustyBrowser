@@ -25,10 +25,16 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 ipc-channel = "0.23"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+# Draws through Direct3D, because OpenGL needs a full graphics driver.
+servo = { version = "=0.9.0", features = ["no-wgl"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+
+# See build.rs. The features are the ones that Servo uses, so that it's built only once.
+[target.'cfg(windows)'.build-dependencies]
+mozangle = { version = "0.7", features = ["build_dlls", "egl"] }
 
 # Adds the broker that the Windows sandbox needs. See docs/sandbox-plan.md.
 [patch.crates-io]

@@ -13,6 +13,9 @@ use winit::event_loop::EventLoop;
 const START_PAGE: &str = "https://servo.org/";
 
 fn main() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    sandbox::load_only_trusted_libraries()?;
+
     let mut args = std::env::args().skip(1);
     let first = args.next();
 
