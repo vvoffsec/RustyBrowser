@@ -19,7 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Servo starts this same executable again, with this flag, for each web content process.
     if first.as_deref() == Some("--content-process") {
         let token = args.next().ok_or("--content-process needs a token")?;
-        sandbox::enter()?;
+        sandbox::enter(&token)?;
         lifetime::exit_with_browser()?;
         servo::run_content_process(token);
         return Ok(());

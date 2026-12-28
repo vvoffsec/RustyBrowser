@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, windows-2022, macos-15]
+        runner: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,10 +32,22 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake libclang-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libharfbuzz-dev libudev-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-0 llvm-dev nasm pkg-config
+          sudo apt-get install -y clang cmake libclang-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libharfbuzz-dev libudev-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-0 llvm-dev nasm pkg-config xvfb
 
       - name: Test
         run: cargo test --locked
+
+      - name: Open a page on Linux
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: xvfb-run -a cargo test --locked --test page -- --ignored
+
+      - name: Open a page on macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: cargo test --locked --test page -- --ignored
+
+      - name: Show what the macOS sandbox refused
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: sudo log show --last 15m --style compact --predicate 'eventMessage CONTAINS "Sandbox" AND eventMessage CONTAINS "rustybrowser"' | sort -u -k 6 | tail -n 150
 
       - name: Build
         run: cargo build --locked

@@ -5155,6 +5155,7 @@ name = "rustybrowser"
 version = "0.1.0"
 dependencies = [
  "euclid",
+ "ipc-channel",
  "landlock",
  "libc",
  "rustls",

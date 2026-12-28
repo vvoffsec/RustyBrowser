@@ -5,7 +5,7 @@ The goal: a page that takes over its content process still can't read files, sta
 | System | Status |
 | --- | --- |
 | Linux | Done, and tested against escape attempts |
-| macOS | Not started: pages run in separate processes, but without a sandbox |
+| macOS | Written, being tested on GitHub's Macs |
 | Windows | Not started: pages run in separate processes, but without a sandbox |
 
 ## Processes
@@ -29,10 +29,25 @@ Known limits:
 - A hacked page can still find out whether a file exists, and its size, but not read it. Landlock doesn't cover that.
 - Fonts in folders that aren't on the list in `READABLE_PATHS` can't be used.
 
-## macOS and Windows
+## macOS
 
-- **macOS:** a Seatbelt profile that denies by default, applied in the same place as on Linux, for Intel and Apple Silicon. Apple marks the C interface as deprecated, though browsers still depend on it.
-- **Windows:** the process can lower its own integrity level and turn on mitigation policies. A full sandbox needs a restricted token or AppContainer, which must be set when the process is created, and Servo does that part. The best route is a hook in Servo that lets the embedder start the process, offered to the Servo project so that we don't have to maintain a fork.
+The code is in `src/sandbox/macos.rs`. A content process restarts itself with a nearly empty environment, then enters a Seatbelt profile that denies everything by default. The profile allows:
+
+- reading the parts of macOS that are the same on every Mac, fonts and time zones, but writing nothing
+- looking up the Mach service that leads to the browser process, and the system's two font services
+- reading a short list of facts about the processor, the memory and the macOS version
+
+Apple marks the function that applies the profile as deprecated, but offers no other way to do this, and other browsers depend on it too.
+
+Known limit: fonts outside `/System/Library`, `/Library/Fonts` and `~/Library/Fonts` can't be used, such as those that some font managers add.
+
+## Windows
+
+The process can lower its own integrity level and turn on mitigation policies. A full sandbox needs a restricted token or AppContainer, which must be set when the process is created, and Servo does that part. The best route is a hook in Servo that lets the embedder start the process, offered to the Servo project so that we don't have to maintain a fork.
+
+## Tests
+
+`cargo test` runs a list of escape attempts on Linux and macOS, once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `cargo test --test page -- --ignored` opens a browser window and checks that a page, and a frame from another site, still work.
 
 ## The next gap: requests to the browser process
 
