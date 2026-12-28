@@ -1,24 +1,28 @@
 name: Build
 
-# Started by hand: each run compiles the whole engine, and minutes on macOS and Windows runners
-# count several times over in a private repository.
 on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md']
+  pull_request:
   workflow_dispatch:
-    inputs:
-      runner:
-        description: System to build on
-        type: choice
-        options: [ubuntu-24.04, windows-2022, macos-15]
-        required: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
-    name: ${{ inputs.runner }}
-    runs-on: ${{ inputs.runner }}
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2022, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
