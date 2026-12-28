@@ -4,6 +4,7 @@ mod app;
 mod input;
 mod lifetime;
 mod policy;
+mod sandbox;
 
 use std::error::Error;
 
@@ -18,11 +19,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     // Servo starts this same executable again, with this flag, for each web content process.
     if first.as_deref() == Some("--content-process") {
         let token = args.next().ok_or("--content-process needs a token")?;
+        sandbox::enter()?;
         lifetime::exit_with_browser()?;
         servo::run_content_process(token);
         return Ok(());
     }
 
+    sandbox::check()?;
     let start_url = policy::parse_address(first.as_deref().unwrap_or(START_PAGE))?;
 
     rustls::crypto::aws_lc_rs::default_provider()
