@@ -1527,13 +1527,20 @@ impl Drop for OsIpcReceiverSet {
         // We need to cancel any in-flight read operations before we drop the receivers,
         // since otherwise the receivers' `Drop` implementation would try to cancel them --
         // but the implementation there doesn't work for receivers in a set...
-        for reader in &mut self.readers {
-            reader.issue_async_cancel();
+        //
+        // A read that has just ended by itself can't be cancelled anymore (`ERROR_NOT_FOUND`),
+        // but its completion is still in the queue, like that of the others.
+        for reader in &self.readers {
+            unsafe {
+                let data = reader.r#async.as_ref().unwrap().alias();
+                let overlapped = ptr::addr_of!(data.ov.0.deref().0);
+                if let Err(error) = CancelIoEx(data.handle.as_raw(), Some(overlapped)) {
+                    assert!(error.code() == ERROR_NOT_FOUND.to_hresult());
+                }
+            }
         }
 
-        // Wait for any reads still in flight to complete,
-        // thus freeing the associated async data.
-        self.readers.retain(|r| r.r#async.is_some());
+        // Wait for the completion of every read, thus freeing the associated async data.
         while !self.readers.is_empty() {
             // We unwrap the outer result (can't deal with the IOCP call failing here),
             // but don't care about the actual results of the completed read operations.
