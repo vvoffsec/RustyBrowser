@@ -10,7 +10,7 @@ use std::process::Command;
 use std::sync::Once;
 use std::time::Duration;
 
-use ipc_channel::ipc::{IpcOneShotServer, IpcSender, IpcSharedMemory, channel};
+use ipc_channel::ipc::{IpcOneShotServer, IpcReceiverSet, IpcSender, IpcSharedMemory, channel};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -307,4 +307,15 @@ fn channels_and_shared_memory_cross_the_sandbox() {
     assert!(copy == content);
     assert_eq!(&*memory, b"new");
     assert!(child.wait().unwrap().success());
+}
+
+/// This used to panic. See the third change in `docs/sandbox-plan.md`.
+#[test]
+fn a_receiver_set_can_close_while_a_message_waits() {
+    let (sender, receiver) = channel().unwrap();
+    let mut set = IpcReceiverSet::new().unwrap();
+    set.add(receiver).unwrap();
+    sender.send(1u8).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    drop(set);
 }
