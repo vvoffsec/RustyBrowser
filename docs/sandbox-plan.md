@@ -5,8 +5,8 @@ The goal: a page that takes over its content process still can't read files, sta
 | System | Status |
 | --- | --- |
 | Linux | Done, and tested against escape attempts |
-| macOS | Written, being tested on GitHub's Macs |
-| Windows | Not started: pages run in separate processes, but without a sandbox |
+| macOS | Done, and tested against escape attempts |
+| Windows | Done, and tested against escape attempts |
 
 ## Processes
 
@@ -43,11 +43,29 @@ Known limit: fonts outside `/System/Library`, `/Library/Fonts` and `~/Library/Fo
 
 ## Windows
 
-The process can lower its own integrity level and turn on mitigation policies. A full sandbox needs a restricted token or AppContainer, which must be set when the process is created, and Servo does that part. The best route is a hook in Servo that lets the embedder start the process, offered to the Servo project so that we don't have to maintain a fork.
+The code is in `src/sandbox/windows.rs`. Windows can only put a process in a real sandbox at the moment it starts, and Servo starts content processes in the normal way. So the process that Servo starts is only a launcher. It starts the same command again in the sandbox, and ends. The sandboxed process:
+
+- runs in an AppContainer without capabilities, so it can't use the network or open personal files, other processes or other programs' pipes. Each process gets an AppContainer of its own, so they can't reach each other either. The AppContainer exists only while the process runs, and leaves nothing behind in Windows.
+- gets a nearly empty environment, and only the handles it needs.
+- can't start other processes.
+- has the Windows mitigations turned on that Servo can work with. JavaScript needs to create code while it runs, so that one stays allowed.
+
+### Our copy of `ipc-channel`
+
+Servo's processes send each other channels and shared memory through the `ipc-channel` crate. On Windows, a process that sends one opens the receiving process and puts a handle there. The right to do that also gives full control over the other process, so a content process with that right could take over the browser.
+
+`vendor/ipc-channel` is version 0.23.2 with one change for Windows: a broker in the browser process that passes handles on. A sender gives its handle to the broker and gets a random ticket, and the receiver trades the ticket for the handle. Other systems don't have this problem and use the code unchanged. The change should be offered to the Servo project, so that we can drop our copy.
+
+Known limits:
+
+- A sandboxed process can still make window system calls, which are a large part of the Windows kernel. Browsers like Chrome turn those off for pages. That needs a program that doesn't load the window libraries.
+- An AppContainer can read files that every app may read, such as those in the Windows folder.
+- If a message with a channel in it is never received, the broker keeps that channel open until the browser ends.
+- Servo's memory reports stop working after the first content process ends, because Servo expects the launcher to be the content process. Nothing in RustyBrowser uses those reports.
 
 ## Tests
 
-`cargo test` runs a list of escape attempts on Linux and macOS, once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `cargo test --test page -- --ignored` opens a browser window and checks that a page, and a frame from another site, still work.
+`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `cargo test --test page -- --ignored` opens a browser window and checks that a page, and a frame from another site, still work.
 
 ## The next gap: requests to the browser process
 

@@ -47,17 +47,24 @@ fn pages_and_frames_from_other_sites_work() {
         }
     });
 
-    let _browser = Browser(
+    let temporary = std::env::temp_dir().join(format!("rustybrowser-{}", std::process::id()));
+    std::fs::create_dir(&temporary).unwrap();
+    let browser = Browser(
         Command::new(env!("CARGO_BIN_EXE_rustybrowser"))
             .arg(format!("http://127.0.0.1:{port}/"))
+            .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &temporary)))
             .spawn()
             .unwrap(),
     );
     let results = wait_for_reports(&reports);
+    let cache_on_disk = temporary.join("cache.sqlite3").exists();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
     let good = "fonts=true&script=true&time_zone=true";
     // The frame is from another site, so it runs in a process of its own.
     let expected = ["127.0.0.1", "localhost"].map(|site| (site.to_owned(), good.to_owned()));
     assert_eq!(results, BTreeMap::from(expected));
+    assert!(!cache_on_disk, "the web cache was written to disk");
 }
 
 fn wait_for_reports(reports: &Receiver<(String, String)>) -> BTreeMap<String, String> {
