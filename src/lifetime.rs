@@ -1,4 +1,17 @@
-//! Makes sure web content processes never outlive the browser, even if it crashes.
+//! Makes sure web content processes never outlive the browser, even if it crashes, and that the
+//! browser never outlives its window.
+
+use std::time::Duration;
+
+/// Called when the browser window closes. Ends the browser if Servo takes longer than `limit` to
+/// shut down: it waits for every page to finish, so a page process that crashed would keep the
+/// browser running forever. Nothing is lost, because the browser doesn't save anything yet.
+pub fn exit_within(limit: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        std::process::exit(0);
+    });
+}
 
 /// Called in the browser process before Servo starts any content process.
 ///
@@ -50,7 +63,6 @@ pub fn tie_children_to_browser() -> std::io::Result<()> {
 #[cfg(unix)]
 pub fn exit_with_browser() -> std::io::Result<()> {
     use std::os::unix::process::parent_id;
-    use std::time::Duration;
 
     let browser = parent_id();
     std::thread::Builder::new()

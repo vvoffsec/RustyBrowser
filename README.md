@@ -2,7 +2,7 @@
 
 A security-focused desktop web browser for Windows, macOS and Linux, written in Rust on the [Servo](https://servo.org/) engine.
 
-**This is an early prototype. Don't use it for anything sensitive.** On Linux, web pages are sandboxed. On Windows and macOS they run in their own processes, but without a sandbox yet. See [the sandbox notes](docs/sandbox-plan.md).
+**This is an early prototype. Don't use it for anything sensitive.** Web pages run in a sandbox, but [some gaps are left](docs/sandbox-plan.md).
 
 ## What works
 
@@ -15,11 +15,11 @@ There is no address bar, tabs, downloads or settings yet.
 ## Security defaults
 
 - Each site runs in its own process, separate from the one that owns the window and the network.
-- On Linux, those processes can't read your files, reach the network, start programs or connect to other apps.
+- Those processes are sandboxed: they can't read your personal files, reach the network, start programs or connect to other apps.
 - Pages can't open local files. Only a file you name on the command line can open.
 - Requests for the camera, microphone, location, notifications and similar are refused.
 - Pop-up windows don't open.
-- Cookies and site data are kept only until you close the browser.
+- Cookies and site data are kept only until you close the browser, and the web cache is never written to disk.
 - Page processes end with the browser, even if it crashes.
 
 ## Build and run

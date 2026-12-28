@@ -2,12 +2,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use euclid::Scale;
 use servo::{
     Cursor, DevicePoint, EventLoopWaker, InputEvent, LoadStatus, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, NavigationRequest, Opts, PermissionRequest, RenderingContext,
-    Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent,
+    MouseButtonEvent, MouseMoveEvent, NavigationRequest, Opts, PermissionRequest, Preferences,
+    RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent,
     WindowRenderingContext,
 };
 use url::Url;
@@ -18,7 +19,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
-use crate::{input, policy};
+use crate::{input, lifetime, policy};
 
 /// Sent to the window's event loop when Servo has work to do there.
 #[derive(Debug)]
@@ -86,6 +87,13 @@ impl Browser {
                 // Keep cookies and site data only until the browser closes.
                 temporary_storage: true,
                 ..Opts::default()
+            })
+            .preferences(Preferences {
+                // Keep the web cache in memory. With temporary storage, Servo 0.9.0 leaves this
+                // empty setting's cache behind as `cache.sqlite3` in the shared temporary folder.
+                // Any other value turns the cache file off, but only with temporary storage.
+                network_http_disk_cache: "off".into(),
+                ..Preferences::default()
             })
             .event_loop_waker(Box::new(waker))
             .build();
@@ -229,6 +237,7 @@ impl ApplicationHandler<Wake> for App {
                 // Otherwise Servo never gets to shut down.
                 browser.webview.take();
                 event_loop.exit();
+                lifetime::exit_within(Duration::from_secs(2));
             }
             WindowEvent::RedrawRequested => {
                 webview.paint();
