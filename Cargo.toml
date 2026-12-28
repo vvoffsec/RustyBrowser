@@ -36,9 +36,10 @@ windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
 [target.'cfg(windows)'.build-dependencies]
 mozangle = { version = "0.7", features = ["build_dlls", "egl"] }
 
-# Adds the broker that the Windows sandbox needs. See docs/sandbox-plan.md.
+# Our changed copies. See vendor/README.md.
 [patch.crates-io]
 ipc-channel = { path = "vendor/ipc-channel" }
+surfman = { path = "vendor/surfman" }
 
 [profile.dev]
 debug = "line-tables-only"
