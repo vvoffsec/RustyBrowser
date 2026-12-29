@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::launch::MESSAGE_LIMIT;
 use crate::model::ItemId;
-use crate::secret::{SecretBytes, SecretString};
+use crate::secret::{self, SecretBytes, SecretString};
 use crate::{Error, Result};
 
 /// The page, or the frame in it, that a request is about.
@@ -53,7 +53,7 @@ pub enum Request {
         password: SecretString,
     },
     /// Always asks the person. An older passkey with the same `rp_id` and `user_handle` stays until
-    /// a request to sign in allows the new one by its id, but not the old one.
+    /// the person removes it.
     CreatePasskey {
         page: Origins,
         rp_id: String,
@@ -65,7 +65,6 @@ pub enum Request {
         algorithms: Vec<i32>,
         /// Passkeys that the site knows already, and doesn't want a second time.
         excluded: Vec<Vec<u8>>,
-        client_data_hash: [u8; 32],
     },
     SignWithPasskey {
         page: Origins,
@@ -88,10 +87,11 @@ pub enum Request {
         site: String,
     },
     /// This and the next one work during a pause and don't count, so that nothing is lost.
-    /// `NotAllowed` if the website, or all of them together, have too much.
-    SaveSignIn {
-        site: String,
-        cookies: SecretBytes,
+    ///
+    /// Saves the cookies of each site. Send as many at once as fit into a message, above all when
+    /// the browser closes: every request writes the whole file.
+    SaveSignIns {
+        sites: Vec<(String, SecretBytes)>,
     },
     RemoveSignIn {
         site: String,
@@ -141,6 +141,11 @@ pub enum Answer {
     },
     MightHaveSignIn(bool),
     SignIn(Option<SecretBytes>),
+    SignInsSaved {
+        /// The sites that weren't saved, because they, their domain or all sites together have too
+        /// much, or because they aren't an origin. All others are saved.
+        refused: Vec<String>,
+    },
     Refused(Reason),
 }
 
@@ -179,24 +184,12 @@ pub enum Reason {
 }
 
 /// Writes a message into memory that is wiped afterwards.
-pub fn encode<T: Serialize>(message: &T) -> Result<Zeroizing<Vec<u8>>> {
-    const FAILED: Error = Error::Refused("the message can't be sent");
-
-    // The size comes first, because a buffer that grows leaves secrets behind.
-    let size = postcard::experimental::serialized_size(message).map_err(|_| FAILED)?;
-    if size > MESSAGE_LIMIT {
-        return Err(FAILED);
-    }
-    let mut data = Zeroizing::new(vec![0; size]);
-    postcard::to_slice(message, &mut data).map_err(|_| FAILED)?;
-    Ok(data)
+pub fn encode(message: &impl Serialize) -> Result<Zeroizing<Vec<u8>>> {
+    secret::encode(message, MESSAGE_LIMIT).ok_or(Error::Refused("the message can't be sent"))
 }
 
 pub fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
-    match postcard::take_from_bytes(data) {
-        Ok((message, [])) => Ok(message),
-        _ => Err(Error::Damaged("a message makes no sense")),
-    }
+    secret::decode(data).ok_or(Error::Damaged("a message makes no sense"))
 }
 
 #[cfg(test)]

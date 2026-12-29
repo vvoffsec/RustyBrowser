@@ -19,12 +19,10 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use zeroize::Zeroizing;
-
 use crate::crypto::OVERHEAD;
 use crate::model::{Contents, Entry};
 use crate::recovery::RecoveryCode;
-use crate::secret::{KEY_SIZE, Key};
+use crate::secret::{self, KEY_SIZE, Key};
 use crate::store::take_array;
 use crate::{Error, Result, crypto, files};
 
@@ -39,7 +37,6 @@ const SALT_SIZE: usize = 32;
 const STAMP_SIZE: usize = 8 + 8 + OVERHEAD;
 const HEADER_SIZE: usize = MARK.len() + 1 + SALT_SIZE + KEY_SIZE + STAMP_SIZE;
 const CHECKSUM_SIZE: usize = 32;
-pub(crate) const NOT_CONFIRMED: &str = "this deletes what is left from before a vault was restored";
 const CUT_OFF: Error = Error::Damaged("the backup was cut off");
 /// The size of a file only says how many of these it fills, which is one for nearly everyone.
 const PADDING_STEP: usize = 1024 * 1024;
@@ -142,20 +139,7 @@ fn remove_old(folder: &Path, backup_key: &Key, kept_up_to: Option<u64>) -> Resul
         }
     }
     // Only what a crash left behind.
-    remove_made_with(folder, &[], None)
-}
-
-/// Makes a backup, and then removes all others that were made with this key, for items that must
-/// not stay in old ones. If this fails, old backups may still be there.
-///
-/// Refused while there is a `kept_up_to`: see [`crate::setup::confirm_restore`].
-pub fn purge(folder: &Path, backup_key: &Key, contents: &Contents) -> Result<PathBuf> {
-    if contents.kept_up_to.is_some() {
-        return Err(Error::Refused(NOT_CONFIRMED));
-    }
-    let path = add(folder, backup_key, contents)?;
-    remove_made_with(folder, std::slice::from_ref(backup_key), Some(&path))?;
-    Ok(path)
+    remove_made_with(folder, &[])
 }
 
 /// All files with the name of a backup, the newest first if the names are right.
@@ -309,7 +293,7 @@ fn add(folder: &Path, backup_key: &Key, contents: &Contents) -> Result<PathBuf> 
     let number = last.map_or(0, |last| last.saturating_add(1));
     let number = number.max(contents.made);
     let salt = crypto::random_array();
-    let data = encode(backup_key, contents, number, &salt)?;
+    let data = encode(backup_key, contents, number, &salt, PADDING_STEP)?;
     let path = folder.join(new_name(number, contents.made, &salt));
     files::replace(&path, &data)?;
     let result = open_with_key(&path, backup_key).and_then(|written| {
@@ -373,9 +357,9 @@ fn files_in(folder: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-/// Removes all backups that were made with one of these keys, whatever their names are, except the
-/// one at `kept`, and what a crash left behind. Tries all before it fails.
-pub fn remove_made_with(folder: &Path, keys: &[Key], kept: Option<&Path>) -> Result<()> {
+/// Removes all backups that were made with one of these keys, whatever their names are, and what a
+/// crash left behind. Tries all before it fails.
+pub fn remove_made_with(folder: &Path, keys: &[Key]) -> Result<()> {
     let mut result = Ok(());
     for path in files_in(folder)? {
         let name = name_of(&path);
@@ -392,10 +376,7 @@ pub fn remove_made_with(folder: &Path, keys: &[Key], kept: Option<&Path>) -> Res
                 false
             }
         };
-        if is_unwanted
-            && kept != Some(&path)
-            && let Err(error) = fs::remove_file(&path)
-        {
+        if is_unwanted && let Err(error) = fs::remove_file(&path) {
             result = Err(error.into());
         }
     }
@@ -453,20 +434,17 @@ fn contents_key(backup_key: &Key, salt: &[u8]) -> Key {
     backup_key.combine(salt, "backup: contents")
 }
 
-/// Each backup needs a new random `salt`.
-fn encode(
+/// Each backup needs a new random `salt`. The size is rounded up to a multiple of `step`, which is
+/// smaller only in tests.
+pub(crate) fn encode(
     backup_key: &Key,
     contents: &Contents,
     number: u64,
     salt: &[u8; SALT_SIZE],
+    step: usize,
 ) -> Result<Vec<u8>> {
-    let unexpected = |_| Error::Refused("the contents can't be written");
-    let size = postcard::experimental::serialized_size(contents).map_err(unexpected)?;
-    if size > MOST_CONTENTS {
-        return Err(Error::Refused("too much for a backup"));
-    }
-    let mut plain = Zeroizing::new(vec![0; size]);
-    postcard::to_slice(contents, &mut plain).map_err(unexpected)?;
+    let plain =
+        secret::encode(contents, MOST_CONTENTS).ok_or(Error::Refused("too much for a backup"))?;
 
     let stamp = [number.to_le_bytes(), contents.made.to_le_bytes()].concat();
     let stamp = crypto::seal(&stamp_key(backup_key, salt), STAMP, &stamp);
@@ -474,7 +452,7 @@ fn encode(
         &contents_key(backup_key, salt),
         &[CONTEXT, &stamp].concat(),
         &plain,
-        PADDING_STEP,
+        step,
     );
     let mut data = [
         MARK,
@@ -499,10 +477,7 @@ fn decode(backup_key: &Key, data: &[u8]) -> Result<Contents> {
     let key = contents_key(backup_key, header.salt);
     let plain = crypto::open_padded(&key, &[CONTEXT, header.stamp].concat(), sealed)
         .map_err(|_| Error::Damaged("the contents of the backup"))?;
-    match postcard::take_from_bytes(plain.reveal()) {
-        Ok((contents, [])) => Ok(contents),
-        _ => Err(Error::Damaged("the contents of the backup")),
-    }
+    secret::decode(plain.reveal()).ok_or(Error::Damaged("the contents of the backup"))
 }
 
 /// Makes sure that a backup is whole and fits the key. Returns the encrypted contents too.
@@ -571,7 +546,7 @@ mod tests {
     }
 
     fn encode(key: &Key, contents: &Contents) -> Result<Vec<u8>> {
-        super::encode(key, contents, 1, &crypto::random_array())
+        super::encode(key, contents, 1, &crypto::random_array(), PADDING_STEP)
     }
 
     fn some_name() -> String {
@@ -683,7 +658,8 @@ mod tests {
             fs::copy(&paths[0], folder.path().join(some_name())).unwrap();
             // Damaged ones have a stamp that opens, and the name that belongs to it.
             let salt = crypto::random_array();
-            let mut data = super::encode(&key, &made_at(1), 90 + number as u64, &salt).unwrap();
+            let mut data =
+                super::encode(&key, &made_at(1), 90 + number as u64, &salt, 256).unwrap();
             data.truncate(HEADER_SIZE + 100);
             fs::write(
                 folder.path().join(new_name(90 + number as u64, 1, &salt)),
@@ -737,18 +713,6 @@ mod tests {
     }
 
     #[test]
-    fn purging_leaves_one_backup() {
-        let folder = tempfile::tempdir().unwrap();
-        let old = RecoveryCode::generate();
-        for _ in 0..3 {
-            write(folder.path(), &old.backup_key(), &contents(2)).unwrap();
-        }
-        let purged = purge(folder.path(), &old.backup_key(), &contents(1)).unwrap();
-        assert_eq!(names(folder.path()).len(), 1);
-        assert_eq!(open(&purged, &old).unwrap().items.len(), 1);
-    }
-
-    #[test]
     fn backups_of_other_vaults_stay() {
         let folder = tempfile::tempdir().unwrap();
         let [other, own] = [(); 2].map(|()| RecoveryCode::generate());
@@ -762,18 +726,16 @@ mod tests {
             write(folder.path(), &own.backup_key(), &contents(1)).unwrap();
         }
         assert_eq!(names(folder.path()).len(), KEEP + 2);
-        purge(folder.path(), &own.backup_key(), &contents(1)).unwrap();
-        assert_eq!(names(folder.path()).len(), 3);
-        assert_eq!(open(&old, &other).unwrap().items.len(), 2);
-        assert!(newer.exists());
-
-        remove_made_with(folder.path(), &[Key::random(), other.backup_key()], None).unwrap();
-        assert!(!old.exists());
+        remove_made_with(folder.path(), &[own.backup_key()]).unwrap();
         assert_eq!(names(folder.path()).len(), 2);
+        assert_eq!(open(&old, &other).unwrap().items.len(), 2);
+
+        remove_made_with(folder.path(), &[Key::random(), other.backup_key()]).unwrap();
+        assert!(!old.exists() && newer.exists());
     }
 
     #[test]
-    fn purging_removes_damaged_ones_too() {
+    fn damaged_ones_are_removed_too() {
         let folder = tempfile::tempdir().unwrap();
         let key = Key::random();
         let old = write(folder.path(), &key, &contents(1)).unwrap();
@@ -781,8 +743,8 @@ mod tests {
         data.truncate(HEADER_SIZE + 100);
         fs::write(&old, data).unwrap();
         assert!(open_with_key(&old, &key).is_err());
-        let new = purge(folder.path(), &key, &contents(1)).unwrap();
-        assert!(!old.exists() && open_with_key(&new, &key).is_ok());
+        remove_made_with(folder.path(), &[key]).unwrap();
+        assert!(!old.exists());
     }
 
     #[test]
@@ -796,9 +758,6 @@ mod tests {
             write(folder.path(), &key, &restored).unwrap();
         }
         assert!(old.exists());
-        assert_eq!(names(folder.path()).len(), KEEP + 1);
-        let refused = purge(folder.path(), &key, &restored);
-        assert!(matches!(refused, Err(Error::Refused(_))) && old.exists());
         assert_eq!(names(folder.path()).len(), KEEP + 1);
         restored.kept_up_to = None;
         write(folder.path(), &key, &restored).unwrap();
@@ -824,7 +783,7 @@ mod tests {
         assert!(old.exists());
         assert_eq!(names(folder.path()).len(), KEEP + 1);
         // Nobody may be told that it's gone.
-        assert!(purge(folder.path(), &key, &contents(1)).is_err());
+        assert!(remove_made_with(folder.path(), &[key]).is_err());
     }
 
     /// The days that are left, the newest backup first.
@@ -882,14 +841,12 @@ mod tests {
             ..Login::default()
         })));
         assert!(write(&folder, &key, &too_much).is_err());
-        assert!(purge(&folder, &key, &too_much).is_err());
         assert_eq!(names(&folder), before);
 
         // A file in place of the folder.
         let file = temporary.path().join("file");
         fs::write(&file, "stays").unwrap();
         assert!(write(&file, &key, &contents(1)).is_err());
-        assert!(purge(&file, &key, &contents(1)).is_err());
         assert!(list(&file).is_err());
         assert_eq!(fs::read(&file).unwrap(), b"stays");
     }
@@ -925,7 +882,6 @@ mod tests {
         symlink(&elsewhere, &link).unwrap();
         for folder in [link.clone(), link.join("")] {
             assert!(write(&folder, &key, &contents(1)).is_err());
-            assert!(purge(&folder, &key, &contents(1)).is_err());
             assert!(list(&folder).is_err());
         }
         assert_eq!(names(&elsewhere).len(), 1);

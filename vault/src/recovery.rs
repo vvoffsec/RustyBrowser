@@ -1,17 +1,17 @@
 //! Codes made of words, to be printed or typed: the recovery code that opens backups, and the
 //! one-time code for moving to another computer.
 //!
-//! They follow BIP39, the common standard for this. Only its word list comes from the `bip39`
-//! crate, because that crate's own type for codes leaves copies in memory.
+//! They follow BIP39, the common standard for this. The `bip39` crate is only used in tests, because
+//! its own type for codes leaves copies in memory.
 
 use std::fmt;
-
-use bip39::Language;
 
 use crate::harden::SecretMemory;
 use crate::secret::{Key, SecretString};
 use crate::{Error, Result, crypto};
 
+/// The English words of BIP39, one in each line.
+const WORDS: &str = include_str!("words.txt");
 const BITS_PER_WORD: usize = 11;
 const LONGEST_WORD: usize = 8;
 
@@ -54,9 +54,8 @@ impl<const BYTES: usize> WordCode<BYTES> {
         }
         let mut code = Self(SecretMemory::new(BYTES + 1));
         for (place, (word, problem)) in split(text).zip(NOT_ON_THE_LIST).enumerate() {
-            let index = Language::English
-                .word_list()
-                .iter()
+            let index = WORDS
+                .lines()
                 .position(|known| known.eq_ignore_ascii_case(word))
                 .ok_or(Error::Refused(problem))?;
             code.set_word(place, index);
@@ -98,7 +97,7 @@ impl<const BYTES: usize> WordCode<BYTES> {
             let bit = place * BITS_PER_WORD + bit;
             index << 1 | usize::from(self.0[bit / 8] >> (7 - bit % 8) & 1)
         });
-        Language::English.word_list()[index]
+        (WORDS.lines().nth(index)).expect("there is a word for all 11 bits")
     }
 
     fn set_word(&mut self, place: usize, index: usize) {
@@ -149,7 +148,7 @@ fn split(text: &str) -> impl Iterator<Item = &str> {
 
 #[cfg(test)]
 mod tests {
-    use bip39::Mnemonic;
+    use bip39::{Language, Mnemonic};
     use proptest::prelude::*;
 
     use super::*;
@@ -160,24 +159,12 @@ mod tests {
 
     #[test]
     fn the_word_list_is_the_standard_one() {
-        let list = Language::English.word_list();
-        assert_eq!(list.len(), 2048);
-        assert!(list.is_sorted());
-        assert!(list.iter().all(|word| {
-            (3..=LONGEST_WORD).contains(&word.len())
-                && word.bytes().all(|byte| byte.is_ascii_lowercase())
-        }));
-        // The first four letters are enough to tell all words apart.
-        let mut starts: Vec<_> = list
-            .iter()
-            .map(|word| word.get(..4).unwrap_or(word))
-            .collect();
-        starts.dedup();
-        assert_eq!(starts.len(), 2048);
-        assert_eq!(
-            (list[0], list[1023], list[2047]),
-            ("abandon", "lend", "zoo")
+        assert!(
+            WORDS
+                .lines()
+                .eq(Language::English.word_list().iter().copied())
         );
+        assert!(WORDS.lines().all(|word| word.len() <= LONGEST_WORD));
     }
 
     fn round_trip<const BYTES: usize>() {

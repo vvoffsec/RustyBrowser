@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
-use url::Url;
 use zeroize::Zeroizing;
 
 use crate::launch::Connection;
@@ -71,9 +70,6 @@ pub const TIME_TO_READ: Duration = Duration::from_millis(500);
 const MOST_IN_TEXT: usize = 4096;
 /// So many offers always fit in a message, and nobody reads more.
 const MOST_OFFERS: usize = 100;
-/// A login for more other websites than this never gets a new password, because a question can't
-/// show them all.
-const MOST_OTHER_SITES: usize = 5;
 
 /// What the vault shows the person. All texts are ready to show: see [`Shown`] and [`Name`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +101,7 @@ pub enum Question {
         page: Shown,
         user_name: Name,
         /// The name in the passkey that the website has for the same account. That one stays until
-        /// the website shows that it knows the new one, but it may not accept it any more.
+        /// the person removes it, but the website may not accept it any more.
         replaces: Option<Name>,
     },
     SignWithPasskey {
@@ -536,11 +532,13 @@ impl<S: Surroundings> Session<S> {
                 let open = self.open_sign_ins()?;
                 Ok(Answer::SignIn(open.all.get(&page.origin(), &open.key)?))
             }
-            Request::SaveSignIn { site, cookies } => {
-                let site = parse_site(&site)?.origin();
+            Request::SaveSignIns { sites } => {
                 let open = self.open_sign_ins()?;
-                open.all.put(&site, cookies.reveal(), &open.key)?;
-                Ok(Answer::Done)
+                // One that isn't an origin is refused below.
+                let origin = |site: String| Page::of_site(&site).map_or(site, |page| page.origin());
+                let sites = (sites.into_iter()).map(|(site, cookies)| (origin(site), cookies));
+                let refused = open.all.put_all(sites, &open.key)?;
+                Ok(Answer::SignInsSaved { refused })
             }
             Request::RemoveSignIn { site } => {
                 let site = parse_site(&site)?.origin();
@@ -569,7 +567,7 @@ impl<S: Surroundings> Session<S> {
                     return None;
                 };
                 let rank = match sites::fits(&page, &summary.about) {
-                    Fit::Yes if address_here(&page, addresses).is_some() => 0,
+                    Fit::Yes if sites::address_here(&page, addresses).is_some() => 0,
                     Fit::Yes => 1,
                     Fit::Approved => 2,
                     Fit::AskFirst(_) => 3,
@@ -672,7 +670,8 @@ impl<S: Surroundings> Session<S> {
         if let Fit::AskFirst(site) = fit {
             login.approved_sites.push(site);
             let item = Item::Login(login);
-            open.store.put(Some(id), &item, &open.key)?;
+            // If this fails, such as on a full disk, the person is asked again next time.
+            let _ = open.store.put(Some(id), &item, &open.key);
             let Item::Login(changed) = item else {
                 return Err(Reason::Failed);
             };
@@ -727,8 +726,8 @@ impl<S: Surroundings> Session<S> {
                 }
                 let replaced = Replaced {
                     login: Name::new(name),
-                    address: address_here(&page, addresses)?,
-                    also_for: other_sites(&page, addresses, approved_sites)?,
+                    address: sites::address_here(&page, addresses)?,
+                    also_for: sites::other_sites(&page, addresses, approved_sites)?,
                 };
                 Some((summary.id, replaced))
             })
@@ -775,7 +774,6 @@ impl<S: Surroundings> Session<S> {
             user_display_name,
             algorithms,
             excluded,
-            client_data_hash,
         } = request
         else {
             return Err(Reason::Invalid);
@@ -791,8 +789,6 @@ impl<S: Surroundings> Session<S> {
             user_name,
             user_display_name,
             algorithms,
-            client_data_hash,
-            user_verified: true,
         };
         passkeys::check(&create)?;
         let just_checked = self.search(&page, true)?;
@@ -819,7 +815,7 @@ impl<S: Surroundings> Session<S> {
         let open = self.opened()?;
         // WebAuthn replaces the one of the same account at once. But the website may never take the
         // new one, or a page on another host of the website may do this to take away the old one. So
-        // it stays until `sign_with_passkey` sees that the website knows the new one.
+        // it stays, and only the person can remove it.
         let item = Item::Passkey(created.passkey);
         open.store.put(None, &item, &open.key)?;
         Ok(Answer::PasskeyCreated {
@@ -878,21 +874,8 @@ impl<S: Surroundings> Session<S> {
         let Item::Passkey(passkey) = open.store.get(chosen.id, &open.key)? else {
             return Err(Reason::Failed);
         };
-        let signed = passkeys::sign(&passkey, rp_id, client_data_hash, true)?;
+        let signed = passkeys::sign(&passkey, rp_id, client_data_hash)?;
 
-        // The website asks for this one by its id, and not for older ones of the same account. So
-        // it knows this one, and has no use for those. If it names none, nobody can tell.
-        let older = there.iter().skip_while(|other| other.id != chosen.id);
-        let mut removed = false;
-        for old in older.skip(1) {
-            if is_allowed(chosen) && !is_allowed(old) && old.same_account(chosen) {
-                // The signature is good even if this fails, and the next one tries again.
-                removed |= open.store.remove(old.id, &open.key).is_ok();
-            }
-        }
-        if removed {
-            self.back_up();
-        }
         Ok(Answer::PasskeySignature {
             credential_id: passkey.credential_id,
             authenticator_data: signed.authenticator_data,
@@ -963,15 +946,8 @@ impl<S: Surroundings> Session<S> {
         // Finishes what a crash may have interrupted. The person can go on without it.
         let found = setup::check_backups(&self.places, &mut store, &keys.items);
         self.surroundings.hears_about_backups(found);
-        if self.sign_ins.is_none() {
-            // The passwords are of use without the sign-ins too.
-            let all = setup::open_sign_ins(&self.places, &keys.sign_ins, &self.device);
-            self.sign_ins = all.ok().map(|all| OpenSignIns {
-                all,
-                key: keys.sign_ins,
-            });
-        }
-        if self.sign_ins.is_some() {
+        // The passwords are of use without the sign-ins too.
+        if self.load_sign_ins(keys.sign_ins).is_ok() {
             self.sign_ins_wait = false;
         }
         self.items = Some(OpenItems {
@@ -983,6 +959,17 @@ impl<S: Surroundings> Session<S> {
         self.filled.clear();
         self.searched = Searched::default();
         self.searched_sign_ins = Searched::default();
+        Ok(())
+    }
+
+    /// Also if they are open already: the file may have changed since, and then nothing could be
+    /// saved any more. The ones in memory are kept only if this fails.
+    fn load_sign_ins(&mut self, key: Key) -> crate::Result<()> {
+        match setup::open_sign_ins(&self.places, &key, &self.device) {
+            Ok(all) => self.sign_ins = Some(OpenSignIns { all, key }),
+            Err(error) if self.sign_ins.is_none() => return Err(error),
+            Err(_) => {}
+        }
         Ok(())
     }
 
@@ -1003,15 +990,11 @@ impl<S: Surroundings> Session<S> {
         // Until it has worked.
         self.sign_ins_wait = true;
         let key = self.ask_password(question)?.sign_ins;
-        match &self.sign_ins {
-            Some(open) if open.key == key => {}
-            // The file could have been exchanged for one with another password.
-            Some(_) => return Err(self.broken(Error::WrongKey)),
-            None => {
-                let all = setup::open_sign_ins(&self.places, &key, &self.device)?;
-                self.sign_ins = Some(OpenSignIns { all, key });
-            }
+        // The file could have been exchanged for one with another password.
+        if (self.sign_ins.as_ref()).is_some_and(|open| open.key != key) {
+            return Err(self.broken(Error::WrongKey));
         }
+        self.load_sign_ins(key)?;
         self.sign_ins_wait = false;
         self.searched_sign_ins = Searched::default();
         Ok(())
@@ -1185,56 +1168,6 @@ fn parse(page: &Origins) -> Outcome<Page> {
 
 fn parse_site(site: &str) -> Outcome<Page> {
     Page::of_site(site).map_err(|_| Reason::Invalid)
-}
-
-/// The address of a login that is for exactly the host of the page.
-fn address_here(page: &Page, addresses: &[Address]) -> Option<Shown> {
-    let here = addresses.iter().find(|address| {
-        address.matching != Matching::Never && covers(page, &address.url, Matching::ExactHost)
-    })?;
-    show_address(&here.url)
-}
-
-/// All websites besides the page's that a login is for. `None` if there are too many to show.
-fn other_sites(page: &Page, addresses: &[Address], approved: &[String]) -> Option<Vec<Shown>> {
-    let addresses = addresses.iter().filter(|address| {
-        address.matching != Matching::Never && !covers(page, &address.url, Matching::WholeSite)
-    });
-    let approved = approved.iter().map(|site| format!("https://{site}"));
-    let mut others = Vec::new();
-    for url in (addresses.map(|address| address.url.clone())).chain(approved) {
-        // One that can't be read never fits any page.
-        let Some(shown) = show_address(&url) else {
-            continue;
-        };
-        if !others.contains(&shown) {
-            others.push(shown);
-        }
-        if others.len() > MOST_OTHER_SITES {
-            return None;
-        }
-    }
-    Some(others)
-}
-
-fn covers(page: &Page, url: &str, matching: Matching) -> bool {
-    let only_this = About::Login {
-        name: String::new(),
-        username: String::new(),
-        addresses: vec![Address {
-            url: url.to_owned(),
-            matching,
-        }],
-        approved_sites: Vec::new(),
-    };
-    sites::fits(page, &only_this) == Fit::Yes
-}
-
-fn show_address(url: &str) -> Option<Shown> {
-    let origin = Url::parse(url).ok()?.origin().ascii_serialization();
-    Page::of_site(&origin)
-        .ok()
-        .map(|page| sites::display(&page))
 }
 
 #[cfg(test)]

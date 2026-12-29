@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use crate::crypto::{self, OVERHEAD};
 use crate::secret::{Key, SecretBytes};
 use crate::sites::{self, Page};
-use crate::store::{MOST_IN_FILE, size_field, take, take_array, write_file};
+use crate::store::{MOST_IN_FILE, size_field, take, take_array};
 use crate::{Error, Result, files};
 
 const MAGIC: &[u8; 8] = b"RBSIGNS\x02";
@@ -154,6 +154,38 @@ impl SignIns {
 
     /// `site` has to be an origin such as `https://example.com`.
     pub fn put(&mut self, site: &str, cookies: &[u8], key: &Key) -> Result<()> {
+        let mut sites = self.sites.clone();
+        self.add(&mut sites, site, cookies, key)?;
+        self.save(self.key_check, sites)
+    }
+
+    /// Saves several, and writes the file only once. Returns the ones that were refused, which
+    /// doesn't stop the others.
+    pub fn put_all(
+        &mut self,
+        all: impl Iterator<Item = (String, SecretBytes)>,
+        key: &Key,
+    ) -> Result<Vec<String>> {
+        let mut sites = self.sites.clone();
+        let mut refused = Vec::new();
+        for (site, cookies) in all {
+            match self.add(&mut sites, &site, cookies.reveal(), key) {
+                Err(Error::Refused(_)) => refused.push(site),
+                result => result?,
+            }
+        }
+        self.save(self.key_check, sites)?;
+        Ok(refused)
+    }
+
+    /// Adds one to `sites`, unless that would be too much.
+    fn add(
+        &self,
+        sites: &mut BTreeMap<Name, Saved>,
+        site: &str,
+        cookies: &[u8],
+        key: &Key,
+    ) -> Result<()> {
         // Otherwise they could never be read again.
         crypto::open(key, KEY_CHECK, &self.key_check)?;
         if cookies.len() > MOST_PER_SITE {
@@ -161,21 +193,24 @@ impl SignIns {
         }
         let domain = domain(site, &self.name_key)?;
         let name = name(site, &self.name_key);
-        if self.sites.len() >= MOST_SITES && !self.sites.contains_key(&name) {
+        if sites.len() >= MOST_SITES && !sites.contains_key(&name) {
             return Err(Error::Refused("there are too many saved sign-ins"));
         }
         let new = Saved::seal(key, &name, domain, cookies);
-        let others = (self.sites.iter())
-            .filter(|(other, saved)| **other != name && saved.domain == Some(domain));
-        let (count, size) = others.fold((0, 0), |(count, size), (_, saved)| {
+        let others = || sites.iter().filter(|(other, _)| **other != name);
+        let of_domain = others().filter(|(_, saved)| saved.domain == Some(domain));
+        let (count, size) = of_domain.fold((0, 0), |(count, size), (_, saved)| {
             (count + 1, size + saved.cookies.len())
         });
         if count >= MOST_SITES_PER_DOMAIN || size + new.cookies.len() > MOST_PER_DOMAIN {
             return Err(Error::Refused("this domain has too many saved sign-ins"));
         }
-        let mut sites = self.sites.clone();
+        let all = others().map(|(_, saved)| saved).chain([&new]);
+        if file_size(all) > MOST_IN_FILE {
+            return Err(Error::Refused("the saved sign-ins take up too much space"));
+        }
         sites.insert(name, new);
-        self.save(self.key_check, sites)
+        Ok(())
     }
 
     /// It's fine if there is nothing to remove.
@@ -213,16 +248,7 @@ impl SignIns {
     }
 
     fn save(&mut self, key_check: [u8; OVERHEAD], sites: BTreeMap<Name, Saved>) -> Result<()> {
-        let size = MAGIC.len()
-            + OVERHEAD
-            + 4
-            + (sites.values())
-                .map(|saved| 32 + saved.sealed_domain.len() + 4 + saved.cookies.len())
-                .sum::<usize>();
-        if size > MOST_IN_FILE {
-            return Err(Error::Refused("the saved sign-ins take up too much space"));
-        }
-        let mut file = Vec::with_capacity(size);
+        let mut file = Vec::with_capacity(file_size(sites.values()));
         file.extend_from_slice(MAGIC);
         file.extend_from_slice(&key_check);
         file.extend_from_slice(&(sites.len() as u32).to_le_bytes());
@@ -242,7 +268,7 @@ impl SignIns {
                 "the saved sign-ins have changed, so open them again",
             ));
         }
-        write_file(&self.path, &file, |_| Ok(()))?;
+        files::replace(&self.path, &file)?;
         self.key_check = key_check;
         self.sites = sites;
         self.on_disk = Some(crypto::sha256(&file));
@@ -267,6 +293,11 @@ impl Hints {
     pub fn might_have(&self, site: &str, device: &Key) -> bool {
         self.0.contains(&name(site, &name_key(device)))
     }
+}
+
+fn file_size<'a>(sites: impl Iterator<Item = &'a Saved>) -> usize {
+    let sizes = sites.map(|saved| 32 + saved.sealed_domain.len() + 4 + saved.cookies.len());
+    MAGIC.len() + OVERHEAD + 4 + sizes.sum::<usize>()
 }
 
 fn new_key_check(key: &Key) -> [u8; OVERHEAD] {
@@ -444,6 +475,25 @@ mod tests {
     }
 
     #[test]
+    fn a_full_file_does_not_stop_the_others() {
+        let setup = Setup::new();
+        let mut sign_ins = setup.open().unwrap();
+        let large = SecretBytes::new(vec![1; MOST_PER_SITE]);
+        // The file has room for 63 of these.
+        let mut all: Vec<_> = (0..65)
+            .map(|number| (format!("https://site{number}.com"), large.clone()))
+            .collect();
+        all.push(("https://a.example".into(), b"one"[..].into()));
+        let refused = sign_ins.put_all(all.into_iter(), &setup.key).unwrap();
+        assert_eq!(refused, ["https://site63.com", "https://site64.com"]);
+        let sign_ins = setup.open().unwrap();
+        assert_eq!(
+            get(&sign_ins, "https://a.example", &setup.key).unwrap(),
+            b"one"
+        );
+    }
+
+    #[test]
     fn refuses_other_keys_and_too_much() {
         let setup = Setup::new();
         let mut sign_ins = setup.open().unwrap();
@@ -580,6 +630,26 @@ mod tests {
             });
             // The other website isn't affected.
             assert_eq!(unharmed.iter().filter(|ok| **ok).count(), 1, "byte {place}");
+        }
+    }
+
+    #[test]
+    fn websites_come_in_one_order() {
+        let setup = Setup::new();
+        let mut sign_ins = setup.open().unwrap();
+        for site in ["https://a.example", "https://b.example"] {
+            sign_ins.put(site, b"one", &setup.key).unwrap();
+        }
+        let file = fs::read(&setup.path).unwrap();
+        let (start, sites) = file.split_at(MAGIC.len() + OVERHEAD + 4);
+        let (first, second) = sites.split_at(sites.len() / 2);
+        for (sites, is_right) in [
+            ([first, second], true),
+            ([second, first], false),
+            ([first, first], false),
+        ] {
+            fs::write(&setup.path, [start, sites[0], sites[1]].concat()).unwrap();
+            assert_eq!(setup.open().is_ok(), is_right);
         }
     }
 

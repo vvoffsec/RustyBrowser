@@ -207,9 +207,8 @@ fn what_was_sent_before_closing_is_saved() {
     let request = encode(&save("someone")).unwrap();
     vault.connection.send(&request).unwrap();
     for number in 0..30 {
-        let request = Request::SaveSignIn {
-            site: site(number),
-            cookies: b"cookie"[..].into(),
+        let request = Request::SaveSignIns {
+            sites: vec![(site(number), b"cookie"[..].into())],
         };
         vault.connection.send(&encode(&request).unwrap()).unwrap();
     }

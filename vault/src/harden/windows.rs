@@ -14,14 +14,16 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, CopySid, CreateWellKnownSid,
-    DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation, InitializeAcl,
-    InitializeSecurityDescriptor, PROTECTED_DACL_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl, SetTokenInformation,
-    TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY,
-    TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_IMPERSONATE, TOKEN_QUERY, TOKEN_QUERY_SOURCE,
-    TOKEN_READ_CONTROL, TOKEN_USER, TOKEN_WRITE_DAC, TokenDefaultDacl, TokenUser,
-    WELL_KNOWN_SID_TYPE, WinCreatorOwnerRightsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, AdjustTokenPrivileges, CopySid,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation,
+    InitializeAcl, InitializeSecurityDescriptor, LookupPrivilegeValueW,
+    PROTECTED_DACL_SECURITY_INFORMATION, PSID, SE_DEBUG_NAME, SE_PRIVILEGE_REMOVED,
+    SE_TAKE_OWNERSHIP_NAME, SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE,
+    SetSecurityDescriptorDacl, SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_ALL_ACCESS, TOKEN_ASSIGN_PRIMARY, TOKEN_DEFAULT_DACL, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, TOKEN_QUERY_SOURCE, TOKEN_READ_CONTROL, TOKEN_USER,
+    TOKEN_WRITE_DAC, TokenDefaultDacl, TokenUser, WELL_KNOWN_SID_TYPE, WinCreatorOwnerRightsSid,
+    WinLocalSystemSid,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX, SetErrorMode,
@@ -49,7 +51,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_WRITE_DAC,
 };
 
-use crate::Result;
+use crate::{Error, Result};
 
 pub fn page_size() -> usize {
     let mut info = SYSTEM_INFO::default();
@@ -134,9 +136,45 @@ pub unsafe fn unmap(mapping: NonNull<u8>, _length: usize, page: usize) {
 }
 
 pub fn protect_process() -> Result<()> {
+    drop_privileges()?;
     close_to_others()?;
     limit_code()?;
     limit_crash_reports()
+}
+
+/// Gives up the privileges to open what an access list forbids. An administrator can have them, and
+/// a program that was started by one inherits them. The vault never needs them, and with them
+/// `is_closed` would find every thread open.
+fn drop_privileges() -> Result<()> {
+    // SAFETY: only returns a number that stands for this process.
+    let this = unsafe { GetCurrentProcess() };
+    let token = open_token(this, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
+    for name in [SE_DEBUG_NAME, SE_TAKE_OWNERSHIP_NAME] {
+        let mut removed = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        removed.Privileges[0].Attributes = SE_PRIVILEGE_REMOVED;
+        // SAFETY: the name is a constant that ends with a zero, and `removed` is a whole struct for
+        // one privilege. The null pointers mean that the old state isn't wanted.
+        unsafe {
+            check(LookupPrivilegeValueW(
+                null(),
+                name,
+                &mut removed.Privileges[0].Luid,
+            ))?;
+            // Succeeds too if the token doesn't have it.
+            check(AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &removed,
+                0,
+                null_mut(),
+                null_mut(),
+            ))?;
+        }
+    }
+    Ok(())
 }
 
 /// What other programs of the person may still do with a thread. A handle to a thread is as good as
@@ -291,6 +329,9 @@ fn close_own_threads(list: &AccessList) -> Result<()> {
                 // The thread began with the new default, so not even this process can change its
                 // list any more.
                 Err(ERROR_ACCESS_DENIED) if is_closed(entry.th32ThreadID) => {}
+                Err(ERROR_ACCESS_DENIED) => {
+                    return Err(Error::Refused("a thread of the vault is open to others"));
+                }
                 Err(error) => return Err(io::Error::from_raw_os_error(error as i32).into()),
             }
         }

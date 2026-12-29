@@ -9,7 +9,7 @@ use zeroize::Zeroizing;
 
 use super::{FileId, Fingerprint, all_there, fingerprint};
 use crate::model::{Address, Contents, Entry, Item, Login, Matching};
-use crate::sites::{LONGEST_ADDRESS, is_ruled_out, is_same_website};
+use crate::sites::{LONGEST_ADDRESS, Name, Shown, display_address, is_ruled_out, is_same_website};
 use crate::{Error, Result};
 
 const MOST_BYTES: usize = 100 * 1024 * 1024;
@@ -135,12 +135,20 @@ pub struct Import {
 }
 
 /// An address that may only be added to a login if the person wants that.
+///
+/// For each one, the window has to show `name` and `username`, that this login is for `first_site`,
+/// and that a yes gives its password to `site` too, both with their warnings.
 #[derive(Debug)]
 pub struct OtherSite {
+    pub name: Name,
+    pub username: Name,
+    /// The website that the login is for already.
+    pub first_site: Shown,
+    /// The other one, which may have got into the file by itself.
+    pub site: Shown,
     /// The place of the login in [`Import::logins`].
-    pub login: usize,
-    /// Show it with [`crate::sites::display_address`].
-    pub address: Address,
+    login: usize,
+    address: Address,
     /// The answer of the person.
     pub confirmed: bool,
 }
@@ -277,13 +285,20 @@ fn read_rows(data: &[u8]) -> Result<Import> {
     import.other_columns = used.map(|(title, _)| title.to_string()).collect();
     import.duplicates = remove_duplicates(&mut logins);
     for (place, (login, others)) in logins.into_iter().enumerate() {
+        // Without a first website, there are no others.
+        if let Some(first) = login.addresses.iter().find(|address| !is_app(address)) {
+            let others = others.into_iter().map(|address| OtherSite {
+                name: Name::new(&login.name),
+                username: Name::new(&login.username),
+                first_site: display_address(&first.url),
+                site: display_address(&address.url),
+                login: place,
+                address,
+                confirmed: false,
+            });
+            import.other_sites.extend(others);
+        }
         import.logins.push(login);
-        let others = others.into_iter().map(|address| OtherSite {
-            login: place,
-            address,
-            confirmed: false,
-        });
-        import.other_sites.extend(others);
     }
     Ok(import)
 }
@@ -481,11 +496,6 @@ fn read_login(
 /// Leaves only the first website, and the phone apps in front of it, which no page can add.
 /// Anything else, even another app, may come from a comma in the first address.
 fn take_other_sites(addresses: &mut Vec<Address>) -> Vec<Address> {
-    let is_app = |address: &Address| {
-        ["androidapp://", "iosapp://"]
-            .iter()
-            .any(|start| address.url.starts_with(start))
-    };
     let mut places = addresses.iter().enumerate();
     let Some((first, website)) = places.find(|(_, address)| !is_app(address)) else {
         return Vec::new();
@@ -497,6 +507,10 @@ fn take_other_sites(addresses: &mut Vec<Address>) -> Vec<Address> {
         place > first && !is_same_website(&website, &address.url)
     };
     addresses.extract_if(.., is_other).collect()
+}
+
+fn is_app(address: &Address) -> bool {
+    (["androidapp://", "iosapp://"].iter()).any(|start| address.url.starts_with(start))
 }
 
 /// Some programs allow addresses such as `example.com`, which wouldn't match any page.
@@ -1029,6 +1043,15 @@ mod tests {
                 (4, "androidapp://c.d"),
             ]
         );
+
+        let [_, _, evil, _, app] = &found.other_sites[..] else {
+            panic!("{:?}", found.other_sites);
+        };
+        assert_eq!(evil.username.text(), "c");
+        assert_eq!(evil.first_site.text, "example.com");
+        assert_eq!(evil.site.text, "evil.test");
+        assert_eq!(app.first_site.text, "example.com");
+        assert_eq!(app.site.text, "androidapp://c.d");
 
         // Nobody was asked yet.
         assert!(check_import(&found, &contents(&found.logins)).is_err());

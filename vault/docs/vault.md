@@ -29,7 +29,7 @@ One website, with all its subdomains, can save at most 200 sign-ins and 2 MB, of
 
 ### New passwords
 
-A saved password is replaced only in a login for exactly the same host. On another host of the website, the vault makes a second login, so that a page on `blog.example.com` can't destroy the password of `example.com`. The question names the login, its address and every other website that gets the new password too. If there are more than 5, the vault makes a new login instead.
+A saved password is replaced only in a login for exactly the same host. On another host of the website, the vault makes a second login, so that a page on `blog.example.com` can't destroy the password of `example.com`. The question names the login, its address and every other website that gets the new password too. If there are more than 5, or one of them is without https, the vault makes a new login instead.
 
 ## Keys
 
@@ -91,6 +91,7 @@ A computer that hibernates writes all of its memory to the disk, and the keys of
 ## Still missing
 
 - The window: unlocking, setup, the list, import and export. It has to say so when a password is weak, when a backup failed, when `harden::keys_may_be_swapped` is true, and what `setup::Notices` and `setup::Restored` report. It must not take a click for the last question as an answer to the next one: see `Surroundings` in `session.rs`.
+- Deleting an item for good. It must also remove the item from older backups, where it stays for now.
 - Windows Hello and Touch ID. They must release a key, not only answer yes or no. Until then the vault asks for the master password after 15 minutes, and for each passkey.
 - Locking when the computer locks or sleeps. For now it notices sleep once it wakes up.
 - The device secret in a security chip on Linux and macOS. There it's a file that only the person can read, so malware that copies files can take it too, and the master password carries the protection.

@@ -184,7 +184,6 @@ fn use_passkey(session: &mut Session<Person>, algorithm: i32) -> Vec<u8> {
         user_display_name: "Someone".into(),
         algorithms: vec![algorithm],
         excluded: Vec::new(),
-        client_data_hash: [1; 32],
     };
     let Answer::PasskeyCreated { credential_id, .. } = ask(session, request) else {
         panic!("no passkey");
@@ -278,11 +277,12 @@ fn nothing_is_left_after_locking() {
     let id = save_login(&mut session, &saved);
     let [ml_dsa, es256] = [-49, -7].map(|algorithm| use_passkey(&mut session, algorithm));
     let site = || PAGE.to_owned();
-    let request = Request::SaveSignIn {
-        site: site(),
-        cookies: SecretBytes::from(cookie.reveal().reveal().as_bytes()),
+    let cookies = SecretBytes::from(cookie.reveal().reveal().as_bytes());
+    let request = Request::SaveSignIns {
+        sites: vec![(site(), cookies)],
     };
-    assert_eq!(ask(&mut session, request), Answer::Done);
+    let answer = ask(&mut session, request);
+    assert!(matches!(answer, Answer::SignInsSaved { refused } if refused.is_empty()));
     let sign_in = ask(&mut session, Request::LoadSignIn { site: site() });
     let login = ask(&mut session, Request::FillLogin { page: page(), id });
     assert!(matches!(&sign_in, Answer::SignIn(Some(_))));

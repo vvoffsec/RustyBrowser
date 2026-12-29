@@ -23,7 +23,7 @@ struct Person {
     /// How long each answer takes.
     thinks: Cell<Duration>,
     /// What the window would show about backups: none that works, or what was found.
-    backups: RefCell<Vec<Option<Notices>>>,
+    backups: RefCell<Vec<Option<String>>>,
 }
 
 impl Person {
@@ -59,7 +59,8 @@ impl Surroundings for Rc<Person> {
     }
 
     fn hears_about_backups(&mut self, found: crate::Result<Notices>) {
-        self.backups.borrow_mut().push(found.ok());
+        let found = found.ok().map(|notices| format!("{notices:?}"));
+        self.backups.borrow_mut().push(found);
     }
 
     fn time(&self) -> Time {
@@ -180,7 +181,6 @@ impl Setup {
             user_display_name: "Someone".into(),
             algorithms: vec![-7, -49],
             excluded,
-            client_data_hash: [1; 32],
         })
     }
 
@@ -195,7 +195,6 @@ impl Setup {
             user_display_name: "Someone".into(),
             algorithms: vec![-7],
             excluded: vec![],
-            client_data_hash: [1; 32],
         }) {
             Answer::PasskeyCreated { credential_id, .. } => credential_id,
             answer => panic!("{answer:?}"),
@@ -414,16 +413,13 @@ fn passkeys_stay_with_their_site() {
 #[test]
 fn sign_ins_need_one_unlock() {
     let mut setup = setup();
-    let save = || Request::SaveSignIn {
-        site: SITE.into(),
-        cookies: b"cookie"[..].into(),
-    };
+    let save = || save_sign_in(SITE, b"cookie");
     let load = |site: &str| Request::LoadSignIn { site: site.into() };
     let hint = |site: &str| Request::MightHaveSignIn { site: site.into() };
     let session = &mut setup.session;
     assert_eq!(session.handle(save()), Answer::Refused(Reason::Locked));
     assert_eq!(session.handle(load(SITE)), Answer::SignIn(None));
-    assert_eq!(session.handle(save()), Answer::Done);
+    assert_eq!(session.handle(save()), all_saved());
     let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
     assert_eq!(session.handle(load(SITE)), cookies);
     assert_eq!(
@@ -448,7 +444,8 @@ fn sign_ins_need_one_unlock() {
 fn the_window_hears_about_backups() {
     let mut setup = setup();
     setup.save(SITE, "me", "one");
-    assert_eq!(setup.person.backups.take(), [Some(Notices::default())]);
+    let nothing = format!("{:?}", Notices::default());
+    assert_eq!(setup.person.backups.take(), [Some(nothing)]);
 
     // Something else is in the way.
     std::fs::remove_dir_all(&setup.places.backups).unwrap();
@@ -644,7 +641,6 @@ fn impossible_passkeys_bother_nobody() {
             user_display_name: "Someone".into(),
             algorithms,
             excluded: vec![],
-            client_data_hash: [1; 32],
         });
         assert_eq!(answer, Answer::Refused(Reason::NotAllowed));
         assert_eq!(setup.questions(), 0);
@@ -799,7 +795,6 @@ fn questions_show_no_tricks() {
             user_display_name: "Someone".into(),
             algorithms: vec![-7],
             excluded: vec![],
-            client_data_hash: [1; 32],
         });
         assert!(matches!(answer, Answer::PasskeyCreated { .. }));
     }
@@ -840,10 +835,7 @@ fn a_sign_in_belongs_to_an_origin() {
         warning: None,
     };
     assert_eq!(setup.person.asked.take(), [Question::UnlockSignIns(shown)]);
-    setup.session.handle(Request::SaveSignIn {
-        site: "HTTPS://EXAMPLE.com:443/".into(),
-        cookies: b"cookie"[..].into(),
-    });
+    (setup.session).handle(save_sign_in("HTTPS://EXAMPLE.com:443/", b"cookie"));
     let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
     assert_eq!(setup.session.handle(load(SITE)), cookies);
 }
@@ -1021,7 +1013,7 @@ fn a_passkey_needs_a_recent_check() {
 }
 
 #[test]
-fn a_new_password_reaches_no_http_address_at_all() {
+fn a_new_password_reaches_no_http_address_of_its_website() {
     let mut setup = setup();
     let id = setup.save("http://example.com", "someone", "old");
     let open = setup.session.opened().unwrap();
@@ -1029,15 +1021,16 @@ fn a_new_password_reaches_no_http_address_at_all() {
         panic!("no login");
     };
     login.addresses.push(Address {
-        url: "http://other.net/".into(),
+        url: "http://www.example.com/".into(),
         matching: Matching::ExactHost,
     });
     let item = Item::Login(login);
     open.store.put(Some(id), &item, &open.key).unwrap();
-    assert_eq!(setup.fill("http://other.net", id).unwrap(), "old");
-    setup.save(SITE, "someone", "new");
-    assert_eq!(setup.fill("http://other.net", id), Err(Reason::NotAllowed));
-    assert_eq!(setup.fill("https://other.net", id).unwrap(), "new");
+    let http = "http://www.example.com";
+    assert_eq!(setup.fill(http, id).unwrap(), "old");
+    assert_eq!(setup.save(SITE, "someone", "new"), id);
+    assert_eq!(setup.fill(http, id), Err(Reason::NotAllowed));
+    assert_eq!(setup.fill(SITE, id).unwrap(), "new");
 }
 
 fn sign_with(allowed: &[&Vec<u8>]) -> Request {
@@ -1050,23 +1043,22 @@ fn sign_with(allowed: &[&Vec<u8>]) -> Request {
 }
 
 #[test]
-fn an_old_passkey_stays_until_the_site_knows_the_new_one() {
+fn an_old_passkey_stays() {
     let mut setup = setup();
     let old = setup.create_passkey_for(1);
     let new = setup.create_passkey_for(1);
     let other = setup.create_passkey_for(2);
     let mut signs = |allowed: &[&Vec<u8>]| match setup.session.handle(sign_with(allowed)) {
         Answer::PasskeySignature { credential_id, .. } => Some(credential_id),
-        Answer::Refused(Reason::NotFound) => None,
         answer => panic!("{answer:?}"),
     };
     // The website never took the new one, or it doesn't say.
     assert_eq!(signs(&[&old]).as_ref(), Some(&old));
     assert_eq!(signs(&[&old, &new]).as_ref(), Some(&new));
     assert_eq!(signs(&[&old]).as_ref(), Some(&old));
-    // Now it asks for the new one alone.
+    // Asking for the new one alone proves nothing: another host of the website can do that too.
     assert_eq!(signs(&[&new]).as_ref(), Some(&new));
-    assert_eq!(signs(&[&old]), None);
+    assert_eq!(signs(&[&old]).as_ref(), Some(&old));
     assert_eq!(signs(&[&other]).as_ref(), Some(&other));
 }
 
@@ -1177,10 +1169,13 @@ fn hint(site: &str) -> Request {
 }
 
 fn save_sign_in(site: &str, cookies: &[u8]) -> Request {
-    Request::SaveSignIn {
-        site: site.into(),
-        cookies: cookies.into(),
+    Request::SaveSignIns {
+        sites: vec![(site.into(), cookies.into())],
     }
+}
+
+fn all_saved() -> Answer {
+    Answer::SignInsSaved { refused: vec![] }
 }
 
 /// One of everything that is for a website.
@@ -1227,7 +1222,6 @@ fn lookups(host: &str) -> Vec<Request> {
             user_display_name: "Someone".into(),
             algorithms: vec![-7],
             excluded: vec![],
-            client_data_hash: [1; 32],
         },
         hint(&url),
         load(&url),
@@ -1257,7 +1251,7 @@ fn a_paused_vault_says_nothing_about_any_site() {
     assert_eq!(setup.questions(), 0);
     // Nothing is lost meanwhile.
     let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
-    assert_eq!(answer, Answer::Done);
+    assert_eq!(answer, all_saved());
 }
 
 #[test]
@@ -1542,7 +1536,7 @@ fn a_browser_that_does_not_read_cannot_stop_the_vault() {
         };
         // More than the system keeps for a reader.
         let cookies = vec![1; 1024 * 1024];
-        assert_eq!(browser.ask(&save_sign_in(SITE, &cookies)), Answer::Done);
+        assert_eq!(browser.ask(&save_sign_in(SITE, &cookies)), all_saved());
         // Soon it has to be locked, which is sooner than the vault gives up on the browser.
         let start = (OPEN_FOR - Duration::from_secs(10)).as_secs();
         seconds(start);
@@ -1589,7 +1583,7 @@ fn the_question_names_everything_that_a_new_password_is_for() {
             "https://evil.net/a?b",
             "https://www.example.com",
             "https://evil.net/c",
-            "http://nas:5000",
+            "https://nas:5000",
             "nonsense",
         ],
         "several",
@@ -1616,9 +1610,7 @@ fn the_question_names_everything_that_a_new_password_is_for() {
     let expected = Replaced {
         login: Name::new("imported"),
         address: shown("http://example.com"),
-        also_for: ["evil.net", "http://nas:5000", "youtube.com"]
-            .map(shown)
-            .to_vec(),
+        also_for: ["evil.net", "nas:5000", "youtube.com"].map(shown).to_vec(),
     };
     assert_eq!(setup.replaced(SITE, "several"), (several, Some(expected)));
     let (_, replaces) = setup.replaced("https://www.example.com", "several");
@@ -1628,4 +1620,190 @@ fn the_question_names_everything_that_a_new_password_is_for() {
     assert_ne!(id, too_many);
     assert_eq!(replaces, None);
     assert_eq!(setup.fill(SITE, too_many).unwrap(), "old");
+}
+
+#[test]
+fn an_unlock_opens_changed_sign_ins_again() {
+    let mut setup = setup();
+    setup.session.handle(load(SITE));
+    let works_after_unlock = |setup: &mut Setup| {
+        setup.session.unlock_by_person().unwrap();
+        let answer = setup.session.handle(save_sign_in(SITE, b"cookie"));
+        assert_eq!(answer, all_saved());
+        let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+        assert_eq!(setup.session.handle(load(SITE)), cookies);
+    };
+    works_after_unlock(&mut setup);
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
+    works_after_unlock(&mut setup);
+
+    // A new code comes with a new key.
+    let (old, new) = (PASSWORD.into(), "new".into());
+    let code = RecoveryCode::generate();
+    let (places, device) = (&setup.places, &setup.device);
+    let changed = setup::change_password(places, &old, &new, device, COST, Some(&code), false);
+    assert!(matches!(changed, Ok((_, setup::Unfinished(None)))));
+    setup.person.password.replace(Some("new"));
+    works_after_unlock(&mut setup);
+
+    // Without a file that can be read, the ones in memory are better than none.
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
+    std::fs::create_dir(setup.places.sign_ins()).unwrap();
+    setup.session.unlock_by_person().unwrap();
+    let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
+}
+
+#[test]
+fn a_login_that_is_needed_over_http_stays_as_it_is() {
+    let mut setup = setup();
+    setup.found(SITE);
+    let id = setup.import(&[SITE, "http://nas:5000"], "someone");
+    let (new, replaces) = setup.replaced(SITE, "someone");
+    assert_ne!(new, id);
+    assert_eq!(replaces, None);
+    assert_eq!(setup.fill("http://nas:5000", id).unwrap(), "old");
+}
+
+#[test]
+fn addresses_that_never_fit_are_not_named() {
+    let mut setup = setup();
+    setup.found(SITE);
+    let id = setup.import(&[SITE, "https://me@example.net"], "someone");
+    let (same, replaces) = setup.replaced(SITE, "someone");
+    assert_eq!(same, id);
+    assert_eq!(replaces.unwrap().also_for, []);
+}
+
+#[test]
+fn a_full_disk_does_not_stop_a_related_site() {
+    let mut setup = setup();
+    let id = setup.save("https://google.com", "someone", "hunter2");
+    setup.questions();
+    let full = files::full_disk();
+    for _ in 0..2 {
+        let password = setup.fill("https://youtube.com", id).unwrap();
+        assert_eq!(password, "hunter2");
+        assert_eq!(setup.questions(), 1);
+    }
+    drop(full);
+    setup.fill("https://youtube.com", id).unwrap();
+    setup.fill("https://youtube.com", id).unwrap();
+    assert_eq!(setup.questions(), 1);
+}
+
+/// Puts another vault in the place of the open one, with the same password and device secret.
+fn exchange_vault(setup: &Setup) {
+    let folder = tempfile::tempdir().unwrap();
+    let other = Places {
+        folder: folder.path().join("vault"),
+        backups: folder.path().join("backups"),
+    };
+    files::make_private_folder(&other.folder).unwrap();
+    let code = RecoveryCode::generate();
+    setup::create(&other, &PASSWORD.into(), &setup.device, COST, &code, false).unwrap();
+    std::fs::copy(other.vault(), setup.places.vault()).unwrap();
+}
+
+#[test]
+fn an_exchanged_vault_proves_nothing_about_the_open_items() {
+    let mut setup = setup();
+    let id = setup.save(SITE, "someone", "hunter2");
+    for _ in 0..MOST_LOGINS {
+        setup.fill(SITE, id).unwrap();
+    }
+    exchange_vault(&setup);
+    assert_eq!(setup.fill(SITE, id), Err(Reason::Failed));
+}
+
+#[test]
+fn an_exchanged_vault_proves_nothing_about_the_open_sign_ins() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    for number in 1..MOST_SIGN_IN_SITES {
+        let answer = setup
+            .session
+            .handle(load(&format!("https://site{number}.com")));
+        assert_eq!(answer, Answer::SignIn(None));
+    }
+    exchange_vault(&setup);
+    let answer = setup.session.handle(load("https://example.net"));
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+}
+
+#[test]
+fn a_paused_site_does_not_learn_whether_it_has_a_passkey() {
+    let mut setup = setup();
+    setup.create_passkey(SITE, "example.com", vec![]);
+    setup.person.agrees.set(false);
+    for host in ["example.com", "example.net"] {
+        let url = format!("https://{host}");
+        for _ in 0..MOST_REFUSALS {
+            let answer = setup.session.handle(Request::SaveLogin {
+                page: page(&url),
+                username: "someone".into(),
+                password: "new".into(),
+            });
+            assert_eq!(answer, Answer::Refused(Reason::Declined));
+        }
+        assert_eq!(setup.sign(&url, host), Answer::Refused(Reason::Paused));
+    }
+}
+
+#[test]
+fn far_too_long_logins_are_not_saved() {
+    let mut setup = setup();
+    let longest = "a".repeat(4096);
+    let longer = "a".repeat(4097);
+    setup.save(SITE, &longest, &longest);
+    setup.questions();
+    for (username, password) in [(&*longer, "short"), ("short", &*longer)] {
+        let answer = setup.session.handle(Request::SaveLogin {
+            page: page(SITE),
+            username: username.into(),
+            password: password.into(),
+        });
+        assert_eq!(answer, Answer::Refused(Reason::Invalid));
+    }
+    assert_eq!(setup.questions(), 0);
+}
+
+#[test]
+fn many_sign_ins_are_saved_at_once() {
+    let mut setup = setup();
+    setup.session.handle(load(SITE));
+    let large = vec![1; 700 * 1024];
+    let sites = [
+        ("HTTPS://example.com:443/", &b"one"[..]),
+        ("nonsense", b"two"),
+        // The domain has too much with the third one.
+        ("https://a.example.net", &large),
+        ("https://b.example.net", &large),
+        ("https://c.example.net", &large),
+        ("https://example.org", b"three"),
+        ("https://example.org", b"four"),
+    ];
+    let sites = sites.map(|(site, cookies)| (site.to_owned(), cookies.into()));
+    let request = Request::SaveSignIns {
+        sites: sites.into(),
+    };
+    let expected = Answer::SignInsSaved {
+        refused: ["nonsense", "https://c.example.net"]
+            .map(str::to_owned)
+            .to_vec(),
+    };
+    assert_eq!(setup.session.handle(request.clone()), expected);
+    for (site, cookies) in [
+        (SITE, Some(&b"one"[..])),
+        ("https://b.example.net", Some(&large)),
+        ("https://c.example.net", None),
+        ("https://example.org", Some(b"four")),
+    ] {
+        let expected = Answer::SignIn(cookies.map(Into::into));
+        assert!(setup.session.handle(load(site)) == expected, "{site}");
+    }
+
+    let _full = files::full_disk();
+    let answer = setup.session.handle(request);
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
 }

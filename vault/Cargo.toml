@@ -18,10 +18,9 @@ test-prompts = []
 [dependencies]
 argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-bip39 = { version = "3", default-features = false, features = ["alloc"] }
 icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
 minicbor = { version = "2.3", features = ["alloc"] }
-postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+postcard = { version = "1.1", default-features = false }
 psl = "2.1"
 serde = { version = "1", features = ["derive"] }
 url = "2"
@@ -31,11 +30,16 @@ zeroize = { version = "1.9", features = ["serde"] }
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ErrorReporting", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ErrorReporting", "Win32_System_JobObjects", "Win32_System_Memory", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [dev-dependencies]
+bip39 = { version = "3", default-features = false, features = ["alloc"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 proptest = "1.12"
 tempfile = "3.27"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader"] }
 
 [[test]]
 name = "attacks"

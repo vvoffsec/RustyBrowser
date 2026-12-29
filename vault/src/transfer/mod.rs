@@ -14,6 +14,7 @@ use zeroize::Zeroizing;
 pub use self::csv::{Export, Import, OtherSite, check_import, export_csv, import_csv};
 pub use self::sealed::{Report, read_sealed, verify, write_sealed};
 use crate::files::sync_folder_of;
+use crate::secret::encode;
 use crate::{Error, Result, crypto};
 
 /// Recognizes the contents of a file that was read, so that no other one gets deleted.
@@ -86,12 +87,8 @@ fn check_ordinary(path: &Path) -> Result<()> {
     }
 }
 
-/// Turns a value into bytes, without leaving copies of secrets behind.
 fn to_bytes(value: &impl Serialize) -> Zeroizing<Vec<u8>> {
-    let size = postcard::experimental::serialized_size(value).expect("our own types always fit");
-    let mut bytes = Zeroizing::new(vec![0; size]);
-    postcard::to_slice(value, &mut bytes).expect("the size was just worked out");
-    bytes
+    encode(value, usize::MAX).expect("our own types always fit")
 }
 
 /// Identifies contents exactly. It's secret too, because it allows guessing a weak password.

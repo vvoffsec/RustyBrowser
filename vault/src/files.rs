@@ -1,5 +1,7 @@
 //! Writing files so that a crash or power cut leaves either the old or the new contents.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -66,7 +68,8 @@ pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
     replace_checked(path, data, |_| Ok(()))
 }
 
-/// Like [`replace`], but the old contents also stay if `check` fails for what was read back.
+/// Like [`replace`], but the old contents also stay if `check` fails for what was read back. An
+/// error means that the new ones aren't there.
 pub fn replace_checked(
     path: &Path,
     data: &[u8],
@@ -86,20 +89,40 @@ pub fn replace_checked(
 
     let result = write_and_read(&new_path, data)
         .and_then(|written| check(&written))
-        .and_then(|()| Ok(fs::rename(&new_path, path)?));
+        .and_then(|()| {
+            let moved = fs::rename(&new_path, path).map_err(Error::from);
+            moved.and_then(|()| sync_folder_of(path)).or_else(|error| {
+                match read(path, data.len() as u64) {
+                    // The new file is in place already. Nobody should then be told that, for
+                    // example, their old password still works.
+                    Ok(found) if *found == *data => Ok(()),
+                    _ => Err(error),
+                }
+            })
+        });
     if result.is_err() {
         let _ = fs::remove_file(&new_path);
-        return result;
     }
-    sync_folder_of(path)
+    result
 }
 
-/// So that a new or removed name survives a power cut. Windows has no such call for folders.
+/// So that a new or removed name survives a power cut. Windows has no such call for folders, and
+/// some file systems refuse it, such as those of a network. Nothing more can be done there.
 pub fn sync_folder_of(path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if NO_FOLDER_SYNC.get() {
+        return Err(std::io::Error::from(ErrorKind::PermissionDenied).into());
+    }
     #[cfg(unix)]
     if let Some(folder) = path.parent() {
         let here = folder.as_os_str().is_empty();
-        File::open(if here { Path::new(".") } else { folder })?.sync_all()?;
+        let folder = File::open(if here { Path::new(".") } else { folder })?;
+        if let Err(error) = folder.sync_all()
+            && !([libc::EINVAL, libc::ENOTSUP, libc::EOPNOTSUPP].map(Some))
+                .contains(&error.raw_os_error())
+        {
+            return Err(error.into());
+        }
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -147,8 +170,16 @@ pub fn remove_old(path: &Path) -> Result<()> {
     let mut result = Ok(());
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        let is_old = (entry.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes());
-        if is_old && let Err(error) = fs::remove_file(entry.path()) {
+        if !(entry.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes()) {
+            continue;
+        }
+        // Whatever was in the place of the file was set aside too.
+        let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            fs::remove_dir_all(entry.path())
+        } else {
+            fs::remove_file(entry.path())
+        };
+        if let Err(error) = removed {
             result = Err(error.into());
         }
     }
@@ -196,23 +227,32 @@ fn write_and_read(path: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
 
 #[cfg(test)]
 thread_local! {
-    static FULL_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FULL_DISK: Cell<bool> = const { Cell::new(false) };
+    static NO_FOLDER_SYNC: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Something is broken for this thread until this is dropped.
 #[cfg(test)]
-pub struct FullDisk(());
+pub struct Broken(&'static std::thread::LocalKey<Cell<bool>>);
 
-/// Until the result is dropped, this thread can't replace any file.
+/// No file can be replaced.
 #[cfg(test)]
-pub fn full_disk() -> FullDisk {
+pub fn full_disk() -> Broken {
     FULL_DISK.set(true);
-    FullDisk(())
+    Broken(&FULL_DISK)
+}
+
+/// The last step of each change fails, when the new file is in place already.
+#[cfg(test)]
+fn no_folder_sync() -> Broken {
+    NO_FOLDER_SYNC.set(true);
+    Broken(&NO_FOLDER_SYNC)
 }
 
 #[cfg(test)]
-impl Drop for FullDisk {
+impl Drop for Broken {
     fn drop(&mut self) {
-        FULL_DISK.set(false);
+        self.0.set(false);
     }
 }
 
@@ -253,6 +293,24 @@ mod tests {
     }
 
     #[test]
+    fn a_save_counts_if_only_the_last_step_failed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let _broken = no_folder_sync();
+        replace(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    /// This folder is one of those that refuse it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn some_file_systems_cannot_sync_folders() {
+        let path = Path::new("/proc/self/any");
+        assert!(File::open("/proc/self").unwrap().sync_all().is_err());
+        sync_folder_of(path).unwrap();
+    }
+
+    #[test]
     fn old_files_are_kept_until_they_are_removed() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("file");
@@ -272,6 +330,9 @@ mod tests {
         };
         assert_eq!(contents(), ["first", "of someone else", "second", "third"]);
         assert!(has_old(&path).unwrap() && !has_old(&new).unwrap());
+        // A folder was in the place of the file.
+        fs::create_dir(folder.path().join("file.old-1")).unwrap();
+        fs::write(folder.path().join("file.old-1/inside"), "fourth").unwrap();
         remove_old(&path).unwrap();
         assert!(!has_old(&path).unwrap());
         assert_eq!(contents(), ["of someone else", "third"]);

@@ -16,6 +16,9 @@ const LONGEST_LABEL: usize = 63;
 pub const LONGEST_ADDRESS: usize = 2_000;
 /// How many letters of a user name are shown. Nearly all email addresses are shorter.
 const LONGEST_NAME: usize = 64;
+/// A login for more other websites than this never gets a new password, because a question can't
+/// show them all.
+const MOST_OTHER_SITES: usize = 5;
 
 /// Endings for names inside a home or a computer. Nobody hands out names there, so there are no
 /// registrable domains, even though `home.arpa` is on the Public Suffix List.
@@ -127,6 +130,17 @@ impl Place {
         } else {
             self.site == other.site
         }
+    }
+
+    /// Whether this address of a login is for the page.
+    fn covers(&self, page: &Self, matching: Matching) -> bool {
+        // Anyone on the same network can read and change what goes over http.
+        (page.https || !self.https)
+            && match matching {
+                Matching::WholeSite => self.same_site(page),
+                Matching::ExactHost => self.same_host_and_port(page),
+                Matching::Never => false,
+            }
     }
 }
 
@@ -243,16 +257,10 @@ pub fn fits(page: &Page, about: &About) -> Fit {
             continue;
         }
         let Some(saved) = saved else { continue };
-        // Anyone on the same network can read and change what goes over http.
-        if saved.https && !page.https {
-            continue;
-        }
-        if address.matching == Matching::ExactHost {
-            matches |= saved.same_host_and_port(page);
-        } else {
-            matches |= saved.same_site(page);
-            related |= page.https && are_related(&saved.site, &page.site);
-        }
+        matches |= saved.covers(page, address.matching);
+        related |= address.matching == Matching::WholeSite
+            && page.https
+            && are_related(&saved.site, &page.site);
     }
     if matches {
         Fit::Yes
@@ -263,6 +271,44 @@ pub fn fits(page: &Page, about: &About) -> Fit {
     } else {
         Fit::No
     }
+}
+
+/// Where the addresses of a login lead, without those that never fit any page.
+fn places(addresses: &[Address]) -> impl Iterator<Item = Place> {
+    (addresses.iter())
+        .filter(|address| address.matching != Matching::Never)
+        .filter_map(|address| Place::parse(&address.url))
+}
+
+/// The address of a login that is for exactly the host of the page.
+pub fn address_here(page: &Page, addresses: &[Address]) -> Option<Shown> {
+    places(addresses)
+        .find(|place| place.covers(&page.0, Matching::ExactHost))
+        .map(|place| display(&Page(place)))
+}
+
+/// All websites besides the page's that a login is for. `None` if the login can't get a new
+/// password on this page: there are too many to show, or one of them needs http, where [`upgrade`]
+/// would end the login.
+pub fn other_sites(page: &Page, addresses: &[Address], approved: &[String]) -> Option<Vec<Shown>> {
+    let approved = (approved.iter()).filter_map(|site| Place::parse(&format!("https://{site}")));
+    let elsewhere = places(addresses)
+        .filter(|place| !place.covers(&page.0, Matching::WholeSite))
+        .chain(approved);
+    let mut others = Vec::new();
+    for place in elsewhere {
+        if page.0.https && !place.https {
+            return None;
+        }
+        let shown = display(&Page(place));
+        if !others.contains(&shown) {
+            others.push(shown);
+        }
+        if others.len() > MOST_OTHER_SITES {
+            return None;
+        }
+    }
+    Some(others)
 }
 
 /// Whether an address with [`Matching::Never`] covers a place. It covers the names under its host
@@ -294,8 +340,7 @@ pub fn is_same_website(first: &str, other: &str) -> bool {
 }
 
 /// Moves all addresses of a login to https, for when its password is replaced on a page with https.
-/// Otherwise the new password could still be filled in over http, on this website or another one
-/// that the login is for.
+/// Otherwise the new password could still be filled in over http.
 pub fn upgrade(addresses: &mut [Address]) {
     for address in addresses {
         if let Ok(mut url) = Url::parse(&address.url)

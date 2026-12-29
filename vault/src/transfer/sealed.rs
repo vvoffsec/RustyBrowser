@@ -10,7 +10,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{FileId, Fingerprint, all_there, fingerprint, sync_folder_of, to_bytes};
+use super::{FileId, all_there, fingerprint, sync_folder_of, to_bytes};
 use crate::model::{Contents, Entry, ItemId};
 use crate::secret::Key;
 use crate::{Error, Result, crypto, files};
@@ -32,7 +32,7 @@ pub fn write_sealed(
     key: impl FnOnce(&[u8]) -> Key,
 ) -> Result<()> {
     let salt: [u8; SALT_SIZE] = crypto::random_array();
-    let plain = to_bytes(&(contents, &*fingerprints(contents)));
+    let plain = to_bytes(contents);
     if plain.len() > MOST_BYTES - STEP {
         return Err(Error::Refused("there is too much to move in one file"));
     }
@@ -57,20 +57,10 @@ pub fn read_sealed(path: &Path, key: impl FnOnce(&[u8]) -> Key) -> Result<(Conte
 }
 
 fn unpack(plain: &[u8]) -> Result<Contents> {
-    let ((contents, expected), rest): ((Contents, Zeroizing<Vec<Fingerprint>>), &[u8]) =
-        postcard::take_from_bytes(plain).map_err(|_| Error::Damaged("unreadable contents"))?;
-    if !rest.is_empty() || fingerprints(&contents) != expected {
-        return Err(Error::Damaged(
-            "the contents don't match their fingerprints",
-        ));
+    match postcard::take_from_bytes(plain) {
+        Ok((contents, [])) => Ok(contents),
+        _ => Err(Error::Damaged("unreadable contents")),
     }
-    Ok(contents)
-}
-
-/// One for each item, in the same order, so this gives their number too.
-fn fingerprints(contents: &Contents) -> Zeroizing<Vec<Fingerprint>> {
-    let items = contents.items.iter();
-    Zeroizing::new(items.map(|entry| fingerprint(&entry.item)).collect())
 }
 
 /// How the items of a file were found in the new vault.
@@ -276,15 +266,10 @@ mod tests {
     }
 
     #[test]
-    fn contents_have_to_match_their_fingerprints() {
+    fn contents_have_to_be_complete() {
         let contents = some();
-        let good = fingerprints(&contents);
-        assert!(unpack(&to_bytes(&(&contents, &*good))).is_ok());
-        assert!(unpack(&to_bytes(&(&contents, &good[1..]))).is_err());
-        let mut changed = good.clone();
-        changed[1][0] ^= 1;
-        assert!(unpack(&to_bytes(&(&contents, &*changed))).is_err());
-        assert!(unpack(&to_bytes(&(&contents, &*good, 0_u8))).is_err());
+        assert_eq!(unpack(&to_bytes(&contents)).unwrap(), contents);
+        assert!(unpack(&to_bytes(&(&contents, 0_u8))).is_err());
     }
 
     #[test]
@@ -332,16 +317,9 @@ mod tests {
         }
 
         #[test]
-        fn damaged_contents_are_noticed(place: prop::sample::Index, change in 1..=255_u8) {
-            let contents = contents(vec![login("a", "1"), passkey()]);
-            let mut plain = to_bytes(&(&contents, &*fingerprints(&contents)));
-            let place = place.index(plain.len());
-            plain[place] ^= change;
-            // The fingerprints cover the items. Ids and times only have the encryption.
-            if let Ok(read) = unpack(&plain) {
-                prop_assert_eq!(fingerprints(&read), fingerprints(&contents));
-            }
-            prop_assert!(unpack(&plain[..place]).is_err());
+        fn cut_contents_are_noticed(place: prop::sample::Index) {
+            let plain = to_bytes(&contents(vec![login("a", "1"), passkey()]));
+            prop_assert!(unpack(&plain[..place.index(plain.len())]).is_err());
         }
 
         #[test]

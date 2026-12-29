@@ -5,6 +5,7 @@ use std::fmt;
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hkdf;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -121,9 +122,40 @@ secret!(
     [u8]
 );
 
+/// Turns a value into bytes that are wiped after use. Nothing if they are more than `most`.
+pub fn encode(value: &impl Serialize, most: usize) -> Option<Zeroizing<Vec<u8>>> {
+    // The size comes first, because a buffer that grows leaves secrets behind.
+    let size = postcard::experimental::serialized_size(value).ok()?;
+    if size > most {
+        return None;
+    }
+    let mut bytes = Zeroizing::new(vec![0; size]);
+    postcard::to_slice(value, &mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Reads what [`encode`] made. Nothing if it makes no sense, or if there is more after it.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
+    match postcard::take_from_bytes(bytes) {
+        Ok((value, [])) => Some(value),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn values_come_back_whole_or_not_at_all() {
+        let value = ("a password".to_owned(), 7_u64);
+        let bytes = encode(&value, 12).unwrap();
+        assert_eq!(bytes.len(), 12);
+        assert!(encode(&value, 11).is_none());
+        assert_eq!(decode(&bytes), Some(value));
+        assert!(decode::<(String, u64)>(&bytes[..11]).is_none());
+        assert!(decode::<(String, u64)>(&[&bytes[..], &[0]].concat()).is_none());
+    }
 
     #[test]
     fn nothing_is_printed() {

@@ -1,7 +1,8 @@
 //! Makes passkeys and signs in with them: the authenticator of WebAuthn Level 3.
 //!
 //! Nothing here asks the person anything. Callers do that first, and only call [`create`] or
-//! [`sign`] once the person has agreed.
+//! [`sign`] once the person has agreed and was checked just now, not only asked: every website is
+//! told so, and relies on it.
 
 use std::convert::Infallible;
 
@@ -53,10 +54,6 @@ pub struct Create {
     pub user_display_name: String,
     /// The COSE numbers of the algorithms that the site accepts, the best one first.
     pub algorithms: Vec<i32>,
-    /// Not used, because attestation "none" signs nothing.
-    pub client_data_hash: [u8; 32],
-    /// Whether the person was checked just now, and not only asked. The website relies on it.
-    pub user_verified: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +96,7 @@ pub fn create(request: &Create) -> Result<Created> {
     let new = NewKey::generate(algorithm).map_err(|_| Error::Unsupported("making a passkey"))?;
     let credential_id: [u8; CREDENTIAL_ID_SIZE] = random_array();
 
-    let mut data = authenticator_data(&request.rp_id, request.user_verified, HAS_CREDENTIAL);
+    let mut data = authenticator_data(&request.rp_id, HAS_CREDENTIAL);
     // The kind of authenticator (AAGUID). Zeros say that we don't tell.
     data.extend_from_slice(&[0; 16]);
     data.extend_from_slice(&(CREDENTIAL_ID_SIZE as u16).to_be_bytes());
@@ -125,17 +122,12 @@ pub fn create(request: &Create) -> Result<Created> {
     })
 }
 
-/// Signs in to `rp_id`. `user_verified` says whether the person was checked just now.
-pub fn sign(
-    passkey: &Passkey,
-    rp_id: &str,
-    client_data_hash: &[u8; 32],
-    user_verified: bool,
-) -> Result<Assertion> {
+/// Signs in to `rp_id`.
+pub fn sign(passkey: &Passkey, rp_id: &str, client_data_hash: &[u8; 32]) -> Result<Assertion> {
     if passkey.rp_id != rp_id {
         return Err(Error::Refused("the passkey belongs to another website"));
     }
-    let authenticator_data = authenticator_data(rp_id, user_verified, 0);
+    let authenticator_data = authenticator_data(rp_id, 0);
     let message = [authenticator_data.as_slice(), client_data_hash].concat();
     Ok(Assertion {
         signature: signature(passkey, &message)?,
@@ -238,13 +230,9 @@ fn signature(passkey: &Passkey, message: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-fn authenticator_data(rp_id: &str, user_verified: bool, more_flags: u8) -> Vec<u8> {
-    let mut flags = USER_PRESENT | BACKUP_ELIGIBLE | more_flags;
-    if user_verified {
-        flags |= USER_VERIFIED;
-    }
+fn authenticator_data(rp_id: &str, more_flags: u8) -> Vec<u8> {
     let mut data = sha256(rp_id.as_bytes()).to_vec();
-    data.push(flags);
+    data.push(USER_PRESENT | USER_VERIFIED | BACKUP_ELIGIBLE | more_flags);
     // The signature counter. Copies of a passkey can't count together, so it stays zero, which
     // tells the website not to look at it.
     data.extend_from_slice(&[0; 4]);
@@ -327,8 +315,6 @@ mod tests {
             user_name: "sam".into(),
             user_display_name: "Sam".into(),
             algorithms: algorithms.to_vec(),
-            client_data_hash: HASH,
-            user_verified: true,
         }
     }
 
@@ -399,7 +385,7 @@ mod tests {
             assert_eq!(number, cose_number(algorithm));
             assert!(data.ends_with(&created.public_key_cose));
 
-            let assertion = sign(&created.passkey, "example.com", &HASH, true).unwrap();
+            let assertion = sign(&created.passkey, "example.com", &HASH).unwrap();
             assert_eq!(assertion.user_handle, [1, 2, 3]);
             let mut message = [&assertion.authenticator_data[..], &HASH].concat();
             // The verifier takes both forms of a public key.
@@ -415,20 +401,11 @@ mod tests {
 
     #[test]
     fn flags_are_exact() {
-        for (user_verified, when_created, when_signing) in [
-            (true, 0b0100_1101, 0b0000_1101),
-            (false, 0b0100_1001, 0b0000_1001),
-        ] {
-            let created = create(&Create {
-                user_verified,
-                ..request(&[-7])
-            })
-            .unwrap();
-            assert_eq!(created.authenticator_data[32], when_created);
-            let assertion = sign(&created.passkey, "example.com", &HASH, user_verified).unwrap();
-            let expected = [&sha256(b"example.com")[..], &[when_signing, 0, 0, 0, 0]].concat();
-            assert_eq!(assertion.authenticator_data, expected);
-        }
+        let created = make(Algorithm::Es256);
+        assert_eq!(created.authenticator_data[32], 0b0100_1101);
+        let assertion = sign(&created.passkey, "example.com", &HASH).unwrap();
+        let expected = [&sha256(b"example.com")[..], &[0b0000_1101, 0, 0, 0, 0]].concat();
+        assert_eq!(assertion.authenticator_data, expected);
     }
 
     #[test]
@@ -457,7 +434,7 @@ mod tests {
             "example.com.evil.net",
         ] {
             assert!(matches!(
-                sign(&passkey, other, &HASH, true),
+                sign(&passkey, other, &HASH),
                 Err(Error::Refused(_))
             ));
         }
@@ -506,7 +483,7 @@ mod tests {
             let stored = postcard::to_allocvec(&created.passkey).unwrap();
             let passkey: Passkey = postcard::from_bytes(&stored).unwrap();
             assert_eq!(passkey, created.passkey);
-            let assertion = sign(&passkey, "example.com", &HASH, false).unwrap();
+            let assertion = sign(&passkey, "example.com", &HASH).unwrap();
             let (_, _, number, public) = read(&created.attestation_object);
             UnparsedPublicKey::new(verifier(number), public)
                 .verify(
@@ -562,7 +539,7 @@ mod tests {
             for damaged in [&[][..], &private[1..], &private[..private.len() - 1]] {
                 passkey.private_key = SecretBytes::from(damaged);
                 assert!(matches!(
-                    sign(&passkey, "example.com", &HASH, true),
+                    sign(&passkey, "example.com", &HASH),
                     Err(Error::Damaged(_))
                 ));
             }
@@ -595,7 +572,6 @@ mod tests {
             name in ".{0,300}",
             user_handle in prop::collection::vec(any::<u8>(), 0..80),
             algorithms in prop::collection::vec(prop_oneof![-51..=-6, any::<i32>()], 0..20),
-            user_verified: bool,
         ) {
             let request = Create {
                 rp_id: rp_id.clone(),
@@ -604,11 +580,9 @@ mod tests {
                 user_name: name.clone(),
                 user_display_name: name,
                 algorithms,
-                client_data_hash: HASH,
-                user_verified,
             };
             if let Ok(created) = create(&request) {
-                prop_assert!(sign(&created.passkey, &rp_id, &HASH, user_verified).is_ok());
+                prop_assert!(sign(&created.passkey, &rp_id, &HASH).is_ok());
             }
         }
 
@@ -627,9 +601,9 @@ mod tests {
                 algorithm: ALL[which],
                 private_key: SecretBytes::from(&private[..]),
             };
-            let _ = sign(&passkey, "example.com", &HASH, true);
+            let _ = sign(&passkey, "example.com", &HASH);
             passkey.private_key = SecretBytes::new(private.into_iter().take(SEED_SIZE).collect());
-            let _ = sign(&passkey, "example.com", &HASH, true);
+            let _ = sign(&passkey, "example.com", &HASH);
         }
     }
 }

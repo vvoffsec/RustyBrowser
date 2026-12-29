@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::{self, OVERHEAD, PasswordCost};
 use crate::model::{About, Contents, Entry, Item, ItemId, Summary, now};
-use crate::secret::{KEY_SIZE, Key, SecretString};
+use crate::secret::{self, KEY_SIZE, Key, SecretString};
 use crate::{Error, Result, files};
 
 const MAGIC: &[u8; 7] = b"RBVAULT";
@@ -89,7 +89,6 @@ pub struct Store {
 
 #[derive(Clone, Serialize, Deserialize)]
 struct List {
-    revision: u64,
     /// Encrypted once more, so that it isn't in memory whenever the vault is unlocked.
     backup_key: Vec<u8>,
     /// The backup keys before it, encrypted like it. After a crash they tell which backups should
@@ -135,7 +134,6 @@ pub fn create(
         path: path.to_owned(),
         header: seal_root(&root, password, device, cost)?,
         list: List {
-            revision: 1,
             backup_key: crypto::seal(&keys.items, BACKUP_KEY, backup_key.bytes()),
             replaced_backup_keys: (contents.replaced_backup_keys.iter())
                 .map(|replaced| crypto::seal(&keys.items, BACKUP_KEY, replaced.reveal()))
@@ -228,7 +226,7 @@ pub fn change_password(
         let header = seal_root(&root, new, device, cost)?;
         // The items are the same as before, even if they're damaged.
         let start = seal_start(&header, &list, &keys.items)?;
-        write_file(path, &[&start, items].concat(), |written| {
+        files::replace_checked(path, &[&start, items].concat(), |written| {
             if open_keys(written, new, device)? != keys {
                 return Err(Error::Damaged("the new vault file isn't right"));
             }
@@ -254,7 +252,6 @@ pub fn change_password(
     for (place, entry) in contents.items.iter().enumerate() {
         store.seal_item(place, &entry.item, &new_keys.items)?;
     }
-    store.list.revision += 1;
     store.write(&new_keys.items, |written| {
         check_new(written, new, device, &new_keys, new_backup_key, &contents)
     })?;
@@ -327,11 +324,6 @@ impl Store {
 
     pub fn list(&self) -> &[Summary] {
         &self.list.summaries
-    }
-
-    /// Goes up with each change of the contents, so an older file has a lower one.
-    pub fn revision(&self) -> u64 {
-        self.list.revision
     }
 
     pub fn get(&self, id: ItemId, key: &Key) -> Result<Item> {
@@ -498,7 +490,6 @@ impl Store {
             is_partial: false,
         };
         edit(&mut next)?;
-        next.list.revision += 1;
         // Otherwise this could bring back an old password, or lose what another vault saved.
         if crypto::sha256(&files::read(&self.path, MOST_IN_FILE as u64)?) != self.on_disk {
             return Err(Error::Refused(
@@ -519,7 +510,7 @@ impl Store {
         }
         file.reserve_exact(size - file.len());
         (self.items.iter()).for_each(|item| file.extend_from_slice(item));
-        write_file(&self.path, &file, check)?;
+        files::replace_checked(&self.path, &file, check)?;
         self.on_disk = crypto::sha256(&file);
         Ok(())
     }
@@ -701,23 +692,6 @@ fn open_key(key: &Key, context: &[u8], sealed: &[u8]) -> Result<Key> {
     Ok(Key::fill(|own| own.copy_from_slice(plain.reveal())))
 }
 
-/// Replaces a file, if `check` accepts what was written. An error means that the old one is still
-/// there.
-pub(crate) fn write_file(
-    path: &Path,
-    data: &[u8],
-    check: impl FnOnce(&[u8]) -> Result<()>,
-) -> Result<()> {
-    files::replace_checked(path, data, check).or_else(|error| {
-        // It also fails if only the last step did, when the new file is in place already. Nobody
-        // should then be told that, for example, their old password still works.
-        match files::read(path, data.len() as u64) {
-            Ok(found) if *found == *data => Ok(()),
-            _ => Err(error),
-        }
-    })
-}
-
 /// Splits the first `size` bytes off `data`.
 pub(crate) fn take<'a>(data: &mut &'a [u8], size: usize) -> Result<&'a [u8]> {
     (data.split_off(..size)).ok_or(Error::Damaged("the file is too short"))
@@ -735,24 +709,16 @@ pub(crate) fn size_field(data: &[u8]) -> Result<u32> {
     u32::try_from(data.len()).map_err(|_| Error::Refused("this is too large"))
 }
 
-fn encode<T: Serialize>(value: &T, most: usize) -> Result<Zeroizing<Vec<u8>>> {
-    let failed = |_| Error::Refused("this can't be saved");
-    // The size comes first, because a buffer that grows leaves secrets behind.
-    let size = postcard::experimental::serialized_size(value).map_err(failed)?;
-    if size > most {
-        return Err(Error::Refused("this is too large"));
-    }
-    let mut data = Zeroizing::new(vec![0; size]);
-    postcard::to_slice(value, &mut data).map_err(failed)?;
-    Ok(data)
+fn encode(value: &impl Serialize, most: usize) -> Result<Zeroizing<Vec<u8>>> {
+    secret::encode(value, most).ok_or(Error::Refused("this is too large"))
 }
 
 fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
-    match postcard::take_from_bytes(data) {
-        Ok((value, [])) => Ok(value),
-        _ => Err(Error::Damaged("the contents make no sense")),
-    }
+    secret::decode(data).ok_or(Error::Damaged("the contents make no sense"))
 }
+
+#[cfg(test)]
+mod saved_files;
 
 #[cfg(test)]
 mod tests {
@@ -859,19 +825,16 @@ mod tests {
     fn keeps_items() {
         let mut vault = vault();
         let key = &vault.keys.items;
-        assert_eq!(vault.store.revision(), 1);
         let first = vault.store.put(None, &login("one", "a"), key).unwrap();
         let second = vault.store.put(None, &passkey(), key).unwrap();
         vault
             .store
             .put(Some(first), &login("one", "b"), key)
             .unwrap();
-        assert_eq!(vault.store.revision(), 4);
 
         let keys = vault.unlock("right").unwrap();
         assert_eq!(keys, vault.keys);
         let mut store = vault.load().unwrap();
-        assert_eq!(store.revision(), 4);
         assert_eq!(store.get(first, key).unwrap(), login("one", "b"));
         assert_eq!(store.get(second, key).unwrap(), passkey());
         assert_eq!(store.list()[0].about, login("one", "").about());
@@ -899,8 +862,10 @@ mod tests {
             })
             .collect();
         vault.store.add_all(&items, key).unwrap();
+        // Those that are there already change nothing.
+        let before = fs::read(&vault.path).unwrap();
         vault.store.add_all(&items[..10], key).unwrap();
-        assert_eq!(vault.store.revision(), 2);
+        assert_eq!(fs::read(&vault.path).unwrap(), before);
         assert_eq!(vault.load().unwrap().contents(key).unwrap().items, items);
     }
 
@@ -1167,7 +1132,6 @@ mod tests {
         assert!(store.put(Some(id), &login("two", "b"), key).is_err());
         assert!(store.put(None, &passkey(), key).is_err());
         assert!(store.remove(id, key).is_err());
-        assert_eq!(store.revision(), 2);
         assert_eq!(store.list()[0].about, login("one", "").about());
         assert_eq!(store.get(id, key).unwrap(), login("one", "a"));
         assert!(vault.change_password("right", "new", true).is_err());
