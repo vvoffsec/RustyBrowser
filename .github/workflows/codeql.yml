@@ -1,0 +1,59 @@
+name: CodeQL
+
+# Like GitHub's default setup, but without the test code: its made-up passwords and keys set off
+# hundreds of false alarms. Files that also hold real code stay in the scan.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '40 4 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  analyze:
+    name: ${{ matrix.language }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [actions, rust]
+    env:
+      # Leaves out what is marked with `#[cfg(test)]`. So don't mark real code with
+      # `any(windows, test)`: it would be left out too, because this runs on Linux.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: '-test'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Not pinned, so that fixes and new checks arrive by themselves, as with the default setup.
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          # CodeQL also reads files that no other file includes, so these need to be named. Only
+          # list files that hold nothing but tests.
+          config: |
+            paths-ignore:
+              - tests
+              - vault/tests
+              - src/**/tests.rs
+              - vault/src/**/tests.rs
+              - vault/src/store/saved_files.rs
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}

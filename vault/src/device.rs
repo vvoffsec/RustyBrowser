@@ -108,7 +108,8 @@ pub fn upgrade(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, test))]
+// Built everywhere, so that CodeQL reads it, which runs on Linux and without the tests.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn seal_again(
     folder: &Path,
     from: Protection,
