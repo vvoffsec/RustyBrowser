@@ -168,10 +168,30 @@ pub struct Contents {
     /// The backup keys of earlier recovery codes, so that a restored vault still knows which
     /// backups should be gone.
     pub replaced_backup_keys: Vec<SecretBytes>,
-    /// The highest number of a backup from before the vault was restored: see
-    /// [`crate::backup::Backup`]. All up to this one stay until the person confirms that nothing is
-    /// missing.
-    pub kept_up_to: Option<u64>,
+    pub history: History,
+}
+
+/// Tells which backups are older states of a vault. Others may have something that exists nowhere
+/// else, even if the same recovery code opens them: another computer may have made them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct History {
+    /// Random, and new for each vault, also for one that was restored. It's in all backups that the
+    /// vault makes.
+    pub line: [u8; 16],
+    /// The salts of the backups that were there when the vault was restored.
+    pub before: Vec<[u8; 32]>,
+    /// All of those stay until the person confirms that nothing is missing.
+    pub keeps_before: bool,
+}
+
+impl History {
+    /// For a new vault.
+    pub fn begin() -> Self {
+        Self {
+            line: crate::crypto::random_array(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

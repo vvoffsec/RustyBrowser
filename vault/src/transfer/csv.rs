@@ -4,13 +4,20 @@
 //! The usual CSV libraries accept wrong quotes and guess what was meant, which would change
 //! passwords. They also don't wipe their memory. So this has a small reader of its own.
 
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
 use url::Url;
 use zeroize::Zeroizing;
 
-use super::{FileId, Fingerprint, all_there, fingerprint};
+use super::{
+    FileId, Fingerprint, all_there, begin_export, create, end_export, fingerprint,
+    leave_out_unreadable,
+};
 use crate::model::{Address, Contents, Entry, Item, Login, Matching};
 use crate::sites::{LONGEST_ADDRESS, Name, Shown, display_address, is_ruled_out, is_same_website};
-use crate::{Error, Result};
+use crate::{Error, Result, files};
 
 const MOST_BYTES: usize = 100 * 1024 * 1024;
 const MOST_ROWS: usize = 100_000;
@@ -31,10 +38,10 @@ pub struct Export {
     /// Addresses that are only for one host, which the file can't say. Another program will offer
     /// the login on the whole website.
     pub matching_left_out: usize,
-    /// Addresses that the person ruled out. They aren't in the file, because a row for them would
-    /// mean the opposite. If they are part of a website that the login is for, another program
-    /// will offer it there again.
-    pub never_left_out: usize,
+    /// Addresses that the person ruled out, each with the name of its login. They aren't in the file,
+    /// because a row for them would mean the opposite. If they are part of a website that the login
+    /// is for, another program will offer it there again.
+    pub never_left_out: Vec<String>,
     /// Fields that a spreadsheet may run as a formula. Warn about opening the file in one: a
     /// website may have chosen the user name, and a formula can read the passwords in other rows.
     pub formulas: usize,
@@ -53,7 +60,7 @@ pub fn export_csv(contents: &Contents) -> Export {
         previous_passwords_left_out: 0,
         approved_sites_left_out: 0,
         matching_left_out: 0,
-        never_left_out: 0,
+        never_left_out: Vec::new(),
         formulas: 0,
     };
     for Entry { item, .. } in &contents.items {
@@ -65,7 +72,10 @@ pub fn export_csv(contents: &Contents) -> Export {
         export.approved_sites_left_out += login.approved_sites.len();
         let (never, addresses): (Vec<_>, Vec<_>) =
             (login.addresses.iter()).partition(|address| is_ruled_out(address, &login.addresses));
-        export.never_left_out += never.len();
+        let name = Name::new(&login.name);
+        let never = never.iter().map(|address| Name::new(&address.url));
+        (export.never_left_out)
+            .extend(never.map(|address| format!("{} ({})", address.text(), name.text())));
         export.matching_left_out += (addresses.iter())
             .filter(|address| address.matching != Matching::default())
             .count();
@@ -99,6 +109,23 @@ pub fn export_csv(contents: &Contents) -> Export {
     export
 }
 
+/// Writes all passwords to a new file. They aren't in the result any more. `vault_folder` is for a
+/// note, in case the vault ends before the file is finished: see [`super::unfinished_exports`].
+pub fn write_csv(vault_folder: &Path, path: &Path, contents: &Contents) -> Result<Export> {
+    let mut export = export_csv(contents);
+    let note = begin_export(vault_folder, path)?;
+    let result = create(path, &std::mem::take(&mut export.csv));
+    match result {
+        Ok(()) => end_export(vault_folder, path),
+        // The file isn't from here.
+        Err(Error::Refused(_)) => drop(fs::remove_file(note)),
+        // Some of it may still be there: the note goes once somebody has looked and it isn't.
+        Err(_) => {}
+    }
+    result?;
+    Ok(export)
+}
+
 fn is_formula(field: &str) -> bool {
     field.starts_with(['=', '+', '-', '@', '\t', '\r'])
 }
@@ -120,6 +147,8 @@ pub struct Import {
     /// How many rows asked for the master password again before filling, which this vault can't do
     /// for a single login.
     pub asked_again: usize,
+    /// Addresses that were left out because nobody can say where they lead.
+    pub unreadable_addresses: usize,
     /// Rows that had nothing to import, a far too long address, or couldn't be read with
     /// certainty. The row with the titles is number 1. Unless this is empty, the file has to be
     /// kept.
@@ -148,7 +177,8 @@ pub struct OtherSite {
     pub site: Shown,
     /// The place of the login in [`Import::logins`].
     login: usize,
-    address: Address,
+    /// All of the row that are on this website.
+    addresses: Vec<Address>,
     /// The answer of the person.
     pub confirmed: bool,
 }
@@ -161,7 +191,7 @@ impl Import {
             if other.confirmed
                 && let Some(login) = self.logins.get_mut(other.login)
             {
-                login.addresses.push(other.address);
+                login.addresses.extend(other.addresses);
             }
         }
     }
@@ -176,6 +206,8 @@ enum Column {
     Username,
     Password,
     Note,
+    /// Bitwarden writes each extra field on a line of its own. They aren't imported.
+    Fields,
     TwoFactor,
     /// Whether Bitwarden asks for the master password again.
     AskAgain,
@@ -194,6 +226,7 @@ impl Column {
             "username" | "login_username" => Self::Username,
             "password" | "login_password" => Self::Password,
             "note" | "notes" | "notesplain" => Self::Note,
+            "fields" => Self::Fields,
             "otpauth" | "login_totp" | "totp" | "otp" => Self::TwoFactor,
             // Firefox
             "httprealm"
@@ -216,6 +249,11 @@ pub fn import_csv(data: &[u8]) -> Result<Import> {
     let import = read_rows(data)?;
     let file = FileId::of(data);
     Ok(Import { file, ..import })
+}
+
+/// Reads a file with [`import_csv`].
+pub fn read_csv(path: &Path) -> Result<Import> {
+    import_csv(&files::read(path, MOST_BYTES as u64)?)
 }
 
 fn read_rows(data: &[u8]) -> Result<Import> {
@@ -247,7 +285,7 @@ fn read_rows(data: &[u8]) -> Result<Import> {
         ));
     }
 
-    let quotes_little = leaves_out_quotes(data, &columns);
+    let (quotes_little, quotes_nothing) = leaves_out_quotes(data, &columns);
     let mut logins = Vec::new();
     let mut addresses = 0;
     let mut number = 1;
@@ -267,7 +305,8 @@ fn read_rows(data: &[u8]) -> Result<Import> {
         let is_quoted = quotes_titles && row.has_all_quotes();
         let certain = row.fields.len() == columns.len()
             && (is_quoted || !row.may_hide_others(&columns))
-            && !(quotes_little && row.imported(&columns).any(has_needless_quotes));
+            && !(quotes_little && row.imported(&columns).any(has_needless_quotes))
+            && !(quotes_nothing && row.imported(&columns).any(has_quotes));
         let texts = if certain { row.texts() } else { None };
         match texts.and_then(|texts| read_login(&texts, &columns, &mut titles, &mut import)) {
             Some((login, others)) => {
@@ -287,16 +326,25 @@ fn read_rows(data: &[u8]) -> Result<Import> {
     for (place, (login, others)) in logins.into_iter().enumerate() {
         // Without a first website, there are no others.
         if let Some(first) = login.addresses.iter().find(|address| !is_app(address)) {
-            let others = others.into_iter().map(|address| OtherSite {
-                name: Name::new(&login.name),
-                username: Name::new(&login.username),
-                first_site: display_address(&first.url),
-                site: display_address(&address.url),
-                login: place,
-                address,
-                confirmed: false,
-            });
-            import.other_sites.extend(others);
+            let mut asked = HashMap::new();
+            for address in others {
+                let site = display_address(&address.url);
+                let next = import.other_sites.len();
+                let question = *asked.entry(site.text.clone()).or_insert(next);
+                if let Some(other) = import.other_sites.get_mut(question) {
+                    other.addresses.push(address);
+                    continue;
+                }
+                import.other_sites.push(OtherSite {
+                    name: Name::new(&login.name),
+                    username: Name::new(&login.username),
+                    first_site: display_address(&first.url),
+                    site,
+                    login: place,
+                    addresses: vec![address],
+                    confirmed: false,
+                });
+            }
         }
         import.logins.push(login);
     }
@@ -359,18 +407,27 @@ fn quoted_size(data: &[u8]) -> Option<usize> {
 }
 
 /// Whether the program behind this file leaves out quotes that aren't needed, as Chrome does.
-/// Firefox never leaves them out.
-fn leaves_out_quotes(mut data: &[u8], columns: &[Column]) -> bool {
+/// Firefox never leaves them out. And whether it seems to leave out all of them, because a row has too
+/// many commas, or quotes without a reason. Then no quotes are its own.
+fn leaves_out_quotes(mut data: &[u8], columns: &[Column]) -> (bool, bool) {
+    let (mut leaves_out, mut adds_none) = (false, false);
     while !data.is_empty() {
         let Some(row) = split_row(&mut data) else {
-            return false;
+            return (false, false);
         };
         let is_bare = |field: &[u8]| !field.is_empty() && !field.starts_with(b"\"");
-        if row.fields.len() == columns.len() && row.imported(columns).any(is_bare) {
-            return true;
+        if row.fields.len() == columns.len() {
+            leaves_out |= row.imported(columns).any(is_bare);
+            adds_none |= row.imported(columns).any(has_needless_quotes);
+        } else {
+            adds_none |= row.fields.len() > columns.len();
         }
     }
-    false
+    (leaves_out, leaves_out && adds_none)
+}
+
+fn has_quotes(field: &[u8]) -> bool {
+    field.len() > 2 && field.starts_with(b"\"")
 }
 
 /// Whether a field has quotes around it for no reason. In a file that leaves those out, they are
@@ -398,6 +455,7 @@ impl<'a> Row<'a> {
     /// The fields that become part of a login.
     fn imported(&self, columns: &[Column]) -> impl Iterator<Item = &'a [u8]> {
         let ignored = [
+            Column::Fields,
             Column::TwoFactor,
             Column::AskAgain,
             Column::Unimportant,
@@ -430,11 +488,16 @@ impl<'a> Row<'a> {
     /// starts with a quote and a later one ends with one, everything between them seems to be a
     /// single value, and all but one of the logins would be lost without a word.
     fn may_hide_others(&self, columns: &[Column]) -> bool {
-        // Only notes really have line breaks.
-        let has_break = |field: &[u8]| field.iter().any(|byte| b"\r\n".contains(byte));
-        let mut fields = self.fields.iter().zip(columns);
-        if fields.any(|(field, column)| *column != Column::Note && has_break(field)) {
-            return true;
+        // Only these really have line breaks.
+        let mut extra_fields_have_one = false;
+        for (field, column) in self.fields.iter().zip(columns) {
+            if field.iter().any(|byte| b"\r\n".contains(byte)) {
+                match column {
+                    Column::Note => {}
+                    Column::Fields => extra_fields_have_one = true,
+                    _ => return true,
+                }
+            }
         }
         let is_address = |column: &Column| matches!(column, Column::Address | Column::Addresses);
         let address = columns.iter().position(is_address);
@@ -447,7 +510,8 @@ impl<'a> Row<'a> {
                 // Without a look at the address, a list in a note could seem to be a row too.
                 let address = address.and_then(|place| line.split(|byte| *byte == b',').nth(place));
                 is_wide(line)
-                    && address.is_none_or(|text| text.iter().any(|byte| b".:".contains(byte)))
+                    && (extra_fields_have_one
+                        || address.is_none_or(|text| text.iter().any(|byte| b".:".contains(byte))))
             })
     }
 }
@@ -456,7 +520,7 @@ impl<'a> Row<'a> {
 type Found = (Login, Vec<Address>);
 
 /// `None` if there is nothing to import, an address is too long, or it's unclear what the
-/// addresses are. Notes without a password are kept, as a login.
+/// addresses are, or which is the first. Notes without a password are kept, as a login.
 fn read_login(
     fields: &[Zeroizing<String>],
     columns: &[Column],
@@ -478,18 +542,24 @@ fn read_login(
             Column::TwoFactor => import.two_factor_codes += 1,
             Column::AskAgain => import.asked_again += usize::from(field.trim() != "0"),
             Column::Unimportant => {}
-            Column::Other => *used = true,
+            Column::Fields | Column::Other => *used = true,
         }
     }
+    let too_long = |address: &Address| address.url.len() > LONGEST_ADDRESS;
+    if login.addresses.iter().any(too_long) {
+        return None;
+    }
+    let mut others = take_other_sites(&mut login.addresses);
+    let left_out = leave_out_unreadable(&mut login.addresses) + leave_out_unreadable(&mut others);
     let empty = login.addresses.is_empty()
         && login.username.is_empty()
         && login.password.reveal().is_empty()
         && login.note.reveal().is_empty();
-    let too_long = |address: &Address| address.url.len() > LONGEST_ADDRESS;
-    if empty || login.addresses.iter().any(too_long) {
+    // The person couldn't be asked about the others without the first website.
+    if empty || !others.is_empty() && login.addresses.iter().all(is_app) {
         return None;
     }
-    let others = take_other_sites(&mut login.addresses);
+    import.unreadable_addresses += left_out;
     Some((login, others))
 }
 
@@ -595,6 +665,11 @@ pub fn check_import(import: &Import, stored: &Contents) -> Result<()> {
     if !is_complete || import.logins.is_empty() {
         return Err(Error::Refused("not everything in the file was read"));
     }
+    check_stored(import, stored)
+}
+
+/// The same without the rows that couldn't be read. So the file has to stay.
+pub fn check_stored(import: &Import, stored: &Contents) -> Result<()> {
     if !import.other_sites.is_empty() {
         return Err(Error::Refused("nobody was asked about the other websites"));
     }
@@ -699,7 +774,7 @@ mod tests {
         assert_eq!(export.previous_passwords_left_out, 4);
         assert_eq!(export.approved_sites_left_out, 2);
         assert_eq!(export.matching_left_out, 0);
-        assert_eq!(export.never_left_out, 6);
+        assert_eq!(export.never_left_out.len(), 6);
 
         let mut some = login(
             "A",
@@ -710,7 +785,8 @@ mod tests {
         );
         some.addresses[0].matching = Matching::ExactHost;
         let export = export_csv(&contents(&[some]));
-        assert_eq!((export.matching_left_out, export.never_left_out), (1, 0));
+        assert_eq!(export.matching_left_out, 1);
+        assert!(export.never_left_out.is_empty());
     }
 
     #[test]
@@ -897,6 +973,30 @@ mod tests {
     }
 
     #[test]
+    fn the_extra_fields_of_bitwarden_can_have_several_lines() {
+        let titles = "folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,\
+                      login_password,login_totp\n";
+        let good = ",,login,A,,\"PIN: 1\nColor: red\",0,https://a.test/,me,pass,\n";
+        let found = import(&format!("{titles}{good}"));
+        let expected = login("A", &["https://a.test/"], "me", "pass", "");
+        assert_eq!(found.logins, std::slice::from_ref(&expected));
+        assert!(found.unreadable_rows.is_empty());
+        assert_eq!(found.other_columns, ["fields"]);
+
+        // Two rows without the quotes that they need. The second one is a login or a note.
+        for second in ["C,,y\",0,https://c.test/,you,3,", "C,code 1,y\",0,,,,"] {
+            let bad = format!(",,login,B,hi,\"x,0,https://b.test/,me,2,\n,,login,{second}\n");
+            let found = import(&format!("{titles}{good}{bad}{good}"));
+            assert_eq!(found.unreadable_rows, [3], "{second}");
+            assert_eq!((found.logins.len(), found.duplicates), (1, 1), "{second}");
+        }
+        // Nobody knows where this one ends.
+        let found = import(&format!("{titles}{good},,login,B,,\"x\n{good}"));
+        assert_eq!(found.malformed_row, Some(3));
+        assert!(found.logins.is_empty());
+    }
+
+    #[test]
     fn keeps_quoted_values_with_line_breaks() {
         for (name, note) in [
             ("A, B", "eggs, milk\nflour, sugar, salt, rice, tea\n"),
@@ -939,6 +1039,31 @@ mod tests {
             let found = import(&format!("{titles}{good}"));
             assert_eq!(found.logins.len(), 1, "{good}");
         }
+    }
+
+    #[test]
+    fn reports_quotes_with_a_reason_if_the_program_never_adds_any() {
+        let titles = "name,url,username,password\n";
+        let row = "A,a.test,me,\"a,b\"\n";
+        let good = "B,b.test,me,1\n";
+        let found = import(&format!("{titles}{row}{good}"));
+        assert_eq!(found.logins.len(), 2);
+        assert_eq!(found.logins[0].password.reveal(), "a,b");
+        // A password with a comma and no quotes, and one with quotes that aren't needed.
+        for telling in ["C,c.test,me,a,b\n", "C,c.test,me,\"ab\"\n"] {
+            for text in [[row, telling, good], [telling, row, good]] {
+                let found = import(&format!("{titles}{}", text.concat()));
+                assert_eq!(found.unreadable_rows, [2, 3], "{telling}");
+                assert_eq!(found.logins.len(), 1, "{telling}");
+            }
+        }
+        // An empty field loses nothing.
+        let found = import(&format!("{titles}\"\",a.test,me,1\nC,c.test,me,a,b\n"));
+        assert_eq!((found.logins.len(), found.unreadable_rows), (1, vec![3]));
+        // A program that always adds them has written the others.
+        let quoted = "\"A\",\"a.test\",\"me\",\"a,b\"\n";
+        let found = import(&format!("{titles}{quoted}x\n"));
+        assert_eq!((found.logins.len(), found.unreadable_rows), (1, vec![3]));
     }
 
     #[test]
@@ -1031,7 +1156,7 @@ mod tests {
         assert_eq!(list[4], ["androidapp://a.b", "https://example.com"]);
         let others = found.other_sites.iter();
         let others: Vec<_> = others
-            .map(|other| (other.login, &*other.address.url))
+            .map(|other| (other.login, &*other.addresses[0].url))
             .collect();
         assert_eq!(
             others,
@@ -1067,12 +1192,60 @@ mod tests {
     }
 
     #[test]
+    fn each_other_website_is_asked_about_once() {
+        let text = "login_uri,login_password\n\
+             \"https://a.test/,https://b.test/x,https://c.test/,https://b.test/y\",1\n\
+             \"https://a.test/,https://b.test/z\",2\n";
+        let mut found = import(text);
+        let asked = found.other_sites.iter().map(|other| &*other.site.text);
+        assert!(asked.eq(["b.test", "c.test", "b.test"]));
+        found.other_sites[0].confirmed = true;
+        found.add_confirmed();
+        let urls = |login: &Login| -> Vec<String> {
+            let addresses = login.addresses.iter();
+            addresses.map(|address| address.url.clone()).collect()
+        };
+        assert_eq!(
+            urls(&found.logins[0]),
+            ["https://a.test/", "https://b.test/x", "https://b.test/y"]
+        );
+        assert_eq!(urls(&found.logins[1]), ["https://a.test/"]);
+    }
+
+    #[test]
     fn reports_far_too_long_addresses() {
         let long = "a".repeat(LONGEST_ADDRESS);
         let found = import(&format!(
             "login_uri,password\na.test,1\na.test/{long},2\n\"a.test,b.test/{long}\",3\n"
         ));
         assert_eq!((found.unreadable_rows, found.logins.len()), (vec![3, 4], 1));
+    }
+
+    #[test]
+    fn leaves_out_addresses_that_cannot_be_read() {
+        let found = import(
+            "login_uri,login_username,login_password\n\
+             https://a.test,a,1\n\
+             http://b\t.test,b,2\n\
+             \"https://a.test,http://b.test\u{1},https://c.test\",c,3\n\
+             \"https://a.test\u{1},https://c.test\",d,4\n\
+             http://a\u{7f}.test,,\n",
+        );
+        assert_eq!(found.unreadable_addresses, 2);
+        // There is no first website in one, and nothing at all in the other.
+        assert_eq!(found.unreadable_rows, [5, 6]);
+        let urls = |login: &Login| -> Vec<String> {
+            let addresses = login.addresses.iter();
+            addresses.map(|address| address.url.clone()).collect()
+        };
+        assert_eq!(urls(&found.logins[0]), ["https://a.test"]);
+        assert!(urls(&found.logins[1]).is_empty());
+        assert_eq!(found.logins[1].password.reveal(), "2");
+        assert_eq!(urls(&found.logins[2]), ["https://a.test"]);
+        let [other] = &found.other_sites[..] else {
+            panic!("{:?}", found.other_sites);
+        };
+        assert_eq!(other.addresses[0].url, "https://c.test");
     }
 
     #[test]
@@ -1102,7 +1275,12 @@ mod tests {
         );
         both.addresses[1].matching = Matching::Never;
         let export = export_csv(&contents(&[only, both]));
-        assert_eq!(export.never_left_out, 3);
+        let expected = [
+            "https://example.org/ (B)",
+            "https://a.example.org/ (C)",
+            "https://example.org/ (C)",
+        ];
+        assert_eq!(export.never_left_out, expected);
         let found = import_csv(&export.csv).unwrap();
         assert_eq!(
             found.logins,
@@ -1213,7 +1391,7 @@ mod tests {
     proptest! {
         #[test]
         fn any_text_survives(
-            name: String, path: String, username: String,
+            name: String, path in "\\PC*", username: String,
             password in "[a,\"\r\n]{0,9}|.*", note in "[a,\"\r\n]{0,9}|.*",
         ) {
             let url = format!("https://a.test/{path}");

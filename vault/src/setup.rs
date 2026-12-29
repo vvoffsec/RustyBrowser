@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 use crate::backup::Backup;
 use crate::crypto::{self, PasswordCost};
 use crate::device::{self, DeviceSecret};
-use crate::model::{Contents, now};
+use crate::model::{About, Contents, Entry, History, Item, ItemId};
 use crate::recovery::RecoveryCode;
-use crate::secret::{Key, SecretString};
+use crate::secret::{Key, SecretBytes, SecretString};
 use crate::sign_ins::SignIns;
 use crate::store::{self, Keys, Store};
-use crate::{Error, Result, backup, files};
+use crate::{Error, Result, backup, files, transfer};
 
 /// How long the master password should take, for the person and for someone who guesses.
 const TIME_FOR_PASSWORD: Duration = Duration::from_millis(500);
@@ -24,7 +24,11 @@ const WAIT_FOR_OTHERS: Duration = Duration::from_secs(6);
 
 /// Where a restored vault is made. A crash can leave this folder behind.
 const RESTORED: &str = "restored";
-const NOT_CONFIRMED: &str = "this deletes what is left from before a vault was restored";
+/// Why [`change_password`] is refused until the person is sure.
+pub const NOT_CONFIRMED: &str = "this deletes what is left from before a vault was restored";
+/// Why [`restore`] is refused until the person agrees to a new device secret.
+pub const DEVICE_LOST: &str =
+    "the device secret doesn't work, and the person hasn't agreed to a new one";
 
 /// Where everything is.
 #[derive(Clone, Debug)]
@@ -119,25 +123,30 @@ pub fn create(
     cost: PasswordCost,
     code: &RecoveryCode,
     although_backups_exist: bool,
-) -> Result<()> {
+) -> Result<Keys> {
     if !although_backups_exist && !backup::list(&places.backups)?.is_empty() {
         return Err(Error::Refused("there are backups of a vault"));
     }
-    store::create(
+    let (_, keys) = store::create(
         &places.vault(),
         password,
         &device.key,
         cost,
         &code.backup_key(),
-        &Contents::default(),
+        &Contents {
+            history: History::begin(),
+            ..Contents::default()
+        },
     )?;
-    Ok(())
+    Ok(keys)
 }
 
-/// What the person should hear about the backups and old vaults. Nothing was done about these.
+/// What the person should hear about the backups and old vaults.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Notices {
+    /// Why the newest backup doesn't have everything. The next unlock tries again.
+    pub no_new_backup: Option<Error>,
     /// Why something is still here that should be gone: backups that an earlier code opens, or old
     /// vaults. The next unlock tries again.
     pub not_removed: Option<Error>,
@@ -147,12 +156,27 @@ pub struct Notices {
     /// Backups of this vault that somebody copied or renamed. Their names don't say when they were
     /// made, but [`Backup::made`] does.
     pub renamed: Vec<Backup>,
+    /// Backups that the recovery code opens, but that aren't older states of this vault. The vault
+    /// never removes them. The person can restore them, or move them away.
+    pub foreign: Vec<PathBuf>,
+    /// The same, but an earlier code opens them, so somebody who knows that one can read them.
+    pub foreign_of_earlier_codes: Vec<PathBuf>,
+    /// Files in the folder for backups that can't be read or are damaged, if there was an earlier code:
+    /// it may open them, but nobody can tell.
+    pub unreadable: Vec<PathBuf>,
+    /// Backups that have something that a restored vault lacks, until [`confirm_restore`]. After that,
+    /// they are older states like any other, and go in time.
+    pub with_more: Vec<Backup>,
+    /// Exports that never finished. Their files may have passwords without encryption.
+    pub unfinished_exports: Vec<PathBuf>,
 }
 
 impl Notices {
     /// What belongs in [`Unfinished`]. The next unlock says the rest again.
     fn finished(self) -> Result<()> {
-        self.not_removed.map_or(Ok(()), Err)
+        let unread = (!self.unreadable.is_empty()).then_some(Error::Damaged("a backup"));
+        let problem = self.no_new_backup.or(self.not_removed).or(unread);
+        problem.map_or(Ok(()), Err)
     }
 }
 
@@ -185,9 +209,7 @@ pub fn change_password(
     let old_keys = store::unlock(&path, old, &device.key)?;
     if !nothing_is_missing {
         let store = Store::load(&path, &old_keys.items)?;
-        let has_old_vaults = !store.old_vaults_must_go()
-            && (files::has_old(&path)? || files::has_old(&places.folder.join(device::FILE_NAME))?);
-        if has_old_vaults || store.kept_up_to().is_some() {
+        if !is_confirmed(places, &store)? {
             return Err(Error::Refused(NOT_CONFIRMED));
         }
     }
@@ -210,13 +232,11 @@ pub fn change_password(
 }
 
 /// Finishes what a crash may have interrupted. Call this after each unlock. It makes sure that the
-/// newest backup has everything and fits the recovery code, that no backup is left that an earlier
-/// code opens (unless a restore isn't confirmed yet), and that old vaults are gone if they have to
-/// be. Show the person what it returns. An error means that there is no new backup.
+/// newest backup has everything and fits the recovery code, that no backup of this vault is left that
+/// an earlier code opens (unless a restore isn't confirmed yet), and that old vaults are gone if they
+/// have to be. Show the person what it returns. An error means that there is no new backup,
+/// and that nobody could look at the others.
 pub fn check_backups(places: &Places, store: &mut Store, items_key: &Key) -> Result<Notices> {
-    if store.is_partial() {
-        return Err(Error::Refused("a damaged vault can't be backed up"));
-    }
     let backups = check_newest(places, store, items_key);
     let mut removed = Ok(());
     if store.old_vaults_must_go() {
@@ -232,22 +252,85 @@ fn check_newest(places: &Places, store: &Store, items_key: &Key) -> Result<Notic
     let replaced = store.replaced_backup_keys(items_key)?;
     let contents = store.contents(items_key)?;
     let found = backup::look(&places.backups, &key, &replaced)?;
-    if !backup::is_current(found.own.first(), &key, &contents.items) {
-        backup::write(&places.backups, &key, &contents)?;
+    let history = &contents.history;
+    let newest = found.own.iter().find(|backup| history.has(backup));
+    let mut written = Ok(());
+    if !backup::is_current(newest, &key, &contents) {
+        written = backup::write(&places.backups, &key, &contents).map(drop);
     }
-    // After a restore, one of an earlier code may be the only one with everything: another computer
-    // may have gone on with that code.
     let mut removed = Ok(());
-    if contents.kept_up_to.is_none() && !replaced.is_empty() {
-        removed = backup::remove_made_with(&places.backups, &replaced);
+    // Not without a new one, because those of earlier codes may be all that is left.
+    if written.is_ok() && !history.keeps_before && !replaced.is_empty() {
+        removed = backup::remove_made_with(&places.backups, &replaced, history);
+    }
+    // Without an earlier code, they do no harm until something has to go.
+    let unreadable = if replaced.is_empty() {
+        Vec::new()
+    } else {
+        found.all_unreadable()
+    };
+    let mut of_earlier_codes = Vec::new();
+    for key in &replaced {
+        of_earlier_codes.extend(backup::foreign(&places.backups, key, history)?);
     }
     Ok(Notices {
+        no_new_backup: written.err(),
         not_removed: removed.err(),
         of_unknown_codes: found.of_unknown_codes(store.made()),
         renamed: (found.own.into_iter())
-            .filter(|backup| backup.is_renamed)
+            .filter(|backup| backup.is_renamed && history.has(backup))
             .collect(),
+        foreign: backup::foreign(&places.backups, &key, history)?,
+        foreign_of_earlier_codes: of_earlier_codes,
+        unreadable,
+        with_more: with_more(places, &key, &replaced, &contents)?,
+        unfinished_exports: transfer::unfinished_exports(&places.folder),
     })
+}
+
+/// Backups from before a restore that have something the vault lacks, until the person has confirmed it.
+/// The restore says it too, but nobody remembers that for days.
+fn with_more(
+    places: &Places,
+    key: &Key,
+    replaced: &[Key],
+    contents: &Contents,
+) -> Result<Vec<Backup>> {
+    let history = &contents.history;
+    if !history.keeps_before {
+        return Ok(Vec::new());
+    }
+    let mut own = backup::look(&places.backups, key, &[])?.own;
+    // The restored one, and older states of it, only have what was deleted or changed since. If it
+    // isn't here, nobody can tell which those are, so they count too.
+    let restored = own
+        .iter()
+        .find(|it| history.before.first() == Some(&it.salt));
+    let restored = restored
+        .cloned()
+        .and_then(|it| Some((backup::open_with_key(&it.path, key).ok()?, it.number)));
+    if let Some((Contents { history, .. }, number)) = &restored {
+        own.retain(|it| it.number > *number || !history.may_remove(it));
+    }
+    // What the restored one had too was only changed or deleted since.
+    let is_missed = |it: &Contents| {
+        has_more(it, contents)
+            && restored
+                .as_ref()
+                .is_none_or(|(chosen, _)| has_more(it, chosen))
+    };
+    let mut all: Vec<_> = own.into_iter().map(|it| (it, key)).collect();
+    for key in replaced {
+        let own = backup::look(&places.backups, key, &[])?.own;
+        all.extend(own.into_iter().map(|it| (it, key)));
+    }
+    all.retain(|(backup, key)| {
+        history.before.contains(&backup.salt)
+            && backup::open_with_key(&backup.path, key).is_ok_and(|it| is_missed(&it))
+    });
+    // Copies come right after each other.
+    all.dedup_by(|(one, _), (other, _)| one.is_copy_of(other));
+    Ok(all.into_iter().map(|(backup, _)| backup).collect())
 }
 
 /// Removes the vaults and device secrets that [`restore`] set aside, and lets old backups go as
@@ -256,6 +339,149 @@ pub fn confirm_restore(places: &Places, store: &mut Store, items_key: &Key) -> R
     store.confirm_restore(items_key)?;
     let finished = check_backups(places, store, items_key).and_then(Notices::finished);
     Ok(Unfinished(finished.err()))
+}
+
+/// False if a vault was restored and [`confirm_restore`] hasn't come yet.
+pub fn is_confirmed(places: &Places, store: &Store) -> Result<bool> {
+    let has_old_vaults = !store.old_vaults_must_go() && files::has_old(&places.vault())?;
+    Ok(!has_old_vaults && !store.history().keeps_before)
+}
+
+/// What [`delete_for_good`] did. Except for `Done`, everything is as after any unlock.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Deletion {
+    Done,
+    /// Foreign backups are never removed: see [`Notices::foreign`]. These have the item, or are damaged
+    /// so that nobody can tell. All other files that can't be read are here too. The person has to
+    /// move them away first.
+    InForeignBackups(Vec<PathBuf>),
+    /// These were deleted before, and only the backups that would go still have them. Refused until
+    /// `although_last_copies` says that the person knows.
+    LastCopies(Vec<About>),
+}
+
+/// Removes an item from the vault and from all backups of this vault, by removing those that have it.
+/// A new one without it is made and checked before that. Refused until [`confirm_restore`], because
+/// what was set aside may have the item too, and must stay until then.
+///
+/// The vault comes last. So after an error the item is still there, and the person can try again.
+///
+/// A backup also counts if another item in it has the same password, an older one of them or the same
+/// passkey, unless the vault itself still has that elsewhere. The person may have imported the same
+/// login twice.
+pub fn delete_for_good(
+    places: &Places,
+    store: &mut Store,
+    items_key: &Key,
+    id: ItemId,
+    although_last_copies: bool,
+) -> Result<Deletion> {
+    // Before anything is removed for a change that can't be saved.
+    store.check_file()?;
+    if !is_confirmed(places, store)? {
+        return Err(Error::Refused(
+            "say first that nothing is missing after the vault was restored",
+        ));
+    }
+    let mut contents = store.contents(items_key)?;
+    let place = (contents.items.iter()).position(|entry| entry.id == id);
+    let gone = contents.items.remove(place.ok_or(Error::NotFound)?);
+    let mut unwanted = secrets(&gone.item);
+    unwanted.retain(|secret| !has_secret(&contents, secret));
+    let has_it = |other: &Contents| {
+        other.items.iter().any(|entry| entry.id == id)
+            || unwanted.iter().any(|secret| has_secret(other, secret))
+    };
+    let key = store.backup_key(items_key)?;
+    let replaced = store.replaced_backup_keys(items_key)?;
+    let mut in_the_way = backup::look(&places.backups, &key, &replaced)?.all_unreadable();
+    for key in [&key].into_iter().chain(&replaced) {
+        for path in backup::foreign(&places.backups, key, store.history())? {
+            if backup::may_have(&path, key, has_it)? {
+                in_the_way.push(path);
+            }
+        }
+    }
+    if !in_the_way.is_empty() {
+        return Ok(Deletion::InForeignBackups(in_the_way));
+    }
+    // Old vaults and backups of earlier codes may have it too. This can also make a backup and push out
+    // the oldest one, so it comes before anybody looks at what is lost.
+    check_backups(places, store, items_key)?.finished()?;
+    if !although_last_copies {
+        let lost = last_copies(places, &key, &contents, has_it)?;
+        let others = lost.iter().filter(|entry| lacks(&gone.item, &entry.item));
+        let others: Vec<_> = others.map(|entry| entry.item.about()).collect();
+        if !others.is_empty() {
+            return Ok(Deletion::LastCopies(others));
+        }
+    }
+    // A restore that a crash stopped may have it too.
+    remove_folder(&places.folder.join(RESTORED))?;
+    // This doesn't push out others, as nobody would have named what is in them.
+    backup::add(&places.backups, &key, &contents)?;
+    backup::remove_with(&places.backups, &key, store.history(), has_it)?;
+    store.remove(id, items_key)?;
+    Ok(Deletion::Done)
+}
+
+/// The password of a login and its older ones, or the key of a passkey.
+fn secrets(item: &Item) -> Vec<&[u8]> {
+    match item {
+        Item::Login(login) => {
+            let older = login.previous.iter().map(|it| &it.password);
+            let all = older.chain([&login.password]);
+            all.map(|it| it.reveal().as_bytes())
+                .filter(|it| !it.is_empty())
+                .collect()
+        }
+        Item::Passkey(passkey) => vec![passkey.private_key.reveal()],
+    }
+}
+
+fn has_secret(contents: &Contents, secret: &[u8]) -> bool {
+    let mut items = contents.items.iter();
+    items.any(|entry| secrets(&entry.item).contains(&secret))
+}
+
+/// What only those backups still have that [`delete_for_good`] would remove, the newest state of each.
+/// Only for when no foreign one is among those.
+fn last_copies(
+    places: &Places,
+    key: &Key,
+    remaining: &Contents,
+    goes: impl Fn(&Contents) -> bool,
+) -> Result<Vec<Entry>> {
+    let mut lost: Vec<Entry> = Vec::new();
+    let mut kept = Vec::new();
+    for backup in backup::look(&places.backups, key, &[])?.own {
+        // Nobody can tell what was in a damaged one.
+        let Ok(contents) = backup::open_with_key(&backup.path, key) else {
+            continue;
+        };
+        if !goes(&contents) {
+            kept.push(backup.path);
+            continue;
+        }
+        for entry in contents.items {
+            if !is_in(remaining, &entry) && !lost.iter().any(|it| it.id == entry.id) {
+                lost.push(entry);
+            }
+        }
+    }
+    for path in kept {
+        if lost.is_empty() {
+            break;
+        }
+        let contents = backup::open_with_key(&path, key)?;
+        lost.retain(|entry| !is_in(&contents, entry));
+    }
+    Ok(lost)
+}
+
+/// Whether an item is there, maybe in another state, or as another item with the same things in it.
+fn is_in(contents: &Contents, entry: &Entry) -> bool {
+    (contents.items.iter()).any(|it| it.id == entry.id || !lacks(&it.item, &entry.item))
 }
 
 fn remove_old_vaults(places: &Places) -> Result<()> {
@@ -271,6 +497,8 @@ fn remove_old_vaults(places: &Places) -> Result<()> {
 /// starts again without any, because all that is lost is having to sign in again.
 pub fn open_sign_ins(places: &Places, key: &Key, device: &Key) -> Result<SignIns> {
     let path = places.sign_ins();
+    // An earlier key may still open what a crash has left.
+    files::without_left_over(&path)?;
     match SignIns::open(&path, key, device) {
         Err(Error::WrongKey | Error::Damaged(_)) => {
             remove(&path)?;
@@ -284,11 +512,12 @@ pub fn open_sign_ins(places: &Places, key: &Key, device: &Key) -> Result<SignIns
 #[derive(Debug)]
 pub struct Restored {
     pub device: DeviceSecret,
+    pub keys: Keys,
     /// The backup that was restored. Tell the person when it was made, above all if it was renamed.
     pub backup: Backup,
     /// Backups that this code or an earlier one opens, and that are newer than the one that was
     /// restored, or have something that it lacks. Show them to the person before asking whether
-    /// anything is missing: [`confirm_restore`] deletes those of earlier codes.
+    /// anything is missing: after [`confirm_restore`], they count as older states of this vault.
     pub other_backups: Vec<Backup>,
     /// Backups that need another code. The person may have one that replaced this code.
     pub of_unknown_codes: Vec<PathBuf>,
@@ -321,7 +550,7 @@ pub fn restore(
     let result = restore_in(
         places,
         &new,
-        &contents,
+        &mut contents,
         code,
         password,
         cost,
@@ -329,107 +558,124 @@ pub fn restore(
     );
     // Nobody needs it any more, and the next restore tries again.
     let _ = remove_folder(&new);
+    let (device, keys) = result?;
     Ok(Restored {
-        device: result?,
+        device,
+        keys,
         backup,
         other_backups,
         of_unknown_codes,
     })
 }
 
-/// Adds what the vault has to know about the other backups to the contents of the `chosen` one.
-/// Returns those that the person may miss something of, and those of unknown codes.
+/// Adds what the vault has to know about the other backups to the contents of the `chosen` one, and
+/// begins its own history. Returns those that the person may miss something of, and those of unknown
+/// codes.
 fn remember_others(
     places: &Places,
     chosen: &Backup,
     code: &RecoveryCode,
     contents: &mut Contents,
 ) -> Result<(Vec<Backup>, Vec<PathBuf>)> {
-    let key = code.backup_key();
-    let found = backup::look(&places.backups, &key, &[])?;
-    contents.kept_up_to = None;
-    if !found.own.is_empty() || found.has_unreadable {
-        // Those that can't be read now may be readable again later, and were made before now.
-        let highest = found.own.first().map(|backup| backup.number);
-        contents.kept_up_to = highest.max(Some(now()));
-    }
+    // Of the vault that made the chosen one.
+    let earlier = std::mem::replace(&mut contents.history, History::begin());
+    contents.history.before.push(chosen.salt);
+    let mut keys = vec![code.backup_key()];
+    add_keys(&mut keys, &contents.replaced_backup_keys);
     let mut others: Vec<Backup> = Vec::new();
-    for (place, backup) in found.own.into_iter().enumerate() {
-        let Ok(mut other) = backup::open_with_key(&backup.path, &key) else {
-            continue;
-        };
-        (contents.replaced_backup_keys).append(&mut other.replaced_backup_keys);
-        // The newest one has what was here last, even if another computer made the chosen one later.
-        // Older ones only have what was deleted since.
-        let is_missed = if backup.number > chosen.number {
-            other.items != contents.items
-        } else {
-            place == 0 && has_more(&other, contents)
-        };
-        if is_missed && !others.iter().any(|it| it.is_copy_of(&backup)) {
-            others.push(backup);
-        }
-    }
-    let mut replaced = Vec::new();
-    for old in contents.replaced_backup_keys.drain(..) {
-        if old.reveal() != key.bytes() && !replaced.contains(&old) {
-            replaced.push(old);
-        }
-    }
-    let known: Vec<_> = (replaced.iter())
-        .filter_map(|old| Some(Key::take(&mut old.reveal().try_into().ok()?)))
-        .collect();
-    for old in &known {
-        let found = backup::look(&places.backups, old, &[])?;
-        if !found.own.is_empty() {
-            contents.kept_up_to = contents.kept_up_to.max(Some(now()));
-        }
-        for backup in found.own {
-            // Whatever the time says: they should be gone, so another computer went on with that
-            // code, or one couldn't be deleted.
-            if backup::open_with_key(&backup.path, old).is_ok_and(|it| has_more(&it, contents))
-                && !others.iter().any(|it| it.is_copy_of(&backup))
-            {
+    let mut done = 0;
+    // The list grows if another computer has replaced more codes.
+    while let Some(key) = keys.get(done) {
+        let found = backup::look(&places.backups, key, &[])?;
+        // Those that can't be read now may be readable again later. Then they are foreign too.
+        contents.history.keeps_before |= !found.own.is_empty() || !found.unreadable.is_empty();
+        let mut more = Vec::new();
+        for (place, backup) in found.own.into_iter().enumerate() {
+            // One that doesn't open stays foreign, as nobody has heard what is in it.
+            let Ok(mut other) = backup::open_with_key(&backup.path, key) else {
+                continue;
+            };
+            contents.history.before.push(backup.salt);
+            more.append(&mut other.replaced_backup_keys);
+            // Older states only have what was deleted since. Others may have something from another
+            // computer, or from before a restore that nobody has confirmed. So may the newest one,
+            // if the whole vault was copied to another computer, and all of earlier codes, because
+            // those should be gone.
+            let is_older_state = done == 0 && place > 0 && earlier.may_remove(&backup);
+            let is_missed = if backup.number > chosen.number {
+                other.items != contents.items
+            } else {
+                !is_older_state && has_more(&other, contents)
+            };
+            if is_missed && !others.iter().any(|it| it.is_copy_of(&backup)) {
                 others.push(backup);
             }
         }
+        add_keys(&mut keys, &more);
+        done += 1;
     }
-    contents.replaced_backup_keys = replaced;
-    let unknown = backup::look(&places.backups, &key, &known)?.of_unknown_codes(0);
+    let replaced = keys.split_off(1);
+    contents.replaced_backup_keys = replaced.iter().map(|key| key.bytes().into()).collect();
+    let unknown = backup::look(&places.backups, &keys[0], &replaced)?.of_unknown_codes(0);
     Ok((others, unknown))
 }
 
-/// Whether `other` has an item that `chosen` lacks, or a later version of one.
+/// Adds those that aren't there yet.
+fn add_keys(keys: &mut Vec<Key>, more: &[SecretBytes]) {
+    for bytes in more {
+        if let Some(key) = Key::from_slice(bytes.reveal())
+            && !keys.contains(&key)
+        {
+            keys.push(key);
+        }
+    }
+}
+
+/// Whether `other` has something that `chosen` lacks. The times don't matter: a later change on
+/// another computer may have been to something else, such as the note, and clocks can be wrong.
 fn has_more(other: &Contents, chosen: &Contents) -> bool {
     other.items.iter().any(|entry| {
         let same = chosen.items.iter().find(|it| it.id == entry.id);
-        same.is_none_or(|it| it != entry && it.changed <= entry.changed)
+        same.is_none_or(|it| lacks(&it.item, &entry.item))
     })
+}
+
+fn lacks(chosen: &Item, other: &Item) -> bool {
+    let (Item::Login(chosen), Item::Login(other)) = (chosen, other) else {
+        return chosen != other;
+    };
+    let is_it = |password: &SecretString| *password == other.password;
+    !(is_it(&chosen.password) || chosen.previous.iter().any(|it| is_it(&it.password)))
+        || chosen.username != other.username
+        || chosen.note != other.note
+        || chosen.addresses != other.addresses
 }
 
 fn restore_in(
     places: &Places,
     new: &Path,
-    contents: &Contents,
+    contents: &mut Contents,
     code: &RecoveryCode,
     password: &SecretString,
     cost: PasswordCost,
     may_replace_device: bool,
-) -> Result<DeviceSecret> {
+) -> Result<(DeviceSecret, Keys)> {
     let (device, is_new) = match device::load_or_create(&places.folder, true) {
         Ok(device) => (device, false),
         // Another computer, where nothing can be lost.
         Err(Error::NotFound) if !places.has_vault() => (device::create(new)?, true),
-        Err(_) if may_replace_device => (device::create(new)?, true),
+        Err(_) if may_replace_device => {
+            // The old secret stays until the person confirms it.
+            contents.history.keeps_before = true;
+            (device::create(new)?, true)
+        }
         Err(_) => {
-            return Err(Error::Refused(
-                "the device secret doesn't work, and the person hasn't agreed to a new one",
-            ));
+            return Err(Error::Refused(DEVICE_LOST));
         }
     };
     let vault = new.join("vault");
     let backup_key = code.backup_key();
-    store::create(&vault, password, &device.key, cost, &backup_key, contents)?;
+    let (_, keys) = store::create(&vault, password, &device.key, cost, &backup_key, contents)?;
 
     // A crash between these two leaves the old vault with a new secret. Then the recovery code
     // is needed once more, but nothing is lost.
@@ -437,14 +683,12 @@ fn restore_in(
         device::put_in_place(new, &places.folder)?;
     }
     files::put_in_place(&vault, &places.vault())?;
-    Ok(device)
+    Ok((device, keys))
 }
 
 fn remove_folder(path: &Path) -> Result<()> {
-    match fs::remove_dir_all(path).map_err(Error::from) {
-        Err(Error::NotFound) => Ok(()),
-        result => result,
-    }
+    // A file in its place would be in the way as well.
+    remove(path).or_else(|_| Ok(fs::remove_dir_all(path)?))
 }
 
 fn remove(path: &Path) -> Result<()> {
@@ -459,7 +703,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::model::{Entry, Item, Login};
+    use crate::model::{Address, Algorithm, Entry, Login, Matching, Passkey, now};
 
     const COST: PasswordCost = PasswordCost::FOR_TESTS;
 
@@ -540,6 +784,13 @@ mod tests {
             backup::write(&self.places.backups, &self.code.backup_key(), &contents).unwrap()
         }
 
+        /// Copies a backup into the folder for backups.
+        fn bring(&self, backup: &Path) -> PathBuf {
+            let copy = self.places.backups.join(backup.file_name().unwrap());
+            fs::copy(backup, &copy).unwrap();
+            copy
+        }
+
         /// The contents of all files that were set aside.
         fn old_files(&self) -> Vec<Vec<u8>> {
             let entries = fs::read_dir(&self.places.folder).unwrap();
@@ -576,6 +827,38 @@ mod tests {
             fitting.sort();
             fitting
         }
+    }
+
+    /// Restores the backup on a second computer, which saves three logins of its own. Returns its
+    /// backups.
+    fn another_computer(first: &Setup) -> Vec<PathBuf> {
+        let (folder, places) = places();
+        let restored = restore(
+            &places,
+            &first.backup,
+            &first.code,
+            &"x".into(),
+            COST,
+            false,
+        );
+        let other = Setup {
+            _folder: folder,
+            places,
+            device: restored.unwrap().device,
+            code: RecoveryCode::parse(first.code.words().reveal()).unwrap(),
+            backup: first.backup.clone(),
+            contents: Contents::default(),
+        };
+        let paths = ["phone", "shop", "club"].map(|name| other.save(name, "x"));
+        // Elsewhere, as the folder of the second one goes away.
+        let elsewhere = first.places.folder.join("elsewhere");
+        files::make_private_folder(&elsewhere).unwrap();
+        let copy = |path: PathBuf| {
+            let copy = elsewhere.join(path.file_name().unwrap());
+            fs::copy(path, &copy).unwrap();
+            copy
+        };
+        paths.map(copy).into()
     }
 
     #[test]
@@ -843,10 +1126,452 @@ mod tests {
 
         let unfinished = confirm_restore(places, &mut store, &keys.items).unwrap();
         assert!(unfinished.0.is_none() && setup.old_files().is_empty());
-        assert!(store.kept_up_to().is_none() && !store.old_vaults_must_go());
+        assert!(!store.history().keeps_before && !store.old_vaults_must_go());
         setup.save("last", "new");
         assert!(!newer[0].exists());
         setup.change_code("new", "newer", &code);
+    }
+
+    #[test]
+    fn what_a_restored_vault_lacks_is_named_until_it_is_confirmed() {
+        let setup = setup();
+        let places = &setup.places;
+        // The restored backup doesn't have this one any more, and the person knows that.
+        setup.save("deleted", "old");
+        let (mut store, keys) = open(places, "old", &setup.device);
+        let id = store.list().last().unwrap().id;
+        store.remove(id, &keys.items).unwrap();
+        let contents = store.contents(&keys.items).unwrap();
+        let chosen = backup::write(&places.backups, &setup.code.backup_key(), &contents).unwrap();
+        let newer = setup.save("newer", "old");
+        let new = "new".into();
+        let restored = restore(places, &chosen, &setup.code, &new, COST, false).unwrap();
+        assert_eq!(restored.other_backups.len(), 1);
+        // A copy isn't one more, and one that came later is foreign.
+        fs::copy(&newer, places.backups.join("copy")).unwrap();
+        for number in 0..3 {
+            let paths = setup.check("new").with_more.into_iter().map(|it| it.path);
+            assert_eq!(paths.collect::<Vec<_>>(), std::slice::from_ref(&newer));
+            setup.save(&number.to_string(), "new");
+        }
+        // An edit of the person is no reason to name the backup that was restored.
+        let (mut store, keys) = open(places, "new", &setup.device);
+        let id = setup.contents.items[0].id;
+        let Item::Login(mut bank) = login("bank") else {
+            panic!("no login");
+        };
+        bank.username = "changed".into();
+        (store.put(Some(id), &Item::Login(bank), &keys.items)).unwrap();
+        assert_eq!(setup.check("new").with_more.len(), 1);
+        let _ = confirm_restore(places, &mut store, &keys.items).unwrap();
+        assert!(setup.check("new").with_more.is_empty());
+    }
+
+    #[test]
+    fn edits_after_a_restore_blame_no_backup() {
+        let setup = setup();
+        let places = &setup.places;
+        // The second login is deleted by mistake, and comes back with the restored backup.
+        let chosen = setup.save("two", "old");
+        let key = setup.code.backup_key();
+        let newer = backup::write(&places.backups, &key, &setup.contents).unwrap();
+        let _ = restore(places, &chosen, &setup.code, &"new".into(), COST, false).unwrap();
+        assert!(setup.check("new").with_more.is_empty());
+        let (mut store, keys) = open(places, "new", &setup.device);
+        let Item::Login(mut bank) = login("bank") else {
+            panic!("no login");
+        };
+        bank.note = "made-up".into();
+        let id = setup.contents.items[0].id;
+        (store.put(Some(id), &Item::Login(bank), &keys.items)).unwrap();
+        assert!(newer.exists() && setup.check("new").with_more.is_empty());
+    }
+
+    #[test]
+    fn a_backup_of_an_earlier_code_is_named_until_it_is_confirmed() {
+        let setup = setup();
+        let kept = setup.save("two", "old");
+        let copy = setup.places.folder.join("copy");
+        fs::copy(&kept, &copy).unwrap();
+        let code = RecoveryCode::generate();
+        setup.change_code("old", "new", &code);
+        let newest = backup::list(&setup.places.backups).unwrap()[0].path.clone();
+        // It should be gone, but somebody put it back.
+        let mut contents = backup::open(&copy, &setup.code).unwrap();
+        contents.items.push(Entry::new(login("more")));
+        let old_key = setup.code.backup_key();
+        let back = backup::write(&setup.places.backups, &old_key, &contents).unwrap();
+        let _ = restore(&setup.places, &newest, &code, &"x".into(), COST, false).unwrap();
+        let named = setup.check("x").with_more;
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].path, back);
+    }
+
+    #[test]
+    fn a_backup_of_another_computer_stays() {
+        for new_code in [false, true] {
+            let setup = setup();
+            let foreign = another_computer(&setup).pop().unwrap();
+            let password = if new_code { "new" } else { "old" };
+            if new_code {
+                setup.change_code("old", "new", &RecoveryCode::generate());
+            }
+            let foreign = setup.bring(&foreign);
+            let files = || fs::read_dir(&setup.places.backups).unwrap().count();
+            for number in 0..7 {
+                let notices = setup.check(password);
+                let mut named = [notices.foreign, notices.foreign_of_earlier_codes];
+                assert_eq!(named[usize::from(new_code)], std::slice::from_ref(&foreign));
+                named[usize::from(new_code)].clear();
+                assert!(named.concat().is_empty() && notices.renamed.is_empty());
+                assert!(notices.not_removed.is_none());
+                // It may have the highest number, but the newest one of this vault is another one.
+                let count = files();
+                let _ = setup.check(password);
+                assert_eq!(files(), count);
+                let (mut store, keys) = open(&setup.places, password, &setup.device);
+                let name = number.to_string();
+                store.put(None, &login(&name), &keys.items).unwrap();
+            }
+            let _ = setup.check(password);
+            // It doesn't take the place of another one.
+            assert_eq!(files(), 5 + 1);
+            assert!(foreign.exists());
+        }
+    }
+
+    /// Whichever clock is ahead, and whatever was changed there.
+    #[test]
+    fn a_newer_password_of_another_computer_is_named() {
+        for is_later in [false, true] {
+            let setup = setup();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let code = &setup.code;
+            let other = Contents {
+                history: History::begin(),
+                ..backup::open(&setup.backup, code).unwrap()
+            };
+            let id = setup.contents.items[0].id;
+            let key = setup.code.backup_key();
+            let change = |of: &Contents, made, folder: &Path, change: fn(&mut Login)| {
+                let mut contents = of.clone();
+                let entry = (contents.items.iter_mut()).find(|it| it.id == id).unwrap();
+                let Item::Login(login) = &mut entry.item else {
+                    panic!("not a login");
+                };
+                change(login);
+                entry.changed = made;
+                contents.made = made;
+                backup::write(folder, &key, &contents).unwrap()
+            };
+            let time = if is_later { now() + 200 } else { now() + 50 };
+            let password = change(&other, time, elsewhere.path(), |login| {
+                login.replace_password("the one in force".into());
+            });
+            let own = setup.save("two", "old");
+            let own = backup::open(&own, code).unwrap();
+            let note = change(&own, now() + 100, &setup.places.backups, |login| {
+                login.note = "only a note".into();
+            });
+            let password = setup.bring(&password);
+            let restored = restore(&setup.places, &note, code, &"x".into(), COST, false).unwrap();
+            let named = restored.other_backups.into_iter().map(|it| it.path);
+            assert_eq!(named.collect::<Vec<_>>(), [password]);
+        }
+    }
+
+    #[test]
+    fn a_folder_of_another_computer_can_be_restored() {
+        let setup = setup();
+        let all = another_computer(&setup);
+        let own = setup.save("two", "old");
+        let foreign: Vec<_> = all.iter().map(|path| setup.bring(path)).collect();
+        let restore = |backup| {
+            let (code, new) = (&setup.code, "new".into());
+            restore(&setup.places, backup, code, &new, COST, false).unwrap()
+        };
+        let restored = restore(&foreign[2]);
+        let named: Vec<_> = restored
+            .other_backups
+            .into_iter()
+            .map(|it| it.path)
+            .collect();
+        assert_eq!(named, std::slice::from_ref(&own));
+        // Said again, although it's older than the restored one.
+        let named = setup.check("new").with_more;
+        assert_eq!((named.len(), &named[0].path), (1, &own));
+        assert!(named[0].number <= restored.backup.number);
+        // The older ones of the other computer have nothing more. All belong to this vault now.
+        assert_eq!(setup.check("new").foreign, [] as [PathBuf; 0]);
+        for number in 0..6 {
+            setup.save(&number.to_string(), "new");
+        }
+        assert!(own.exists() && foreign.iter().all(|path| path.exists()));
+
+        let late = another_computer(&setup).pop().unwrap();
+        let (mut store, keys) = open(&setup.places, "new", &setup.device);
+        let _ = confirm_restore(&setup.places, &mut store, &keys.items).unwrap();
+        // One more of that computer comes later.
+        let late = setup.bring(&late);
+        setup.save("last", "new");
+        assert!(!own.exists() && !foreign.iter().any(|path| path.exists()));
+        assert_eq!(setup.check("new").foreign, [late]);
+        // The one that was restored counts too, also if it was somewhere else then.
+        setup.bring(&all[2]);
+        assert_eq!(setup.check("new").foreign.len(), 1);
+    }
+
+    #[test]
+    fn a_backup_that_did_not_open_during_a_restore_stays() {
+        let setup = setup();
+        let foreign = setup.bring(&another_computer(&setup)[2]);
+        let whole = fs::read(&foreign).unwrap();
+        // It's still being copied.
+        fs::write(&foreign, &whole[..whole.len() - 1]).unwrap();
+        let (code, new) = (&setup.code, "new".into());
+        restore(&setup.places, &setup.backup, code, &new, COST, false).unwrap();
+        fs::write(&foreign, whole).unwrap();
+
+        let (mut store, keys) = open(&setup.places, "new", &setup.device);
+        let _ = confirm_restore(&setup.places, &mut store, &keys.items).unwrap();
+        for number in 0..6 {
+            setup.save(&number.to_string(), "new");
+        }
+        assert_eq!(setup.check("new").foreign, [foreign]);
+    }
+
+    fn in_the_way(path: &Path) -> Deletion {
+        Deletion::InForeignBackups(vec![path.to_owned()])
+    }
+
+    #[test]
+    fn foreign_backups_stop_a_deletion_for_good() {
+        let setup = setup();
+        let places = &setup.places;
+        let shared = setup.contents.items[0].id;
+        let (mut store, keys) = open(places, "old", &setup.device);
+        let own = store.put(None, &login("two"), &keys.items).unwrap();
+        let foreign = setup.bring(&another_computer(&setup)[0]);
+        let mut delete = |id| delete_for_good(places, &mut store, &keys.items, id, false).unwrap();
+        // It can't have this one.
+        assert_eq!(delete(own), Deletion::Done);
+
+        let state = || {
+            let backups = backup::list(&places.backups).unwrap();
+            (fs::read(places.vault()).unwrap(), backups)
+        };
+        let before = state();
+        assert_eq!(delete(shared), in_the_way(&foreign));
+        assert!(state() == before);
+        // Damaged in the contents, and in the part that says whose it is.
+        let whole = fs::read(&foreign).unwrap();
+        for place in [whole.len() / 2, 80] {
+            let mut damaged = whole.clone();
+            damaged[place] ^= 1;
+            fs::write(&foreign, damaged).unwrap();
+            assert_eq!(setup.check("old").foreign, std::slice::from_ref(&foreign));
+            assert_eq!(delete(shared), in_the_way(&foreign));
+            assert!(state() == before);
+        }
+        fs::remove_file(foreign).unwrap();
+        assert_eq!(delete(shared), Deletion::Done);
+        assert!(open(places, "old", &setup.device).0.list().is_empty());
+    }
+
+    #[test]
+    fn backups_with_a_damaged_start_stop_a_deletion_for_good() {
+        let setup = setup();
+        let places = &setup.places;
+        let whole = fs::read(&setup.backup).unwrap();
+        let (mut store, keys) = open(places, "old", &setup.device);
+        let id = setup.contents.items[0].id;
+        let mut delete = || delete_for_good(places, &mut store, &keys.items, id, false).unwrap();
+        // More than the mark, the version, the salt and the key check.
+        for place in 0..90 {
+            let mut damaged = whole.clone();
+            damaged[place] ^= 1;
+            fs::write(&setup.backup, damaged).unwrap();
+            assert_eq!(delete(), in_the_way(&setup.backup), "byte {place}");
+        }
+        for size in [0, 8, 50] {
+            fs::write(&setup.backup, &whole[..size]).unwrap();
+            assert_eq!(delete(), in_the_way(&setup.backup), "{size} bytes");
+        }
+        // Under another name, the mark still tells.
+        fs::remove_file(&setup.backup).unwrap();
+        let renamed = places.backups.join("renamed");
+        fs::write(&renamed, &whole[..50]).unwrap();
+        assert_eq!(delete(), in_the_way(&renamed));
+        fs::remove_file(renamed).unwrap();
+        // Nothing of ours, or whole and of a code that the vault doesn't know.
+        fs::write(places.backups.join("notes.txt"), "made-up").unwrap();
+        let other_key = RecoveryCode::generate().backup_key();
+        backup::write(&places.backups, &other_key, &setup.contents).unwrap();
+        assert_eq!(delete(), Deletion::Done);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_backups_are_named_like_files_that_can_not_be_read() {
+        let setup = setup();
+        let places = &setup.places;
+        let elsewhere = places.folder.join("moved");
+        fs::rename(&setup.backup, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &setup.backup).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, places.backups.join("notes")).unwrap();
+        let (mut store, keys) = open(places, "old", &setup.device);
+        let id = setup.contents.items[0].id;
+        let result = delete_for_good(places, &mut store, &keys.items, id, false).unwrap();
+        assert_eq!(result, in_the_way(&setup.backup));
+
+        let (old, new, code) = ("old".into(), "new".into(), RecoveryCode::generate());
+        let (_, unfinished) =
+            change_password(places, &old, &new, &setup.device, COST, Some(&code), false).unwrap();
+        assert!(unfinished.0.is_some());
+        let notices = setup.check("new");
+        assert_eq!(notices.unreadable, std::slice::from_ref(&setup.backup));
+        assert!(notices.not_removed.is_none());
+    }
+
+    #[test]
+    fn a_new_code_names_backups_with_a_damaged_start() {
+        for place in [0, 8, 20, 50] {
+            let setup = setup();
+            let mut damaged = fs::read(&setup.backup).unwrap();
+            damaged[place] ^= 1;
+            fs::write(&setup.backup, damaged).unwrap();
+            let (old, new, code) = ("old".into(), "new".into(), RecoveryCode::generate());
+            let device = &setup.device;
+            assert!(setup.check("old").of_unknown_codes.is_empty());
+            let changed =
+                change_password(&setup.places, &old, &new, device, COST, Some(&code), false);
+            assert!(changed.unwrap().1.0.is_some(), "byte {place}");
+            // It says only this, as nobody can tell whether an old code opens it, or an unknown one.
+            let notices = setup.check("new");
+            assert_eq!(notices.unreadable, [setup.backup], "byte {place}");
+            assert!(notices.not_removed.is_none() && notices.of_unknown_codes.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_foreign_backup_of_an_earlier_code_stops_a_deletion_for_good() {
+        let setup = setup();
+        let places = &setup.places;
+        let foreign = another_computer(&setup).pop().unwrap();
+        setup.change_code("old", "new", &RecoveryCode::generate());
+        let foreign = setup.bring(&foreign);
+        let (mut store, keys) = open(places, "new", &setup.device);
+        let id = setup.contents.items[0].id;
+        let mut delete = || delete_for_good(places, &mut store, &keys.items, id, false).unwrap();
+        assert_eq!(delete(), in_the_way(&foreign));
+        fs::remove_file(foreign).unwrap();
+        assert_eq!(delete(), Deletion::Done);
+    }
+
+    #[test]
+    fn a_second_restore_still_says_what_is_missing() {
+        let setup = setup();
+        let places = &setup.places;
+        let newer = setup.save("two", "old");
+        let restore = |backup: &Path| {
+            let restored = restore(places, backup, &setup.code, &"new".into(), COST, false);
+            let others = restored.unwrap().other_backups.into_iter();
+            others.map(|it| it.path).collect::<Vec<_>>()
+        };
+        assert_eq!(restore(&setup.backup), std::slice::from_ref(&newer));
+        let latest = setup.save("three", "new");
+        assert_eq!(restore(&latest), [newer]);
+    }
+
+    #[test]
+    fn only_what_was_confirmed_is_not_named_again() {
+        let setup = setup();
+        let places = &setup.places;
+        let key = setup.code.backup_key();
+        // The person has deleted something, which the backup of the day before still has.
+        let with_more = setup.save("two", "old");
+        let mut contents = backup::open_with_key(&with_more, &key).unwrap();
+        fs::remove_file(with_more).unwrap();
+        contents.made -= 24 * 60 * 60;
+        let older = backup::write(&places.backups, &key, &contents).unwrap();
+        contents.items.pop();
+        contents.made = now();
+        backup::write(&places.backups, &key, &contents).unwrap();
+        let late = another_computer(&setup).remove(0);
+        let restore_newest = || {
+            let newest = backup::list(&places.backups).unwrap().remove(0).path;
+            let new = "new".into();
+            let restored = restore(places, &newest, &setup.code, &new, COST, false).unwrap();
+            let _ = setup.check("new");
+            let others = restored.other_backups.into_iter();
+            others.map(|it| it.path).collect::<Vec<_>>()
+        };
+        assert_eq!(restore_newest(), [] as [PathBuf; 0]);
+        setup.save("three", "new");
+        assert_eq!(restore_newest(), std::slice::from_ref(&older));
+        setup.save("four", "new");
+        let (mut store, keys) = open(places, "new", &setup.device);
+        let _ = confirm_restore(places, &mut store, &keys.items).unwrap();
+        assert!(older.exists());
+        assert_eq!(restore_newest(), [] as [PathBuf; 0]);
+
+        let (mut store, keys) = open(places, "new", &setup.device);
+        let _ = confirm_restore(places, &mut store, &keys.items).unwrap();
+        // Nobody has confirmed anything about this one.
+        let late = setup.bring(&late);
+        assert_eq!(restore_newest(), [late]);
+    }
+
+    #[test]
+    fn everything_that_a_restored_login_lacks_counts() {
+        let login = Login {
+            name: "bank".into(),
+            username: "someone".into(),
+            password: "in force".into(),
+            note: "a note".into(),
+            ..Login::default()
+        };
+        let lacks_with = |change: fn(&mut Login)| {
+            let mut other = login.clone();
+            change(&mut other);
+            lacks(&Item::Login(login.clone()), &Item::Login(other))
+        };
+        let changes: [fn(&mut Login); 4] = [
+            |it| it.password = "another".into(),
+            |it| it.username = "somebody".into(),
+            |it| it.note = "another note".into(),
+            |it| {
+                it.addresses.push(Address {
+                    url: "https://example.com".into(),
+                    matching: Matching::WholeSite,
+                });
+            },
+        ];
+        for (number, change) in changes.into_iter().enumerate() {
+            assert!(lacks_with(change), "change {number}");
+        }
+        assert!(!lacks_with(|it| it.name = "my bank".into()));
+        // The one that was restored has replaced the other password.
+        let mut later = login.clone();
+        later.replace_password("later".into());
+        let (later, login) = (Item::Login(later), Item::Login(login));
+        assert!(!lacks(&later, &login) && lacks(&login, &later));
+
+        let passkey = |private_key: &[u8]| {
+            Item::Passkey(Passkey {
+                rp_id: "example.com".into(),
+                rp_name: String::new(),
+                user_handle: Vec::new(),
+                user_name: String::new(),
+                user_display_name: String::new(),
+                credential_id: Vec::new(),
+                algorithm: Algorithm::MlDsa44,
+                private_key: private_key.into(),
+            })
+        };
+        assert!(lacks(&passkey(b"one"), &passkey(b"two")));
+        assert!(!lacks(&passkey(b"one"), &passkey(b"one")));
+        assert!(lacks(&passkey(b"one"), &login));
     }
 
     #[test]
@@ -921,9 +1646,14 @@ mod tests {
         };
         let right = own().into_iter().filter(|backup| !backup.is_renamed);
         assert_eq!(right.count(), 5);
-        let new = RecoveryCode::generate();
-        setup.change_code("old", "new", &new);
-        assert!(own().is_empty());
+        let (old, new, code) = ("old".into(), "new".into(), RecoveryCode::generate());
+        let (_, unfinished) =
+            change_password(places, &old, &new, &setup.device, COST, Some(&code), false).unwrap();
+        assert!(unfinished.0.is_some() && own().is_empty());
+        // The third one is whole, and the fourth was ours.
+        let mut named = setup.check("new").unreadable;
+        named.sort();
+        assert_eq!(named, [1, 2].map(|digit| places.backups.join(last(digit))));
         assert!((1..4).all(|digit| places.backups.join(last(digit)).exists()));
     }
 
@@ -974,6 +1704,88 @@ mod tests {
     }
 
     #[test]
+    fn a_file_in_place_of_the_folder_for_restoring_stops_nothing() {
+        let setup = setup();
+        let places = &setup.places;
+        let in_the_way = places.folder.join(RESTORED);
+        fs::write(&in_the_way, "").unwrap();
+        setup.restore(false).unwrap();
+        assert!(!in_the_way.exists());
+
+        fs::write(&in_the_way, "").unwrap();
+        let (mut store, keys) = open(places, "new", &setup.device);
+        let unfinished = confirm_restore(places, &mut store, &keys.items).unwrap();
+        assert!(unfinished.0.is_none() && !in_the_way.exists());
+    }
+
+    #[test]
+    fn a_failed_backup_hides_no_warnings() {
+        let setup = setup();
+        let places = &setup.places;
+        let old_vault = fs::read(places.vault()).unwrap();
+        setup.change_code("old", "new", &RecoveryCode::generate());
+        let newest = backup::list(&places.backups).unwrap().remove(0).path;
+        fs::write(places.vault(), &old_vault).unwrap();
+        let _full = files::full_disk();
+        let notices = setup.check("old");
+        assert!(matches!(notices.no_new_backup, Some(Error::Io(_))));
+        assert_eq!(notices.of_unknown_codes, [newest]);
+        assert!(notices.finished().is_err());
+    }
+
+    /// Those of an earlier code may be all that is left.
+    #[test]
+    fn a_failed_backup_leaves_those_of_earlier_codes() {
+        let setup = setup();
+        let places = &setup.places;
+        let code = RecoveryCode::generate();
+        let [old, new] = ["old", "new"].map(SecretString::from);
+        let (device, key) = (&setup.device.key, code.backup_key());
+        store::change_password(&places.vault(), &old, &new, device, COST, Some(&key)).unwrap();
+        let full = files::full_disk();
+        assert!(setup.check("new").no_new_backup.is_some() && setup.backup.exists());
+        drop(full);
+        assert!(setup.check("new").no_new_backup.is_none() && !setup.backup.exists());
+    }
+
+    /// A broken device secret, but no vault that could be set aside.
+    #[test]
+    fn only_a_restore_has_to_be_confirmed() {
+        let setup = setup();
+        let places = &setup.places;
+        let secret = places.folder.join(device::FILE_NAME);
+        let elsewhere = places.folder.join("copy");
+        fs::rename(&setup.backup, &elsewhere).unwrap();
+        let is_confirmed = |password: &str, device: &DeviceSecret| {
+            is_confirmed(places, &open(places, password, device).0).unwrap()
+        };
+        fs::remove_file(places.vault()).unwrap();
+        fs::write(&secret, "broken").unwrap();
+        let device = device::create(&places.folder).unwrap();
+        create(places, &"old".into(), &device, COST, &setup.code, false).unwrap();
+        assert!(files::has_old(&secret).unwrap() && is_confirmed("old", &device));
+
+        fs::remove_file(places.vault()).unwrap();
+        fs::write(&secret, "broken").unwrap();
+        let new = "new".into();
+        let restored = restore(places, &elsewhere, &setup.code, &new, COST, true).unwrap();
+        assert!(!is_confirmed("new", &restored.device));
+        let (mut store, keys) = open(places, "new", &restored.device);
+        let _ = confirm_restore(places, &mut store, &keys.items).unwrap();
+        assert!(is_confirmed("new", &restored.device) && !files::has_old(&secret).unwrap());
+    }
+
+    #[test]
+    fn the_cost_is_at_least_the_minimum() {
+        let (cost, least) = (cost_for_this_computer().unwrap(), PasswordCost::MINIMUM);
+        assert_eq!(
+            (cost.memory_kib, cost.lanes),
+            (least.memory_kib, least.lanes)
+        );
+        assert!((least.passes..=24).contains(&cost.passes));
+    }
+
+    #[test]
     fn what_cannot_be_removed_hides_no_warnings() {
         let setup = setup();
         let places = &setup.places;
@@ -983,14 +1795,13 @@ mod tests {
         fs::write(places.vault(), &old_vault).unwrap();
         let (mut store, keys) = open(places, "old", &setup.device);
         store.confirm_restore(&keys.items).unwrap();
-        // Not a folder, so it stays.
-        let in_the_way = places.folder.join(RESTORED);
-        fs::write(&in_the_way, "").unwrap();
-
+        let broken = files::no_folder_sync();
         let notices = setup.check("old");
         assert!(notices.not_removed.is_some());
         assert_eq!(notices.of_unknown_codes, std::slice::from_ref(&newest));
-        fs::remove_file(in_the_way).unwrap();
+        // So that the next unlock tries again.
+        assert!(open(places, "old", &setup.device).0.old_vaults_must_go());
+        drop(broken);
         let notices = setup.check("old");
         assert!(notices.not_removed.is_none());
         assert_eq!(notices.of_unknown_codes, [newest]);
@@ -1017,7 +1828,32 @@ mod tests {
         let (_, unfinished) =
             change_password(places, &old, &new, &setup.device, COST, Some(&code), false).unwrap();
         assert!(unfinished.0.is_some());
-        assert!(setup.check("new").not_removed.is_some());
+        let notices = setup.check("new");
+        assert!(notices.not_removed.is_some());
+        assert_eq!(notices.unreadable, std::slice::from_ref(&setup.backup));
+    }
+
+    /// An administrator can read everything, so this only tests something for others.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_files_stop_a_deletion_for_good() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let setup = setup();
+        let places = &setup.places;
+        let notes = places.backups.join("notes.txt");
+        fs::write(&notes, "").unwrap();
+        fs::set_permissions(&notes, PermissionsExt::from_mode(0o000)).unwrap();
+        if File::open(&notes).is_ok() {
+            return;
+        }
+        let (mut store, keys) = open(places, "old", &setup.device);
+        let id = setup.contents.items[0].id;
+        let mut delete = || delete_for_good(places, &mut store, &keys.items, id, false).unwrap();
+        assert_eq!(delete(), in_the_way(&notes));
+        assert!(setup.backup.exists());
+        fs::remove_file(notes).unwrap();
+        assert!(delete() == Deletion::Done && !setup.backup.exists());
     }
 
     /// An administrator can read everything, so this only tests something for others.
@@ -1052,12 +1888,14 @@ mod tests {
         all.put(site, b"cookie", &keys.sign_ins).unwrap();
         let before = fs::read(places.sign_ins()).unwrap();
         setup.change_code("old", "new", &RecoveryCode::generate());
-        // Also after a crash just before they were encrypted again.
+        // Also after a crash just before they were encrypted again, or while they were saved.
+        let new = places.folder.join("sign-ins.new");
         fs::write(places.sign_ins(), &before).unwrap();
+        fs::write(&new, &before).unwrap();
         let (_, keys) = open(places, "new", &setup.device);
         let all = open_sign_ins(places, &keys.sign_ins, device).unwrap();
         assert!(all.get(site, &keys.sign_ins).unwrap().is_none());
-        assert!(!places.sign_ins().exists());
+        assert!(!places.sign_ins().exists() && !new.exists());
     }
 
     /// Without any backups here, there is still the old vault.
@@ -1121,8 +1959,8 @@ mod tests {
         let new = RecoveryCode::generate();
         setup.change_code("old", "newer", &new);
         let (store, keys) = open(places, "newer", &setup.device);
-        // Such as one that couldn't be deleted then.
-        let left_over = setup.save("left over", "newer");
+        // Such as those that couldn't be deleted then.
+        let left_overs = ["one", "two"].map(|name| setup.save(name, "newer"));
         // The clock says that the restored one is newer. That proves nothing about what is in it.
         let mut contents = store.contents(&keys.items).unwrap();
         contents.made += 10;
@@ -1133,13 +1971,13 @@ mod tests {
         let (mut store, keys) = open(places, "new", &setup.device);
         let replaced = store.replaced_backup_keys(&keys.items).unwrap();
         assert_eq!(replaced, [setup.code.backup_key()]);
-        // It has something that the restored one doesn't, so the person decides.
-        assert_eq!(restored.other_backups.len(), 1);
+        // They have something that the restored one doesn't, so the person decides.
+        assert_eq!(restored.other_backups.len(), 2);
         let _ = check_backups(places, &mut store, &keys.items).unwrap();
-        assert!(left_over.exists() && backup.exists());
+        assert!(left_overs.iter().all(|path| path.exists()) && backup.exists());
         let finished = confirm_restore(places, &mut store, &keys.items).unwrap();
         assert!(finished.0.is_none());
-        assert!(!left_over.exists() && backup.exists());
+        assert!(!left_overs.iter().any(|path| path.exists()) && backup.exists());
     }
 
     #[test]
@@ -1198,20 +2036,6 @@ mod tests {
         assert_eq!(restore(&theirs), std::slice::from_ref(&later));
         // This one has all that is in the others.
         assert_eq!(restore(&later), [] as [PathBuf; 0]);
-    }
-
-    #[test]
-    fn damaged_vaults_are_not_backed_up() {
-        let setup = setup();
-        let (_, keys) = open(&setup.places, "old", &setup.device);
-        let mut file = fs::read(setup.places.vault()).unwrap();
-        *file.last_mut().unwrap() ^= 1;
-        fs::write(setup.places.vault(), file).unwrap();
-        fs::remove_file(&setup.backup).unwrap();
-        let (mut store, lost) = Store::load_undamaged(&setup.places.vault(), &keys.items).unwrap();
-        assert_eq!(lost.len(), 1);
-        assert!(check_backups(&setup.places, &mut store, &keys.items).is_err());
-        assert_eq!(backup::list(&setup.places.backups).unwrap(), []);
     }
 
     #[test]

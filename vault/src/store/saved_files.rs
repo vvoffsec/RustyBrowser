@@ -13,7 +13,7 @@ use super::*;
 use crate::backup;
 use crate::model::{Address, Algorithm, Login, Matching, Passkey, Previous};
 use crate::recovery::RecoveryCode;
-use crate::sign_ins::{Hints, SignIns};
+use crate::sign_ins::{SignIns, might_have};
 
 const PASSWORD: &str = "a made-up password";
 const SITES: [(&str, &[u8]); 2] = [
@@ -82,7 +82,11 @@ fn contents() -> Contents {
             })
             .collect(),
         replaced_backup_keys: vec![[21; 32][..].into(), [22; 32][..].into()],
-        kept_up_to: Some(6),
+        history: History {
+            line: [23; 16],
+            before: vec![[24; 32], [25; 32]],
+            keeps_before: true,
+        },
     }
 }
 
@@ -131,13 +135,12 @@ fn files_of_earlier_builds_open() {
     assert_eq!((stamp.number, stamp.made), (7, 5));
     assert!(!stamp.is_renamed);
 
-    let hints = Hints::read(&sign_ins);
     let mut all = SignIns::open(&sign_ins, &keys.sign_ins, &device()).unwrap();
     // This leaves out those whose domain can't be read.
     let new_key = Key::random();
     all.change_key(&keys.sign_ins, &new_key).unwrap();
     for (site, cookies) in SITES {
-        assert!(hints.might_have(site, &device()));
+        assert!(might_have(&sign_ins, site, &device()));
         let found = all.get(site, &new_key).unwrap().unwrap();
         assert_eq!(found.reveal(), cookies);
     }

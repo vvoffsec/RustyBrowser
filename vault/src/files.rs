@@ -5,7 +5,7 @@ use std::cell::Cell;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
 
@@ -75,35 +75,42 @@ pub fn replace_checked(
     data: &[u8],
     check: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    let new_path = without_left_over(path)?;
+    let result = write_and_read(&new_path, data)
+        .and_then(|written| check(&written))
+        .and_then(|()| move_over(&new_path, path, data));
+    if result.is_err() {
+        let _ = fs::remove_file(&new_path);
+    }
+    result
+}
+
+/// Where [`replace`] writes first. Removes what a crash has left there.
+pub fn without_left_over(path: &Path) -> Result<PathBuf> {
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(".new");
     let new_path = path.with_file_name(name);
-    // Left over from a crash. A folder can't be, and nobody knows whose it is, so it gets another
-    // name.
+    // A folder can't be from a crash, and nobody knows whose it is, so it gets another name.
     if fs::remove_file(&new_path).is_err() && fs::symlink_metadata(&new_path).is_ok() {
         let random = u64::from_le_bytes(crypto::random_array());
         let mut aside = new_path.clone().into_os_string();
         aside.push(format!(".in-the-way-{random:016x}"));
         fs::rename(&new_path, aside)?;
     }
+    Ok(new_path)
+}
 
-    let result = write_and_read(&new_path, data)
-        .and_then(|written| check(&written))
-        .and_then(|()| {
-            let moved = fs::rename(&new_path, path).map_err(Error::from);
-            moved.and_then(|()| sync_folder_of(path)).or_else(|error| {
-                match read(path, data.len() as u64) {
-                    // The new file is in place already. Nobody should then be told that, for
-                    // example, their old password still works.
-                    Ok(found) if *found == *data => Ok(()),
-                    _ => Err(error),
-                }
-            })
-        });
-    if result.is_err() {
-        let _ = fs::remove_file(&new_path);
-    }
-    result
+/// Moves a finished file with these contents to `path`. An error means that it isn't there.
+fn move_over(new: &Path, path: &Path, data: &[u8]) -> Result<()> {
+    let moved = fs::rename(new, path).map_err(Error::from);
+    moved.and_then(|()| sync_folder_of(path)).or_else(|error| {
+        match read(path, data.len() as u64) {
+            // The new file is in place already. Nobody should then be told that, for example,
+            // their old password still works.
+            Ok(found) if *found == *data => Ok(()),
+            _ => Err(error),
+        }
+    })
 }
 
 /// So that a new or removed name survives a power cut. Windows has no such call for folders, and
@@ -130,11 +137,11 @@ pub fn sync_folder_of(path: &Path) -> Result<()> {
 }
 
 /// Moves a finished file to `path`. What was there gets a name of its own first, so that nothing
-/// is lost: see [`remove_old`].
+/// is lost: see [`remove_old`]. An error means that the new file isn't there.
 pub fn put_in_place(new: &Path, path: &Path) -> Result<()> {
+    let data = read(new, u64::MAX)?;
     set_aside(path)?;
-    fs::rename(new, path)?;
-    sync_folder_of(path)
+    move_over(new, path, &data)
 }
 
 /// Gives a file another name that nothing ever overwrites, before something new takes its place.
@@ -244,7 +251,7 @@ pub fn full_disk() -> Broken {
 
 /// The last step of each change fails, when the new file is in place already.
 #[cfg(test)]
-fn no_folder_sync() -> Broken {
+pub fn no_folder_sync() -> Broken {
     NO_FOLDER_SYNC.set(true);
     Broken(&NO_FOLDER_SYNC)
 }
@@ -299,6 +306,14 @@ mod tests {
         let _broken = no_folder_sync();
         replace(&path, b"new").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new");
+
+        let moved = folder.path().join("moved");
+        put_in_place(&path, &moved).unwrap();
+        assert_eq!(fs::read(&moved).unwrap(), b"new");
+        // Here the old file can't be kept safely, so nothing has changed.
+        fs::write(&path, "newer").unwrap();
+        assert!(put_in_place(&path, &moved).is_err());
+        assert_eq!(fs::read(&moved).unwrap(), b"new");
     }
 
     /// This folder is one of those that refuse it.
@@ -337,6 +352,26 @@ mod tests {
         assert!(!has_old(&path).unwrap());
         assert_eq!(contents(), ["of someone else", "third"]);
         assert_eq!(fs::read(&path).unwrap(), b"third");
+    }
+
+    /// An administrator can remove everything, so this only tests something for others.
+    #[cfg(unix)]
+    #[test]
+    fn what_stays_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let stays = folder.path().join("file.old-1");
+        fs::create_dir(&stays).unwrap();
+        fs::write(stays.join("inside"), "").unwrap();
+        fs::write(folder.path().join("file.old-2"), "").unwrap();
+        fs::set_permissions(&stays, PermissionsExt::from_mode(0o500)).unwrap();
+        let result = remove_old(&path);
+        if stays.exists() {
+            assert!(result.is_err() && !folder.path().join("file.old-2").exists());
+            fs::set_permissions(&stays, PermissionsExt::from_mode(0o700)).unwrap();
+        }
     }
 
     #[test]

@@ -2,12 +2,12 @@
 
 use std::process::ExitCode;
 
-use rustybrowser_vault::session::{Choice, Limit, Question, Session, Surroundings};
 #[cfg(feature = "test-prompts")]
-use rustybrowser_vault::session::{TIME_TO_READ, Time};
-use rustybrowser_vault::setup::{Notices, Places};
-use rustybrowser_vault::sites::Shown;
-use rustybrowser_vault::{Result, device, harden, launch, secret::SecretString};
+use rustybrowser_vault::session::{Choice, Limit, Question, Surroundings, TIME_TO_READ, Time};
+use rustybrowser_vault::setup::Places;
+use rustybrowser_vault::{Result, device, harden, launch, session::Session};
+#[cfg(feature = "test-prompts")]
+use rustybrowser_vault::{secret::SecretString, setup::Notices, sites::Shown};
 
 #[cfg(all(feature = "test-prompts", not(debug_assertions)))]
 compile_error!("test-prompts answers for the person, so it must never be in a real build");
@@ -34,13 +34,35 @@ fn run() -> Result<()> {
     let places = Places::standard()?;
     let _lock = places.lock()?;
     note("locked the folder");
-    let device = device::load_or_create(&places.folder, places.has_vault())?;
+    // Without it, the recovery code can still bring everything back.
+    let device = device::load_or_create(&places.folder, places.has_vault()).ok();
     note("has the device secret");
     let folder = places.folder.clone();
     // Fails on every computer without a chip, and then everything stays as it was.
     std::thread::spawn(move || device::upgrade(&folder));
-    let window = Window::new(&places);
-    Session::new(places, device.key, window).serve(connection);
+    #[cfg(feature = "test-prompts")]
+    {
+        let window = Window::new(&places);
+        Session::new(places, device, window).serve(connection);
+    }
+    #[cfg(not(feature = "test-prompts"))]
+    {
+        // The window needs the first thread. Nothing of it is made before somebody needs it.
+        let (person, window) = rustybrowser_vault::window::new();
+        let mut session = Session::new(places, device, person);
+        let orders = session.orders();
+        #[cfg(windows)]
+        {
+            let orders = orders.clone();
+            rustybrowser_vault::away::before_sleep(move || {
+                let locked = orders.send(rustybrowser_vault::desk::Command::Lock);
+                // Not much longer, as the computer waits. The reply comes once the key is wiped.
+                let _ = locked.recv_timeout(std::time::Duration::from_secs(1));
+            });
+        }
+        std::thread::spawn(move || session.serve(connection));
+        window.run(Box::new(move |command| orders.send(command)));
+    }
     Ok(())
 }
 
@@ -63,35 +85,6 @@ fn note(text: &str) {
 
 #[cfg(not(feature = "test-prompts"))]
 fn note(_: &str) {}
-
-/// Stands in for the vault's window, which isn't built yet. Nobody can be asked, so every answer
-/// is no, and the vault stays locked.
-#[cfg(not(feature = "test-prompts"))]
-struct Window;
-
-#[cfg(not(feature = "test-prompts"))]
-impl Window {
-    fn new(_: &Places) -> Self {
-        Self
-    }
-}
-
-#[cfg(not(feature = "test-prompts"))]
-impl Surroundings for Window {
-    fn password(&mut self, _: &Question, _: bool, _: &Limit) -> Option<SecretString> {
-        None
-    }
-
-    fn agrees(&mut self, _: &Question, _: &Limit) -> bool {
-        false
-    }
-
-    fn choose(&mut self, _: &Shown, _: &[Choice], _: &Limit) -> Option<usize> {
-        None
-    }
-
-    fn hears_about_backups(&mut self, _: Result<Notices>) {}
-}
 
 /// Types what the attack tests wrote to a file, and says yes to everything. Without the file, the
 /// question stays open.
@@ -144,7 +137,7 @@ impl Surroundings for Window {
     fn time(&self) -> Time {
         Time {
             steady: std::time::Instant::now() + self.read_for,
-            of_day: rustybrowser_vault::model::now(),
+            ..Time::now()
         }
     }
 }

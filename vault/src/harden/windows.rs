@@ -10,9 +10,11 @@ use std::sync::{Mutex, PoisonError};
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_SUCCESS, GetLastError,
-    HANDLE, INVALID_HANDLE_VALUE,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
-use windows_sys::Win32::Security::Authorization::{SE_KERNEL_OBJECT, SetSecurityInfo};
+use windows_sys::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, SE_KERNEL_OBJECT, SetSecurityInfo,
+};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, AddAccessAllowedAce, AdjustTokenPrivileges, CopySid,
     CreateWellKnownSid, DACL_SECURITY_INFORMATION, GetLengthSid, GetTokenInformation,
@@ -405,6 +407,21 @@ impl Sid {
         Ok(sid)
     }
 
+    /// Such as `S-1-5-21-…`, in UTF-16.
+    fn text(&self) -> Result<Vec<u16>> {
+        let mut text = null_mut();
+        // SAFETY: every `Sid` is filled in by Windows when it's made, and `text` can take a pointer.
+        check(unsafe { ConvertSidToStringSidW(self.as_ptr(), &mut text) })?;
+        // SAFETY: Windows made this text, which ends with a zero, and wants it freed like this. It
+        // isn't used after that.
+        unsafe {
+            let length = (0..).take_while(|place| *text.add(*place) != 0).count();
+            let own = std::slice::from_raw_parts(text, length).to_vec();
+            LocalFree(text.cast());
+            Ok(own)
+        }
+    }
+
     fn as_ptr(&self) -> PSID {
         self.0.as_ptr().cast_mut().cast()
     }
@@ -413,6 +430,13 @@ impl Sid {
         // SAFETY: every `Sid` is filled in by Windows when it's made.
         unsafe { GetLengthSid(self.as_ptr()) as usize }
     }
+}
+
+/// The number that Windows has for the person, in UTF-16.
+pub fn person() -> Result<Vec<u16>> {
+    // SAFETY: only returns a number that stands for this process.
+    let token = open_token(unsafe { GetCurrentProcess() }, TOKEN_QUERY)?;
+    Sid::of_person(&token)?.text()
 }
 
 /// Who may do what. The numbers keep it aligned.

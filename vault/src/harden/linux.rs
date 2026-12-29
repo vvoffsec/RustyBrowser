@@ -3,59 +3,27 @@
 
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::ptr::{NonNull, null_mut};
 
+pub use super::unix::{map, page_size, unmap};
 use crate::{Error, Result};
 
-pub fn page_size() -> usize {
-    // SAFETY: only asks for a number.
-    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
-}
-
-/// Maps `length` zeroed bytes between two guard pages, and returns the start of the first guard.
+/// Keeps pages out of crash dumps and child processes. If the kernel lacks one of these, the
+/// protection of the process still stands.
 ///
 /// `memfd_secret` isn't used. It would remove the pages from the kernel's own view, but then the
 /// computer can't hibernate for as long as the vault runs. Without it, an administrator can read
 /// them more easily, but has other ways in any case, such as changing the running vault. And an
 /// image of the memory that is written to the disk to hibernate contains them, locked or not:
 /// only an encrypted disk protects that.
-pub fn map(length: usize, page: usize) -> Option<NonNull<u8>> {
-    let whole = length + 2 * page;
-    // SAFETY: asks for a new mapping, away from all existing ones.
-    let mapping = unsafe {
-        libc::mmap(
-            null_mut(),
-            whole,
-            libc::PROT_NONE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-            -1,
-            0,
-        )
-    };
-    if mapping == libc::MAP_FAILED {
-        return None;
-    }
-    // SAFETY: the middle is `length` bytes of our own mapping, which nothing uses yet.
-    unsafe {
-        let middle = mapping.byte_add(page);
-        if libc::mprotect(middle, length, libc::PROT_READ | libc::PROT_WRITE) != 0 {
-            libc::munmap(mapping, whole);
-            return None;
-        }
-        super::lock(middle, length);
-        // Not in crash dumps, and not in child processes. If the kernel lacks one of these, the
-        // protection of the process still stands.
-        libc::madvise(middle, length, libc::MADV_DONTDUMP);
-        libc::madvise(middle, length, libc::MADV_DONTFORK);
-    }
-    NonNull::new(mapping.cast())
-}
-
+///
 /// # Safety
-/// `mapping` comes from `map` with the same `length` and `page`, and isn't used afterwards.
-pub unsafe fn unmap(mapping: NonNull<u8>, length: usize, page: usize) {
-    // SAFETY: the caller promises that this is a whole mapping that nothing uses.
-    unsafe { libc::munmap(mapping.as_ptr().cast(), length + 2 * page) };
+/// These are whole pages that belong to the caller.
+pub unsafe fn advise(start: *mut libc::c_void, length: usize) {
+    // SAFETY: the caller promises that these pages exist. This doesn't change what is in them.
+    unsafe {
+        libc::madvise(start, length, libc::MADV_DONTDUMP);
+        libc::madvise(start, length, libc::MADV_DONTFORK);
+    }
 }
 
 /// Children inherit the ban on new rights: `sudo` and other setuid programs don't work below this
@@ -192,6 +160,11 @@ mod tests {
     fn stays_out_of_dumps_and_children() {
         let memory = SecretMemory::new(32);
         let flags = flags_of(memory.as_ptr() as usize);
+        // "Locked", unless the system didn't allow it.
+        assert!(
+            flags.contains(" lo ") || crate::harden::keys_may_be_swapped(),
+            "{flags}"
+        );
         // "Don't dump" and "don't copy".
         assert!(flags.contains(" dd ") && flags.contains(" dc "), "{flags}");
     }

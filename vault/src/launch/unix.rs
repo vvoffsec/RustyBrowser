@@ -20,22 +20,17 @@ pub type Stream = UnixStream;
 /// Everything else stays out, above all what makes a program load more code, such as `LD_PRELOAD`,
 /// `DYLD_INSERT_LIBRARIES` or `GTK_MODULES`.
 const ENVIRONMENT: &[&str] = &[
-    "DBUS_SESSION_BUS_ADDRESS",
     "DISPLAY",
     "HOME",
     "LANG",
     "LC_ALL",
     "LC_CTYPE",
-    "LC_MESSAGES",
     "TMPDIR",
-    "USER",
     "WAYLAND_DISPLAY",
     "XAUTHORITY",
     "XDG_CONFIG_HOME",
-    "XDG_CURRENT_DESKTOP",
     "XDG_DATA_HOME",
     "XDG_RUNTIME_DIR",
-    "XDG_SESSION_TYPE",
 ];
 
 /// How long a vault goes on without a browser. It may still have requests to finish, such as

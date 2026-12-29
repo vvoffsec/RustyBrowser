@@ -1,7 +1,8 @@
 name: Audit
 
-# Looks for known holes in the outside code that Cargo.lock names. It also runs each week, because
-# new holes are found in code that hasn't changed.
+# Looks for known holes in the outside code that Cargo.lock names, here and in vault/, and for
+# licenses that we haven't agreed to. It also runs each week, because new holes are found in code that
+# hasn't changed.
 on:
   push:
     branches: [main]
@@ -37,4 +38,6 @@ jobs:
           tar -xzf "$RUNNER_TEMP/deny.tar.gz" -C "$RUNNER_TEMP" --strip-components=1 "$name/cargo-deny"
 
       - name: Audit
-        run: '"$RUNNER_TEMP/cargo-deny" --locked check advisories bans sources'
+        run: |
+          "$RUNNER_TEMP/cargo-deny" --locked check
+          "$RUNNER_TEMP/cargo-deny" --locked --manifest-path vault/Cargo.toml --config deny.toml check

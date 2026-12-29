@@ -4,7 +4,7 @@
 //! The browser says which page is asking, from its own records and never from what the page says.
 //!
 //! Every request that finds out something about a website counts that website, and there is a
-//! limit for a few minutes. After it the person has to type the master password, or the answer is
+//! limit for a few minutes. After it the person has to prove who they are, or the answer is
 //! `Locked` if the request doesn't ask them. While all questions are paused, the answer to all of
 //! these is `Paused`, whether there is anything for the website or not.
 
@@ -74,7 +74,7 @@ pub enum Request {
         client_data_hash: [u8; 32],
     },
     /// Whether it's worth asking for the sign-in of a site. Never asks the person anything. After
-    /// very many sites the answer is `Locked`. `LoadSignIn` asks for the master password then.
+    /// very many sites the answer is `Locked`. `LoadSignIn` asks who is there then.
     ///
     /// In this and the next requests, `site` is an origin such as `https://example.com`.
     MightHaveSignIn {
@@ -98,6 +98,10 @@ pub enum Request {
     },
     /// Locks the passwords and passkeys. The sign-ins stay open until the vault ends.
     Lock,
+    /// Brings the vault's own window to the front, for when the person wants to see their passwords.
+    /// The answer is always `Done`, also if it's too early for that: only once a second, and not
+    /// right after a question.
+    ShowWindow,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

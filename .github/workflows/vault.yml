@@ -29,12 +29,25 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
       - name: Test
         run: cargo test --locked --no-fail-fast -- --show-output
+
+      - name: Open the window
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        env:
+          # Otherwise these tests would skip themselves and pass if there were no display.
+          NEEDS_DISPLAY: 1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-0 x11-utils xvfb
+          # Without -noreset, Xvfb starts again each time the last program disconnects, and the
+          # vault may be connecting just then.
+          xvfb-run -a -s -noreset cargo test --locked --test window -- --nocapture
+          xvfb-run -a -s -noreset cargo test --locked --lib clipboard
 
       - name: Attack the real program
         if: ${{ !cancelled() }}

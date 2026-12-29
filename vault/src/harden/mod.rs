@@ -26,9 +26,11 @@ mod system;
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod system;
+#[cfg(unix)]
+mod unix;
 
 #[cfg(windows)]
-pub(crate) use system::{AccessAtStart, close_later_threads};
+pub(crate) use system::{AccessAtStart, close_later_threads, person};
 #[cfg(unix)]
 pub(crate) use system::{close_until_exec, is_debugged};
 

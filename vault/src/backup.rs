@@ -5,22 +5,22 @@
 //! code opens it.
 //!
 //! A file has a mark with the version, a random salt, a key check, an encrypted stamp, the encrypted
-//! contents, and a checksum of all that. The stamp has the number and the time of the backup. The
-//! key check and the keys for the stamp and the contents come from the backup key and the salt, and
-//! none says anything about another. The checksum tells damage by accident from a wrong code;
-//! changes on purpose are caught by the encryption.
+//! contents, and a checksum of all that. The stamp has the number and the time of the backup, and the
+//! line of the vault that made it: see [`History`]. The key check and the keys for the stamp and the
+//! contents come from the backup key and the salt, and none says anything about another. The checksum
+//! tells damage by accident from a wrong code; changes on purpose are caught by the encryption.
 //!
 //! Anyone who can write to the folder can give a file any name. So a name is only a hint for the
 //! person, and everything here goes by the stamps that the backup key opens. They are at the start
 //! of the files, so looking at all of them is quick.
 
 use std::cmp::Reverse;
-use std::fs;
+use std::fs::{self, FileType};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::crypto::OVERHEAD;
-use crate::model::{Contents, Entry};
+use crate::model::{Contents, History};
 use crate::recovery::RecoveryCode;
 use crate::secret::{self, KEY_SIZE, Key};
 use crate::store::take_array;
@@ -30,11 +30,11 @@ use crate::{Error, Result, crypto, files};
 const KEEP: usize = 5;
 const KEEP_DAYS: usize = 7;
 const MARK: &[u8; 8] = b"RBBACKUP";
-const VERSION: u8 = 1;
-const CONTEXT: &[u8] = b"backup 1: contents\0";
-const STAMP: &[u8] = b"backup 1: number and time";
+const VERSION: u8 = 2;
+const CONTEXT: &[u8] = b"backup 2: contents\0";
+const STAMP: &[u8] = b"backup 2: number, time and line";
 const SALT_SIZE: usize = 32;
-const STAMP_SIZE: usize = 8 + 8 + OVERHEAD;
+const STAMP_SIZE: usize = 8 + 8 + 16 + OVERHEAD;
 const HEADER_SIZE: usize = MARK.len() + 1 + SALT_SIZE + KEY_SIZE + STAMP_SIZE;
 const CHECKSUM_SIZE: usize = 32;
 const CUT_OFF: Error = Error::Damaged("the backup was cut off");
@@ -70,12 +70,27 @@ pub struct Backup {
     /// The name isn't the one that this backup was given, so somebody copied or renamed it.
     pub is_renamed: bool,
     /// The same only in copies.
-    salt: [u8; SALT_SIZE],
+    pub salt: [u8; SALT_SIZE],
+    /// See [`History::line`].
+    pub line: [u8; 16],
 }
 
 impl Backup {
     pub fn is_copy_of(&self, other: &Self) -> bool {
         self.salt == other.salt
+    }
+}
+
+impl History {
+    /// Whether a backup is an older state of this vault. All others are foreign, and only the person
+    /// decides about them.
+    pub fn has(&self, backup: &Backup) -> bool {
+        backup.line == self.line || self.before.contains(&backup.salt)
+    }
+
+    /// Whether a backup may be removed without asking.
+    pub fn may_remove(&self, backup: &Backup) -> bool {
+        backup.line == self.line || (!self.keeps_before && self.has(backup))
     }
 }
 
@@ -85,20 +100,35 @@ pub struct Found {
     /// Those that the backup key opens, the newest first. Copies come right after the backup that
     /// still has its name.
     pub own: Vec<Backup>,
+    /// The backup key fits these, but their stamps are damaged. So nobody can tell whose they are.
+    pub unclear: Vec<PathBuf>,
     /// Those of a code that this vault doesn't know. Nobody can tell without it what is in them.
     unknown: Vec<PathBuf>,
-    /// Some files with the name of a backup can't be read, at least for now.
-    pub has_unreadable: bool,
+    /// These can't be read, at least for now, or have a damaged start. Links with the name of a backup
+    /// are here too, as a backup may be elsewhere now. Nobody can tell what is in them.
+    pub unreadable: Vec<PathBuf>,
 }
 
 impl Found {
+    /// All that can't be read. Slower, because it reads the whole files that seem to need another code:
+    /// damage in the salt or the key check looks the same.
+    pub fn all_unreadable(&self) -> Vec<PathBuf> {
+        let damaged = self.unknown.iter().filter(|path| !is_whole(path));
+        self.unreadable.iter().chain(damaged).cloned().collect()
+    }
+
     /// Backups of codes that this vault doesn't know, unless their names say that they were made
-    /// before `since`.
+    /// before `since`. Damaged ones say nothing about their code.
     pub fn of_unknown_codes(&self, since: u64) -> Vec<PathBuf> {
         let is_later =
             |path: &&PathBuf| parse_name(&name_of(path)).is_none_or(|(_, made)| made >= since);
-        self.unknown.iter().filter(is_later).cloned().collect()
+        let later = self.unknown.iter().filter(is_later);
+        later.filter(|path| is_whole(path)).cloned().collect()
     }
+}
+
+fn is_whole(path: &Path) -> bool {
+    files::read(path, LARGEST_FILE).is_ok_and(|data| without_checksum(&data).is_ok())
 }
 
 fn name_of(path: &Path) -> String {
@@ -108,24 +138,24 @@ fn name_of(path: &Path) -> String {
 
 /// Makes a backup, and removes old ones once it is sure that this one opens. The newest five stay,
 /// and the last one of each of the last seven days that have any, so that a few bad changes in a
-/// row can't push out everything from before. All up to `kept_up_to` stay too.
+/// row can't push out everything from before.
 ///
-/// Only backups that open are counted, or removed. Those of another key belong to another vault or
-/// code, and may be all that is left of it. Damaged ones may still be of use to somebody, and the
-/// vault didn't name those that were renamed.
+/// Only older states of this vault that open are counted, or removed: see [`History`]. Others belong
+/// to another vault or code, and may be all that is left of it. Damaged ones may still be of use to
+/// somebody, and the vault didn't name those that were renamed.
 pub fn write(folder: &Path, backup_key: &Key, contents: &Contents) -> Result<PathBuf> {
     let path = add(folder, backup_key, contents)?;
     // The new backup is fine even if an old one can't be removed now. The next one tries again.
-    let _ = remove_old(folder, backup_key, contents.kept_up_to);
+    let _ = remove_old(folder, backup_key, &contents.history);
     Ok(path)
 }
 
-fn remove_old(folder: &Path, backup_key: &Key, kept_up_to: Option<u64>) -> Result<()> {
+fn remove_old(folder: &Path, backup_key: &Key, history: &History) -> Result<()> {
     let mut days = Vec::new();
     let mut count = 0;
     for backup in look(folder, backup_key, &[])?.own {
-        let is_kept = kept_up_to.is_some_and(|last| backup.number <= last);
-        if is_kept || backup.is_renamed || open_with_key(&backup.path, backup_key).is_err() {
+        let counts = history.may_remove(&backup) && !backup.is_renamed;
+        if !counts || open_with_key(&backup.path, backup_key).is_err() {
             continue;
         }
         let day = backup.made / (24 * 60 * 60);
@@ -139,7 +169,7 @@ fn remove_old(folder: &Path, backup_key: &Key, kept_up_to: Option<u64>) -> Resul
         }
     }
     // Only what a crash left behind.
-    remove_made_with(folder, &[])
+    remove_if(folder, |_, _| Ok(false))
 }
 
 /// All files with the name of a backup, the newest first if the names are right.
@@ -157,21 +187,30 @@ pub fn list(folder: &Path) -> Result<Vec<Named>> {
 /// Finds all backups in a folder, whatever their names are. `replaced` are the keys that this vault
 /// used before.
 pub fn look(folder: &Path, backup_key: &Key, replaced: &[Key]) -> Result<Found> {
-    let mut found = Found::default();
+    let mut found = Found {
+        unreadable: entries_in(folder, FileType::is_symlink)?,
+        ..Found::default()
+    };
+    (found.unreadable).retain(|link| parse_name(&name_of(link)).is_some());
     for path in files_in(folder)? {
-        let name = name_of(&path);
-        if is_left_over(&name) {
+        if is_left_over(&name_of(&path)) {
             continue;
         }
         let Ok(start) = read_start(&path) else {
-            found.has_unreadable |= parse_name(&name).is_some();
+            found.unreadable.push(path);
             continue;
         };
         let Ok(header) = split_header(&start) else {
+            if start.starts_with(MARK) || parse_name(&name_of(&path)).is_some() {
+                found.unreadable.push(path);
+            }
             continue;
         };
         if header.fits(backup_key) {
-            found.own.extend(header.describe(path, backup_key));
+            match header.describe(path.clone(), backup_key) {
+                Ok(backup) => found.own.push(backup),
+                Err(_) => found.unclear.push(path),
+            }
         } else if !replaced.iter().any(|key| header.fits(key)) {
             found.unknown.push(path);
         }
@@ -181,6 +220,14 @@ pub fn look(folder: &Path, backup_key: &Key, replaced: &[Key]) -> Result<Found> 
         (Reverse(it.number), it.salt, it.is_renamed, path)
     });
     Ok(found)
+}
+
+/// Backups that this key opens, but that aren't older states of this vault. They may be of another
+/// computer whose vault has the same recovery code.
+pub fn foreign(folder: &Path, backup_key: &Key, history: &History) -> Result<Vec<PathBuf>> {
+    let found = look(folder, backup_key, &[])?;
+    let others = found.own.into_iter().filter(|it| !history.has(it));
+    Ok(others.map(|it| it.path).chain(found.unclear).collect())
 }
 
 /// What the stamp of one backup says. [`Error::WrongKey`] means that it is for another code.
@@ -198,11 +245,13 @@ pub fn open(path: &Path, code: &RecoveryCode) -> Result<Contents> {
     open_with_key(path, &code.backup_key())
 }
 
-/// Whether the newest backup of [`look`] has exactly these items.
-pub fn is_current(newest: Option<&Backup>, backup_key: &Key, items: &[Entry]) -> bool {
+/// Whether this backup, the newest one, has exactly these items, and knows what the person has
+/// confirmed.
+pub fn is_current(newest: Option<&Backup>, backup_key: &Key, contents: &Contents) -> bool {
     newest.is_some_and(|newest| {
         !newest.is_renamed
-            && open_with_key(&newest.path, backup_key).is_ok_and(|it| it.items == items)
+            && open_with_key(&newest.path, backup_key)
+                .is_ok_and(|it| it.items == contents.items && it.history == contents.history)
     })
 }
 
@@ -281,15 +330,15 @@ fn check_folder(folder: &Path) -> Result<()> {
 }
 
 /// Writes a new backup and opens it again. Nothing old is touched.
-fn add(folder: &Path, backup_key: &Key, contents: &Contents) -> Result<PathBuf> {
+pub fn add(folder: &Path, backup_key: &Key, contents: &Contents) -> Result<PathBuf> {
     match check_folder(folder) {
         Err(Error::NotFound) => {}
         result => result?,
     }
     files::make_private_folder(folder)?;
     let own = look(folder, backup_key, &[])?.own;
-    // Goes up even if the clock goes back.
-    let last = own.first().map(|it| it.number).max(contents.kept_up_to);
+    // Goes up even if the clock goes back, or was wrong on another computer.
+    let last = own.first().map(|it| it.number);
     let number = last.map_or(0, |last| last.saturating_add(1));
     let number = number.max(contents.made);
     let salt = crypto::random_array();
@@ -343,6 +392,10 @@ fn is_left_over(name: &str) -> bool {
 
 /// All real files in the folder. None if it's missing.
 fn files_in(folder: &Path) -> Result<Vec<PathBuf>> {
+    entries_in(folder, FileType::is_file)
+}
+
+fn entries_in(folder: &Path, is_wanted: impl Fn(&FileType) -> bool) -> Result<Vec<PathBuf>> {
     match check_folder(folder) {
         Err(Error::NotFound) => return Ok(Vec::new()),
         result => result?,
@@ -350,34 +403,66 @@ fn files_in(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if entry.file_type().is_ok_and(|kind| is_wanted(&kind)) {
             paths.push(entry.path());
         }
     }
     Ok(paths)
 }
 
-/// Removes all backups that were made with one of these keys, whatever their names are, and what a
-/// crash left behind. Tries all before it fails.
-pub fn remove_made_with(folder: &Path, keys: &[Key]) -> Result<()> {
+/// Removes all older states of this vault that were made with one of these keys, whatever their names
+/// are, and what a crash left behind. Tries all before it fails.
+pub fn remove_made_with(folder: &Path, keys: &[Key], history: &History) -> Result<()> {
+    // The rest of it may be damaged, but these keys still open what is left.
+    remove_if(folder, |path, header| {
+        Ok(keys.iter().any(|key| header.may_remove(path, key, history)))
+    })
+}
+
+/// Removes all older states of this vault with this key that [may have](may_have) something. Tries
+/// all before it fails.
+pub fn remove_with(
+    folder: &Path,
+    backup_key: &Key,
+    history: &History,
+    has_it: impl Fn(&Contents) -> bool,
+) -> Result<()> {
+    remove_if(folder, |path, header| {
+        Ok(header.may_remove(path, backup_key, history) && may_have(path, backup_key, &has_it)?)
+    })
+}
+
+/// Whether a backup with this key has something, or could have it because it's damaged.
+pub fn may_have(path: &Path, backup_key: &Key, has_it: impl Fn(&Contents) -> bool) -> Result<bool> {
+    match open_with_key(path, backup_key) {
+        Ok(contents) => Ok(has_it(&contents)),
+        Err(Error::Damaged(_)) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_if(
+    folder: &Path,
+    is_unwanted: impl Fn(&Path, &Header<'_>) -> Result<bool>,
+) -> Result<()> {
     let mut result = Ok(());
     for path in files_in(folder)? {
-        let name = name_of(&path);
-        let is_unwanted = match read_start(&path) {
-            _ if is_left_over(&name) => true,
-            // The rest of it may be damaged, but these keys still open what is left.
-            Ok(start) => {
-                split_header(&start).is_ok_and(|header| keys.iter().any(|key| header.fits(key)))
-            }
-            Err(error) => {
-                if parse_name(&name).is_some() {
-                    result = Err(error);
-                }
-                false
-            }
+        let decision = if is_left_over(&name_of(&path)) {
+            Ok(true)
+        } else {
+            // One that can't be read is an error under any name, as it could be a backup.
+            read_start(&path).and_then(|start| {
+                split_header(&start).map_or(Ok(false), |it| is_unwanted(&path, &it))
+            })
         };
-        if is_unwanted && let Err(error) = fs::remove_file(&path) {
-            result = Err(error.into());
+        let removed = decision.and_then(|is_unwanted| {
+            if is_unwanted {
+                fs::remove_file(&path)?;
+            }
+            Ok(())
+        });
+        if let Err(error) = removed {
+            result = Err(error);
         }
     }
     // So that they don't come back after a power cut.
@@ -406,6 +491,11 @@ impl Header<'_> {
         key_check(backup_key, self.salt) == Key::take(&mut self.key_check.clone())
     }
 
+    fn may_remove(&self, path: &Path, backup_key: &Key, history: &History) -> bool {
+        self.fits(backup_key)
+            && (self.describe(path.to_owned(), backup_key)).is_ok_and(|it| history.may_remove(&it))
+    }
+
     fn describe(&self, path: PathBuf, backup_key: &Key) -> Result<Backup> {
         let stamp = crypto::open(&stamp_key(backup_key, self.salt), STAMP, self.stamp)
             .map_err(|_| Error::Damaged("the start of the backup"))?;
@@ -418,7 +508,18 @@ impl Header<'_> {
             made,
             number,
             salt: *self.salt,
+            line: take_array(&mut rest)?,
         })
+    }
+}
+
+/// Makes sure that nothing in a backup is damaged.
+fn without_checksum(data: &[u8]) -> Result<&[u8]> {
+    let (body, checksum) = data.split_last_chunk::<CHECKSUM_SIZE>().ok_or(CUT_OFF)?;
+    if crypto::sha256(body) == *checksum {
+        Ok(body)
+    } else {
+        Err(Error::Damaged("the backup was changed or cut off"))
     }
 }
 
@@ -446,7 +547,8 @@ pub(crate) fn encode(
     let plain =
         secret::encode(contents, MOST_CONTENTS).ok_or(Error::Refused("too much for a backup"))?;
 
-    let stamp = [number.to_le_bytes(), contents.made.to_le_bytes()].concat();
+    let numbers = [number.to_le_bytes(), contents.made.to_le_bytes()].concat();
+    let stamp = [&numbers[..], &contents.history.line].concat();
     let stamp = crypto::seal(&stamp_key(backup_key, salt), STAMP, &stamp);
     let sealed = crypto::seal_padded(
         &contents_key(backup_key, salt),
@@ -483,10 +585,7 @@ fn decode(backup_key: &Key, data: &[u8]) -> Result<Contents> {
 /// Makes sure that a backup is whole and fits the key. Returns the encrypted contents too.
 fn check<'a>(backup_key: &Key, data: &'a [u8]) -> Result<(Header<'a>, &'a [u8])> {
     let header = split_header(data)?;
-    let (body, checksum) = data.split_last_chunk::<CHECKSUM_SIZE>().ok_or(CUT_OFF)?;
-    if crypto::sha256(body) != *checksum {
-        return Err(Error::Damaged("the backup was changed or cut off"));
-    }
+    let body = without_checksum(data)?;
     let sealed = body.get(HEADER_SIZE..).ok_or(CUT_OFF)?;
     if !header.fits(backup_key) {
         return Err(Error::WrongKey);
@@ -520,7 +619,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::{PasswordCost, password_key};
-    use crate::model::{Item, Login};
+    use crate::model::{Entry, Item, Login};
 
     fn contents(items: usize) -> Contents {
         let item = |number| {
@@ -674,19 +773,52 @@ mod tests {
                 .iter()
                 .all(|it| it.is_copy_of(&own[own.len() - 1]))
         );
-        assert!(!is_current(own.first(), &key, &contents(1).items));
+        assert!(!is_current(own.first(), &key, &contents(1)));
 
         let new = write(folder.path(), &key, &made_at(1)).unwrap();
         assert!(paths[1..].iter().all(|path| path.exists()) && !paths[0].exists());
         assert_eq!(names(folder.path()).len(), 3 * KEEP);
         let own = look(folder.path(), &key, &[]).unwrap().own;
         assert_eq!(own[0].path, new);
-        let items = open_with_key(&new, &key).unwrap().items;
-        assert!(is_current(own.first(), &key, &items));
+        let contents = open_with_key(&new, &key).unwrap();
+        assert!(is_current(own.first(), &key, &contents));
         // The newest one under another name isn't good enough.
         fs::rename(&new, folder.path().join(some_name())).unwrap();
         let own = look(folder.path(), &key, &[]).unwrap().own;
-        assert!(!is_current(own.first(), &key, &items));
+        assert!(!is_current(own.first(), &key, &contents));
+    }
+
+    #[test]
+    fn foreign_ones_are_not_counted() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = Key::random();
+        let day = |day: u64| day * 24 * 60 * 60;
+        let mut foreign: Vec<_> = (0..KEEP as u64 + KEEP_DAYS as u64 + 1)
+            .map(|number| {
+                // Each from a computer of its own, partly from the future.
+                let contents = Contents {
+                    history: History::begin(),
+                    ..made_at(day(number * 5))
+                };
+                write(folder.path(), &key, &contents).unwrap()
+            })
+            .collect();
+        let history = History::begin();
+        let own = |made| Contents {
+            history: history.clone(),
+            ..made_at(made)
+        };
+        for number in 0..20 {
+            write(folder.path(), &key, &own(day(number))).unwrap();
+        }
+        let mut found = super::foreign(folder.path(), &key, &history).unwrap();
+        found.sort();
+        foreign.sort();
+        assert_eq!(found, foreign);
+        assert_eq!(names(folder.path()).len(), foreign.len() + KEEP_DAYS);
+        remove_made_with(folder.path(), &[key], &history).unwrap();
+        assert!(foreign.iter().all(|path| path.exists()));
+        assert_eq!(names(folder.path()).len(), foreign.len());
     }
 
     #[test]
@@ -726,11 +858,17 @@ mod tests {
             write(folder.path(), &own.backup_key(), &contents(1)).unwrap();
         }
         assert_eq!(names(folder.path()).len(), KEEP + 2);
-        remove_made_with(folder.path(), &[own.backup_key()]).unwrap();
+        let history = History::default();
+        remove_made_with(folder.path(), &[own.backup_key()], &history).unwrap();
         assert_eq!(names(folder.path()).len(), 2);
         assert_eq!(open(&old, &other).unwrap().items.len(), 2);
 
-        remove_made_with(folder.path(), &[Key::random(), other.backup_key()]).unwrap();
+        remove_made_with(
+            folder.path(),
+            &[Key::random(), other.backup_key()],
+            &history,
+        )
+        .unwrap();
         assert!(!old.exists() && newer.exists());
     }
 
@@ -743,7 +881,7 @@ mod tests {
         data.truncate(HEADER_SIZE + 100);
         fs::write(&old, data).unwrap();
         assert!(open_with_key(&old, &key).is_err());
-        remove_made_with(folder.path(), &[key]).unwrap();
+        remove_made_with(folder.path(), &[key], &History::default()).unwrap();
         assert!(!old.exists());
     }
 
@@ -753,13 +891,17 @@ mod tests {
         let key = Key::random();
         let old = write(folder.path(), &key, &contents(3)).unwrap();
         let mut restored = contents(1);
-        restored.kept_up_to = Some(describe(&old, &key).unwrap().number);
+        restored.history = History {
+            before: vec![describe(&old, &key).unwrap().salt],
+            keeps_before: true,
+            ..History::begin()
+        };
         for _ in 0..KEEP + 2 {
             write(folder.path(), &key, &restored).unwrap();
         }
         assert!(old.exists());
         assert_eq!(names(folder.path()).len(), KEEP + 1);
-        restored.kept_up_to = None;
+        restored.history.keeps_before = false;
         write(folder.path(), &key, &restored).unwrap();
         assert!(!old.exists());
     }
@@ -782,8 +924,20 @@ mod tests {
         }
         assert!(old.exists());
         assert_eq!(names(folder.path()).len(), KEEP + 1);
-        // Nobody may be told that it's gone.
-        assert!(remove_made_with(folder.path(), &[key]).is_err());
+        // Nobody may be told that it's gone, whatever its name is now.
+        let gone = || {
+            remove_made_with(
+                folder.path(),
+                std::slice::from_ref(&key),
+                &History::default(),
+            )
+        };
+        assert!(gone().is_err());
+        let renamed = folder.path().join("mine");
+        fs::rename(old, &renamed).unwrap();
+        assert!(gone().is_err());
+        let found = look(folder.path(), &key, &[]).unwrap();
+        assert_eq!(found.unreadable, [renamed]);
     }
 
     /// The days that are left, the newest backup first.

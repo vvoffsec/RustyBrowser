@@ -16,6 +16,27 @@ ignore = [
     { id = "RUSTSEC-2026-0594", reason = "About private cookies, which nothing here uses. The crate only comes along with webdriver." },
 ]
 
+[licenses]
+# All of them let anyone sell or give away a program with the code in it. They ask us to keep the
+# authors' notices, and the MPL, which is ours too, also to show the code of its files.
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "BlueOak-1.0.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "Unicode-3.0",
+    "Zlib",
+]
+# Some are only in the browser, and some only in the vault.
+unused-allowed-license = "allow"
+
 [bans]
 multiple-versions = "allow"
 # The browser process opens fonts with FreeType, and the copy in this crate is old.

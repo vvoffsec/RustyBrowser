@@ -52,7 +52,9 @@ jobs:
               - vault/tests
               - src/**/tests.rs
               - vault/src/**/tests.rs
+              - vault/src/session/tests
               - vault/src/store/saved_files.rs
+              - vault/src/window/pictures.rs
 
       - uses: github/codeql-action/analyze@v4
         with:

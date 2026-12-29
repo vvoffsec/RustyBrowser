@@ -1,24 +1,22 @@
 //! The encrypted file that moves everything, passkeys too, to another RustyBrowser.
 //!
-//! It holds [`MAGIC`], a random salt, and the encrypted contents. The key comes from the salt and
-//! a code that is made for this one file.
+//! It holds [`MAGIC`], the version of the format, a random salt, and the encrypted contents. The key
+//! comes from the salt and a code that is made for this one file.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{FileId, all_there, fingerprint, sync_folder_of, to_bytes};
-use crate::model::{Contents, Entry, ItemId};
-use crate::secret::Key;
+use super::{FileId, all_there, create, fingerprint, leave_out_unreadable, to_bytes};
+use crate::model::{Contents, Entry, Item, ItemId};
+use crate::secret::{Key, decode};
 use crate::{Error, Result, crypto, files};
 
-/// The number at the end is the version of the format.
-const MAGIC: &[u8; 8] = b"RB-MOVE1";
+const MAGIC: &[u8; 7] = b"RB-MOVE";
+const VERSION: u8 = b'2';
 const SALT_SIZE: usize = 32;
-const HEADER_SIZE: usize = MAGIC.len() + SALT_SIZE;
+const HEADER_SIZE: usize = MAGIC.len() + 1 + SALT_SIZE;
 /// The size is rounded up to this, which is thousands of items, so that it doesn't tell how many
 /// there are.
 const STEP: usize = 1024 * 1024;
@@ -36,31 +34,38 @@ pub fn write_sealed(
     if plain.len() > MOST_BYTES - STEP {
         return Err(Error::Refused("there is too much to move in one file"));
     }
-    let mut data = [&MAGIC[..], &salt].concat();
+    let mut data = [&MAGIC[..], &[VERSION], &salt].concat();
     let sealed = crypto::seal_padded(&key(&salt), &data, &plain, STEP);
     data.extend_from_slice(&sealed);
     create(path, &data)
 }
 
 /// Reads what [`write_sealed`] wrote. Fails with [`Error::WrongKey`] if the code is wrong or the
-/// file was changed: there is no telling which. The id is for [`super::delete_file`].
-pub fn read_sealed(path: &Path, key: impl FnOnce(&[u8]) -> Key) -> Result<(Contents, FileId)> {
+/// file was changed: there is no telling which. The number is for
+/// [`Report::unreadable_addresses`], and the id for [`super::delete_file`].
+pub fn read_sealed(
+    path: &Path,
+    key: impl FnOnce(&[u8]) -> Key,
+) -> Result<(Contents, usize, FileId)> {
     let data = files::read(path, (HEADER_SIZE + MOST_BYTES + crypto::OVERHEAD) as u64)?;
     let (header, sealed) = data
         .split_at_checked(HEADER_SIZE)
         .ok_or(Error::Damaged("the file is cut off"))?;
-    let salt = header
-        .strip_prefix(MAGIC)
-        .ok_or(Error::Damaged("this isn't a file from RustyBrowser"))?;
-    let contents = unpack(crypto::open_padded(&key(salt), header, sealed)?.reveal())?;
-    Ok((contents, FileId::of(&data)))
-}
-
-fn unpack(plain: &[u8]) -> Result<Contents> {
-    match postcard::take_from_bytes(plain) {
-        Ok((contents, [])) => Ok(contents),
-        _ => Err(Error::Damaged("unreadable contents")),
+    let salt = match header.strip_prefix(MAGIC) {
+        Some([VERSION, salt @ ..]) => salt,
+        Some(_) => return Err(Error::Unsupported("a file from another version")),
+        None => return Err(Error::Damaged("this isn't a file from RustyBrowser")),
+    };
+    let plain = crypto::open_padded(&key(salt), header, sealed)?;
+    let mut contents: Contents =
+        decode(plain.reveal()).ok_or(Error::Damaged("unreadable contents"))?;
+    let mut left_out = 0;
+    for entry in &mut contents.items {
+        if let Item::Login(login) = &mut entry.item {
+            left_out += leave_out_unreadable(&mut login.addresses);
+        }
     }
+    Ok((contents, left_out, FileId::of(&data)))
 }
 
 /// How the items of a file were found in the new vault.
@@ -69,6 +74,8 @@ pub struct Report {
     pub same_id: usize,
     /// Under another id, but with exactly the same contents.
     pub new_id: usize,
+    /// Addresses that were left out because nobody can say where they lead: see [`read_sealed`].
+    pub unreadable_addresses: usize,
 }
 
 /// Makes sure that every item from the file is in the new vault, unchanged. Only then may the file
@@ -101,41 +108,19 @@ pub fn verify(sealed: &Contents, stored: &Contents) -> Result<Report> {
     Ok(Report {
         same_id: sealed.items.len() - new_id,
         new_id,
+        unreadable_addresses: 0,
     })
-}
-
-/// Writes a file that didn't exist before, and checks it.
-fn create(path: &Path, data: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path).map_err(|error| match error.kind() {
-        ErrorKind::AlreadyExists => Error::Refused("there is already a file with this name"),
-        _ => error.into(),
-    })?;
-    let written = file.write_all(data).and_then(|()| file.sync_all());
-    drop(file);
-    let result = written.map_err(Error::from).and_then(|()| {
-        if *files::read(path, data.len() as u64)? != *data {
-            return Err(Error::Damaged("the disk didn't keep what was written"));
-        }
-        sync_folder_of(path)
-    });
-    if result.is_err() {
-        // It's encrypted, so there is nothing to overwrite.
-        let _ = fs::remove_file(path);
-    }
-    result
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, OpenOptions};
+
     use proptest::prelude::*;
 
     use super::super::delete_file;
     use super::*;
-    use crate::model::{Address, Algorithm, Item, Login, Matching, Passkey};
+    use crate::model::{Address, Algorithm, Login, Matching, Passkey};
 
     fn login(name: &str, password: &str) -> Item {
         Item::Login(Login {
@@ -194,14 +179,40 @@ mod tests {
                 read_sealed(&path, key(&[2; 32])),
                 Err(Error::WrongKey)
             ));
-            let (read, file) = read_sealed(&path, key(&[1; 32])).unwrap();
-            assert_eq!(read, contents);
+            let (read, left_out, file) = read_sealed(&path, key(&[1; 32])).unwrap();
+            assert_eq!((read, left_out), (contents, 0));
             delete_file(&path, &file).unwrap();
         }
         assert!(matches!(
             read_sealed(&folder.path().join("missing"), key(&[1; 32])),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn leaves_out_addresses_that_cannot_be_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let Item::Login(mut login) = login("a", "1") else {
+            panic!("not a login");
+        };
+        let address = |url: &str, matching| Address {
+            url: url.into(),
+            matching,
+        };
+        login.addresses.extend([
+            address("androidapp://a.b", Matching::WholeSite),
+            // Without this one, the login would fit more websites than before.
+            address("http://example.org\t", Matching::Never),
+        ]);
+        let expected = contents(vec![Item::Login(login.clone())]);
+        let bad = address("http://exam\tple.org/", Matching::WholeSite);
+        login.addresses.push(bad);
+        let mut sent = expected.clone();
+        sent.items[0].item = Item::Login(login);
+        write_sealed(&path, &sent, key(&[1; 32])).unwrap();
+        let (read, left_out, _) = read_sealed(&path, key(&[1; 32])).unwrap();
+        assert_eq!((read, left_out), (expected, 1));
     }
 
     #[test]
@@ -214,6 +225,16 @@ mod tests {
             Err(Error::Refused(_))
         ));
         assert_eq!(fs::read(&path).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn writes_nothing_that_could_not_be_read_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let contents = contents(vec![login(&"a".repeat(MOST_BYTES - STEP), "1")]);
+        let result = write_sealed(&path, &contents, key(&[1; 32]));
+        assert!(matches!(result, Err(Error::Refused(_))));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -266,16 +287,13 @@ mod tests {
     }
 
     #[test]
-    fn contents_have_to_be_complete() {
-        let contents = some();
-        assert_eq!(unpack(&to_bytes(&contents)).unwrap(), contents);
-        assert!(unpack(&to_bytes(&(&contents, 0_u8))).is_err());
-    }
-
-    #[test]
     fn verifies_by_id_or_contents() {
         let sealed = some();
-        let report = |same_id, new_id| Report { same_id, new_id };
+        let report = |same_id, new_id| Report {
+            same_id,
+            new_id,
+            unreadable_addresses: 0,
+        };
         assert_eq!(verify(&sealed, &sealed).unwrap(), report(3, 0));
 
         let mut stored = sealed.clone();
@@ -310,18 +328,19 @@ mod tests {
         assert!(verify(&sealed, &stored).is_err());
     }
 
+    #[test]
+    fn files_of_other_versions_are_recognized() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        write_sealed(&path, &contents(vec![]), key(&[1; 32])).unwrap();
+        let mut data = fs::read(&path).unwrap();
+        data[MAGIC.len()] = b'1';
+        fs::write(&path, data).unwrap();
+        let result = read_sealed(&path, key(&[1; 32]));
+        assert!(matches!(result, Err(Error::Unsupported(_))));
+    }
+
     proptest! {
-        #[test]
-        fn random_contents_never_panic(data: Vec<u8>) {
-            let _ = unpack(&data);
-        }
-
-        #[test]
-        fn cut_contents_are_noticed(place: prop::sample::Index) {
-            let plain = to_bytes(&contents(vec![login("a", "1"), passkey()]));
-            prop_assert!(unpack(&plain[..place.index(plain.len())]).is_err());
-        }
-
         #[test]
         fn random_files_never_panic(data: Vec<u8>, with_magic: bool) {
             let file = tempfile::NamedTempFile::new().unwrap();

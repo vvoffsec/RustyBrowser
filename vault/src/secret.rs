@@ -28,6 +28,11 @@ impl Key {
         key
     }
 
+    /// Nothing if it isn't as long as a key.
+    pub fn from_slice(bytes: &[u8]) -> Option<Self> {
+        (bytes.len() == KEY_SIZE).then(|| Self::fill(|own| own.copy_from_slice(bytes)))
+    }
+
     /// Lets `write` put the key straight into its protected place.
     pub fn fill(write: impl FnOnce(&mut [u8])) -> Self {
         let mut memory = SecretMemory::new(KEY_SIZE);

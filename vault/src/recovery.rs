@@ -13,7 +13,7 @@ use crate::{Error, Result, crypto};
 /// The English words of BIP39, one in each line.
 const WORDS: &str = include_str!("words.txt");
 const BITS_PER_WORD: usize = 11;
-const LONGEST_WORD: usize = 8;
+pub(crate) const LONGEST_WORD: usize = 8;
 
 macro_rules! not_on_the_list {
     ($($number:literal)*) => {

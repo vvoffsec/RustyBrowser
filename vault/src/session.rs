@@ -5,25 +5,33 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
 use std::time::{Duration, Instant};
 
 use zeroize::Zeroizing;
 
+use self::orders::Order;
+pub use self::orders::Orders;
+use crate::device::{self, DeviceSecret};
 use crate::launch::Connection;
 use crate::model::{About, Address, Item, ItemId, Login, Matching, Summary, now};
 use crate::passkeys;
+use crate::presence::{Method, Sealed};
 use crate::protocol::{Answer, Offer, Origins, Reason, Request, decode, encode};
 use crate::secret::{Key, SecretString};
 use crate::setup::{self, Notices, Places};
-use crate::sign_ins::{Hints, SignIns};
+use crate::sign_ins::{SignIns, might_have};
 use crate::sites::{self, Fit, Name, Page, Shown};
 use crate::store::{self, Keys, Store};
-use crate::{Error, backup};
+use crate::transfer::{self, FileId};
+use crate::{Error, away, backup};
 
-/// How long passwords and passkeys stay open. The person has to type the master password each
-/// time until Windows Hello and Touch ID work, and will then be asked after 5 minutes instead.
-const OPEN_FOR: Duration = Duration::from_secs(15 * 60);
+mod orders;
+
+/// How long passwords and passkeys stay open where only the master password opens them again.
+pub(crate) const OPEN_FOR: Duration = Duration::from_secs(15 * 60);
+/// The same with Windows Hello or Touch ID, where it's little trouble to come back.
+pub(crate) const OPEN_FOR_WITH_METHOD: Duration = Duration::from_secs(5 * 60);
 /// This many logins can be filled in this time. After that the person has to prove who they are,
 /// so that a program that has taken over the browser can't quietly collect everything.
 const MOST_LOGINS: usize = 10;
@@ -39,7 +47,7 @@ const SITES_WITHIN: Duration = Duration::from_secs(5 * 60);
 /// The website can count on it that the person was checked at most this long before a passkey was
 /// made or used.
 const CHECKED_WITHIN: Duration = Duration::from_secs(2 * 60);
-/// How long a question stays open. The keys are in memory all that time.
+/// How long a question stays open. The keys can be in memory all that time.
 const QUESTION_LIMIT: Duration = Duration::from_secs(2 * 60);
 /// After this many refusals for one website, it has to wait until the person is asked again. The
 /// time doubles with each further refusal, up to about an hour. Nothing about refusals is saved, so
@@ -53,7 +61,7 @@ const REMEMBER_REFUSALS: Duration = Duration::from_secs(24 * 60 * 60);
 /// The limit for all websites together, as one attacker can have many. Then nothing can be looked
 /// for either: otherwise the difference between "paused" and "not found" would say what is in the
 /// vault, and nobody would see it. An attacker can use this to stop other websites, so the right
-/// password ends it, and [`UnlockButton`] ignores it.
+/// password ends it, and what the person does in the vault's own window ignores it.
 const MOST_REFUSALS_ANYWHERE: usize = 10;
 const REFUSALS_ANYWHERE_WITHIN: Duration = Duration::from_secs(15 * 60);
 const PASSWORD_TRIES: usize = 5;
@@ -61,8 +69,14 @@ const PASSWORD_TRIES: usize = 5;
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How many requests are read ahead while a question is open, to notice when the browser closes.
 const MOST_WAITING: usize = 1000;
+/// A request takes one more place for each of these bytes, so that all together can't use up the
+/// memory.
+const BYTES_PER_PLACE: usize = 64 * 1024;
 /// How long the browser can take to read an answer. After that something is wrong with it.
 const SEND_LIMIT: Duration = Duration::from_secs(60);
+/// The browser can bring the vault's window to the front this often, and only this long after a
+/// question. Otherwise a hacked one could keep the person from using the computer.
+const SHOW_WINDOW_EVERY: Duration = Duration::from_secs(1);
 /// An answer by a click that comes sooner after the question was meant for something else, such as
 /// the last question or a page under the window.
 pub const TIME_TO_READ: Duration = Duration::from_millis(500);
@@ -76,6 +90,14 @@ const MOST_OFFERS: usize = 100;
 pub enum Question {
     /// The person wants to unlock the vault, and no website is involved.
     UnlockByPerson,
+    /// Everything will be written to a file, without encryption.
+    ExportCsv,
+    /// Everything will be written to an encrypted file for another RustyBrowser.
+    WriteTransfer,
+    /// The person wants to see a password in the vault's own window.
+    ShowPassword {
+        login: Name,
+    },
     /// To find or fill logins on this page.
     Unlock(Shown),
     /// To stay signed in to this site.
@@ -144,10 +166,10 @@ impl Limit {
 
 /// The person and the clocks. The vault's window does this, and tests imitate it.
 ///
-/// While a question is open, nothing else happens in the vault: it can't lock itself or finish
-/// what the browser still sent. So look at the [`Limit`] at least ten times a second, and as soon
-/// as it's over, close the question and return, as if the person had closed it. An answer after
-/// that doesn't count.
+/// While a question is open, the vault can lock itself, but it does nothing else, such as finish what
+/// the browser still sent. So look at the [`Limit`] at least ten times a second, and as soon as it's
+/// over, close the question and return, as if the person had closed it. An answer after that doesn't
+/// count.
 ///
 /// Questions can come right after each other, and from different websites. A click that was meant
 /// for the last one, or for a page under the window, must not answer the next one:
@@ -165,6 +187,21 @@ pub trait Surroundings {
         was_wrong: bool,
         limit: &Limit,
     ) -> Option<SecretString>;
+    /// What this computer has besides the master password.
+    fn method(&self) -> Option<Method> {
+        None
+    }
+    /// Locks a key away behind Windows Hello or Touch ID, without asking anything. `None` if there
+    /// is neither.
+    fn seal(&mut self, _key: &Key) -> Option<Sealed> {
+        None
+    }
+    /// Shows the question, and lets the person answer with Windows Hello or Touch ID, or choose
+    /// the master password instead. A camera can recognize a face before its owner has read
+    /// anything, so start the system's prompt only after a click.
+    fn unseal(&mut self, _question: &Question, _sealed: &Sealed, _limit: &Limit) -> Unsealed {
+        Unsealed::UsePassword
+    }
     fn agrees(&mut self, question: &Question, limit: &Limit) -> bool;
     /// Lets the person pick one of several passkeys. The newest comes first.
     fn choose(&mut self, page: &Shown, choices: &[Choice], limit: &Limit) -> Option<usize>;
@@ -172,12 +209,20 @@ pub trait Surroundings {
     /// there is no new backup. The browser isn't trusted to pass this on, so the window has to show
     /// it, without waiting for an answer.
     fn hears_about_backups(&mut self, found: crate::Result<Notices>);
+    /// The person wants to see the vault's window, or so the browser says. Never comes while a
+    /// question is open, and doesn't wait for anything.
+    fn show_window(&mut self) {}
     fn time(&self) -> Time {
-        Time {
-            steady: Instant::now(),
-            of_day: now(),
-        }
+        Time::now()
     }
+}
+
+/// How the person answered [`Surroundings::unseal`].
+pub enum Unsealed {
+    Key(Key),
+    /// They want to type the master password, or Windows Hello or Touch ID doesn't work now.
+    UsePassword,
+    Declined,
 }
 
 /// Two clocks, because some systems stop the steady one while the computer sleeps, and the other
@@ -187,15 +232,28 @@ pub struct Time {
     pub steady: Instant,
     /// Seconds since 1970.
     pub of_day: u64,
+    /// How long the computer has slept since it was started.
+    pub slept: Duration,
 }
 
 impl Time {
-    /// Whether it's time to lock. Also true if a clock went backwards, to be safe.
+    pub fn now() -> Self {
+        Self {
+            steady: Instant::now(),
+            of_day: now(),
+            slept: away::slept(),
+        }
+    }
+
+    /// Whether it's time to lock. Also true if the computer has slept, whatever the limit is, or if a
+    /// clock went backwards, to be safe.
     fn is_past(self, limit: Duration, start: Self) -> bool {
         let steady = self.steady.checked_duration_since(start.steady);
         let of_day = self.of_day.checked_sub(start.of_day);
         steady.is_none_or(|passed| passed >= limit)
             || of_day.is_none_or(|passed| passed >= limit.as_secs())
+            // The clocks aren't read at exactly the same time.
+            || self.slept.saturating_sub(start.slept) >= Duration::from_secs(1)
     }
 }
 
@@ -251,18 +309,24 @@ impl Refusals {
     }
 }
 
-/// The websites that something was looked for on since the person last proved who they are.
+/// The websites that something was looked for on since the person last answered about that. Opening
+/// the vault again doesn't end this: the browser can lock it, and bring the window to the front.
 #[derive(Default)]
 struct Searched(Vec<(String, Instant)>);
 
 impl Searched {
-    /// Counts a website. False if there were `most` others already.
-    fn count(&mut self, page: &Page, most: usize, now: Instant) -> bool {
+    /// False if there were `most` others already. One that was there already always has room.
+    fn has_room(&mut self, page: &Page, most: usize, now: Instant) -> bool {
+        (self.0).retain(|(_, when)| !is_over(SITES_WITHIN, *when, now));
         let site = sites::site(page);
-        // One that was there already is counted again below, so it always has room.
-        self.0
-            .retain(|(other, when)| other != site && !is_over(SITES_WITHIN, *when, now));
-        let has_room = self.0.len() < most;
+        self.0.iter().filter(|(other, _)| other != site).count() < most
+    }
+
+    /// Counts a website if it has room.
+    fn count(&mut self, page: &Page, most: usize, now: Instant) -> bool {
+        let has_room = self.has_room(page, most, now);
+        let site = sites::site(page);
+        self.0.retain(|(other, _)| other != site);
         if has_room {
             self.0.push((site.to_owned(), now));
         }
@@ -272,23 +336,60 @@ impl Searched {
 
 enum Event {
     Message(Zeroizing<Vec<u8>>),
+    /// Only takes a place, for a part of the next message.
+    Filler,
     BrowserGone,
-    ButtonPressed,
+    OrderWaiting,
 }
 
-/// Lets the person unlock the vault in its own window, while [`Session::serve`] runs on another
-/// thread. The vault then asks for the password, whatever websites have done before.
-#[derive(Clone)]
-pub struct UnlockButton {
-    pressed: Arc<AtomicBool>,
-    events: SyncSender<Event>,
+/// How the person has shown who they are. It counts only after [`Session::person_is_here`].
+struct Proof {
+    items: Key,
+    /// Only the master password brings this one.
+    sign_ins: Option<Key>,
 }
 
-impl UnlockButton {
-    pub fn press(&self) {
-        self.pressed.store(true, Ordering::Relaxed);
-        // Only wakes the session. If there is no room, it's awake already.
-        let _ = self.events.try_send(Event::ButtonPressed);
+impl From<Keys> for Proof {
+    fn from(keys: Keys) -> Self {
+        Self {
+            items: keys.items,
+            sign_ins: Some(keys.sign_ins),
+        }
+    }
+}
+
+/// The key for the items behind Windows Hello or Touch ID, for when the vault has locked itself.
+struct SealedKey {
+    sealed: Sealed,
+    /// Tells whether the right key comes back, without saying anything about it.
+    print: Key,
+}
+
+impl SealedKey {
+    fn print(key: &Key) -> Key {
+        key.derive("rustybrowser vault: print of a sealed key")
+    }
+}
+
+/// Why something that isn't only for a website didn't happen.
+enum No {
+    /// The person said no, or wasn't there.
+    Declined,
+    Failed(Error),
+}
+
+impl From<Error> for No {
+    fn from(error: Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<No> for Reason {
+    fn from(no: No) -> Self {
+        match no {
+            No::Declined => Self::Declined,
+            No::Failed(error) => error.into(),
+        }
     }
 }
 
@@ -305,11 +406,16 @@ struct OpenSignIns {
 
 pub struct Session<S> {
     places: Places,
-    device: Key,
+    /// Nothing if it doesn't work, at least for now.
+    device: Option<DeviceSecret>,
     surroundings: S,
+    /// Then nobody who may use the vault is there. Asked on other threads too.
+    is_screen_locked: Arc<dyn Fn() -> bool + Send + Sync>,
     items: Option<OpenItems>,
     sign_ins: Option<OpenSignIns>,
-    /// When logins were filled since the person last proved who they are.
+    /// Stays when the items are locked. Only there if this computer has Windows Hello or Touch ID.
+    sealed: Option<Arc<SealedKey>>,
+    /// When logins were filled since the person last answered about that. A lock doesn't end this.
     filled: Vec<Instant>,
     /// Where logins and passkeys were looked for.
     searched: Searched,
@@ -320,11 +426,19 @@ pub struct Session<S> {
     /// Once the person didn't type the password for the sign-ins, or it failed, these don't ask
     /// again until the next unlock. Otherwise every tab would ask when the browser starts.
     sign_ins_wait: bool,
-    /// When the right password was typed last.
+    /// When the person last proved who they are.
     checked: Option<Time>,
+    /// When the window was last brought to the front, or a question ended.
+    window_used: Option<Instant>,
+    /// Files whose contents are all stored, so that they may be deleted.
+    stored_files: Vec<FileId>,
     browser_gone: Arc<AtomicBool>,
-    button: UnlockButton,
+    sender: SyncSender<Event>,
     events: Receiver<Event>,
+    /// Apart from the events, so that a browser that sends a lot can't hold them up.
+    orders: Receiver<Order>,
+    /// For the window.
+    to_orders: Orders,
 }
 
 type Outcome<T> = Result<T, Reason>;
@@ -341,14 +455,19 @@ impl From<Error> for Reason {
 }
 
 impl<S: Surroundings> Session<S> {
-    pub fn new(places: Places, device: Key, surroundings: S) -> Self {
+    /// Without the device secret, only the recovery code helps: see
+    /// [`crate::desk::Command::Restore`].
+    pub fn new(places: Places, device: Option<DeviceSecret>, surroundings: S) -> Self {
         let (sender, events) = sync_channel(MOST_WAITING);
+        let (to_orders, orders) = channel();
         Self {
             places,
             device,
             surroundings,
+            is_screen_locked: Arc::new(away::is_screen_locked),
             items: None,
             sign_ins: None,
+            sealed: None,
             filled: Vec::new(),
             searched: Searched::default(),
             searched_sign_ins: Searched::default(),
@@ -356,18 +475,14 @@ impl<S: Surroundings> Session<S> {
             asked: None,
             sign_ins_wait: false,
             checked: None,
+            window_used: None,
+            stored_files: Vec::new(),
             browser_gone: Arc::default(),
-            button: UnlockButton {
-                pressed: Arc::default(),
-                events: sender,
-            },
+            to_orders: Orders::new(to_orders, sender.clone()),
+            sender,
             events,
+            orders,
         }
-    }
-
-    /// For the vault's own window.
-    pub fn unlock_button(&self) -> UnlockButton {
-        self.button.clone()
     }
 
     /// Answers the browser until it closes the connection. What it sent before that, such as the
@@ -378,13 +493,16 @@ impl<S: Surroundings> Session<S> {
     pub fn serve(&mut self, connection: Connection) {
         let connection = Arc::new(connection);
         let gone = self.browser_gone.clone();
-        let events = self.button.events.clone();
+        let events = self.sender.clone();
         let input = connection.clone();
         std::thread::spawn(move || {
             // Ends on damage too: nobody knows where the next message would begin.
             while let Ok(Some(message)) = input.receive() {
-                if events.send(Event::Message(message)).is_err() {
-                    return;
+                let fillers = (0..message.len() / BYTES_PER_PLACE).map(|_| Event::Filler);
+                for event in fillers.chain([Event::Message(message)]) {
+                    if events.send(event).is_err() {
+                        return;
+                    }
                 }
             }
             gone.store(true, Ordering::Relaxed);
@@ -411,7 +529,7 @@ impl<S: Surroundings> Session<S> {
             self.look_after();
             let message = match event {
                 Some(Event::Message(message)) => message,
-                Some(Event::ButtonPressed) | None => continue,
+                Some(Event::OrderWaiting | Event::Filler) | None => continue,
                 Some(Event::BrowserGone) => return,
             };
             let answer = match decode(&message) {
@@ -434,11 +552,13 @@ impl<S: Surroundings> Session<S> {
                 match sent.recv_timeout(LOOK_EVERY) {
                     Ok(was_sent) => break was_sent,
                     Err(RecvTimeoutError::Disconnected) => return,
-                    Err(RecvTimeoutError::Timeout) => self.look_after(),
+                    Err(RecvTimeoutError::Timeout) => {}
                 }
                 if is_over(SEND_LIMIT, start, self.surroundings.time().steady) {
                     return;
                 }
+                // Can take longer than the limit, so the next turn looks for the browser first.
+                self.look_after();
             };
             if !was_sent {
                 self.browser_gone.store(true, Ordering::Relaxed);
@@ -449,30 +569,11 @@ impl<S: Surroundings> Session<S> {
     /// What has to be done whatever the browser does.
     fn look_after(&mut self) {
         self.lock_if_due();
-        if self.button.pressed.swap(false, Ordering::Relaxed) {
-            // The window has shown already how it went.
-            let _ = self.unlock_by_person();
-        }
+        self.follow_orders();
     }
 
     fn is_browser_gone(&self) -> bool {
         self.browser_gone.load(Ordering::Relaxed)
-    }
-
-    /// Unlocks the vault because the person wants to, and not a website. So this ignores all
-    /// pauses, and ends them if the password is right.
-    pub fn unlock_by_person(&mut self) -> Result<(), Reason> {
-        self.lock_if_due();
-        if !self.places.has_vault() {
-            return Err(Reason::NotFound);
-        }
-        if self.is_browser_gone() {
-            return Err(Reason::Declined);
-        }
-        let keys = self.ask_password(&Question::UnlockByPerson)?;
-        self.open_with(keys)?;
-        self.refusals = Refusals::default();
-        Ok(())
     }
 
     pub fn handle(&mut self, request: Request) -> Answer {
@@ -521,10 +622,10 @@ impl<S: Surroundings> Session<S> {
             Request::MightHaveSignIn { site } => {
                 let page = parse_site(&site)?;
                 self.search_sign_ins(&page, false)?;
-                let hints = Hints::read(&self.places.sign_ins());
-                Ok(Answer::MightHaveSignIn(
-                    hints.might_have(&page.origin(), &self.device),
-                ))
+                let device = self.device.as_ref().ok_or(Reason::Failed)?;
+                let file = self.places.sign_ins();
+                let might = might_have(&file, &page.origin(), &device.key);
+                Ok(Answer::MightHaveSignIn(might))
             }
             Request::LoadSignIn { site } => {
                 let page = parse_site(&site)?;
@@ -547,6 +648,16 @@ impl<S: Surroundings> Session<S> {
             }
             Request::Lock => {
                 self.lock();
+                Ok(Answer::Done)
+            }
+            Request::ShowWindow => {
+                let now = self.surroundings.time().steady;
+                let is_quiet =
+                    (self.window_used).is_none_or(|last| is_over(SHOW_WINDOW_EVERY, last, now));
+                if is_quiet && !self.is_browser_gone() {
+                    self.window_used = Some(now);
+                    self.surroundings.show_window();
+                }
                 Ok(Answer::Done)
             }
         }
@@ -610,7 +721,6 @@ impl<S: Surroundings> Session<S> {
                 return Err(Reason::Locked);
             }
             self.check_person(page, &Question::ManySites(sites::display(page)))?;
-            self.searched = Searched::default();
             self.searched.count(page, MOST_SITES, now);
             just_checked = true;
         }
@@ -623,7 +733,9 @@ impl<S: Surroundings> Session<S> {
     /// answer doesn't say what was there.
     fn search_sign_ins(&mut self, page: &Page, ask: bool) -> Outcome<()> {
         self.not_all_paused()?;
-        if ask && self.sign_ins.is_none() {
+        let now = self.surroundings.time().steady;
+        let has_room = (self.searched_sign_ins).has_room(page, MOST_SIGN_IN_SITES, now);
+        if ask && has_room && self.sign_ins.is_none() {
             self.unlock_sign_ins(page, &Question::UnlockSignIns(sites::display(page)))?;
         }
         let now = self.surroundings.time().steady;
@@ -632,6 +744,7 @@ impl<S: Surroundings> Session<S> {
                 return Err(Reason::Locked);
             }
             self.unlock_sign_ins(page, &Question::ManySignIns(sites::display(page)))?;
+            self.searched_sign_ins = Searched::default();
             (self.searched_sign_ins).count(page, MOST_SIGN_IN_SITES, now);
         }
         Ok(())
@@ -686,14 +799,16 @@ impl<S: Surroundings> Session<S> {
     /// Counts a login that is about to be filled, and checks the person if there were many.
     fn limit_logins(&mut self, page: &Page) -> Outcome<()> {
         let now = self.surroundings.time().steady;
-        self.filled
-            .retain(|filled| !is_over(LOGINS_WITHIN, *filled, now));
-        if self.filled.len() >= MOST_LOGINS {
+        if self.were_many_filled(now) {
             self.check_person(page, &Question::ManyLogins(sites::display(page)))?;
-            self.filled.clear();
         }
         self.filled.push(now);
         Ok(())
+    }
+
+    fn were_many_filled(&mut self, now: Instant) -> bool {
+        (self.filled).retain(|filled| !is_over(LOGINS_WITHIN, *filled, now));
+        self.filled.len() >= MOST_LOGINS
     }
 
     fn save_login(
@@ -757,7 +872,9 @@ impl<S: Surroundings> Session<S> {
         if sites::is_https(&page) {
             sites::upgrade(&mut login.addresses);
         }
-        let id = open.store.put(id, &Item::Login(login), &open.key)?;
+        // Whatever the reason is, neither the website nor the person is to blame.
+        let id =
+            (open.store.put(id, &Item::Login(login), &open.key)).map_err(|_| Reason::Failed)?;
         Ok(Answer::Saved {
             id,
             backed_up: self.back_up(),
@@ -817,7 +934,7 @@ impl<S: Surroundings> Session<S> {
         // new one, or a page on another host of the website may do this to take away the old one. So
         // it stays, and only the person can remove it.
         let item = Item::Passkey(created.passkey);
-        open.store.put(None, &item, &open.key)?;
+        (open.store.put(None, &item, &open.key)).map_err(|_| Reason::Failed)?;
         Ok(Answer::PasskeyCreated {
             credential_id: created.credential_id,
             attestation_object: created.attestation_object,
@@ -914,70 +1031,94 @@ impl<S: Surroundings> Session<S> {
         if just_checked {
             // The password didn't say yes to this.
             self.ask(page, question)?;
-            let now = self.surroundings.time();
-            if (self.checked).is_some_and(|checked| !now.is_past(CHECKED_WITHIN, checked)) {
+            if self.was_just_checked() {
                 return Ok(());
             }
         }
         self.check_person(page, question)
     }
 
-    /// Makes sure that the items are open. True if the person had to unlock them for this.
-    fn open_items(&mut self, page: &Page) -> Outcome<bool> {
-        self.open_items_for(page, &Question::Unlock(sites::display(page)))
+    fn was_just_checked(&self) -> bool {
+        let now = self.surroundings.time();
+        (self.checked).is_some_and(|checked| !now.is_past(CHECKED_WITHIN, checked))
     }
 
-    fn open_items_for(&mut self, page: &Page, question: &Question) -> Outcome<bool> {
+    /// Makes sure that the items are open. True if the person had to unlock them for this.
+    fn open_items(&mut self, page: &Page) -> Outcome<bool> {
         // The person may have taken a while to answer the last question.
         self.lock_if_due();
         if self.items.is_some() {
             return Ok(false);
         }
-        self.may_ask(page)?;
-        let keys = self.ask_password(question)?;
-        self.open_with(keys)?;
+        // The person should hear what happened before the lock.
+        let now = self.surroundings.time().steady;
+        let page_shown = sites::display(page);
+        let question = if self.were_many_filled(now) {
+            Question::ManyLogins(page_shown)
+        } else if !self.searched.has_room(page, MOST_SITES, now) {
+            Question::ManySites(page_shown)
+        } else {
+            Question::Unlock(page_shown)
+        };
+        self.check_person(page, &question)?;
         Ok(true)
     }
 
-    fn open_with(&mut self, keys: Keys) -> Outcome<()> {
-        let mut store =
-            Store::load(&self.places.vault(), &keys.items).map_err(|error| self.broken(error))?;
+    fn open_with(&mut self, proof: Proof) -> crate::Result<()> {
+        let mut store = match Store::load(&self.places.vault(), &proof.items) {
+            Ok(store) => store,
+            Err(error) => {
+                // It may be the key of an earlier file, so the master password has to come next.
+                self.sealed = None;
+                return Err(self.broken(error));
+            }
+        };
         self.refusals.by_cause.remove(&Cause::Broken);
+        self.person_is_here(&proof.items, proof.sign_ins.is_some());
         // Finishes what a crash may have interrupted. The person can go on without it.
-        let found = setup::check_backups(&self.places, &mut store, &keys.items);
+        let found = setup::check_backups(&self.places, &mut store, &proof.items);
+        let is_backed_up = found.is_ok();
         self.surroundings.hears_about_backups(found);
-        // The passwords are of use without the sign-ins too.
-        if self.load_sign_ins(keys.sign_ins).is_ok() {
-            self.sign_ins_wait = false;
+        if !is_backed_up {
+            // These matter all the same.
+            let unfinished_exports = transfer::unfinished_exports(&self.places.folder);
+            self.surroundings.hears_about_backups(Ok(Notices {
+                unfinished_exports,
+                ..Notices::default()
+            }));
         }
+        // The passwords are of use without the sign-ins too.
+        if let Some(key) = proof.sign_ins {
+            let _ = self.load_sign_ins(key);
+        }
+        // Those that are still locked would ask for the password again.
+        self.sign_ins_wait &= self.sign_ins.is_none();
         self.items = Some(OpenItems {
             store,
-            key: keys.items,
+            key: proof.items,
             since: self.surroundings.time(),
         });
-        // The person has just proved who they are.
-        self.filled.clear();
-        self.searched = Searched::default();
-        self.searched_sign_ins = Searched::default();
         Ok(())
     }
 
-    /// Also if they are open already: the file may have changed since, and then nothing could be
-    /// saved any more. The ones in memory are kept only if this fails.
+    /// If they are open already, those in memory are the right ones, whatever is in the file.
     fn load_sign_ins(&mut self, key: Key) -> crate::Result<()> {
-        match setup::open_sign_ins(&self.places, &key, &self.device) {
-            Ok(all) => self.sign_ins = Some(OpenSignIns { all, key }),
-            Err(error) if self.sign_ins.is_none() => return Err(error),
-            Err(_) => {}
+        if let Some(open) = self.sign_ins.as_mut().filter(|open| open.key == key) {
+            // If this fails, such as on a full disk, they are still of use.
+            let _ = open.all.repair();
+            return Ok(());
         }
+        let device = self.device.as_ref().ok_or(Error::NotFound)?;
+        let all = setup::open_sign_ins(&self.places, &key, &device.key)?;
+        self.sign_ins = Some(OpenSignIns { all, key });
         Ok(())
     }
 
     /// Counts that the vault couldn't be opened, so that the person isn't asked over and over.
-    fn broken(&mut self, error: Error) -> Reason {
+    fn broken(&mut self, error: Error) -> Error {
         let now = self.surroundings.time().steady;
         self.refusals.add(Cause::Broken, now);
-        error.into()
+        error
     }
 
     /// Opens only the sign-ins, because the person was asked about nothing else. If they are open
@@ -989,57 +1130,132 @@ impl<S: Surroundings> Session<S> {
         self.may_ask(page)?;
         // Until it has worked.
         self.sign_ins_wait = true;
-        let key = self.ask_password(question)?.sign_ins;
+        let proof = if self.sign_ins.is_some() {
+            self.ask_person(question)?
+        } else {
+            self.ask_password(question)?
+        };
         // The file could have been exchanged for one with another password.
-        if (self.sign_ins.as_ref()).is_some_and(|open| open.key != key) {
-            return Err(self.broken(Error::WrongKey));
+        let is_other = (self.items.as_ref()).is_some_and(|open| open.key != proof.items)
+            || (self.sign_ins.as_ref().zip(proof.sign_ins.as_ref()))
+                .is_some_and(|(open, key)| open.key != *key);
+        if is_other {
+            return Err(self.broken(Error::WrongKey).into());
         }
-        self.load_sign_ins(key)?;
+        let was_typed = proof.sign_ins.is_some();
+        if let Some(key) = proof.sign_ins {
+            self.load_sign_ins(key)?;
+        }
+        self.person_is_here(&proof.items, was_typed);
         self.sign_ins_wait = false;
-        self.searched_sign_ins = Searched::default();
         Ok(())
     }
 
-    /// Makes sure that the person is here now, even if the vault is open. Leaves it open.
+    /// Makes sure that the person is here now, even if the vault is open. It's open afterwards.
     fn check_person(&mut self, page: &Page, question: &Question) -> Outcome<()> {
-        if self.open_items_for(page, question)? {
-            return Ok(());
-        }
         self.may_ask(page)?;
-        let keys = self.ask_password(question)?;
-        let since = self.surroundings.time();
-        match &mut self.items {
-            Some(open) if open.key == keys.items => {
-                open.since = since;
-                Ok(())
-            }
-            // The file could have been exchanged for one with another password.
-            Some(_) => Err(self.broken(Error::WrongKey)),
-            // It had to be locked in the meantime.
-            None => self.open_with(keys),
+        self.prove_person(question)?;
+        // Only an answer about these ends them.
+        match question {
+            Question::ManyLogins(_) => self.filled.clear(),
+            Question::ManySites(_) => self.searched = Searched::default(),
+            _ => {}
         }
+        Ok(())
     }
 
     /// Call [`Session::may_ask`] first, unless the person started this.
-    fn ask_password(&mut self, question: &Question) -> Outcome<Keys> {
+    fn prove_person(&mut self, question: &Question) -> Result<(), No> {
+        let proof = self.ask_person(question)?;
+        let since = self.surroundings.time();
+        match &mut self.items {
+            Some(open) if open.key == proof.items => {
+                open.since = since;
+                self.person_is_here(&proof.items, proof.sign_ins.is_some());
+                Ok(())
+            }
+            // The file could have been exchanged for one with another password.
+            Some(_) => Err(self.broken(Error::WrongKey).into()),
+            // It was locked, or had to be in the meantime.
+            None => Ok(self.open_with(proof)?),
+        }
+    }
+
+    /// Asks who the person is, with Windows Hello or Touch ID if they can. The keys still have to be
+    /// compared with those of the open vault, or open it.
+    fn ask_person(&mut self, question: &Question) -> Result<Proof, No> {
+        let Some(kept) = self.sealed.clone() else {
+            return self.ask_password(question);
+        };
+        let asked = self.surroundings.time().steady;
+        let answer =
+            self.answer_in_time(|person, limit| Some(person.unseal(question, &kept.sealed, limit)));
+        let now = self.surroundings.time().steady;
+        match answer {
+            Some(Unsealed::Key(key)) if SealedKey::print(&key) == kept.print => {
+                // One that comes at once was meant for something else, like a click.
+                if !is_over(TIME_TO_READ, asked, now) {
+                    return Err(No::Declined);
+                }
+                Ok(Proof {
+                    items: key,
+                    sign_ins: None,
+                })
+            }
+            // Another key proves nothing, whatever the system says about the person.
+            Some(Unsealed::Key(_) | Unsealed::UsePassword) => self.ask_password(question),
+            Some(Unsealed::Declined) | None => Err(No::Declined),
+        }
+    }
+
+    fn ask_password(&mut self, question: &Question) -> Result<Proof, No> {
+        if !self.places.has_vault() {
+            return Err(Error::NotFound.into());
+        }
+        if let Err(error) = self.device() {
+            return Err(self.broken(error).into());
+        }
         for attempt in 0..PASSWORD_TRIES {
             let Some(password) =
                 self.answer_in_time(|person, limit| person.password(question, attempt > 0, limit))
             else {
                 break;
             };
-            match store::unlock(&self.places.vault(), &password, &self.device) {
+            let vault = self.places.vault();
+            let keys =
+                (self.device()).and_then(|device| store::unlock(&vault, &password, &device.key));
+            match keys {
                 Err(Error::WrongKey) => {}
-                Err(error) => return Err(self.broken(error)),
-                Ok(keys) => {
-                    self.checked = Some(self.surroundings.time());
-                    // A person is here, so the browser isn't alone with its questions.
-                    self.refusals.anywhere.clear();
-                    return Ok(keys);
-                }
+                Err(error) => return Err(self.broken(error).into()),
+                Ok(keys) => return Ok(keys.into()),
             }
         }
-        Err(Reason::Declined)
+        Err(No::Declined)
+    }
+
+    /// Call this only once the keys that the person brought have opened the vault or fit the open
+    /// one. The password of another file says nothing about who is there.
+    fn person_is_here(&mut self, items: &Key, was_typed: bool) {
+        self.checked = Some(self.surroundings.time());
+        // So the browser isn't alone with its questions.
+        self.refusals.anywhere.clear();
+        // Only the master password locks the key away again.
+        if was_typed {
+            let sealed = self.surroundings.seal(items);
+            self.sealed = sealed.map(|sealed| {
+                let print = SealedKey::print(items);
+                Arc::new(SealedKey { sealed, print })
+            });
+        }
+    }
+
+    /// Tries again if it didn't work before: a security chip may not have been ready.
+    fn device(&mut self) -> crate::Result<&DeviceSecret> {
+        let device = match self.device.take() {
+            Some(device) => device,
+            None => device::load_or_create(&self.places.folder, self.places.has_vault())?,
+        };
+        Ok(self.device.insert(device))
     }
 
     /// Asks for a yes. The items are open afterwards, even if they had to be locked while the
@@ -1060,16 +1276,48 @@ impl<S: Surroundings> Session<S> {
         answer.filter(|_| is_over(TIME_TO_READ, asked, now))
     }
 
-    /// Asks the person something. An answer after the limit is none. Locks the vault if it was due
-    /// while the question was open.
+    /// Asks the person something. An answer after the limit is none. If the vault has to be locked
+    /// while the question is open, that doesn't wait for the answer: the system's own prompt can stay
+    /// open for as long as it likes.
     fn answer_in_time<T>(&mut self, ask: impl FnOnce(&mut S, &Limit) -> Option<T>) -> Option<T> {
+        if self.is_browser_gone() {
+            return None;
+        }
         let limit = Limit {
             asked: self.surroundings.time(),
             browser_gone: self.browser_gone.clone(),
         };
+        let items = self.items.take().map(|open| {
+            let left = self
+                .open_for()
+                .saturating_sub(limit.asked.steady - open.since.steady);
+            let (answered, wait) = channel::<()>();
+            let is_screen_locked = self.is_screen_locked.clone();
+            let start = Time::now();
+            // Often, because the steady clock can stop while the computer sleeps, and the screen can
+            // be locked at any time.
+            let keeper = move || {
+                while !Time::now().is_past(left, start) && !is_screen_locked() {
+                    let left = left.saturating_sub(start.steady.elapsed());
+                    match wait.recv_timeout(left.min(Duration::from_secs(1))) {
+                        Err(RecvTimeoutError::Timeout) => {}
+                        _ => return Some(open),
+                    }
+                }
+                None
+            };
+            // Without a thread, the vault is locked at once.
+            (answered, std::thread::Builder::new().spawn(keeper))
+        });
         let answer = ask(&mut self.surroundings, &limit);
+        self.items = items.and_then(|(answered, keeper)| {
+            drop(answered);
+            keeper.ok()?.join().ok()?
+        });
         self.lock_if_due();
-        answer.filter(|_| !limit.is_over(self.surroundings.time()))
+        let now = self.surroundings.time();
+        self.window_used = Some(now.steady);
+        answer.filter(|_| !limit.is_over(now))
     }
 
     /// Comes before every question that a request leads to.
@@ -1105,9 +1353,9 @@ impl<S: Surroundings> Session<S> {
     }
 
     /// The open items, unless they had to be locked while the person was thinking.
-    fn opened(&mut self) -> Outcome<&mut OpenItems> {
+    fn opened(&mut self) -> crate::Result<&mut OpenItems> {
         self.lock_if_due();
-        self.items.as_mut().ok_or(Reason::Locked)
+        self.items.as_mut().ok_or(Error::Locked)
     }
 
     fn summaries(&mut self) -> Outcome<&[Summary]> {
@@ -1137,9 +1385,20 @@ impl<S: Surroundings> Session<S> {
         self.items = None;
     }
 
+    fn open_for(&self) -> Duration {
+        if self.sealed.is_some() {
+            OPEN_FOR_WITH_METHOD
+        } else {
+            OPEN_FOR
+        }
+    }
+
     fn lock_if_due(&mut self) {
         let time = self.surroundings.time();
-        if (self.items.as_ref()).is_some_and(|open| time.is_past(OPEN_FOR, open.since)) {
+        let limit = self.open_for();
+        let is_due =
+            |open: &OpenItems| time.is_past(limit, open.since) || (self.is_screen_locked)();
+        if self.items.as_ref().is_some_and(is_due) {
             self.lock();
         }
     }
@@ -1157,8 +1416,7 @@ struct StoredPasskey {
 
 impl StoredPasskey {
     fn same_account(&self, other: &Self) -> bool {
-        // Imported ones may not have a handle.
-        !self.user_handle.is_empty() && self.user_handle == other.user_handle
+        self.user_handle == other.user_handle
     }
 }
 

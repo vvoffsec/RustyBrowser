@@ -144,6 +144,16 @@ impl Place {
     }
 }
 
+/// Whether this looks like the address of a website, but isn't read here. A more forgiving program
+/// may still find a website in it, and another one than a person would. So it must never be repaired.
+pub fn is_unreadable(address: &str) -> bool {
+    // Browsers drop these wherever they are.
+    let letters = address.chars().filter(|it| !it.is_control() && *it != ' ');
+    let start: String = letters.take("https:".len()).collect();
+    let start = start.to_ascii_lowercase();
+    (start.starts_with("http:") || start == "https:") && Place::parse(address).is_none()
+}
+
 /// `None` if the ending isn't really on the Public Suffix List. For those, the library would take
 /// the last two parts of any name.
 fn registrable_domain(name: &str) -> Option<&str> {
@@ -288,9 +298,13 @@ pub fn address_here(page: &Page, addresses: &[Address]) -> Option<Shown> {
 }
 
 /// All websites besides the page's that a login is for. `None` if the login can't get a new
-/// password on this page: there are too many to show, or one of them needs http, where [`upgrade`]
-/// would end the login.
+/// password on this page: there are too many to show, one of them can't be read, or one needs http,
+/// where [`upgrade`] would end the login.
 pub fn other_sites(page: &Page, addresses: &[Address], approved: &[String]) -> Option<Vec<Shown>> {
+    let is_active = |address: &&Address| address.matching != Matching::Never;
+    if (addresses.iter().filter(is_active)).any(|address| is_unreadable(&address.url)) {
+        return None;
+    }
     let approved = (approved.iter()).filter_map(|site| Place::parse(&format!("https://{site}")));
     let elsewhere = places(addresses)
         .filter(|place| !place.covers(&page.0, Matching::WholeSite))
@@ -340,11 +354,12 @@ pub fn is_same_website(first: &str, other: &str) -> bool {
 }
 
 /// Moves all addresses of a login to https, for when its password is replaced on a page with https.
-/// Otherwise the new password could still be filled in over http.
+/// Otherwise the new password could still be filled in over http. Those that can't be read stay as
+/// they are, because the URL parser would repair them, and they fit no page until then.
 pub fn upgrade(addresses: &mut [Address]) {
     for address in addresses {
-        if let Ok(mut url) = Url::parse(&address.url)
-            && url.scheme() == "http"
+        if Place::parse(&address.url).is_some_and(|place| !place.https)
+            && let Ok(mut url) = Url::parse(&address.url)
             && url.set_scheme("https").is_ok()
         {
             address.url = url.into();
@@ -389,6 +404,8 @@ pub enum Warning {
     MixedScripts,
     /// Part of the name can be mistaken for Latin letters, or has letters that are rare in names.
     Lookalikes,
+    /// Nobody can say where this address leads.
+    Unreadable,
 }
 
 pub fn display(page: &Page) -> Shown {
@@ -409,7 +426,7 @@ pub fn display_address(address: &str) -> Shown {
         Some(place) => display(&Page(place)),
         None => Shown {
             text: Name::new(address).text().to_owned(),
-            warning: None,
+            warning: is_unreadable(address).then_some(Warning::Unreadable),
         },
     }
 }
@@ -458,11 +475,15 @@ impl Name {
             .map(|letter| if letter.is_control() { ' ' } else { letter })
             .collect();
         let line = visible.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut short: String = line.chars().take(LONGEST_NAME).collect();
-        if short.len() < line.len() {
-            short.push('…');
+        let count = line.chars().count();
+        if count <= LONGEST_NAME {
+            return Self(line);
         }
-        Self(short)
+        // Many names are websites, and what is at the end of those decides whose they are.
+        let half = LONGEST_NAME / 2;
+        let start: String = line.chars().take(half).collect();
+        let end: String = line.chars().skip(count - half).collect();
+        Self(format!("{start}…{end}"))
     }
 
     pub fn text(&self) -> &str {
@@ -881,6 +902,46 @@ mod tests {
         assert_eq!(shown("https://example.net/example.com?a"), "example.net");
         assert_eq!(shown("http://nas.local:81/x"), "http://nas.local:81");
         assert_eq!(shown("androidapp://a.b\n\u{202e}"), "androidapp://a.b");
+        for (address, warning) in [
+            ("https://example.net", None),
+            ("androidapp://a.b", None),
+            ("http://a.b\t", Some(Warning::Unreadable)),
+        ] {
+            assert_eq!(display_address(address).warning, warning);
+        }
+    }
+
+    #[test]
+    fn addresses_that_cannot_be_read_are_never_repaired() {
+        let long = format!("http://example.org{}", "/a/..".repeat(LONGEST_ADDRESS / 5));
+        for bad in [
+            "http://exam\tple.org",
+            "http://example.org\n",
+            "\u{1}http://example.org",
+            "ht\ntp://example.org",
+            "HTTP:example.org\r",
+            "http://example.org/\u{7f}",
+            "http://example.com@example.org",
+            &long,
+        ] {
+            assert!(is_unreadable(bad), "{bad:?}");
+            let About::Login { mut addresses, .. } =
+                login(&[("http://example.com", WholeSite), (bad, WholeSite)], &[])
+            else {
+                panic!("not a login");
+            };
+            let page = page("https://example.com");
+            assert_eq!(other_sites(&page, &addresses, &[]), None, "{bad:?}");
+            upgrade(&mut addresses);
+            assert_eq!(addresses[0].url, "https://example.com/");
+            assert_eq!(addresses[1].url, bad);
+            // One that is ruled out gets no password, so nobody has to hear about it.
+            addresses[1].matching = Never;
+            assert_eq!(other_sites(&page, &addresses, &[]), Some(vec![]));
+        }
+        for other in ["", "nonsense", "androidapp://a.b\t", "https://example.org"] {
+            assert!(!is_unreadable(other), "{other}");
+        }
     }
 
     #[test]
@@ -1072,8 +1133,33 @@ mod tests {
         }
         let long = Name::new(&"€\n".repeat(900_000));
         assert_eq!(long.text().chars().count(), LONGEST_NAME + 1);
-        assert!(long.text().ends_with('…'));
+        assert!(long.text().contains('…'));
+        let long = Name::new(&format!("{}evil.test", "accounts.bank.test.".repeat(4)));
+        assert!(long.text().ends_with("bank.test.evil.test"));
         assert_eq!(Name::new(&"a".repeat(64)).text(), "a".repeat(64));
+    }
+
+    const HOSTS: [&str; 12] = [
+        "example.com",
+        "google.com",
+        "youtube.com",
+        "amazon.de",
+        "amazon.com",
+        "alice.github.io",
+        "bob.github.io",
+        "github.io",
+        "co.uk",
+        "localhost",
+        "nas.local",
+        "127.0.0.1",
+    ];
+
+    /// What only a more forgiving parser takes out, and where to put it.
+    fn odd_letters() -> impl Strategy<Value = (String, prop::sample::Index)> {
+        (
+            "|[\t\n\r\u{0}\u{1f}\u{7f}\u{85} ]{1,2}",
+            any::<prop::sample::Index>(),
+        )
     }
 
     /// Addresses that are close enough to each other to match often.
@@ -1081,20 +1167,7 @@ mod tests {
         (
             prop::sample::select(vec!["https", "http"]),
             prop::sample::select(vec!["", "a.", "example.com.", "www.", "\u{430}."]),
-            prop::sample::select(vec![
-                "example.com",
-                "google.com",
-                "youtube.com",
-                "amazon.de",
-                "amazon.com",
-                "alice.github.io",
-                "bob.github.io",
-                "github.io",
-                "co.uk",
-                "localhost",
-                "nas.local",
-                "127.0.0.1",
-            ]),
+            prop::sample::select(HOSTS.to_vec()),
             prop::sample::select(vec!["", ":443", ":8080"]),
         )
             .prop_map(|(scheme, sub, name, port)| format!("{scheme}://{sub}{name}{port}"))
@@ -1145,6 +1218,50 @@ mod tests {
             if let Ok(page) = Page::of_site(&origin) {
                 let approved: Vec<_> = approved.into_iter().map(str::to_owned).collect();
                 check_yes(&page, &addresses, &approved);
+            }
+        }
+
+        #[test]
+        fn a_new_password_goes_only_where_the_question_says(
+            origin in address(),
+            saved in prop::collection::vec((saved_address(), odd_letters(), any::<bool>()), 1..4),
+        ) {
+            let mut addresses: Vec<_> = (saved.into_iter())
+                .map(|((mut url, matching), (letters, place), is_long)| {
+                    let places: Vec<_> = url.char_indices().map(|(at, _)| at).collect();
+                    url.insert_str(*place.get(&places), &letters);
+                    if is_long {
+                        url.push_str(&"/a/..".repeat(LONGEST_ADDRESS / 5));
+                    }
+                    Address { url, matching }
+                })
+                .collect();
+            if let Ok(page) = Page::of_site(&origin) && page.0.https {
+                let about = |addresses: &[Address]| About::Login {
+                    name: String::new(),
+                    username: String::new(),
+                    addresses: addresses.to_vec(),
+                    approved_sites: Vec::new(),
+                };
+                let before = about(&addresses);
+                let others = other_sites(&page, &addresses, &[]);
+                upgrade(&mut addresses);
+                let after = about(&addresses);
+                for name in HOSTS {
+                    for scheme in ["https", "http"] {
+                        let there = Page::of_site(&format!("{scheme}://{name}")).unwrap();
+                        let fits_now = fits(&there, &after) != Fit::No;
+                        prop_assert!(!fits_now || fits(&there, &before) != Fit::No);
+                        // Related websites have a question of their own.
+                        if let Some(others) = &others && fits(&there, &after) == Fit::Yes {
+                            let is_named = others.iter().any(|other| {
+                                let other = format!("https://{}", other.text);
+                                there.0.same_site(&Page::of_site(&other).unwrap().0)
+                            });
+                            prop_assert!(is_named || there.0.same_site(&page.0));
+                        }
+                    }
+                }
             }
         }
 

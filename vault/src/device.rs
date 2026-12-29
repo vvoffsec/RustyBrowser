@@ -11,7 +11,7 @@ use std::sync::{Mutex, PoisonError};
 use zeroize::Zeroizing;
 
 use crate::crypto::sha256;
-use crate::secret::{KEY_SIZE, Key};
+use crate::secret::Key;
 use crate::{Error, Result, files};
 
 #[cfg_attr(windows, path = "device/windows.rs")]
@@ -200,10 +200,7 @@ fn decode(data: &[u8]) -> Result<(Protection, &[u8])> {
 }
 
 fn exact_key(bytes: &[u8]) -> Result<Key> {
-    if bytes.len() != KEY_SIZE {
-        return Err(Error::Damaged("the size of the device secret"));
-    }
-    Ok(Key::fill(|own| own.copy_from_slice(bytes)))
+    Key::from_slice(bytes).ok_or(Error::Damaged("the size of the device secret"))
 }
 
 #[cfg(test)]
@@ -213,6 +210,7 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::secret::KEY_SIZE;
 
     #[test]
     fn stays_the_same() {

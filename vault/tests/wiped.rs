@@ -8,6 +8,7 @@ use std::io::Read;
 use std::os::unix::fs::FileExt;
 
 use rustybrowser_vault::crypto::PasswordCost;
+use rustybrowser_vault::desk::{Command, Reply};
 use rustybrowser_vault::model::{Algorithm, Contents, Item, ItemId};
 use rustybrowser_vault::protocol::{Answer, Origins, Request, decode, encode};
 use rustybrowser_vault::recovery::RecoveryCode;
@@ -15,6 +16,7 @@ use rustybrowser_vault::secret::{SecretBytes, SecretString};
 use rustybrowser_vault::session::{Choice, Limit, Question, Session, Surroundings};
 use rustybrowser_vault::setup::{self, Notices, Places};
 use rustybrowser_vault::sites::Shown;
+use rustybrowser_vault::strength::{Strength, judge};
 use rustybrowser_vault::{backup, device, files, store};
 use zeroize::Zeroizing;
 
@@ -272,7 +274,7 @@ fn nothing_is_left_after_locking() {
     drop(keys);
 
     let person = Person(Hidden::new(master.reveal().reveal().as_bytes()));
-    let mut session = Session::new(places_of_files, device.key, person);
+    let mut session = Session::new(places_of_files, Some(device), person);
     save_login(&mut session, &old);
     let id = save_login(&mut session, &saved);
     let [ml_dsa, es256] = [-49, -7].map(|algorithm| use_passkey(&mut session, algorithm));
@@ -287,6 +289,26 @@ fn nothing_is_left_after_locking() {
     let login = ask(&mut session, Request::FillLogin { page: page(), id });
     assert!(matches!(&sign_in, Answer::SignIn(Some(_))));
     assert!(matches!(&login, Answer::Login { .. }));
+
+    // What the person does in the vault's own window.
+    let [export, moved] = ["export", "move"].map(|name| folder.path().join(name));
+    let reply = session.obey(Command::ExportCsv(export.clone()));
+    assert!(matches!(reply, Reply::CsvWritten(_)));
+    let reply = session.obey(Command::WriteTransfer(moved.clone()));
+    let Reply::TransferWritten(code) = reply else {
+        panic!("not written");
+    };
+    let reply = session.obey(Command::ReadTransfer { path: moved, code });
+    assert!(matches!(reply, Reply::TransferStored { .. }));
+    let Reply::Csv(import) = session.obey(Command::ReadCsv(export)) else {
+        panic!("not read");
+    };
+    let reply = session.obey(Command::StoreCsv(import));
+    assert!(matches!(reply, Reply::CsvStored(_)));
+    let shown = session.obey(Command::Show(id));
+    assert!(matches!(&shown, Reply::Login(_)));
+    let judged = judge(&master.reveal());
+    assert_eq!(judged, Strength::Good);
 
     // As the person would to look into a backup.
     let code = RecoveryCode::parse(code_words.reveal().reveal()).unwrap();
@@ -318,7 +340,7 @@ fn nothing_is_left_after_locking() {
     for (name, found) in search.places().into_iter().skip(2) {
         assert!(found > 0, "the search doesn't find the {name}");
     }
-    drop((sign_in, login, code, contents, typed));
+    drop((sign_in, login, shown, code, contents, typed));
 
     assert_eq!(ask(&mut session, Request::Lock), Answer::Done);
     // The sign-ins stay open until the vault ends, but only their key, and only once.

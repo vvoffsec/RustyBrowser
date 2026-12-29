@@ -5,8 +5,11 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::crypto::PasswordCost;
+use crate::desk::{Command, Reply};
 use crate::device::{self, DeviceSecret};
 use crate::{files, recovery::RecoveryCode};
+
+mod orders;
 
 const PASSWORD: &str = "correct horse";
 const COST: PasswordCost = PasswordCost::FOR_TESTS;
@@ -22,8 +25,34 @@ struct Person {
     time: Cell<Time>,
     /// How long each answer takes.
     thinks: Cell<Duration>,
+    /// How long the system's prompt really stays open.
+    waits: Cell<Duration>,
     /// What the window would show about backups: none that works, or what was found.
     backups: RefCell<Vec<Option<String>>>,
+    /// Without one, this computer has neither Windows Hello nor Touch ID.
+    finger: Cell<Option<Finger>>,
+    /// All keys that were locked away, the last one last.
+    sealed: RefCell<Vec<Key>>,
+    /// What was asked with Windows Hello or Touch ID.
+    prompts: RefCell<Vec<Question>>,
+    /// How often the window was brought to the front.
+    shown: Cell<usize>,
+}
+
+/// What comes back from the system's prompt.
+#[derive(Clone, Copy)]
+enum Finger {
+    Right,
+    /// A yes with a key that somebody made up.
+    Lies,
+    /// A yes with the first key that was ever locked away.
+    First,
+    WantsPassword,
+    Declines,
+}
+
+fn copy(key: &Key) -> Key {
+    Key::fill(|own| own.copy_from_slice(key.bytes()))
 }
 
 impl Person {
@@ -32,6 +61,7 @@ impl Person {
         self.time.set(Time {
             steady: old.steady + time,
             of_day: old.of_day + time.as_secs(),
+            ..old
         });
     }
 
@@ -63,9 +93,43 @@ impl Surroundings for Rc<Person> {
         self.backups.borrow_mut().push(found);
     }
 
+    fn method(&self) -> Option<Method> {
+        self.finger.get().map(|_| Method::TouchId)
+    }
+
+    fn seal(&mut self, key: &Key) -> Option<Sealed> {
+        self.finger.get()?;
+        self.sealed.borrow_mut().push(copy(key));
+        Some(Sealed::for_tests())
+    }
+
+    fn unseal(&mut self, question: &Question, _: &Sealed, _: &Limit) -> Unsealed {
+        self.prompts.borrow_mut().push(question.clone());
+        std::thread::sleep(self.waits.get());
+        self.wait(self.thinks.get());
+        let sealed = self.sealed.borrow();
+        match self.finger.get().unwrap() {
+            Finger::Right => Unsealed::Key(copy(sealed.last().unwrap())),
+            Finger::Lies => Unsealed::Key(Key::random()),
+            Finger::First => Unsealed::Key(copy(&sealed[0])),
+            Finger::WantsPassword => Unsealed::UsePassword,
+            Finger::Declines => Unsealed::Declined,
+        }
+    }
+
+    fn show_window(&mut self) {
+        self.shown.set(self.shown.get() + 1);
+    }
+
     fn time(&self) -> Time {
         self.time.get()
     }
+}
+
+fn same_device(device: &DeviceSecret) -> Option<DeviceSecret> {
+    let key = copy(&device.key);
+    let protection = device.protection;
+    Some(DeviceSecret { key, protection })
 }
 
 struct Setup {
@@ -96,13 +160,21 @@ fn setup() -> Setup {
         time: Cell::new(Time {
             steady: Instant::now(),
             of_day: 1_000_000,
+            slept: Duration::ZERO,
         }),
         thinks: Cell::new(TIME_TO_READ),
+        waits: Cell::default(),
         backups: RefCell::default(),
+        finger: Cell::new(None),
+        sealed: RefCell::default(),
+        prompts: RefCell::default(),
+        shown: Cell::new(0),
     });
-    let key = Key::fill(|own| own.copy_from_slice(device.key.bytes()));
+    let mut session = Session::new(places.clone(), same_device(&device), person.clone());
+    // Whatever the screen of this computer does.
+    session.is_screen_locked = Arc::new(|| false);
     Setup {
-        session: Session::new(places.clone(), key, person.clone()),
+        session,
         _folder: folder,
         places,
         code,
@@ -112,6 +184,12 @@ fn setup() -> Setup {
 }
 
 impl Setup {
+    /// As if the browser was closed and opened again.
+    fn restart(&mut self) {
+        let device = same_device(&self.device);
+        self.session = Session::new(self.places.clone(), device, self.person.clone());
+    }
+
     fn wait(&self, time: Duration) {
         self.person.wait(time);
     }
@@ -123,6 +201,10 @@ impl Setup {
         self.found(SITE);
         self.wait(OPEN_FOR - MINUTE);
         self.person.thinks.set(MINUTE);
+    }
+
+    fn unlock(&mut self) {
+        assert!(self.session.unlock_by_person().is_ok());
     }
 
     /// How often the person was asked anything since the last call.
@@ -318,6 +400,7 @@ fn sleeping_and_changed_clocks_lock_too() {
     for change in [
         |time: &mut Time| time.of_day += OPEN_FOR.as_secs(),
         |time: &mut Time| time.of_day -= 1,
+        |time: &mut Time| time.slept += Duration::from_secs(1),
     ] {
         let mut setup = setup();
         setup.save(SITE, "someone", "hunter2");
@@ -327,6 +410,35 @@ fn sleeping_and_changed_clocks_lock_too() {
         setup.session.lock_if_due();
         assert!(setup.session.items.is_none());
     }
+}
+
+#[test]
+fn locks_with_the_screen() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    setup.session.lock_if_due();
+    assert!(setup.session.items.is_some());
+    setup.session.is_screen_locked = Arc::new(|| true);
+    setup.session.lock_if_due();
+    assert!(setup.session.items.is_none());
+}
+
+#[test]
+fn locks_with_the_screen_while_a_question_is_open() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    // Only for the thread that has the key meanwhile.
+    let own = std::thread::current().id();
+    setup.session.is_screen_locked = Arc::new(move || std::thread::current().id() != own);
+    assert_eq!(setup.session.answer_in_time(|_, _| Some(1)), Some(1));
+    assert!(setup.session.items.is_none());
+}
+
+#[test]
+fn stays_open_while_the_computer_is_awake() {
+    let start = Time::now();
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(!Time::now().is_past(MINUTE, start));
 }
 
 #[test]
@@ -348,6 +460,71 @@ fn many_logins_need_the_password_again() {
         setup.fill(SITE, id).unwrap();
     }
     assert_eq!(setup.questions(), 0);
+}
+
+#[test]
+fn a_lock_does_not_end_the_limits() {
+    let mut setup = setup();
+    let id = setup.save(SITE, "someone", "hunter2");
+    let lock = |setup: &mut Setup| assert_eq!(setup.session.handle(Request::Lock), Answer::Done);
+    let shown = |url: &str| sites::display(&Page::of_site(url).unwrap());
+    for _ in 0..MOST_LOGINS {
+        lock(&mut setup);
+        setup.fill(SITE, id).unwrap();
+    }
+    lock(&mut setup);
+    setup.person.asked.take();
+    setup.fill(SITE, id).unwrap();
+    // One question is enough, and it says what happened.
+    assert_eq!(
+        setup.person.asked.take(),
+        [Question::ManyLogins(shown(SITE))]
+    );
+
+    let url = |number: usize| format!("https://site{number}.com");
+    for number in 1..MOST_SITES {
+        assert!(setup.found(&url(number)).is_empty());
+    }
+    lock(&mut setup);
+    setup.person.asked.take();
+    // This one was counted already.
+    assert!(setup.found(&url(1)).is_empty());
+    lock(&mut setup);
+    assert!(setup.found("https://example.net").is_empty());
+    let expected = [
+        Question::Unlock(shown(&url(1))),
+        Question::ManySites(shown("https://example.net")),
+    ];
+    assert_eq!(setup.person.asked.take(), expected);
+
+    // Neither does the vault's own window, which the browser can bring to the front.
+    for _ in 1..MOST_LOGINS {
+        setup.fill(SITE, id).unwrap();
+    }
+    lock(&mut setup);
+    setup.session.obey(Command::Unlock);
+    setup.person.asked.take();
+    setup.fill(SITE, id).unwrap();
+    assert_eq!(
+        setup.person.asked.take(),
+        [Question::ManyLogins(shown(SITE))]
+    );
+}
+
+#[test]
+fn a_lock_does_not_end_the_limit_of_sign_ins() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    for number in 1..MOST_SIGN_IN_SITES {
+        let url = format!("https://site{number}.com");
+        assert_eq!(setup.session.handle(load(&url)), Answer::SignIn(None));
+    }
+    setup.session.lock();
+    setup.session.obey(Command::Unlock);
+    setup.person.asked.take();
+    setup.session.handle(load("https://example.net"));
+    let shown = sites::display(&Page::of_site("https://example.net").unwrap());
+    assert_eq!(setup.person.asked.take(), [Question::ManySignIns(shown)]);
 }
 
 #[test]
@@ -428,8 +605,7 @@ fn sign_ins_need_one_unlock() {
     );
 
     // After a restart, the hint works without unlocking, and doesn't ask.
-    let key = Key::fill(|own| own.copy_from_slice(setup.device.key.bytes()));
-    setup.session = Session::new(setup.places.clone(), key, setup.person.clone());
+    setup.restart();
     setup.questions();
     let session = &mut setup.session;
     assert_eq!(session.handle(hint(SITE)), Answer::MightHaveSignIn(true));
@@ -464,8 +640,18 @@ fn the_window_hears_about_backups() {
     ));
     assert_eq!(setup.person.backups.take(), [None]);
     setup.session.lock();
+    // They still hear about an export that never finished.
+    let export = setup.places.folder.join("passwords.csv");
+    std::fs::write(&export, "").unwrap();
+    let note = setup.places.folder.join("export-1");
+    std::fs::write(note, export.to_str().unwrap()).unwrap();
     setup.found(SITE);
-    assert_eq!(setup.person.backups.take(), [None]);
+    let expected = Notices {
+        unfinished_exports: vec![export],
+        ..Notices::default()
+    };
+    let expected = Some(format!("{expected:?}"));
+    assert_eq!(setup.person.backups.take(), [None, expected]);
 }
 
 #[test]
@@ -679,7 +865,7 @@ fn unreadable_sign_ins_do_not_ask_forever() {
     assert_eq!(setup.session.handle(load()), paused);
 
     std::fs::remove_dir(setup.places.sign_ins()).unwrap();
-    setup.session.unlock_by_person().unwrap();
+    setup.unlock();
     assert_eq!(setup.session.handle(load()), Answer::SignIn(None));
 }
 
@@ -964,6 +1150,26 @@ fn a_full_disk_does_not_stop_reading() {
 }
 
 #[test]
+fn a_website_is_not_to_blame_if_the_vault_can_not_save() {
+    let mut setup = setup();
+    // An older copy of the file, so that the vault refuses to write.
+    let older = std::fs::read(setup.places.vault()).unwrap();
+    setup.save(SITE, "someone", "hunter2");
+    std::fs::write(setup.places.vault(), older).unwrap();
+    for _ in 0..=MOST_REFUSALS {
+        let request = Request::SaveLogin {
+            page: page(SITE),
+            username: "someone else".into(),
+            password: "new".into(),
+        };
+        let answer = setup.session.handle(request);
+        assert_eq!(answer, Answer::Refused(Reason::Failed));
+        let answer = setup.create_passkey(SITE, "example.com", vec![]);
+        assert_eq!(answer, Answer::Refused(Reason::Failed));
+    }
+}
+
+#[test]
 fn a_repaired_vault_starts_from_zero() {
     let mut setup = setup();
     let path = setup.places.vault();
@@ -1107,11 +1313,11 @@ fn the_person_can_always_unlock() {
     // A no in the vault's own window doesn't count.
     for _ in 0..20 {
         let result = setup.session.unlock_by_person();
-        assert_eq!(result, Err(Reason::Declined));
+        assert!(matches!(result, Err(No::Declined)));
     }
     setup.questions();
     setup.person.password.replace(Some(PASSWORD));
-    setup.session.unlock_by_person().unwrap();
+    setup.unlock();
     assert_eq!(setup.person.asked.take(), [Question::UnlockByPerson]);
     setup.save(SITE, "someone", "hunter2");
 }
@@ -1119,11 +1325,11 @@ fn the_person_can_always_unlock() {
 /// The connection for tests goes only one way on Windows.
 #[cfg(unix)]
 #[test]
-fn the_button_works_while_the_vault_waits() {
+fn orders_work_while_the_vault_waits() {
     use std::io::{Read, Write};
 
     let mut setup = setup();
-    let button = setup.session.unlock_button();
+    let orders = setup.session.orders();
     let (connection, mut browser) = crate::launch::connection_for_tests();
     let browser = std::thread::spawn(move || {
         let mut is_open = || {
@@ -1142,11 +1348,8 @@ fn the_button_works_while_the_vault_waits() {
         assert!(!is_open());
         // By now it waits for the next request.
         std::thread::sleep(Duration::from_millis(50));
-        button.press();
-        let start = Instant::now();
-        while button.pressed.load(Ordering::Relaxed) && start.elapsed() < 5 * LOOK_EVERY {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        let reply = orders.send(Command::Unlock).recv_timeout(5 * LOOK_EVERY);
+        assert!(matches!(reply, Ok(Reply::Done)));
         assert!(is_open());
     });
     setup.session.serve(connection);
@@ -1158,6 +1361,9 @@ fn the_button_works_while_the_vault_waits() {
     assert_eq!(setup.find(SITE), Answer::Refused(Reason::Declined));
     assert!(setup.session.unlock_by_person().is_err());
     assert_eq!(setup.questions(), 0);
+    setup.wait(SHOW_WINDOW_EVERY);
+    setup.session.handle(Request::ShowWindow);
+    assert_eq!(setup.person.shown.get(), 0);
 }
 
 fn load(site: &str) -> Request {
@@ -1282,8 +1488,7 @@ fn all_requests_share_the_limit_of_sites() {
 fn looking_for_many_sign_ins_needs_the_password() {
     let mut setup = setup();
     have_everything(&mut setup);
-    let key = Key::fill(|own| own.copy_from_slice(setup.device.key.bytes()));
-    setup.session = Session::new(setup.places.clone(), key, setup.person.clone());
+    setup.restart();
     setup.questions();
     let site = |number: usize| format!("https://site{number}.com");
     // As many as a browser may need when it opens all tabs of last time.
@@ -1420,12 +1625,17 @@ struct RemoteState {
     ended: AtomicBool,
     /// How often the vault looked at the clock.
     looked: std::sync::atomic::AtomicUsize,
+    /// Doesn't answer until this ends, or the question has to be closed.
+    thinks: AtomicBool,
 }
 
 #[cfg(unix)]
 impl Surroundings for Remote {
-    fn password(&mut self, _: &Question, _: bool, _: &Limit) -> Option<SecretString> {
+    fn password(&mut self, _: &Question, _: bool, limit: &Limit) -> Option<SecretString> {
         self.0.asked.fetch_add(1, Ordering::Relaxed);
+        while self.0.thinks.load(Ordering::Relaxed) && !limit.is_over(self.time()) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         self.0
             .types
             .load(Ordering::Relaxed)
@@ -1448,6 +1658,7 @@ impl Surroundings for Remote {
         Time {
             steady: self.0.start.steady + Duration::from_secs(seconds),
             of_day: self.0.start.of_day + seconds,
+            ..self.0.start
         }
     }
 }
@@ -1480,7 +1691,7 @@ impl Browser {
 
 /// Runs an open vault that the browser given here uses. Returns whether the items were locked.
 #[cfg(unix)]
-fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &UnlockButton) + Send) -> bool {
+fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &Orders) + Send) -> bool {
     let old = setup();
     let remote = Remote(Arc::new(RemoteState {
         start: old.person.time(),
@@ -1489,15 +1700,16 @@ fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &UnlockButton)
         asked: 0.into(),
         ended: false.into(),
         looked: 0.into(),
+        thinks: false.into(),
     }));
-    let key = Key::fill(|own| own.copy_from_slice(old.device.key.bytes()));
-    let mut session = Session::new(old.places.clone(), key, remote.clone());
-    session.unlock_by_person().unwrap();
-    let button = session.unlock_button();
+    let device = same_device(&old.device);
+    let mut session = Session::new(old.places.clone(), device, remote.clone());
+    assert!(session.unlock_by_person().is_ok());
+    let orders = session.orders();
     let (connection, browser) = crate::launch::connection_for_tests();
     std::thread::scope(|scope| {
         let state = remote.0.clone();
-        scope.spawn(move || browser_does(&mut Browser(browser), &remote, &button));
+        scope.spawn(move || browser_does(&mut Browser(browser), &remote, &orders));
         session.serve(connection);
         state.ended.store(true, Ordering::Relaxed);
     });
@@ -1525,7 +1737,7 @@ fn messages_without_sense_do_not_keep_the_vault_open() {
 #[cfg(unix)]
 #[test]
 fn a_browser_that_does_not_read_cannot_stop_the_vault() {
-    let locked = serve_browser(|browser, remote, button| {
+    let locked = serve_browser(|browser, remote, orders| {
         let seconds = |seconds| remote.0.seconds.store(seconds, Ordering::Relaxed);
         let wait_until = |done: &dyn Fn() -> bool| {
             let start = Instant::now();
@@ -1550,9 +1762,10 @@ fn a_browser_that_does_not_read_cannot_stop_the_vault() {
         // The end mustn't be what locks it.
         seconds(start);
         remote.0.types.store(false, Ordering::Relaxed);
-        button.press();
+        let reply = orders.send(Command::Unlock);
         wait_until(&|| remote.0.asked.load(Ordering::Relaxed) == 2);
         assert!(!remote.0.ended.load(Ordering::Relaxed));
+        assert!(matches!(reply.recv(), Ok(Reply::Declined)));
         // The connection is still open here.
         seconds(start + SEND_LIMIT.as_secs());
         wait_until(&|| remote.0.ended.load(Ordering::Relaxed));
@@ -1627,7 +1840,7 @@ fn an_unlock_opens_changed_sign_ins_again() {
     let mut setup = setup();
     setup.session.handle(load(SITE));
     let works_after_unlock = |setup: &mut Setup| {
-        setup.session.unlock_by_person().unwrap();
+        setup.unlock();
         let answer = setup.session.handle(save_sign_in(SITE, b"cookie"));
         assert_eq!(answer, all_saved());
         let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
@@ -1644,14 +1857,101 @@ fn an_unlock_opens_changed_sign_ins_again() {
     let changed = setup::change_password(places, &old, &new, device, COST, Some(&code), false);
     assert!(matches!(changed, Ok((_, setup::Unfinished(None)))));
     setup.person.password.replace(Some("new"));
+    setup.session.lock();
     works_after_unlock(&mut setup);
 
     // Without a file that can be read, the ones in memory are better than none.
     std::fs::remove_file(setup.places.sign_ins()).unwrap();
     std::fs::create_dir(setup.places.sign_ins()).unwrap();
-    setup.session.unlock_by_person().unwrap();
+    setup.unlock();
     let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
     assert_eq!(setup.session.handle(load(SITE)), cookies);
+}
+
+#[test]
+fn open_sign_ins_outlast_a_damaged_file() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let path = setup.places.sign_ins();
+    let good = std::fs::read(&path).unwrap();
+    let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+    for place in [0, 8, good.len() - 1] {
+        let mut damaged = good.clone();
+        damaged[place] ^= 1;
+        std::fs::write(&path, damaged).unwrap();
+        setup.session.lock();
+        setup.unlock();
+        assert_eq!(std::fs::read(&path).unwrap(), good, "byte {place}");
+        assert_eq!(setup.session.handle(load(SITE)), cookies);
+    }
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(100 * 1024 * 1024).unwrap();
+    drop(file);
+    setup.session.lock();
+    setup.unlock();
+    assert_eq!(std::fs::read(&path).unwrap(), good);
+    // Once the disk works again, everything is written.
+    std::fs::write(&path, "damaged").unwrap();
+    setup.session.lock();
+    let full = files::full_disk();
+    setup.unlock();
+    drop(full);
+    let answer = setup
+        .session
+        .handle(save_sign_in("https://example.net", b"one"));
+    assert_eq!(answer, all_saved());
+    setup.restart();
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
+}
+
+#[test]
+fn a_check_counts_even_if_the_file_of_sign_ins_can_not_be_read() {
+    let mut setup = setup();
+    for number in 0..MOST_SIGN_IN_SITES {
+        let site = format!("https://site{number}.com");
+        assert_eq!(setup.session.handle(load(&site)), Answer::SignIn(None));
+    }
+    std::fs::create_dir(setup.places.sign_ins()).unwrap();
+    setup.questions();
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    assert_eq!(setup.questions(), 1);
+}
+
+#[test]
+fn the_best_logins_come_first() {
+    let mut setup = setup();
+    setup.found(SITE);
+    let login = |url: &str, changed| {
+        let login = Login {
+            username: format!("{url} {changed}"),
+            addresses: vec![Address {
+                url: url.into(),
+                matching: Matching::WholeSite,
+            }],
+            ..Login::default()
+        };
+        let item = Item::Login(login);
+        let id = ItemId::random();
+        crate::model::Entry { id, changed, item }
+    };
+    let entries = [
+        login("https://google.com", 9),
+        login("https://www.youtube.com", 7),
+        login("https://youtube.com", 1),
+        login("https://www.youtube.com", 8),
+        login("https://youtube.com", 2),
+    ];
+    let open = setup.session.items.as_mut().unwrap();
+    open.store.add_all(&entries, &open.key).unwrap();
+    let offers = setup.found("https://youtube.com");
+    let offers = offers.iter().map(|offer| &*offer.username);
+    assert!(offers.eq([
+        "https://youtube.com 2",
+        "https://youtube.com 1",
+        "https://www.youtube.com 8",
+        "https://www.youtube.com 7",
+        "https://google.com 9",
+    ]));
 }
 
 #[test]
@@ -1666,13 +1966,12 @@ fn a_login_that_is_needed_over_http_stays_as_it_is() {
 }
 
 #[test]
-fn addresses_that_never_fit_are_not_named() {
+fn a_login_with_an_unreadable_address_gets_no_new_password() {
     let mut setup = setup();
     setup.found(SITE);
     let id = setup.import(&[SITE, "https://me@example.net"], "someone");
-    let (same, replaces) = setup.replaced(SITE, "someone");
-    assert_eq!(same, id);
-    assert_eq!(replaces.unwrap().also_for, []);
+    let (other, replaces) = setup.replaced(SITE, "someone");
+    assert!(other != id && replaces.is_none());
 }
 
 #[test]
@@ -1694,6 +1993,11 @@ fn a_full_disk_does_not_stop_a_related_site() {
 
 /// Puts another vault in the place of the open one, with the same password and device secret.
 fn exchange_vault(setup: &Setup) {
+    exchange_vault_for(setup, PASSWORD);
+}
+
+/// Another vault for the same device secret, with this password.
+fn exchange_vault_for(setup: &Setup, password: &str) {
     let folder = tempfile::tempdir().unwrap();
     let other = Places {
         folder: folder.path().join("vault"),
@@ -1701,7 +2005,7 @@ fn exchange_vault(setup: &Setup) {
     };
     files::make_private_folder(&other.folder).unwrap();
     let code = RecoveryCode::generate();
-    setup::create(&other, &PASSWORD.into(), &setup.device, COST, &code, false).unwrap();
+    setup::create(&other, &password.into(), &setup.device, COST, &code, false).unwrap();
     std::fs::copy(other.vault(), setup.places.vault()).unwrap();
 }
 
@@ -1729,6 +2033,22 @@ fn an_exchanged_vault_proves_nothing_about_the_open_sign_ins() {
     exchange_vault(&setup);
     let answer = setup.session.handle(load("https://example.net"));
     assert_eq!(answer, Answer::Refused(Reason::Failed));
+}
+
+#[test]
+fn the_password_of_another_vault_does_not_touch_the_sign_ins() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    // The items are open, and the sign-ins aren't.
+    setup.session.sign_ins = None;
+    setup.wait(CHECKED_WITHIN);
+    let before = std::fs::read(setup.places.sign_ins()).unwrap();
+    exchange_vault_for(&setup, "something else");
+    setup.person.password.replace(Some("something else"));
+    let answer = setup.session.handle(load(SITE));
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+    assert_eq!(std::fs::read(setup.places.sign_ins()).unwrap(), before);
+    assert!(setup.session.sign_ins.is_none() && !setup.session.was_just_checked());
 }
 
 #[test]

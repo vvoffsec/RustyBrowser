@@ -34,12 +34,12 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::crypto::{self, OVERHEAD, PasswordCost};
-use crate::model::{About, Contents, Entry, Item, ItemId, Summary, now};
+use crate::model::{About, Contents, Entry, History, Item, ItemId, Summary, now};
 use crate::secret::{self, KEY_SIZE, Key, SecretString};
 use crate::{Error, Result, files};
 
 const MAGIC: &[u8; 7] = b"RBVAULT";
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 const WRAPPED_KEY: usize = KEY_SIZE + OVERHEAD;
 /// The magic, version, salt and cost.
 const SETTINGS: usize = 8 + 16 + 12;
@@ -83,8 +83,6 @@ pub struct Store {
     items: Vec<Vec<u8>>,
     /// The hash of the file as this store last saw it.
     on_disk: [u8; 32],
-    /// Parts of the file are damaged and missing here, so this must never replace it.
-    is_partial: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -94,8 +92,7 @@ struct List {
     /// The backup keys before it, encrypted like it. After a crash they tell which backups should
     /// be gone, because an old code opens them.
     replaced_backup_keys: Vec<Vec<u8>>,
-    /// Backups up to this number stay until [`Store::confirm_restore`].
-    kept_up_to: Option<u64>,
+    history: History,
     /// When this vault was made, in seconds since 1970.
     made: u64,
     /// Vaults that were set aside have to be deleted. This stays true if a crash comes first.
@@ -138,7 +135,7 @@ pub fn create(
             replaced_backup_keys: (contents.replaced_backup_keys.iter())
                 .map(|replaced| crypto::seal(&keys.items, BACKUP_KEY, replaced.reveal()))
                 .collect(),
-            kept_up_to: contents.kept_up_to,
+            history: contents.history.clone(),
             made: now(),
             old_vaults_must_go: false,
             summaries: Vec::new(),
@@ -146,7 +143,6 @@ pub fn create(
         },
         items: Vec::new(),
         on_disk: [0; 32],
-        is_partial: false,
     };
     for entry in &contents.items {
         store.set(entry.id, &entry.item, entry.changed, &keys.items)?;
@@ -263,42 +259,6 @@ impl Store {
         Self::parse(path, &files::read(path, MOST_IN_FILE as u64)?, items)
     }
 
-    /// What can still be read after [`Store::load`] found damage, and what can't. The list of items
-    /// has to be fine, or nothing can.
-    ///
-    /// This store refuses all changes, so that the damaged file stays as it is. To go on, save its
-    /// [`Store::contents`], restore a backup, and add them to that with [`Store::add_all`].
-    pub fn load_undamaged(path: &Path, key: &Key) -> Result<(Self, Vec<Summary>)> {
-        let file = files::read(path, MOST_IN_FILE as u64)?;
-        let (header, list, mut rest) = split_list(&file, key)?;
-        let sizes: Vec<u32> = list.seals.iter().map(|seal| seal.size).collect();
-        let mut store = Self {
-            path: path.to_owned(),
-            header: *header,
-            list,
-            // Nothing in place of those that were cut off.
-            items: (sizes.iter())
-                .map(|size| take(&mut rest, *size as usize).unwrap_or_default().to_vec())
-                .collect(),
-            on_disk: crypto::sha256(&file),
-            is_partial: true,
-        };
-        let mut damaged = Vec::new();
-        for place in (0..store.items.len()).rev() {
-            let is_right = crypto::sha256(&store.items[place]) == store.list.seals[place].hash;
-            if !is_right || store.open_item(place, key).is_err() {
-                damaged.push(store.take_out(place));
-            }
-        }
-        damaged.reverse();
-        Ok((store, damaged))
-    }
-
-    /// Whether this came from [`Store::load_undamaged`].
-    pub fn is_partial(&self) -> bool {
-        self.is_partial
-    }
-
     fn parse(path: &Path, file: &[u8], key: &Key) -> Result<Self> {
         let (header, list, mut rest) = split_list(file, key)?;
         let mut items = Vec::with_capacity(list.seals.len());
@@ -318,7 +278,6 @@ impl Store {
             list,
             items,
             on_disk: crypto::sha256(file),
-            is_partial: false,
         })
     }
 
@@ -347,7 +306,7 @@ impl Store {
             replaced_backup_keys: (self.replaced_backup_keys(key)?.iter())
                 .map(|key| key.bytes().into())
                 .collect(),
-            kept_up_to: self.list.kept_up_to,
+            history: self.list.history.clone(),
         })
     }
 
@@ -391,7 +350,8 @@ impl Store {
             for entry in new {
                 let is_taken = next.place(entry.id).is_some();
                 let id = if is_taken { ItemId::random() } else { entry.id };
-                next.set(id, &entry.item, entry.changed, key)?;
+                // The clock of the other computer may be wrong, and nothing is newer than now.
+                next.set(id, &entry.item, entry.changed.min(now()), key)?;
             }
             Ok(())
         })
@@ -400,15 +360,11 @@ impl Store {
     pub fn remove(&mut self, id: ItemId, key: &Key) -> Result<()> {
         let place = self.place(id).ok_or(Error::NotFound)?;
         self.change(key, |next| {
-            next.take_out(place);
+            next.list.summaries.remove(place);
+            next.list.seals.remove(place);
+            next.items.remove(place);
             Ok(())
         })
-    }
-
-    fn take_out(&mut self, place: usize) -> Summary {
-        self.list.seals.remove(place);
-        self.items.remove(place);
-        self.list.summaries.remove(place)
     }
 
     /// The key that encrypts backups.
@@ -416,16 +372,16 @@ impl Store {
         open_key(key, BACKUP_KEY, &self.list.backup_key)
     }
 
-    /// All that were used before it. No backup made with them should be left.
+    /// All that were used before it. No backup that this vault made with them should be left.
     pub fn replaced_backup_keys(&self, key: &Key) -> Result<Vec<Key>> {
         (self.list.replaced_backup_keys.iter())
             .map(|sealed| open_key(key, BACKUP_KEY, sealed))
             .collect()
     }
 
-    /// Backups up to this number must stay until [`Store::confirm_restore`].
-    pub fn kept_up_to(&self) -> Option<u64> {
-        self.list.kept_up_to
+    /// Which backups are older states of this vault.
+    pub fn history(&self) -> &History {
+        &self.list.history
     }
 
     /// When this vault was made, in seconds since 1970.
@@ -437,7 +393,7 @@ impl Store {
     /// to go: see [`crate::setup::confirm_restore`].
     pub fn confirm_restore(&mut self, key: &Key) -> Result<()> {
         self.change(key, |next| {
-            next.list.kept_up_to = None;
+            next.list.history.keeps_before = false;
             next.list.old_vaults_must_go = true;
             Ok(())
         })
@@ -466,7 +422,7 @@ impl Store {
         let old = std::mem::replace(&mut self.list.backup_key, sealed);
         self.list.replaced_backup_keys.push(old);
         // The old code opens them, so they go too.
-        self.list.kept_up_to = None;
+        self.list.history.keeps_before = false;
         Ok(())
     }
 
@@ -474,11 +430,19 @@ impl Store {
         (self.list.summaries.iter()).position(|summary| summary.id == id)
     }
 
+    /// Refused if the file isn't the one that this store last saw.
+    pub fn check_file(&self) -> Result<()> {
+        if crypto::sha256(&files::read(&self.path, MOST_IN_FILE as u64)?) == self.on_disk {
+            Ok(())
+        } else {
+            Err(Error::Refused(
+                "the vault file has changed, so load it again",
+            ))
+        }
+    }
+
     /// Edits a copy and saves it, so that nothing changes if any of it fails.
     fn change(&mut self, key: &Key, edit: impl FnOnce(&mut Self) -> Result<()>) -> Result<()> {
-        if self.is_partial {
-            return Err(Error::Refused("parts of the vault file are damaged"));
-        }
         // Saving with a wrong key would make the whole vault unreadable.
         self.backup_key(key)?;
         let mut next = Self {
@@ -487,15 +451,10 @@ impl Store {
             list: self.list.clone(),
             items: self.items.clone(),
             on_disk: self.on_disk,
-            is_partial: false,
         };
         edit(&mut next)?;
         // Otherwise this could bring back an old password, or lose what another vault saved.
-        if crypto::sha256(&files::read(&self.path, MOST_IN_FILE as u64)?) != self.on_disk {
-            return Err(Error::Refused(
-                "the vault file has changed, so load it again",
-            ));
-        }
+        self.check_file()?;
         next.write(key, |_| Ok(()))?;
         *self = next;
         Ok(())
@@ -586,7 +545,7 @@ fn unlock_key(
 
 /// The same letters can be other bytes on another system, such as é in one piece, or as e and an
 /// accent. This makes them the same everywhere (Unicode calls it NFKC).
-fn normalized(password: &SecretString) -> SecretString {
+pub(crate) fn normalized(password: &SecretString) -> SecretString {
     let characters =
         || ComposingNormalizerBorrowed::new_nfkc().normalize_iter(password.reveal().chars());
     // Never grows, which would leave a copy behind.
@@ -686,10 +645,7 @@ fn open_root(header: &[u8; HEADER], password: &SecretString, device: &Key) -> Re
 
 fn open_key(key: &Key, context: &[u8], sealed: &[u8]) -> Result<Key> {
     let plain = crypto::open(key, context, sealed)?;
-    if plain.reveal().len() != KEY_SIZE {
-        return Err(Error::Damaged("a key has the wrong size"));
-    }
-    Ok(Key::fill(|own| own.copy_from_slice(plain.reveal())))
+    Key::from_slice(plain.reveal()).ok_or(Error::Damaged("a key has the wrong size"))
 }
 
 /// Splits the first `size` bytes off `data`.
@@ -899,46 +855,6 @@ mod tests {
     }
 
     #[test]
-    fn one_damaged_item_leaves_the_others() {
-        let mut vault = vault();
-        let key = &vault.keys.items;
-        for name in ["one", "two", "three"] {
-            vault.store.put(None, &login(name, "a"), key).unwrap();
-        }
-        let ids: Vec<_> = vault
-            .store
-            .list()
-            .iter()
-            .map(|summary| summary.id)
-            .collect();
-        let (start, items) = parts(&vault);
-        let file = fs::read(&vault.path).unwrap();
-        let mut changed = file.clone();
-        changed[start.len() + items[0].len() + 100] ^= 1;
-        // The last one is missing, except for a few bytes.
-        let cut = &file[..file.len() - items[2].len() + 9];
-        for (damaged, file) in [(1, &changed[..]), (2, cut)] {
-            assert!(is_damaged(vault.try_file(file)));
-            let (mut store, lost) = Store::load_undamaged(&vault.path, key).unwrap();
-            assert!(store.is_partial());
-            assert_eq!((lost.len(), lost[0].id), (1, ids[damaged]));
-            let left: Vec<_> = ids.iter().filter(|id| **id != ids[damaged]).collect();
-            assert!(store.list().iter().map(|summary| &summary.id).eq(left));
-            assert_eq!(store.contents(key).unwrap().items.len(), 2);
-
-            let refused = store.put(None, &passkey(), key);
-            assert!(matches!(refused, Err(Error::Refused(_))));
-            assert!(store.remove(ids[0], key).is_err());
-            assert!(store.add_all(&[Entry::new(passkey())], key).is_err());
-            assert_eq!(fs::read(&vault.path).unwrap(), file);
-        }
-        // Nothing can be told without the list.
-        changed[HEADER + 10] ^= 1;
-        fs::write(&vault.path, changed).unwrap();
-        assert!(is_damaged(Store::load_undamaged(&vault.path, key)));
-    }
-
-    #[test]
     fn a_new_file_has_to_open_with_the_password() {
         let mut vault = vault();
         let key = &vault.keys.items;
@@ -965,9 +881,11 @@ mod tests {
         assert!(check("wrong", &backup_key, &right).is_err());
         assert!(check("right", &Key::random(), &right).is_err());
         assert!(check("right", &backup_key, &Contents::default()).is_err());
-        let changes: [fn(&mut Contents); 3] = [
+        let changes: [fn(&mut Contents); 5] = [
             |other| other.items[0].changed += 1,
-            |other| other.kept_up_to = Some(1),
+            |other| other.history.keeps_before = true,
+            |other| other.history.line[0] ^= 1,
+            |other| other.history.before.push([1; 32]),
             |other| other.replaced_backup_keys.push([1; 32][..].into()),
         ];
         for change in changes {
@@ -1157,6 +1075,16 @@ mod tests {
         let items = [passkey(), large].map(Entry::new);
         assert!(vault.store.add_all(&items, key).is_err());
         assert!(vault.store.list().is_empty());
+        assert_eq!(fs::read(&vault.path).unwrap(), before);
+    }
+
+    #[test]
+    fn more_than_a_file_may_have_is_not_saved() {
+        let mut vault = vault();
+        let before = fs::read(&vault.path).unwrap();
+        vault.store.items.push(vec![0; MOST_IN_FILE]);
+        let result = vault.store.write(&vault.keys.items, |_| Ok(()));
+        assert!(matches!(result, Err(Error::Refused(_))));
         assert_eq!(fs::read(&vault.path).unwrap(), before);
     }
 
