@@ -66,8 +66,9 @@ Promise.all([ports, broadcast, loaded]).then(([ports, broadcast]) => fetch("/rep
 "#;
 
 /// Laying out this many boxes inside each other takes more stack than there is. That ends the
-/// process at once on every system, and Rust can't catch it like a panic.
-const CRASH: &str = r#"document.body.innerHTML = "<div>".repeat(10000);"#;
+/// process at once on every system, and Rust can't catch it like a panic. Twice as many would take
+/// four times as long, which is minutes on a slow computer.
+const CRASH: &str = r#"document.body.innerHTML = "<div>".repeat(6000);"#;
 
 /// Lets a frame from another site crash, then opens a normal page in it.
 const PAGE_AROUND_CRASH: &str = r#"<!DOCTYPE html>
@@ -682,7 +683,7 @@ fn a_crashed_page_does_not_load_again_by_itself() {
     let crashes = browser.crashes();
     let opened = reports.recv_timeout(Duration::from_secs(120));
     // The page needs long to crash on a slow computer.
-    let crashed = crashes.recv_timeout(Duration::from_secs(120));
+    let crashed = crashes.recv_timeout(Duration::from_secs(300));
     // Long enough to load the page again and crash again.
     let opened_again = reports.recv_timeout(Duration::from_secs(10));
     let ended = browser.0.try_wait().unwrap();
@@ -1504,7 +1505,7 @@ fn wait_for_reports(
 ) -> BTreeMap<String, String> {
     let mut results = BTreeMap::new();
     while results.len() < count {
-        match reports.recv_timeout(Duration::from_secs(120)) {
+        match reports.recv_timeout(Duration::from_secs(300)) {
             Ok((site, report)) => results.insert(site, report),
             Err(_) => break,
         };
