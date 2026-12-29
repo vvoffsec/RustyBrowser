@@ -22,6 +22,8 @@ struct Person {
     time: Cell<Time>,
     /// How long each answer takes.
     thinks: Cell<Duration>,
+    /// What the window would show about backups: none that works, or what was found.
+    backups: RefCell<Vec<Option<Notices>>>,
 }
 
 impl Person {
@@ -54,6 +56,10 @@ impl Surroundings for Rc<Person> {
         self.choices.replace(choices.to_vec());
         self.wait(self.thinks.get());
         self.choice.get()
+    }
+
+    fn hears_about_backups(&mut self, found: crate::Result<Notices>) {
+        self.backups.borrow_mut().push(found.ok());
     }
 
     fn time(&self) -> Time {
@@ -90,7 +96,8 @@ fn setup() -> Setup {
             steady: Instant::now(),
             of_day: 1_000_000,
         }),
-        thinks: Cell::default(),
+        thinks: Cell::new(TIME_TO_READ),
+        backups: RefCell::default(),
     });
     let key = Key::fill(|own| own.copy_from_slice(device.key.bytes()));
     Setup {
@@ -110,7 +117,7 @@ impl Setup {
 
     /// Unlocks the vault. The time will run out while the next question is open.
     fn answer_slowly(&mut self) {
-        self.person.thinks.set(Duration::ZERO);
+        self.person.thinks.set(TIME_TO_READ);
         self.session.lock();
         self.found(SITE);
         self.wait(OPEN_FOR - MINUTE);
@@ -149,7 +156,7 @@ impl Setup {
 
     fn found(&mut self, url: &str) -> Vec<Offer> {
         match self.find(url) {
-            Answer::Logins(offers) => offers,
+            Answer::Logins { offers, .. } => offers,
             answer => panic!("{answer:?}"),
         }
     }
@@ -438,6 +445,33 @@ fn sign_ins_need_one_unlock() {
 }
 
 #[test]
+fn the_window_hears_about_backups() {
+    let mut setup = setup();
+    setup.save(SITE, "me", "one");
+    assert_eq!(setup.person.backups.take(), [Some(Notices::default())]);
+
+    // Something else is in the way.
+    std::fs::remove_dir_all(&setup.places.backups).unwrap();
+    std::fs::write(&setup.places.backups, "").unwrap();
+    let answer = setup.session.handle(Request::SaveLogin {
+        page: page(SITE),
+        username: "me".into(),
+        password: "two".into(),
+    });
+    assert!(matches!(
+        answer,
+        Answer::Saved {
+            backed_up: false,
+            ..
+        }
+    ));
+    assert_eq!(setup.person.backups.take(), [None]);
+    setup.session.lock();
+    setup.found(SITE);
+    assert_eq!(setup.person.backups.take(), [None]);
+}
+
+#[test]
 fn every_change_is_backed_up() {
     let mut setup = setup();
     setup.save(SITE, "someone", "hunter2");
@@ -464,7 +498,7 @@ const MINUTE: Duration = Duration::from_secs(60);
 
 #[test]
 fn a_password_from_https_never_goes_over_http() {
-    for old in ["http://example.com", "http://www.example.com:8080"] {
+    for old in ["http://example.com", "http://example.com:80"] {
         let mut setup = setup();
         let id = setup.save(old, "someone", "old");
         assert_eq!(setup.fill(old, id).unwrap(), "old");
@@ -550,26 +584,28 @@ fn trying_many_sites_needs_the_password() {
     setup.save(SITE, "someone", "hunter2");
     setup.questions();
     let url = |number: usize| format!("https://site{number}.com");
-    for number in 0..30 {
+    // Saving counted the first one.
+    for number in 1..30 {
         for _ in 0..2 {
             assert!(setup.found(&url(number)).is_empty());
         }
     }
     assert_eq!(setup.questions(), 0);
     setup.person.password.replace(None);
-    assert_eq!(setup.find(SITE), Answer::Refused(Reason::Declined));
+    assert_eq!(setup.find(&url(30)), Answer::Refused(Reason::Declined));
     assert_eq!(setup.questions(), 1);
     // Those that were asked for already say nothing new.
     assert!(setup.found(&url(3)).is_empty());
+    assert_eq!(setup.found(SITE).len(), 1);
 
     setup.person.password.replace(Some(PASSWORD));
-    assert_eq!(setup.found(SITE).len(), 1);
+    assert!(setup.found(&url(30)).is_empty());
     assert_eq!(setup.questions(), 1);
     for number in 0..29 {
         assert!(setup.found(&url(number)).is_empty());
     }
     setup.wait(5 * MINUTE);
-    assert!(setup.found(&url(30)).is_empty());
+    assert!(setup.found(&url(31)).is_empty());
     assert_eq!(setup.questions(), 0);
 }
 
@@ -729,7 +765,7 @@ fn questions_show_no_tricks() {
             warning: None,
         },
         username: clean.clone(),
-        replaces: false,
+        replaces: None,
     };
     assert_eq!(asked.last(), Some(&expected));
     assert_eq!(setup.found(SITE)[0].username, clean.text());
@@ -820,11 +856,11 @@ fn a_login_form_alone_asks_nothing() {
     assert_eq!(setup.questions(), 0);
     setup.save(SITE, "someone", "hunter2");
     setup.questions();
-    assert!(matches!(setup.look(SITE, false), Answer::Logins(offers) if offers.len() == 1));
+    assert!(matches!(setup.look(SITE, false), Answer::Logins { offers, .. } if offers.len() == 1));
     // Trying many websites this way is limited too.
     for number in 1..30 {
         let answer = setup.look(&format!("https://site{number}.com"), false);
-        assert_eq!(answer, Answer::Logins(vec![]));
+        assert!(matches!(answer, Answer::Logins { offers, .. } if offers.is_empty()));
     }
     assert_eq!(setup.look("https://example.net", false), locked);
     assert_eq!(setup.questions(), 0);
@@ -922,9 +958,7 @@ fn many_tabs_ask_once_for_the_sign_ins() {
 fn a_full_disk_does_not_stop_reading() {
     let mut setup = setup();
     let id = setup.save(SITE, "someone", "hunter2");
-    // Nothing can be written if this isn't a file.
-    let new_file = setup.places.folder.join("vault.new");
-    std::fs::create_dir_all(new_file.join("in the way")).unwrap();
+    let _full = files::full_disk();
     for number in 0..11 {
         let answer = setup.session.handle(Request::SaveLogin {
             page: page(SITE),
@@ -1123,7 +1157,7 @@ fn the_button_works_while_the_vault_waits() {
         }
         assert!(is_open());
     });
-    setup.session.serve(&connection);
+    setup.session.serve(connection);
     browser.join().unwrap();
 
     // Nobody is asked once the browser is gone.
@@ -1132,4 +1166,466 @@ fn the_button_works_while_the_vault_waits() {
     assert_eq!(setup.find(SITE), Answer::Refused(Reason::Declined));
     assert!(setup.session.unlock_by_person().is_err());
     assert_eq!(setup.questions(), 0);
+}
+
+fn load(site: &str) -> Request {
+    Request::LoadSignIn { site: site.into() }
+}
+
+fn hint(site: &str) -> Request {
+    Request::MightHaveSignIn { site: site.into() }
+}
+
+fn save_sign_in(site: &str, cookies: &[u8]) -> Request {
+    Request::SaveSignIn {
+        site: site.into(),
+        cookies: cookies.into(),
+    }
+}
+
+/// One of everything that is for a website.
+fn have_everything(setup: &mut Setup) {
+    setup.save(SITE, "someone", "hunter2");
+    setup.create_passkey(SITE, "example.com", vec![]);
+    setup.session.handle(load(SITE));
+    setup.session.handle(save_sign_in(SITE, b"cookie"));
+}
+
+/// Every request that looks something up for a website, as `https://` and this host.
+fn lookups(host: &str) -> Vec<Request> {
+    let url = format!("https://{host}");
+    vec![
+        Request::FindLogins {
+            page: page(&url),
+            ask: false,
+        },
+        Request::FindLogins {
+            page: page(&url),
+            ask: true,
+        },
+        Request::FillLogin {
+            page: page(&url),
+            id: ItemId([0; 16]),
+        },
+        Request::SaveLogin {
+            page: page(&url),
+            username: "someone".into(),
+            password: "new".into(),
+        },
+        Request::SignWithPasskey {
+            page: page(&url),
+            rp_id: host.into(),
+            allowed: vec![],
+            client_data_hash: [1; 32],
+        },
+        Request::CreatePasskey {
+            page: page(&url),
+            rp_id: host.into(),
+            rp_name: "Example".into(),
+            user_handle: vec![1],
+            user_name: "someone".into(),
+            user_display_name: "Someone".into(),
+            algorithms: vec![-7],
+            excluded: vec![],
+            client_data_hash: [1; 32],
+        },
+        hint(&url),
+        load(&url),
+    ]
+}
+
+#[test]
+fn a_paused_vault_says_nothing_about_any_site() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.person.agrees.set(false);
+    for number in 0..10 {
+        let answer = setup.session.handle(Request::SaveLogin {
+            page: page(&format!("https://site{number}.com")),
+            username: "someone".into(),
+            password: "new".into(),
+        });
+        assert_eq!(answer, Answer::Refused(Reason::Declined));
+    }
+    setup.questions();
+    for host in ["example.com", "example.net"] {
+        for request in lookups(host) {
+            let answer = setup.session.handle(request.clone());
+            assert_eq!(answer, Answer::Refused(Reason::Paused), "{request:?}");
+        }
+    }
+    assert_eq!(setup.questions(), 0);
+    // Nothing is lost meanwhile.
+    let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
+    assert_eq!(answer, Answer::Done);
+}
+
+#[test]
+fn all_requests_share_the_limit_of_sites() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    for number in 1..30 {
+        let host = format!("site{number}.com");
+        let answer = setup.sign(&format!("https://{host}"), &host);
+        assert_eq!(answer, Answer::Refused(Reason::NotFound));
+    }
+    setup.questions();
+    setup.person.password.replace(None);
+    // One without anything, and one that has something.
+    setup.import(&["https://google.com"], "someone");
+    for host in ["example.net", "google.com"] {
+        let answer = setup.sign(&format!("https://{host}"), host);
+        assert_eq!(answer, Answer::Refused(Reason::Declined));
+        let answer = setup.look(&format!("https://{host}"), false);
+        assert_eq!(answer, Answer::Refused(Reason::Locked));
+    }
+    assert_eq!(setup.questions(), 2);
+    // Those that were asked for already say nothing new.
+    assert_eq!(setup.found(SITE).len(), 1);
+}
+
+#[test]
+fn looking_for_many_sign_ins_needs_the_password() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let key = Key::fill(|own| own.copy_from_slice(setup.device.key.bytes()));
+    setup.session = Session::new(setup.places.clone(), key, setup.person.clone());
+    setup.questions();
+    let site = |number: usize| format!("https://site{number}.com");
+    // As many as a browser may need when it opens all tabs of last time.
+    for number in 0..300 {
+        let answer = setup.session.handle(hint(&site(number)));
+        assert_eq!(answer, Answer::MightHaveSignIn(false));
+    }
+    for url in [SITE, "https://example.net"] {
+        let answer = setup.session.handle(hint(url));
+        assert_eq!(answer, Answer::Refused(Reason::Locked));
+    }
+    assert_eq!(setup.questions(), 0);
+    let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
+    assert_eq!(setup.questions(), 1);
+    // The passwords have a limit of their own, and are still locked.
+    assert!(setup.session.items.is_none());
+
+    for number in 1..300 {
+        let answer = setup.session.handle(load(&site(number)));
+        assert_eq!(answer, Answer::SignIn(None));
+    }
+    assert_eq!(setup.questions(), 0);
+    setup.person.password.replace(None);
+    let answer = setup.session.handle(load("https://example.net"));
+    assert_eq!(answer, Answer::Refused(Reason::Declined));
+    // Other tabs don't ask again.
+    let answer = setup.session.handle(load("https://example.org"));
+    assert_eq!(answer, Answer::Refused(Reason::Paused));
+    assert_eq!(setup.questions(), 1);
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
+    setup.wait(5 * MINUTE);
+    let answer = setup.session.handle(load("https://example.org"));
+    assert_eq!(answer, Answer::SignIn(None));
+}
+
+#[test]
+fn another_host_gets_a_login_of_its_own() {
+    let mut setup = setup();
+    let id = setup.save(SITE, "admin", "real");
+    let blog = setup.save("https://blog.example.com", "admin", "other");
+    assert_ne!(blog, id);
+    assert_eq!(setup.fill(SITE, id).unwrap(), "real");
+    // Each keeps its own from now on.
+    assert_eq!(setup.save(SITE, "admin", "newer"), id);
+    assert_eq!(setup.save("https://blog.example.com", "admin", "x"), blog);
+    assert_eq!(setup.fill(SITE, id).unwrap(), "newer");
+}
+
+impl Setup {
+    /// Puts a login in the vault as an import does.
+    fn import(&mut self, addresses: &[&str], username: &str) -> ItemId {
+        let login = Login {
+            name: "imported".into(),
+            addresses: (addresses.iter())
+                .map(|url| Address {
+                    url: (*url).into(),
+                    matching: Matching::WholeSite,
+                })
+                .collect(),
+            username: username.into(),
+            password: "old".into(),
+            ..Login::default()
+        };
+        let open = self.session.opened().unwrap();
+        open.store
+            .put(None, &Item::Login(login), &open.key)
+            .unwrap()
+    }
+
+    /// Saves a new password, and returns what the question said about the old one.
+    fn replaced(&mut self, url: &str, username: &str) -> (ItemId, Option<Replaced>) {
+        let id = self.save(url, username, "new");
+        match self.person.asked.take().pop() {
+            Some(Question::SaveLogin { replaces, .. }) => (id, replaces),
+            question => panic!("{question:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_long_list_of_logins_still_fits_in_an_answer() {
+    let mut setup = setup();
+    setup.save("https://google.com", "related", "hunter2");
+    let own = setup.save("https://login.youtube.com", "own", "hunter2");
+    let open = setup.session.opened().unwrap();
+    let entries: Vec<_> = (0..4000)
+        .map(|_| {
+            crate::model::Entry::new(Item::Login(Login {
+                name: "\u{1f511}".repeat(100),
+                username: "\u{1f511}".repeat(100),
+                addresses: vec![Address {
+                    url: "https://www.youtube.com".into(),
+                    matching: Matching::WholeSite,
+                }],
+                ..Login::default()
+            }))
+        })
+        .collect();
+    open.store.add_all(&entries, &open.key).unwrap();
+    let answer = setup.find("https://login.youtube.com");
+    assert!(encode(&answer).is_ok());
+    let Answer::Logins { offers, more } = answer else {
+        panic!("{answer:?}");
+    };
+    assert_eq!((offers[0].id, more), (own, true));
+    assert!(offers.iter().all(|offer| offer.username != "related"));
+}
+
+#[test]
+fn a_click_for_the_last_question_does_not_answer_the_next() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    setup.person.thinks.set(Duration::from_millis(100));
+    let answer = setup.session.handle(Request::SaveLogin {
+        page: page("https://evil.net"),
+        username: "someone".into(),
+        password: "new".into(),
+    });
+    assert_eq!(answer, Answer::Refused(Reason::Declined));
+}
+
+/// A person who can be told what to do from another thread, with a clock that goes only when told.
+#[cfg(unix)]
+#[derive(Clone)]
+struct Remote(Arc<RemoteState>);
+
+#[cfg(unix)]
+struct RemoteState {
+    start: Time,
+    seconds: std::sync::atomic::AtomicU64,
+    types: AtomicBool,
+    asked: std::sync::atomic::AtomicUsize,
+    ended: AtomicBool,
+    /// How often the vault looked at the clock.
+    looked: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(unix)]
+impl Surroundings for Remote {
+    fn password(&mut self, _: &Question, _: bool, _: &Limit) -> Option<SecretString> {
+        self.0.asked.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .types
+            .load(Ordering::Relaxed)
+            .then(|| PASSWORD.into())
+    }
+
+    fn agrees(&mut self, _: &Question, _: &Limit) -> bool {
+        false
+    }
+
+    fn choose(&mut self, _: &Shown, _: &[Choice], _: &Limit) -> Option<usize> {
+        None
+    }
+
+    fn hears_about_backups(&mut self, _: crate::Result<Notices>) {}
+
+    fn time(&self) -> Time {
+        self.0.looked.fetch_add(1, Ordering::Relaxed);
+        let seconds = self.0.seconds.load(Ordering::Relaxed);
+        Time {
+            steady: self.0.start.steady + Duration::from_secs(seconds),
+            of_day: self.0.start.of_day + seconds,
+        }
+    }
+}
+
+#[cfg(unix)]
+struct Browser(std::os::unix::net::UnixStream);
+
+#[cfg(unix)]
+impl Browser {
+    fn send(&mut self, message: &[u8]) {
+        use std::io::Write;
+        let size = (message.len() as u32).to_le_bytes();
+        self.0.write_all(&[&size[..], message].concat()).unwrap();
+    }
+
+    fn receive(&mut self) -> Answer {
+        use std::io::Read;
+        let mut size = [0; 4];
+        self.0.read_exact(&mut size).unwrap();
+        let mut answer = vec![0; u32::from_le_bytes(size) as usize];
+        self.0.read_exact(&mut answer).unwrap();
+        decode(&answer).unwrap()
+    }
+
+    fn ask(&mut self, request: &Request) -> Answer {
+        self.send(&encode(request).unwrap());
+        self.receive()
+    }
+}
+
+/// Runs an open vault that the browser given here uses. Returns whether the items were locked.
+#[cfg(unix)]
+fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &UnlockButton) + Send) -> bool {
+    let old = setup();
+    let remote = Remote(Arc::new(RemoteState {
+        start: old.person.time(),
+        seconds: 0.into(),
+        types: true.into(),
+        asked: 0.into(),
+        ended: false.into(),
+        looked: 0.into(),
+    }));
+    let key = Key::fill(|own| own.copy_from_slice(old.device.key.bytes()));
+    let mut session = Session::new(old.places.clone(), key, remote.clone());
+    session.unlock_by_person().unwrap();
+    let button = session.unlock_button();
+    let (connection, browser) = crate::launch::connection_for_tests();
+    std::thread::scope(|scope| {
+        let state = remote.0.clone();
+        scope.spawn(move || browser_does(&mut Browser(browser), &remote, &button));
+        session.serve(connection);
+        state.ended.store(true, Ordering::Relaxed);
+    });
+    session.items.is_none()
+}
+
+#[cfg(unix)]
+#[test]
+fn messages_without_sense_do_not_keep_the_vault_open() {
+    let locked = serve_browser(|browser, remote, _| {
+        let mut nonsense = |seconds| {
+            remote.0.seconds.store(seconds, Ordering::Relaxed);
+            browser.send(b"\xff");
+            assert_eq!(browser.receive(), Answer::Refused(Reason::Invalid));
+        };
+        nonsense(0);
+        nonsense(OPEN_FOR.as_secs());
+        nonsense(OPEN_FOR.as_secs());
+        // The end of the connection mustn't be what locks it.
+        nonsense(0);
+    });
+    assert!(locked);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_browser_that_does_not_read_cannot_stop_the_vault() {
+    let locked = serve_browser(|browser, remote, button| {
+        let seconds = |seconds| remote.0.seconds.store(seconds, Ordering::Relaxed);
+        let wait_until = |done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < 10 * LOOK_EVERY, "the vault does nothing");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        // More than the system keeps for a reader.
+        let cookies = vec![1; 1024 * 1024];
+        assert_eq!(browser.ask(&save_sign_in(SITE, &cookies)), Answer::Done);
+        // Soon it has to be locked, which is sooner than the vault gives up on the browser.
+        let start = (OPEN_FOR - Duration::from_secs(10)).as_secs();
+        seconds(start);
+        browser.send(&encode(&load(SITE)).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        seconds(OPEN_FOR.as_secs());
+        // It looks for two reasons, and one of them is to lock.
+        let looked = || remote.0.looked.load(Ordering::Relaxed);
+        let before = looked();
+        wait_until(&|| looked() >= before + 3);
+        // The end mustn't be what locks it.
+        seconds(start);
+        remote.0.types.store(false, Ordering::Relaxed);
+        button.press();
+        wait_until(&|| remote.0.asked.load(Ordering::Relaxed) == 2);
+        assert!(!remote.0.ended.load(Ordering::Relaxed));
+        // The connection is still open here.
+        seconds(start + SEND_LIMIT.as_secs());
+        wait_until(&|| remote.0.ended.load(Ordering::Relaxed));
+    });
+    assert!(locked);
+}
+
+#[test]
+fn the_question_names_everything_that_a_new_password_is_for() {
+    let mut setup = setup();
+    setup.found(SITE);
+    let shown = |text: &str| Shown {
+        text: text.into(),
+        warning: None,
+    };
+    let (id, replaces) = setup.replaced(SITE, "new");
+    assert_eq!(replaces, None);
+    let expected = Replaced {
+        login: Name::new("example.com"),
+        address: shown("example.com"),
+        also_for: vec![],
+    };
+    assert_eq!(setup.replaced(SITE, "new"), (id, Some(expected)));
+
+    let several = setup.import(
+        &[
+            "http://example.com/login",
+            "https://evil.net/a?b",
+            "https://www.example.com",
+            "https://evil.net/c",
+            "http://nas:5000",
+            "nonsense",
+        ],
+        "several",
+    );
+    let open = setup.session.opened().unwrap();
+    let Item::Login(mut login) = open.store.get(several, &open.key).unwrap() else {
+        panic!("no login");
+    };
+    login.approved_sites.push("youtube.com".into());
+    login.addresses.push(Address {
+        url: "https://never.net".into(),
+        matching: Matching::Never,
+    });
+    open.store
+        .put(Some(several), &Item::Login(login), &open.key)
+        .unwrap();
+    // One without other websites is better, wherever it is in the list.
+    setup.import(&["https://www.example.com"], "several");
+    let many: Vec<String> = (0..6).map(|n| format!("https://other{n}.net")).collect();
+    let mut many: Vec<&str> = many.iter().map(String::as_str).collect();
+    many.push(SITE);
+    let too_many = setup.import(&many, "many");
+
+    let expected = Replaced {
+        login: Name::new("imported"),
+        address: shown("http://example.com"),
+        also_for: ["evil.net", "http://nas:5000", "youtube.com"]
+            .map(shown)
+            .to_vec(),
+    };
+    assert_eq!(setup.replaced(SITE, "several"), (several, Some(expected)));
+    let (_, replaces) = setup.replaced("https://www.example.com", "several");
+    assert_eq!(replaces.unwrap().also_for, []);
+    // Those can't be shown, so that login stays as it is.
+    let (id, replaces) = setup.replaced(SITE, "many");
+    assert_ne!(id, too_many);
+    assert_eq!(replaces, None);
+    assert_eq!(setup.fill(SITE, too_many).unwrap(), "old");
 }

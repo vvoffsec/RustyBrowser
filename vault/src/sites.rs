@@ -12,8 +12,14 @@ use crate::{Error, Result};
 /// The longest name that the domain name system allows, and the longest part between two dots.
 const LONGEST_HOST: usize = 253;
 const LONGEST_LABEL: usize = 63;
+/// The longest address that is read, in bytes. Reading much longer names takes seconds.
+pub const LONGEST_ADDRESS: usize = 2_000;
 /// How many letters of a user name are shown. Nearly all email addresses are shorter.
 const LONGEST_NAME: usize = 64;
+
+/// Endings for names inside a home or a computer. Nobody hands out names there, so there are no
+/// registrable domains, even though `home.arpa` is on the Public Suffix List.
+const LOCAL_ENDINGS: &[&str] = &["localhost", "local", "internal", "home.arpa"];
 
 /// Websites that belong to the same organization. A login for one of them is offered on the others
 /// after asking. Only add websites that certainly belong together, as registrable domains.
@@ -64,15 +70,15 @@ struct Place {
     port: u16,
     /// The registrable domain, or the host if it has none.
     site: String,
-    /// The host has no registrable domain: an IP address, `localhost`, another name without dots,
-    /// or a public suffix such as `github.io`.
+    /// The host has no registrable domain: an IP address, a name without dots, one whose ending
+    /// isn't on the Public Suffix List, such as `nas.local`, or a public suffix such as `github.io`.
     only_exact: bool,
 }
 
 impl Place {
     fn parse(address: &str) -> Option<Self> {
-        // The URL parser would quietly drop some of these.
-        if address.chars().any(char::is_control) {
+        // The URL parser would quietly drop some of these letters.
+        if address.len() > LONGEST_ADDRESS || address.chars().any(char::is_control) {
             return None;
         }
         let url = Url::parse(address).ok()?;
@@ -88,7 +94,7 @@ impl Place {
         let host = url.host()?;
         let registrable = match host {
             Host::Domain(name) if !is_ordinary_name(name) => return None,
-            Host::Domain(name) => psl::domain_str(name),
+            Host::Domain(name) => registrable_domain(name),
             Host::Ipv4(_) | Host::Ipv6(_) => None,
         };
         let host = host.to_string();
@@ -122,6 +128,17 @@ impl Place {
             self.site == other.site
         }
     }
+}
+
+/// `None` if the ending isn't really on the Public Suffix List. For those, the library would take
+/// the last two parts of any name.
+fn registrable_domain(name: &str) -> Option<&str> {
+    let is_local = LOCAL_ENDINGS.iter().any(|ending| is_within(name, ending));
+    let is_listed = psl::suffix(name.as_bytes()).is_some_and(|ending| ending.is_known());
+    if is_local || !is_listed {
+        return None;
+    }
+    psl::domain_str(name)
 }
 
 /// Refuses names that can't be in the domain name system, and those with a dot at the end.
@@ -220,8 +237,7 @@ pub fn fits(page: &Page, about: &About) -> Fit {
     for address in addresses {
         let saved = Place::parse(&address.url);
         if address.matching == Matching::Never {
-            // An address that can't be read might be the one that the person ruled out.
-            if saved.is_none_or(|saved| saved.host == page.host) {
+            if rules_out(saved.as_ref(), page) {
                 return Fit::No;
             }
             continue;
@@ -247,6 +263,34 @@ pub fn fits(page: &Page, about: &About) -> Fit {
     } else {
         Fit::No
     }
+}
+
+/// Whether an address with [`Matching::Never`] covers a place. It covers the names under its host
+/// too, because whoever has a host can make those.
+fn rules_out(never: Option<&Place>, place: &Place) -> bool {
+    // An address that can't be read might be the one that the person ruled out.
+    never.is_none_or(|never| is_within(&place.host, &never.host))
+}
+
+/// Whether the person ruled out this address of a login, there or with another of its addresses.
+pub fn is_ruled_out(address: &Address, addresses: &[Address]) -> bool {
+    let place = Place::parse(&address.url);
+    address.matching == Matching::Never
+        || addresses.iter().any(|other| {
+            other.matching == Matching::Never
+                && place
+                    .as_ref()
+                    .is_none_or(|place| rules_out(Place::parse(&other.url).as_ref(), place))
+        })
+}
+
+/// Whether a login for the address `first` may also be for `other` without asking the person. Not
+/// if only `other` is without https, because anyone on the same network could read it there.
+pub fn is_same_website(first: &str, other: &str) -> bool {
+    first == other
+        || Place::parse(first)
+            .zip(Place::parse(other))
+            .is_some_and(|(first, other)| first.same_site(&other) && (other.https || !first.https))
 }
 
 /// Moves all addresses of a login to https, for when its password is replaced on a page with https.
@@ -311,6 +355,18 @@ pub fn display(page: &Page) -> Shown {
         format!("{scheme}{host}:{}", page.0.port)
     };
     Shown { text, warning }
+}
+
+/// Where an address of a login leads, for asking about it. Without its other parts, which could
+/// mislead.
+pub fn display_address(address: &str) -> Shown {
+    match Place::parse(address) {
+        Some(place) => display(&Page(place)),
+        None => Shown {
+            text: Name::new(address).text().to_owned(),
+            warning: None,
+        },
+    }
 }
 
 /// The page's host with its real letters, or in punycode and with a warning if those could mislead.
@@ -634,6 +690,29 @@ mod tests {
             assert!(!whole(&saved, &format!("http://{host}:8081")));
             assert_eq!(site(&page(&saved)), host);
         }
+        for host in [
+            "nas.local",
+            "nas.lan",
+            "nas.internal",
+            "nas.home.arpa",
+            "app.localhost",
+            "a.nas.local",
+            "a.nas.home.arpa",
+            "nas.unlisted",
+        ] {
+            let saved = format!("http://{host}:5000");
+            assert!(whole(&saved, &saved));
+            for other in [
+                format!("http://{host}:8080"),
+                format!("http://{host}"),
+                format!("http://other.{host}:5000"),
+            ] {
+                assert!(!whole(&saved, &other), "{other}");
+                assert!(!whole(&other, &saved), "{other}");
+            }
+            assert_eq!(site(&page(&saved)), host);
+            assert!(whole(&format!("http://{host}"), &format!("https://{host}")));
+        }
         assert!(whole("http://192.168.1.1", "https://192.168.1.1"));
         assert!(!whole("http://192.168.1.1", "http://192.168.1.2"));
         assert!(!whole("http://192.168.1.1", "http://10.168.1.1"));
@@ -720,8 +799,55 @@ mod tests {
         assert_eq!(fits(&page("https://www.youtube.com"), &about), Fit::No);
         assert_eq!(fits(&page("https://youtube.com"), &about), Fit::Approved);
 
+        let about = login(&[site, ("https://forum.example.com", Never)], &[]);
+        for (origin, fit) in [
+            ("https://x.forum.example.com", Fit::No),
+            ("https://a.b.forum.example.com:8443", Fit::No),
+            ("https://myforum.example.com", Fit::Yes),
+        ] {
+            assert_eq!(fits(&page(origin), &about), fit, "{origin}");
+        }
+
         let unreadable = login(&[site, ("forum.example.com", Never)], &[]);
         assert_eq!(fits(&page("https://example.com"), &unreadable), Fit::No);
+    }
+
+    #[test]
+    fn only_the_same_website_needs_no_question() {
+        for (first, other, same) in [
+            ("https://example.com/a", "https://www.example.com:81/", true),
+            ("http://example.com", "https://example.com", true),
+            ("https://example.com", "http://example.com", false),
+            ("https://example.com", "https://example.org", false),
+            ("https://google.com", "https://youtube.com", false),
+            ("https://alice.github.io", "https://bob.github.io", false),
+            ("http://nas.local:1", "http://nas.local:2", false),
+            ("https://example.com", "nonsense", false),
+            ("nonsense", "nonsense", true),
+            ("nonsense", "https://example.com", false),
+        ] {
+            assert_eq!(is_same_website(first, other), same, "{first} {other}");
+        }
+    }
+
+    #[test]
+    fn addresses_are_shown_without_their_other_parts() {
+        let shown = |address| display_address(address).text;
+        assert_eq!(shown("https://example.net/example.com?a"), "example.net");
+        assert_eq!(shown("http://nas.local:81/x"), "http://nas.local:81");
+        assert_eq!(shown("androidapp://a.b\n\u{202e}"), "androidapp://a.b");
+    }
+
+    #[test]
+    fn long_addresses_are_never_read() {
+        let long = format!("https://example.com/{}", "a".repeat(LONGEST_ADDRESS - 20));
+        assert!(whole(&long, "https://example.com"));
+        assert!(!whole(&(long + "a"), "https://example.com"));
+        let name = format!("https://{}.example.com", "東".repeat(300_000));
+        let about = login(&[(name.as_str(), WholeSite); 30], &[]);
+        let start = std::time::Instant::now();
+        assert_eq!(fits(&page("https://example.com"), &about), Fit::No);
+        assert!(start.elapsed().as_millis() < 500);
     }
 
     #[test]
@@ -796,6 +922,10 @@ mod tests {
             ("https://127.0.0.1", "0.0.1", false),
             ("https://[::1]", "[::1]", false),
             ("https://intranet", "intranet", false),
+            // Another program may answer on another port, or under another name.
+            ("https://nas.local", "nas.local", false),
+            ("https://a.nas.local", "nas.local", false),
+            ("https://a.nas.home.arpa", "nas.home.arpa", false),
             ("http://localhost:8080", "localhost", true),
             ("https://localhost", "localhost", true),
             ("http://localhost", "example.com", false),
@@ -917,6 +1047,7 @@ mod tests {
                 "github.io",
                 "co.uk",
                 "localhost",
+                "nas.local",
                 "127.0.0.1",
             ]),
             prop::sample::select(vec!["", ":443", ":8080"]),
@@ -953,7 +1084,8 @@ mod tests {
             page.https && approved.contains(&page.site.as_str())
         });
         assert!(!addresses.iter().any(|(url, matching)| {
-            *matching == Never && Place::parse(url).is_none_or(|saved| saved.host == page.host)
+            *matching == Never
+                && Place::parse(url).is_none_or(|saved| is_within(&page.host, &saved.host))
         }));
     }
 

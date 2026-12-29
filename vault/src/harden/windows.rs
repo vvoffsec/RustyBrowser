@@ -114,9 +114,12 @@ unsafe fn lock(start: *const c_void, length: usize) {
                 minimum.saturating_add(more),
                 maximum.saturating_add(more),
             );
-            VirtualLock(start, length);
+            if VirtualLock(start, length) != 0 {
+                return;
+            }
         }
     }
+    super::MAY_BE_SWAPPED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// # Safety
@@ -445,10 +448,10 @@ fn limit_code() -> Result<()> {
 
     // ProhibitDynamicCode: memory can't become code, and code can't be changed.
     set_policy(ProcessDynamicCodePolicy, 1)?;
-    // MitigationOptIn: new libraries need a signature from Microsoft, its store or its hardware
-    // lab. The first covers Windows Hello and the providers for the security chip, which are part
-    // of Windows. The last lets in certified drivers for smart cards; MicrosoftSignedOnly wouldn't.
-    set_policy(ProcessSignaturePolicy, 1 << 2)?;
+    // MicrosoftSignedOnly: new libraries need a signature from Microsoft, as Windows Hello and the
+    // provider for the security chip have. MitigationOptIn would also let in certified drivers for
+    // smart cards, but on Windows Server 2022 it let in a library without any signature.
+    set_policy(ProcessSignaturePolicy, 1)?;
     // NoRemoteImages, NoLowMandatoryLabelImages (files that a sandboxed program could have
     // written) and PreferSystem32Images (so that a planted file can't pose as a Windows library).
     set_policy(ProcessImageLoadPolicy, 1 | 1 << 1 | 1 << 2)?;

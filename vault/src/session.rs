@@ -5,9 +5,10 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
+use url::Url;
 use zeroize::Zeroizing;
 
 use crate::launch::Connection;
@@ -15,7 +16,7 @@ use crate::model::{About, Address, Item, ItemId, Login, Matching, Summary, now};
 use crate::passkeys;
 use crate::protocol::{Answer, Offer, Origins, Reason, Request, decode, encode};
 use crate::secret::{Key, SecretString};
-use crate::setup::{self, Places};
+use crate::setup::{self, Notices, Places};
 use crate::sign_ins::{Hints, SignIns};
 use crate::sites::{self, Fit, Name, Page, Shown};
 use crate::store::{self, Keys, Store};
@@ -28,9 +29,13 @@ const OPEN_FOR: Duration = Duration::from_secs(15 * 60);
 /// so that a program that has taken over the browser can't quietly collect everything.
 const MOST_LOGINS: usize = 10;
 const LOGINS_WITHIN: Duration = Duration::from_secs(5 * 60);
-/// Logins can be looked for on this many different websites in this time. After that the person
-/// has to prove who they are, so that such a program can't quietly try every website there is.
+/// Something can be looked for on this many different websites in this time, whatever it is. After
+/// that the person has to prove who they are, so that such a program can't quietly try every
+/// website there is.
 const MOST_SITES: usize = 30;
+/// The same for sign-ins, which have a count of their own. A browser that opens all tabs of last
+/// time asks for many at once, and that mustn't use up the other limit.
+const MOST_SIGN_IN_SITES: usize = 300;
 const SITES_WITHIN: Duration = Duration::from_secs(5 * 60);
 /// The website can count on it that the person was checked at most this long before a passkey was
 /// made or used.
@@ -46,8 +51,10 @@ const FIRST_PAUSE: Duration = Duration::from_secs(60);
 const MOST_DOUBLINGS: u32 = 6;
 /// Without a refusal for this long, a website starts from zero, as it does when the vault starts.
 const REMEMBER_REFUSALS: Duration = Duration::from_secs(24 * 60 * 60);
-/// The limit for all websites together, as one attacker can have many. They can use it to stop
-/// questions for other websites, so the right password ends it, and [`UnlockButton`] ignores it.
+/// The limit for all websites together, as one attacker can have many. Then nothing can be looked
+/// for either: otherwise the difference between "paused" and "not found" would say what is in the
+/// vault, and nobody would see it. An attacker can use this to stop other websites, so the right
+/// password ends it, and [`UnlockButton`] ignores it.
 const MOST_REFUSALS_ANYWHERE: usize = 10;
 const REFUSALS_ANYWHERE_WITHIN: Duration = Duration::from_secs(15 * 60);
 const PASSWORD_TRIES: usize = 5;
@@ -55,8 +62,18 @@ const PASSWORD_TRIES: usize = 5;
 const LOOK_EVERY: Duration = Duration::from_secs(1);
 /// How many requests are read ahead while a question is open, to notice when the browser closes.
 const MOST_WAITING: usize = 1000;
+/// How long the browser can take to read an answer. After that something is wrong with it.
+const SEND_LIMIT: Duration = Duration::from_secs(60);
+/// An answer by a click that comes sooner after the question was meant for something else, such as
+/// the last question or a page under the window.
+pub const TIME_TO_READ: Duration = Duration::from_millis(500);
 
 const MOST_IN_TEXT: usize = 4096;
+/// So many offers always fit in a message, and nobody reads more.
+const MOST_OFFERS: usize = 100;
+/// A login for more other websites than this never gets a new password, because a question can't
+/// show them all.
+const MOST_OTHER_SITES: usize = 5;
 
 /// What the vault shows the person. All texts are ready to show: see [`Shown`] and [`Name`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,8 +86,10 @@ pub enum Question {
     UnlockSignIns(Shown),
     /// Many logins were filled in a short time.
     ManyLogins(Shown),
-    /// Logins were looked for on many websites in a short time.
+    /// Logins or passkeys were looked for on many websites in a short time.
     ManySites(Shown),
+    /// Sign-ins were looked for on very many websites in a short time.
+    ManySignIns(Shown),
     /// Fill a login on a website that is related to its own.
     FillRelated {
         page: Shown,
@@ -79,8 +98,8 @@ pub enum Question {
     SaveLogin {
         page: Shown,
         username: Name,
-        /// Replaces the password of a login that this website has already.
-        replaces: bool,
+        /// The login that gets the new password, if there is one already.
+        replaces: Option<Replaced>,
     },
     CreatePasskey {
         page: Shown,
@@ -93,6 +112,17 @@ pub enum Question {
         page: Shown,
         user_name: Name,
     },
+}
+
+/// A login whose password will be replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replaced {
+    pub login: Name,
+    /// Its address for the page that asks.
+    pub address: Shown,
+    /// All other websites that will get the new password too. The person may have never seen
+    /// them, if the login was imported. So show every one of them.
+    pub also_for: Vec<Shown>,
 }
 
 /// One of several passkeys that the person can use.
@@ -122,6 +152,15 @@ impl Limit {
 /// what the browser still sent. So look at the [`Limit`] at least ten times a second, and as soon
 /// as it's over, close the question and return, as if the person had closed it. An answer after
 /// that doesn't count.
+///
+/// Questions can come right after each other, and from different websites. A click that was meant
+/// for the last one, or for a page under the window, must not answer the next one:
+/// - Each question starts from nothing, with no button chosen in advance.
+/// - Ignore all clicks and keys until the question could be seen for [`TIME_TO_READ`], also when
+///   the window comes back to the front, and those that began before that.
+///
+/// The session counts a yes or a choice that comes sooner as none. That's only the last resort: it
+/// doesn't know when the window appeared, and the person would have to start again.
 pub trait Surroundings {
     /// Asks for the master password. `None` if the person closes the window.
     fn password(
@@ -133,6 +172,10 @@ pub trait Surroundings {
     fn agrees(&mut self, question: &Question, limit: &Limit) -> bool;
     /// Lets the person pick one of several passkeys. The newest comes first.
     fn choose(&mut self, page: &Shown, choices: &[Choice], limit: &Limit) -> Option<usize>;
+    /// What the check at an unlock, or a backup after a change, has found. An error means that
+    /// there is no new backup. The browser isn't trusted to pass this on, so the window has to show
+    /// it, without waiting for an answer.
+    fn hears_about_backups(&mut self, found: crate::Result<Notices>);
     fn time(&self) -> Time {
         Time {
             steady: Instant::now(),
@@ -191,18 +234,43 @@ impl Refusals {
         *last = now;
     }
 
-    fn is_paused(&mut self, site: &Cause, now: Instant) -> bool {
+    /// Whether nobody may be asked, or anything looked for, whatever website it's about.
+    fn are_all_paused(&mut self, now: Instant) -> bool {
         (self.anywhere).retain(|refused| !is_over(REFUSALS_ANYWHERE_WITHIN, *refused, now));
+        self.anywhere.len() >= MOST_REFUSALS_ANYWHERE || self.waits(&Cause::Broken, now)
+    }
+
+    fn is_paused(&mut self, site: &Cause, now: Instant) -> bool {
+        self.are_all_paused(now) || self.waits(site, now)
+    }
+
+    fn waits(&mut self, cause: &Cause, now: Instant) -> bool {
         (self.by_cause).retain(|_, (_, last)| !is_over(REMEMBER_REFUSALS, *last, now));
-        let waits = |cause| {
-            self.by_cause.get(cause).is_some_and(|(count, last)| {
-                count.checked_sub(MOST_REFUSALS).is_some_and(|more| {
-                    let pause = FIRST_PAUSE * (1 << more.min(MOST_DOUBLINGS));
-                    !is_over(pause, *last, now)
-                })
+        self.by_cause.get(cause).is_some_and(|(count, last)| {
+            count.checked_sub(MOST_REFUSALS).is_some_and(|more| {
+                let pause = FIRST_PAUSE * (1 << more.min(MOST_DOUBLINGS));
+                !is_over(pause, *last, now)
             })
-        };
-        self.anywhere.len() >= MOST_REFUSALS_ANYWHERE || waits(site) || waits(&Cause::Broken)
+        })
+    }
+}
+
+/// The websites that something was looked for on since the person last proved who they are.
+#[derive(Default)]
+struct Searched(Vec<(String, Instant)>);
+
+impl Searched {
+    /// Counts a website. False if there were `most` others already.
+    fn count(&mut self, page: &Page, most: usize, now: Instant) -> bool {
+        let site = sites::site(page);
+        // One that was there already is counted again below, so it always has room.
+        self.0
+            .retain(|(other, when)| other != site && !is_over(SITES_WITHIN, *when, now));
+        let has_room = self.0.len() < most;
+        if has_room {
+            self.0.push((site.to_owned(), now));
+        }
+        has_room
     }
 }
 
@@ -247,13 +315,14 @@ pub struct Session<S> {
     sign_ins: Option<OpenSignIns>,
     /// When logins were filled since the person last proved who they are.
     filled: Vec<Instant>,
-    /// The websites that logins were looked for on since then, and when.
-    searched: Vec<(String, Instant)>,
+    /// Where logins and passkeys were looked for.
+    searched: Searched,
+    searched_sign_ins: Searched,
     refusals: Refusals,
     /// The website that the person was asked about for the current request.
     asked: Option<Cause>,
-    /// Once the sign-ins couldn't be opened, they wait for the next unlock. Otherwise every tab
-    /// would ask when the browser starts.
+    /// Once the person didn't type the password for the sign-ins, or it failed, these don't ask
+    /// again until the next unlock. Otherwise every tab would ask when the browser starts.
     sign_ins_wait: bool,
     /// When the right password was typed last.
     checked: Option<Time>,
@@ -285,7 +354,8 @@ impl<S: Surroundings> Session<S> {
             items: None,
             sign_ins: None,
             filled: Vec::new(),
-            searched: Vec::new(),
+            searched: Searched::default(),
+            searched_sign_ins: Searched::default(),
             refusals: Refusals::default(),
             asked: None,
             sign_ins_wait: false,
@@ -306,58 +376,87 @@ impl<S: Surroundings> Session<S> {
 
     /// Answers the browser until it closes the connection. What it sent before that, such as the
     /// last sign-ins to save, is still finished, but without asking the person anything.
-    pub fn serve(&mut self, connection: &Connection) {
-        std::thread::scope(|scope| {
-            let gone = self.browser_gone.clone();
-            let events = self.button.events.clone();
-            scope.spawn(move || {
-                // Ends on damage too: nobody knows where the next message would begin.
-                while let Ok(Some(message)) = connection.receive() {
-                    if events.send(Event::Message(message)).is_err() {
-                        return;
-                    }
+    ///
+    /// Also returns if the browser doesn't read an answer in time. End the program then: a thread
+    /// may still hold the connection.
+    pub fn serve(&mut self, connection: Connection) {
+        let connection = Arc::new(connection);
+        let gone = self.browser_gone.clone();
+        let events = self.button.events.clone();
+        let input = connection.clone();
+        std::thread::spawn(move || {
+            // Ends on damage too: nobody knows where the next message would begin.
+            while let Ok(Some(message)) = input.receive() {
+                if events.send(Event::Message(message)).is_err() {
+                    return;
                 }
-                gone.store(true, Ordering::Relaxed);
-                let _ = events.send(Event::BrowserGone);
-            });
-            loop {
-                if self.button.pressed.swap(false, Ordering::Relaxed) {
-                    // The window has shown already how it went.
-                    let _ = self.unlock_by_person();
-                }
-                let event = if self.items.is_some() {
-                    let Ok(event) = self.events.recv_timeout(LOOK_EVERY) else {
-                        self.lock_if_due();
-                        continue;
-                    };
-                    event
-                } else {
-                    let Ok(event) = self.events.recv() else {
-                        return;
-                    };
-                    event
-                };
-                let message = match event {
-                    Event::Message(message) => message,
-                    Event::ButtonPressed => continue,
-                    Event::BrowserGone => return,
-                };
-                let answer = match decode(&message) {
-                    Ok(request) => self.handle(request),
-                    Err(_) => Answer::Refused(Reason::Invalid),
-                };
-                drop(message);
-                if self.is_browser_gone() {
-                    continue;
-                }
-                let sent = encode(&answer)
-                    .or_else(|_| encode(&Answer::Refused(Reason::Failed)))
-                    .and_then(|answer| connection.send(&answer));
-                if sent.is_err() {
-                    self.browser_gone.store(true, Ordering::Relaxed);
+            }
+            gone.store(true, Ordering::Relaxed);
+            let _ = events.send(Event::BrowserGone);
+        });
+        // On a thread of its own, because only this one can lock the vault, and a browser that
+        // doesn't read would stop it.
+        let (answers, to_send) = sync_channel::<Zeroizing<Vec<u8>>>(1);
+        let (report, sent) = sync_channel(1);
+        std::thread::spawn(move || {
+            for answer in to_send {
+                if report.send(connection.send(&answer).is_ok()).is_err() {
+                    return;
                 }
             }
         });
+        loop {
+            let event = if self.items.is_some() {
+                self.events.recv_timeout(LOOK_EVERY).ok()
+            } else {
+                self.events.recv().ok()
+            };
+            // On every turn, so that no message can keep the vault open.
+            self.look_after();
+            let message = match event {
+                Some(Event::Message(message)) => message,
+                Some(Event::ButtonPressed) | None => continue,
+                Some(Event::BrowserGone) => return,
+            };
+            let answer = match decode(&message) {
+                Ok(request) => self.handle(request),
+                Err(_) => Answer::Refused(Reason::Invalid),
+            };
+            drop(message);
+            if self.is_browser_gone() {
+                continue;
+            }
+            let Ok(answer) = encode(&answer).or_else(|_| encode(&Answer::Refused(Reason::Failed)))
+            else {
+                return;
+            };
+            if answers.send(answer).is_err() {
+                return;
+            }
+            let start = self.surroundings.time().steady;
+            let was_sent = loop {
+                match sent.recv_timeout(LOOK_EVERY) {
+                    Ok(was_sent) => break was_sent,
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Timeout) => self.look_after(),
+                }
+                if is_over(SEND_LIMIT, start, self.surroundings.time().steady) {
+                    return;
+                }
+            };
+            if !was_sent {
+                self.browser_gone.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// What has to be done whatever the browser does.
+    fn look_after(&mut self) {
+        self.lock_if_due();
+        if self.button.pressed.swap(false, Ordering::Relaxed) {
+            // The window has shown already how it went.
+            let _ = self.unlock_by_person();
+        }
     }
 
     fn is_browser_gone(&self) -> bool {
@@ -424,20 +523,16 @@ impl<S: Surroundings> Session<S> {
                 client_data_hash,
             } => self.sign_with_passkey(&page, &rp_id, &allowed, &client_data_hash),
             Request::MightHaveSignIn { site } => {
-                let site = parse_site(&site)?.origin();
+                let page = parse_site(&site)?;
+                self.search_sign_ins(&page, false)?;
                 let hints = Hints::read(&self.places.sign_ins());
                 Ok(Answer::MightHaveSignIn(
-                    hints.might_have(&site, &self.device),
+                    hints.might_have(&page.origin(), &self.device),
                 ))
             }
             Request::LoadSignIn { site } => {
                 let page = parse_site(&site)?;
-                if self.sign_ins.is_none() {
-                    if self.sign_ins_wait {
-                        return Err(Reason::Paused);
-                    }
-                    self.unlock_sign_ins(&page)?;
-                }
+                self.search_sign_ins(&page, true)?;
                 let open = self.open_sign_ins()?;
                 Ok(Answer::SignIn(open.all.get(&page.origin(), &open.key)?))
             }
@@ -461,54 +556,92 @@ impl<S: Surroundings> Session<S> {
 
     fn find_logins(&mut self, page: &Origins, ask: bool) -> Outcome<Answer> {
         let page = parse(page)?;
+        self.search(&page, ask)?;
+        let mut found: Vec<_> = (self.summaries()?.iter())
+            .filter_map(|summary| {
+                let About::Login {
+                    name,
+                    username,
+                    addresses,
+                    ..
+                } = &summary.about
+                else {
+                    return None;
+                };
+                let rank = match sites::fits(&page, &summary.about) {
+                    Fit::Yes if address_here(&page, addresses).is_some() => 0,
+                    Fit::Yes => 1,
+                    Fit::Approved => 2,
+                    Fit::AskFirst(_) => 3,
+                    Fit::No => return None,
+                };
+                Some((rank, Reverse(summary.changed), summary.id, name, username))
+            })
+            .collect();
+        found.sort_by_key(|(rank, changed, ..)| (*rank, *changed));
+        let more = found.len() > MOST_OFFERS;
+        let offers = found.into_iter().take(MOST_OFFERS);
+        let offers = offers.map(|(rank, _, id, name, username)| Offer {
+            id,
+            name: Name::new(name).text().to_owned(),
+            username: Name::new(username).text().to_owned(),
+            from_related_site: rank == 3,
+        });
+        Ok(Answer::Logins {
+            offers: offers.collect(),
+            more,
+        })
+    }
+
+    /// Comes before anything about a website is looked up in the items, and opens them. Whatever
+    /// this answers, it must be the same whether there is something for the website or not. True if
+    /// the person typed the password for this.
+    fn search(&mut self, page: &Page, ask: bool) -> Outcome<bool> {
+        self.not_all_paused()?;
+        let mut just_checked = false;
         if ask {
-            self.open_items(&page)?;
+            just_checked = self.open_items(page)?;
         } else if self.places.has_vault() {
             self.opened()?;
         } else {
             return Err(Reason::NotFound);
         }
-        self.limit_sites(&page, ask)?;
-        let offers = self.summaries()?.iter().filter_map(|summary| {
-            let About::Login { name, username, .. } = &summary.about else {
-                return None;
-            };
-            let from_related_site = match sites::fits(&page, &summary.about) {
-                Fit::Yes | Fit::Approved => false,
-                Fit::AskFirst(_) => true,
-                Fit::No => return None,
-            };
-            Some(Offer {
-                id: summary.id,
-                name: Name::new(name).text().to_owned(),
-                username: Name::new(username).text().to_owned(),
-                from_related_site,
-            })
-        });
-        Ok(Answer::Logins(offers.collect()))
-    }
-
-    /// Counts a website that logins are looked for on, and checks the person if there were many.
-    fn limit_sites(&mut self, page: &Page, ask: bool) -> Outcome<()> {
         let now = self.surroundings.time().steady;
-        let site = sites::site(page);
-        // One that was there already is counted again below, so it always has room.
-        self.searched
-            .retain(|(other, when)| other != site && !is_over(SITES_WITHIN, *when, now));
-        if self.searched.len() >= MOST_SITES {
+        if !self.searched.count(page, MOST_SITES, now) {
             if !ask {
                 return Err(Reason::Locked);
             }
             self.check_person(page, &Question::ManySites(sites::display(page)))?;
-            self.searched.clear();
+            self.searched = Searched::default();
+            self.searched.count(page, MOST_SITES, now);
+            just_checked = true;
         }
-        self.searched.push((site.to_owned(), now));
+        Ok(just_checked)
+    }
+
+    /// The same for the sign-ins. Without `ask`, they stay locked if they are.
+    ///
+    /// Requests that only save or remove one don't come here. They would lose something, and their
+    /// answer doesn't say what was there.
+    fn search_sign_ins(&mut self, page: &Page, ask: bool) -> Outcome<()> {
+        self.not_all_paused()?;
+        if ask && self.sign_ins.is_none() {
+            self.unlock_sign_ins(page, &Question::UnlockSignIns(sites::display(page)))?;
+        }
+        let now = self.surroundings.time().steady;
+        if !(self.searched_sign_ins).count(page, MOST_SIGN_IN_SITES, now) {
+            if !ask {
+                return Err(Reason::Locked);
+            }
+            self.unlock_sign_ins(page, &Question::ManySignIns(sites::display(page)))?;
+            (self.searched_sign_ins).count(page, MOST_SIGN_IN_SITES, now);
+        }
         Ok(())
     }
 
     fn fill_login(&mut self, page: &Origins, id: ItemId) -> Outcome<Answer> {
         let page = parse(page)?;
-        self.open_items(&page)?;
+        self.search(&page, true)?;
         // The answer is the same whether it doesn't exist or belongs elsewhere.
         let summary = self.summaries()?.iter().find(|summary| summary.id == id);
         let Some(Summary {
@@ -574,19 +707,37 @@ impl<S: Surroundings> Session<S> {
         if username.len() > MOST_IN_TEXT || password.reveal().len() > MOST_IN_TEXT {
             return Err(Reason::Invalid);
         }
-        self.open_items(&page)?;
-        // A related website gets a login of its own, even if it may fill in this one. The person
-        // allowed only that, and a page there shouldn't be able to destroy a password elsewhere.
-        let there = self.summaries()?.iter().find(|summary| {
-            let same_name = matches!(&summary.about,
-                About::Login { username: own, .. } if *own == username);
-            same_name && sites::fits(&page, &summary.about) == Fit::Yes
-        });
-        let id = there.map(|summary| summary.id);
+        self.search(&page, true)?;
+        // Only a login of exactly this host gets the new password. Anyone who can put a page on
+        // another host of the website could destroy it otherwise, and the person would take the
+        // question for one about that page. A second login does no harm.
+        let there = (self.summaries()?.iter())
+            .filter_map(|summary| {
+                let About::Login {
+                    name,
+                    username: own,
+                    addresses,
+                    approved_sites,
+                } = &summary.about
+                else {
+                    return None;
+                };
+                if *own != username || sites::fits(&page, &summary.about) != Fit::Yes {
+                    return None;
+                }
+                let replaced = Replaced {
+                    login: Name::new(name),
+                    address: address_here(&page, addresses)?,
+                    also_for: other_sites(&page, addresses, approved_sites)?,
+                };
+                Some((summary.id, replaced))
+            })
+            .min_by_key(|(_, replaced)| replaced.also_for.len());
+        let (id, replaces) = there.unzip();
         let question = Question::SaveLogin {
             page: sites::display(&page),
             username: Name::new(&username),
-            replaces: id.is_some(),
+            replaces,
         };
         self.ask(&page, &question)?;
 
@@ -644,7 +795,7 @@ impl<S: Surroundings> Session<S> {
             user_verified: true,
         };
         passkeys::check(&create)?;
-        let just_checked = self.open_items(&page)?;
+        let just_checked = self.search(&page, true)?;
         let there = self.passkeys(&create.rp_id)?;
         let replaced = there
             .iter()
@@ -693,7 +844,9 @@ impl<S: Surroundings> Session<S> {
             return Err(Reason::NotAllowed);
         }
         let shown = sites::display(&page);
-        let just_checked = self.open_items(&page)?;
+        let just_checked = self.search(&page, true)?;
+        // Before it matters whether there is a passkey to ask about.
+        self.not_paused(&page)?;
 
         let there = self.passkeys(rp_id)?;
         let is_allowed = |passkey: &StoredPasskey| allowed.contains(&passkey.credential_id);
@@ -709,7 +862,7 @@ impl<S: Surroundings> Session<S> {
                 })
                 .collect();
             self.may_ask(&page)?;
-            self.answer_in_time(|person, limit| person.choose(&shown, &choices, limit))
+            self.clicked(|person, limit| person.choose(&shown, &choices, limit))
                 .and_then(|choice| fitting.get(choice))
                 .ok_or(Reason::Declined)?
         } else {
@@ -807,9 +960,9 @@ impl<S: Surroundings> Session<S> {
         let mut store =
             Store::load(&self.places.vault(), &keys.items).map_err(|error| self.broken(error))?;
         self.refusals.by_cause.remove(&Cause::Broken);
-        // Finishes what a crash may have interrupted. The person can go on without it, and the
-        // next change reports it if backups don't work.
-        let _ = setup::check_backups(&self.places, &mut store, &keys.items);
+        // Finishes what a crash may have interrupted. The person can go on without it.
+        let found = setup::check_backups(&self.places, &mut store, &keys.items);
+        self.surroundings.hears_about_backups(found);
         if self.sign_ins.is_none() {
             // The passwords are of use without the sign-ins too.
             let all = setup::open_sign_ins(&self.places, &keys.sign_ins, &self.device);
@@ -818,6 +971,9 @@ impl<S: Surroundings> Session<S> {
                 key: keys.sign_ins,
             });
         }
+        if self.sign_ins.is_some() {
+            self.sign_ins_wait = false;
+        }
         self.items = Some(OpenItems {
             store,
             key: keys.items,
@@ -825,7 +981,8 @@ impl<S: Surroundings> Session<S> {
         });
         // The person has just proved who they are.
         self.filled.clear();
-        self.searched.clear();
+        self.searched = Searched::default();
+        self.searched_sign_ins = Searched::default();
         Ok(())
     }
 
@@ -836,15 +993,27 @@ impl<S: Surroundings> Session<S> {
         error.into()
     }
 
-    /// Opens only the sign-ins, because the person was asked about nothing else.
-    fn unlock_sign_ins(&mut self, page: &Page) -> Outcome<()> {
+    /// Opens only the sign-ins, because the person was asked about nothing else. If they are open
+    /// already, this makes sure that the person is here.
+    fn unlock_sign_ins(&mut self, page: &Page, question: &Question) -> Outcome<()> {
+        if self.sign_ins_wait {
+            return Err(Reason::Paused);
+        }
         self.may_ask(page)?;
         // Until it has worked.
         self.sign_ins_wait = true;
-        let question = Question::UnlockSignIns(sites::display(page));
-        let key = self.ask_password(&question)?.sign_ins;
-        let all = setup::open_sign_ins(&self.places, &key, &self.device)?;
-        self.sign_ins = Some(OpenSignIns { all, key });
+        let key = self.ask_password(question)?.sign_ins;
+        match &self.sign_ins {
+            Some(open) if open.key == key => {}
+            // The file could have been exchanged for one with another password.
+            Some(_) => return Err(self.broken(Error::WrongKey)),
+            None => {
+                let all = setup::open_sign_ins(&self.places, &key, &self.device)?;
+                self.sign_ins = Some(OpenSignIns { all, key });
+            }
+        }
+        self.sign_ins_wait = false;
+        self.searched_sign_ins = Searched::default();
         Ok(())
     }
 
@@ -894,10 +1063,18 @@ impl<S: Surroundings> Session<S> {
     /// person was thinking.
     fn ask(&mut self, page: &Page, question: &Question) -> Outcome<()> {
         self.may_ask(page)?;
-        self.answer_in_time(|person, limit| person.agrees(question, limit).then_some(()))
+        self.clicked(|person, limit| person.agrees(question, limit).then_some(()))
             .ok_or(Reason::Declined)?;
         self.open_items(page)?;
         Ok(())
+    }
+
+    /// Asks for something that takes only a click. One that comes at once doesn't count.
+    fn clicked<T>(&mut self, ask: impl FnOnce(&mut S, &Limit) -> Option<T>) -> Option<T> {
+        let asked = self.surroundings.time().steady;
+        let answer = self.answer_in_time(ask);
+        let now = self.surroundings.time().steady;
+        answer.filter(|_| is_over(TIME_TO_READ, asked, now))
     }
 
     /// Asks the person something. An answer after the limit is none. Locks the vault if it was due
@@ -920,6 +1097,11 @@ impl<S: Surroundings> Session<S> {
         if !self.places.has_vault() {
             return Err(Reason::NotFound);
         }
+        self.asked = Some(self.not_paused(page)?);
+        Ok(())
+    }
+
+    fn not_paused(&mut self, page: &Page) -> Outcome<Cause> {
         let site = Cause::Site {
             https: sites::is_https(page),
             site: sites::site(page).to_owned(),
@@ -928,7 +1110,14 @@ impl<S: Surroundings> Session<S> {
         if self.refusals.is_paused(&site, now) {
             return Err(Reason::Paused);
         }
-        self.asked = Some(site);
+        Ok(site)
+    }
+
+    fn not_all_paused(&mut self) -> Outcome<()> {
+        let now = self.surroundings.time().steady;
+        if self.refusals.are_all_paused(now) {
+            return Err(Reason::Paused);
+        }
         Ok(())
     }
 
@@ -954,7 +1143,11 @@ impl<S: Surroundings> Session<S> {
         let backup = (open.store.backup_key(&open.key)).and_then(|key| {
             backup::write(&self.places.backups, &key, &open.store.contents(&open.key)?)
         });
-        backup.is_ok()
+        let works = backup.is_ok();
+        if let Err(error) = backup {
+            self.surroundings.hears_about_backups(Err(error));
+        }
+        works
     }
 
     fn lock(&mut self) {
@@ -992,6 +1185,56 @@ fn parse(page: &Origins) -> Outcome<Page> {
 
 fn parse_site(site: &str) -> Outcome<Page> {
     Page::of_site(site).map_err(|_| Reason::Invalid)
+}
+
+/// The address of a login that is for exactly the host of the page.
+fn address_here(page: &Page, addresses: &[Address]) -> Option<Shown> {
+    let here = addresses.iter().find(|address| {
+        address.matching != Matching::Never && covers(page, &address.url, Matching::ExactHost)
+    })?;
+    show_address(&here.url)
+}
+
+/// All websites besides the page's that a login is for. `None` if there are too many to show.
+fn other_sites(page: &Page, addresses: &[Address], approved: &[String]) -> Option<Vec<Shown>> {
+    let addresses = addresses.iter().filter(|address| {
+        address.matching != Matching::Never && !covers(page, &address.url, Matching::WholeSite)
+    });
+    let approved = approved.iter().map(|site| format!("https://{site}"));
+    let mut others = Vec::new();
+    for url in (addresses.map(|address| address.url.clone())).chain(approved) {
+        // One that can't be read never fits any page.
+        let Some(shown) = show_address(&url) else {
+            continue;
+        };
+        if !others.contains(&shown) {
+            others.push(shown);
+        }
+        if others.len() > MOST_OTHER_SITES {
+            return None;
+        }
+    }
+    Some(others)
+}
+
+fn covers(page: &Page, url: &str, matching: Matching) -> bool {
+    let only_this = About::Login {
+        name: String::new(),
+        username: String::new(),
+        addresses: vec![Address {
+            url: url.to_owned(),
+            matching,
+        }],
+        approved_sites: Vec::new(),
+    };
+    sites::fits(page, &only_this) == Fit::Yes
+}
+
+fn show_address(url: &str) -> Option<Shown> {
+    let origin = Url::parse(url).ok()?.origin().ascii_serialization();
+    Page::of_site(&origin)
+        .ok()
+        .map(|page| sites::display(&page))
 }
 
 #[cfg(test)]

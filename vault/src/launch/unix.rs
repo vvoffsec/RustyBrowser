@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::{Connection, TIME_TO_FINISH, VARIABLE, Vault};
-use crate::{Error, Result};
+use crate::{Error, Result, harden};
 
 pub type Stream = UnixStream;
 
@@ -75,6 +75,10 @@ impl Drop for Child {
 }
 
 pub fn start(program: &Path) -> Result<Vault> {
+    // A debugger can follow into every process that this one starts, and stay there.
+    if harden::is_debugged()? {
+        return Err(Error::Refused("the browser is being debugged"));
+    }
     let (own, others) = UnixStream::pair()?;
     let environment = ENVIRONMENT
         .iter()
@@ -88,9 +92,16 @@ pub fn start(program: &Path) -> Result<Vault> {
         .stdin(OwnedFd::from(others))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: the function only makes system calls that are allowed between fork and exec. It
-    // doesn't allocate or take locks.
-    unsafe { command.pre_exec(close_other_files) };
+    // With this, Rust uses fork and then exec, and not `posix_spawn` or anything else that shares
+    // the browser's memory. So what the new process does to itself doesn't change the browser.
+    // SAFETY: the functions only make system calls that are allowed between fork and exec. They
+    // don't allocate or take locks.
+    unsafe {
+        command.pre_exec(|| {
+            harden::close_until_exec()?;
+            close_other_files()
+        })
+    };
     let child = Child(command.spawn()?);
     Ok(Vault {
         connection: Connection::new(own.try_clone()?, own),

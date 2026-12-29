@@ -7,12 +7,18 @@
 //! | number of sites  | 4    | little-endian                                        |
 //! | for each site    |      | sorted by name                                       |
 //! | - name           | 32   | a keyed hash, with a key from the device secret      |
+//! | - domain         | 60   | a keyed hash too, encrypted by the `sign_ins` key    |
 //! | - size           | 4    | little-endian                                        |
-//! | - cookies        |      | encrypted by the `sign_ins` key, with the name bound |
+//! | - cookies        |      | encrypted by the `sign_ins` key, with both of the    |
+//! |                  |      | above bound                                          |
 //!
 //! The names can be checked with the device secret alone, so [`Hints`] knows whether an unlock is
 //! worth offering while the vault is locked. They are part of this file, and not in one of their
 //! own, so that the two can't disagree. Without the device secret they say nothing.
+//!
+//! The registrable domain is there because addresses below one cost its owner nothing, so each
+//! domain gets only a small part of the space. It's encrypted once more, or anyone could see which
+//! addresses belong together.
 //!
 //! Someone who can write files could put back an older copy of one site's cookies, or take them
 //! away. That would be noticed only with a key in hand, which `remove` and `clear` don't have,
@@ -23,33 +29,82 @@ use std::path::{Path, PathBuf};
 
 use crate::crypto::{self, OVERHEAD};
 use crate::secret::{Key, SecretBytes};
+use crate::sites::{self, Page};
 use crate::store::{MOST_IN_FILE, size_field, take, take_array, write_file};
 use crate::{Error, Result, files};
 
-const MAGIC: &[u8; 8] = b"RBSIGNS\x01";
+const MAGIC: &[u8; 8] = b"RBSIGNS\x02";
 const MOST_PER_SITE: usize = 1024 * 1024;
 const MOST_SITES: usize = 10_000;
+/// The limits for all addresses of one registrable domain together.
+const MOST_PER_DOMAIN: usize = 2 * 1024 * 1024;
+const MOST_SITES_PER_DOMAIN: usize = 200;
 /// Sizes are rounded up to a multiple of this, because they could give away the website.
 const STEP: usize = 1024;
 
 const KEY_CHECK: &[u8] = b"rustybrowser sign-ins: key check";
+const DOMAIN: &[u8] = b"rustybrowser sign-ins: domain\0";
 const COOKIES: &[u8] = b"rustybrowser sign-ins: cookies\0";
 
 type Name = [u8; 32];
+type SealedDomain = [u8; 32 + OVERHEAD];
 
 fn name_key(device: &Key) -> Key {
     device.derive("rustybrowser sign-ins: names")
 }
 
-fn name(site: &str, name_key: &Key) -> Name {
-    let name = name_key.derive(&format!("site {site}"));
+fn hash(text: &str, name_key: &Key) -> Name {
+    let hash = name_key.derive(text);
     let mut bytes = [0; 32];
-    bytes.copy_from_slice(name.bytes());
+    bytes.copy_from_slice(hash.bytes());
     bytes
 }
 
-fn context(name: &Name) -> Vec<u8> {
-    [COOKIES, name].concat()
+fn name(site: &str, name_key: &Key) -> Name {
+    hash(&format!("site {site}"), name_key)
+}
+
+fn domain(site: &str, name_key: &Key) -> Result<Name> {
+    let page = Page::of_site(site)?;
+    Ok(hash(&format!("domain {}", sites::site(&page)), name_key))
+}
+
+/// What is saved for one site.
+#[derive(Clone)]
+struct Saved {
+    /// Nothing if it's damaged. Then the cookies can't be read either.
+    domain: Option<Name>,
+    sealed_domain: SealedDomain,
+    cookies: Vec<u8>,
+}
+
+impl Saved {
+    fn seal(key: &Key, name: &Name, domain: Name, cookies: &[u8]) -> Self {
+        let sealed_domain: SealedDomain = (crypto::seal(key, &[DOMAIN, name].concat(), &domain)
+            .try_into())
+        .expect("a hash has a fixed size");
+        let context = [COOKIES, name, &sealed_domain].concat();
+        Self {
+            domain: Some(domain),
+            sealed_domain,
+            cookies: crypto::seal_padded(key, &context, cookies, STEP),
+        }
+    }
+
+    fn read(key: &Key, name: &Name, (sealed_domain, cookies): (SealedDomain, &[u8])) -> Self {
+        let domain = crypto::open(key, &[DOMAIN, name].concat(), &sealed_domain);
+        Self {
+            domain: domain.ok().and_then(|hash| hash.reveal().try_into().ok()),
+            sealed_domain,
+            cookies: cookies.to_vec(),
+        }
+    }
+
+    fn open(&self, key: &Key, name: &Name) -> Result<SecretBytes> {
+        let context = [COOKIES, name, &self.sealed_domain].concat();
+        crypto::open_padded(key, &context, &self.cookies)
+            .map_err(|_| Error::Damaged("the sign-in of a website"))
+    }
 }
 
 /// The sign-ins of an unlocked vault. The cookies stay encrypted in memory. Changes are on the
@@ -59,7 +114,7 @@ pub struct SignIns {
     path: PathBuf,
     name_key: Key,
     key_check: [u8; OVERHEAD],
-    sites: BTreeMap<Name, Vec<u8>>,
+    sites: BTreeMap<Name, Saved>,
     /// The hash of the file as this last saw it, or nothing if there was none.
     on_disk: Option<[u8; 32]>,
 }
@@ -74,7 +129,8 @@ impl SignIns {
             Ok(file) => {
                 let (key_check, sites) = parse(&file)?;
                 crypto::open(key, KEY_CHECK, &key_check)?;
-                let sites = sites.into_iter().map(|(name, data)| (name, data.to_vec()));
+                let sites =
+                    (sites.into_iter()).map(|(name, parts)| (name, Saved::read(key, &name, parts)));
                 (key_check, sites.collect(), Some(crypto::sha256(&file)))
             }
             Err(Error::NotFound) => (new_key_check(key), BTreeMap::new(), None),
@@ -92,25 +148,33 @@ impl SignIns {
     pub fn get(&self, site: &str, key: &Key) -> Result<Option<SecretBytes>> {
         let name = name(site, &self.name_key);
         (self.sites.get(&name))
-            .map(|sealed| open_cookies(key, &name, sealed))
+            .map(|saved| saved.open(key, &name))
             .transpose()
     }
 
+    /// `site` has to be an origin such as `https://example.com`.
     pub fn put(&mut self, site: &str, cookies: &[u8], key: &Key) -> Result<()> {
         // Otherwise they could never be read again.
         crypto::open(key, KEY_CHECK, &self.key_check)?;
         if cookies.len() > MOST_PER_SITE {
             return Err(Error::Refused("this website has too many cookies"));
         }
+        let domain = domain(site, &self.name_key)?;
         let name = name(site, &self.name_key);
         if self.sites.len() >= MOST_SITES && !self.sites.contains_key(&name) {
             return Err(Error::Refused("there are too many saved sign-ins"));
         }
+        let new = Saved::seal(key, &name, domain, cookies);
+        let others = (self.sites.iter())
+            .filter(|(other, saved)| **other != name && saved.domain == Some(domain));
+        let (count, size) = others.fold((0, 0), |(count, size), (_, saved)| {
+            (count + 1, size + saved.cookies.len())
+        });
+        if count >= MOST_SITES_PER_DOMAIN || size + new.cookies.len() > MOST_PER_DOMAIN {
+            return Err(Error::Refused("this domain has too many saved sign-ins"));
+        }
         let mut sites = self.sites.clone();
-        sites.insert(
-            name,
-            crypto::seal_padded(key, &context(&name), cookies, STEP),
-        );
+        sites.insert(name, new);
         self.save(self.key_check, sites)
     }
 
@@ -139,21 +203,21 @@ impl SignIns {
     pub fn change_key(&mut self, old: &Key, new: &Key) -> Result<()> {
         crypto::open(old, KEY_CHECK, &self.key_check)?;
         let sites = (self.sites.iter())
-            .filter_map(|(name, sealed)| {
-                let cookies = open_cookies(old, name, sealed).ok()?;
-                let sealed = crypto::seal_padded(new, &context(name), cookies.reveal(), STEP);
-                Some((*name, sealed))
+            .filter_map(|(name, saved)| {
+                let cookies = saved.open(old, name).ok()?;
+                let saved = Saved::seal(new, name, saved.domain?, cookies.reveal());
+                Some((*name, saved))
             })
             .collect();
         self.save(new_key_check(new), sites)
     }
 
-    fn save(&mut self, key_check: [u8; OVERHEAD], sites: BTreeMap<Name, Vec<u8>>) -> Result<()> {
+    fn save(&mut self, key_check: [u8; OVERHEAD], sites: BTreeMap<Name, Saved>) -> Result<()> {
         let size = MAGIC.len()
             + OVERHEAD
             + 4
             + (sites.values())
-                .map(|data| 32 + 4 + data.len())
+                .map(|saved| 32 + saved.sealed_domain.len() + 4 + saved.cookies.len())
                 .sum::<usize>();
         if size > MOST_IN_FILE {
             return Err(Error::Refused("the saved sign-ins take up too much space"));
@@ -162,10 +226,11 @@ impl SignIns {
         file.extend_from_slice(MAGIC);
         file.extend_from_slice(&key_check);
         file.extend_from_slice(&(sites.len() as u32).to_le_bytes());
-        for (name, data) in &sites {
+        for (name, saved) in &sites {
             file.extend_from_slice(name);
-            file.extend_from_slice(&size_field(data)?.to_le_bytes());
-            file.extend_from_slice(data);
+            file.extend_from_slice(&saved.sealed_domain);
+            file.extend_from_slice(&size_field(&saved.cookies)?.to_le_bytes());
+            file.extend_from_slice(&saved.cookies);
         }
         // Otherwise this could bring back an old key, and with it lose all sign-ins.
         let found = match files::read(&self.path, MOST_IN_FILE as u64) {
@@ -208,13 +273,8 @@ fn new_key_check(key: &Key) -> [u8; OVERHEAD] {
     (crypto::seal(key, KEY_CHECK, &[]).try_into()).expect("nothing has a fixed size")
 }
 
-fn open_cookies(key: &Key, name: &Name, sealed: &[u8]) -> Result<SecretBytes> {
-    crypto::open_padded(key, &context(name), sealed)
-        .map_err(|_| Error::Damaged("the sign-in of a website"))
-}
-
-/// The key check, and the encrypted cookies by name.
-type Parts<'a> = ([u8; OVERHEAD], BTreeMap<Name, &'a [u8]>);
+/// The key check, and the encrypted domain and cookies by name.
+type Parts<'a> = ([u8; OVERHEAD], BTreeMap<Name, (SealedDomain, &'a [u8])>);
 
 fn parse(mut file: &[u8]) -> Result<Parts<'_>> {
     if take_array(&mut file)? != *MAGIC {
@@ -228,6 +288,7 @@ fn parse(mut file: &[u8]) -> Result<Parts<'_>> {
     let mut sites = BTreeMap::new();
     for _ in 0..count {
         let name: Name = take_array(&mut file)?;
+        let domain = take_array(&mut file)?;
         let size = u32::from_le_bytes(take_array(&mut file)?);
         // Only one order is right, which rules out repeated names too.
         if sites
@@ -236,7 +297,7 @@ fn parse(mut file: &[u8]) -> Result<Parts<'_>> {
         {
             return Err(Error::Damaged("the saved sign-ins are out of order"));
         }
-        sites.insert(name, take(&mut file, size as usize)?);
+        sites.insert(name, (domain, take(&mut file, size as usize)?));
     }
     if !file.is_empty() {
         return Err(Error::Damaged("there is more than there should be"));
@@ -254,7 +315,7 @@ mod tests {
     use super::*;
 
     struct Setup {
-        folder: TempDir,
+        _folder: TempDir,
         path: PathBuf,
         key: Key,
         device: Key,
@@ -262,10 +323,10 @@ mod tests {
 
     impl Setup {
         fn new() -> Self {
-            let folder = tempfile::tempdir().unwrap();
+            let _folder = tempfile::tempdir().unwrap();
             Self {
-                path: folder.path().join("sign-ins"),
-                folder,
+                path: _folder.path().join("sign-ins"),
+                _folder,
                 key: Key::random(),
                 device: Key::random(),
             }
@@ -290,25 +351,25 @@ mod tests {
         let setup = Setup::new();
         let key = &setup.key;
         let mut sign_ins = setup.open().unwrap();
-        assert_eq!(get(&sign_ins, "a.example", key), None);
-        assert!(!setup.might_have("a.example"));
+        assert_eq!(get(&sign_ins, "https://a.example", key), None);
+        assert!(!setup.might_have("https://a.example"));
 
-        sign_ins.put("a.example", b"old", key).unwrap();
-        sign_ins.put("a.example", b"one", key).unwrap();
-        sign_ins.put("b.example", b"", key).unwrap();
+        sign_ins.put("https://a.example", b"old", key).unwrap();
+        sign_ins.put("https://a.example", b"one", key).unwrap();
+        sign_ins.put("https://b.example", b"", key).unwrap();
         let mut sign_ins = setup.open().unwrap();
-        assert_eq!(get(&sign_ins, "a.example", key).unwrap(), b"one");
-        assert_eq!(get(&sign_ins, "b.example", key).unwrap(), b"");
-        assert!(setup.might_have("a.example") && setup.might_have("b.example"));
-        assert!(!setup.might_have("example"));
+        assert_eq!(get(&sign_ins, "https://a.example", key).unwrap(), b"one");
+        assert_eq!(get(&sign_ins, "https://b.example", key).unwrap(), b"");
+        assert!(setup.might_have("https://a.example") && setup.might_have("https://b.example"));
+        assert!(!setup.might_have("https://example"));
         // Without the device secret, the hints give nothing away.
-        assert!(!Hints::read(&setup.path).might_have("a.example", &Key::random()));
+        assert!(!Hints::read(&setup.path).might_have("https://a.example", &Key::random()));
 
-        sign_ins.remove("a.example").unwrap();
-        sign_ins.remove("a.example").unwrap();
-        assert!(!setup.might_have("a.example") && setup.might_have("b.example"));
+        sign_ins.remove("https://a.example").unwrap();
+        sign_ins.remove("https://a.example").unwrap();
+        assert!(!setup.might_have("https://a.example") && setup.might_have("https://b.example"));
         sign_ins.clear().unwrap();
-        assert!(!setup.might_have("b.example"));
+        assert!(!setup.might_have("https://b.example"));
         assert!(setup.open().unwrap().sites.is_empty());
     }
 
@@ -316,12 +377,16 @@ mod tests {
     fn hides_websites_cookies_and_sizes() {
         let setup = Setup::new();
         let mut sign_ins = setup.open().unwrap();
-        sign_ins.put("a.example", b"session=1", &setup.key).unwrap();
+        sign_ins
+            .put("https://a.example", b"session=1", &setup.key)
+            .unwrap();
         let file = fs::read(&setup.path).unwrap();
-        for text in [&b"a.example"[..], b"session"] {
+        for text in [&b"https://a.example"[..], b"session"] {
             assert!(!file.windows(text.len()).any(|part| part == text));
         }
-        sign_ins.put("a.example", &[b'x'; 900], &setup.key).unwrap();
+        sign_ins
+            .put("https://a.example", &[b'x'; 900], &setup.key)
+            .unwrap();
         assert_eq!(fs::read(&setup.path).unwrap().len(), file.len());
     }
 
@@ -329,7 +394,7 @@ mod tests {
     fn cookies_belong_to_their_website() {
         let setup = Setup::new();
         let mut sign_ins = setup.open().unwrap();
-        for site in ["a.example", "b.example"] {
+        for site in ["https://a.example", "https://b.example"] {
             sign_ins.put(site, site.as_bytes(), &setup.key).unwrap();
         }
         let mut data: Vec<_> = sign_ins.sites.values().cloned().collect();
@@ -337,10 +402,45 @@ mod tests {
         let names = sign_ins.sites.keys().copied();
         let swapped = names.zip(data).collect();
         sign_ins.save(sign_ins.key_check, swapped).unwrap();
-        for site in ["a.example", "b.example"] {
+        for site in ["https://a.example", "https://b.example"] {
             let cookies = setup.open().unwrap().get(site, &setup.key);
             assert!(matches!(cookies, Err(Error::Damaged(_))));
         }
+    }
+
+    #[test]
+    fn one_website_cannot_take_the_space_of_others() {
+        let setup = Setup::new();
+        let mut sign_ins = setup.open().unwrap();
+        let mut stored = 0;
+        for (size, addresses) in [(MOST_PER_SITE, 10), (0, 250)] {
+            for number in 0..addresses {
+                let site = format!("https://a{number}.{size}.evil.com");
+                let cookies = vec![1; size];
+                stored += usize::from(sign_ins.put(&site, &cookies, &setup.key).is_ok());
+            }
+        }
+        assert!(stored <= MOST_SITES_PER_DOMAIN, "{stored} were stored");
+        assert!(fs::metadata(&setup.path).unwrap().len() < 3 * 1024 * 1024);
+        // Another one has all the space it may need.
+        let large = vec![2; MOST_PER_SITE];
+        sign_ins
+            .put("https://a.example", &large, &setup.key)
+            .unwrap();
+        let mut sign_ins = setup.open().unwrap();
+        assert_eq!(
+            get(&sign_ins, "https://a.example", &setup.key).unwrap(),
+            large
+        );
+
+        // The limit is still there after a restart, and with a new key.
+        let one_more = |all: &mut SignIns, key| all.put("https://b.evil.com", b"", key);
+        assert!(one_more(&mut sign_ins, &setup.key).is_err());
+        let new = Key::random();
+        sign_ins.change_key(&setup.key, &new).unwrap();
+        assert!(one_more(&mut sign_ins, &new).is_err());
+        sign_ins.remove("https://a0.0.evil.com").unwrap();
+        one_more(&mut sign_ins, &new).unwrap();
     }
 
     #[test]
@@ -348,11 +448,20 @@ mod tests {
         let setup = Setup::new();
         let mut sign_ins = setup.open().unwrap();
         let large = vec![0; MOST_PER_SITE];
-        sign_ins.put("a.example", &large, &setup.key).unwrap();
-        assert_eq!(get(&sign_ins, "a.example", &setup.key).unwrap(), large);
-        let too_large = sign_ins.put("a.example", &[&large[..], b"x"].concat(), &setup.key);
+        sign_ins
+            .put("https://a.example", &large, &setup.key)
+            .unwrap();
+        assert_eq!(
+            get(&sign_ins, "https://a.example", &setup.key).unwrap(),
+            large
+        );
+        let too_large = sign_ins.put(
+            "https://a.example",
+            &[&large[..], b"x"].concat(),
+            &setup.key,
+        );
         assert!(matches!(too_large, Err(Error::Refused(_))));
-        let other_key = sign_ins.put("a.example", b"", &Key::random());
+        let other_key = sign_ins.put("https://a.example", b"", &Key::random());
         assert!(matches!(other_key, Err(Error::WrongKey)));
         let other_key = SignIns::open(&setup.path, &Key::random(), &setup.device);
         assert!(matches!(other_key, Err(Error::WrongKey)));
@@ -360,11 +469,11 @@ mod tests {
         let many = (0..MOST_SITES as u32).map(|number| {
             let mut name = [0; 32];
             name[..4].copy_from_slice(&number.to_be_bytes());
-            (name, Vec::new())
+            (name, Saved::seal(&setup.key, &name, name, b""))
         });
         sign_ins.save(sign_ins.key_check, many.collect()).unwrap();
         let mut sign_ins = setup.open().unwrap();
-        let one_more = sign_ins.put("a.example", b"", &setup.key);
+        let one_more = sign_ins.put("https://a.example", b"", &setup.key);
         assert!(matches!(one_more, Err(Error::Refused(_))));
     }
 
@@ -373,19 +482,24 @@ mod tests {
         let setup = Setup::new();
         let new = Key::random();
         let mut sign_ins = setup.open().unwrap();
-        sign_ins.put("a.example", b"one", &setup.key).unwrap();
+        sign_ins
+            .put("https://a.example", b"one", &setup.key)
+            .unwrap();
         assert!(sign_ins.change_key(&Key::random(), &new).is_err());
-        assert_eq!(get(&sign_ins, "a.example", &setup.key).unwrap(), b"one");
+        assert_eq!(
+            get(&sign_ins, "https://a.example", &setup.key).unwrap(),
+            b"one"
+        );
         // What a crash before the change leaves.
         let crashed = SignIns::open(&setup.path, &new, &setup.device);
         assert!(matches!(crashed, Err(Error::WrongKey)));
 
         sign_ins.change_key(&setup.key, &new).unwrap();
-        assert_eq!(get(&sign_ins, "a.example", &new).unwrap(), b"one");
+        assert_eq!(get(&sign_ins, "https://a.example", &new).unwrap(), b"one");
         assert!(matches!(setup.open(), Err(Error::WrongKey)));
         let sign_ins = SignIns::open(&setup.path, &new, &setup.device).unwrap();
-        assert_eq!(get(&sign_ins, "a.example", &new).unwrap(), b"one");
-        assert!(setup.might_have("a.example"));
+        assert_eq!(get(&sign_ins, "https://a.example", &new).unwrap(), b"one");
+        assert!(setup.might_have("https://a.example"));
     }
 
     #[test]
@@ -394,22 +508,24 @@ mod tests {
         let new = Key::random();
         let mut stale = setup.open().unwrap();
         let mut sign_ins = setup.open().unwrap();
-        sign_ins.put("a.example", b"one", &setup.key).unwrap();
+        sign_ins
+            .put("https://a.example", b"one", &setup.key)
+            .unwrap();
         // The file didn't exist when this one was opened.
-        let result = stale.put("b.example", b"", &setup.key);
+        let result = stale.put("https://b.example", b"", &setup.key);
         assert!(matches!(result, Err(Error::Refused(_))));
 
         let mut stale = setup.open().unwrap();
         sign_ins.change_key(&setup.key, &new).unwrap();
         for result in [
-            stale.put("b.example", b"", &setup.key),
-            stale.remove("a.example"),
+            stale.put("https://b.example", b"", &setup.key),
+            stale.remove("https://a.example"),
             stale.clear(),
         ] {
             assert!(matches!(result, Err(Error::Refused(_))));
         }
         let mut sign_ins = SignIns::open(&setup.path, &new, &setup.device).unwrap();
-        assert_eq!(get(&sign_ins, "a.example", &new).unwrap(), b"one");
+        assert_eq!(get(&sign_ins, "https://a.example", &new).unwrap(), b"one");
 
         fs::remove_file(&setup.path).unwrap();
         assert!(matches!(sign_ins.clear(), Err(Error::Refused(_))));
@@ -419,23 +535,30 @@ mod tests {
     fn failed_writes_change_nothing() {
         let setup = Setup::new();
         let mut sign_ins = setup.open().unwrap();
-        sign_ins.put("a.example", b"one", &setup.key).unwrap();
+        sign_ins
+            .put("https://a.example", b"one", &setup.key)
+            .unwrap();
         let before = fs::read(&setup.path).unwrap();
-        let blocker = setup.folder.path().join("sign-ins.new");
-        fs::create_dir(&blocker).unwrap();
-        fs::write(blocker.join("file"), "").unwrap();
-        assert!(sign_ins.put("a.example", b"two", &setup.key).is_err());
-        assert!(sign_ins.remove("a.example").is_err());
+        let _full = files::full_disk();
+        assert!(
+            sign_ins
+                .put("https://a.example", b"two", &setup.key)
+                .is_err()
+        );
+        assert!(sign_ins.remove("https://a.example").is_err());
         assert!(sign_ins.clear().is_err());
         assert!(sign_ins.change_key(&setup.key, &Key::random()).is_err());
-        assert_eq!(get(&sign_ins, "a.example", &setup.key).unwrap(), b"one");
+        assert_eq!(
+            get(&sign_ins, "https://a.example", &setup.key).unwrap(),
+            b"one"
+        );
         assert_eq!(fs::read(&setup.path).unwrap(), before);
     }
 
     #[test]
     fn a_damaged_file_never_gives_wrong_cookies() {
         let setup = Setup::new();
-        let sites = ["a.example", "b.example"];
+        let sites = ["https://a.example", "https://b.example"];
         let mut sign_ins = setup.open().unwrap();
         for site in sites {
             sign_ins.put(site, site.as_bytes(), &setup.key).unwrap();
@@ -464,7 +587,7 @@ mod tests {
     fn notices_every_cut() {
         let setup = Setup::new();
         let mut sign_ins = setup.open().unwrap();
-        for site in ["a.example", "b.example"] {
+        for site in ["https://a.example", "https://b.example"] {
             sign_ins.put(site, b"one", &setup.key).unwrap();
         }
         let file = fs::read(&setup.path).unwrap();
@@ -473,7 +596,7 @@ mod tests {
         }
         fs::write(&setup.path, &file[..file.len() - 1]).unwrap();
         assert!(setup.open().is_err());
-        assert!(!setup.might_have("a.example"));
+        assert!(!setup.might_have("https://a.example"));
     }
 
     proptest! {
@@ -498,7 +621,7 @@ mod tests {
             fs::write(&setup.path, file).unwrap();
             let valid = start > 1 && count == 0 && data.is_empty();
             prop_assert_eq!(setup.open().is_ok(), valid);
-            prop_assert!(!setup.might_have("a.example"));
+            prop_assert!(!setup.might_have("https://a.example"));
         }
     }
 }

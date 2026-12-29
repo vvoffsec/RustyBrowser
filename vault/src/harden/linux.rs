@@ -1,7 +1,8 @@
 //! Linux. Reading `/proc/<pid>/mem`, `process_vm_readv` and debuggers all ask the kernel the same
 //! question, and for a process that isn't "dumpable" the answer is no.
 
-use std::io;
+use std::fs;
+use std::io::{self, ErrorKind};
 use std::ptr::{NonNull, null_mut};
 
 use crate::{Error, Result};
@@ -41,8 +42,7 @@ pub fn map(length: usize, page: usize) -> Option<NonNull<u8>> {
             libc::munmap(mapping, whole);
             return None;
         }
-        // Fails past the limit; see `SecretMemory`.
-        libc::mlock(middle, length);
+        super::lock(middle, length);
         // Not in crash dumps, and not in child processes. If the kernel lacks one of these, the
         // protection of the process still stands.
         libc::madvise(middle, length, libc::MADV_DONTDUMP);
@@ -70,6 +70,10 @@ pub unsafe fn unmap(mapping: NonNull<u8>, length: usize, page: usize) {
 /// new process would be open at first too, and if the file for it were made unreadable, whoever
 /// got into the first process could still change what it starts.
 ///
+/// A debugger is worse: it stays, whatever the file's mode is, and can then change what this process
+/// does. So `launch` closes the new process before it runs the vault, and here one that is there
+/// already is noticed. It could hide that, so this is only the second line of defence.
+///
 /// Known gap: Snap packages. Programs in a Snap may depend on the entries in `/proc` that this
 /// closes, and on gaining rights through helpers. We don't make Snaps, and this isn't tested there.
 pub fn protect_process() -> Result<()> {
@@ -89,14 +93,64 @@ pub fn protect_process() -> Result<()> {
     if get(libc::PR_GET_DUMPABLE) != 0 || get(libc::PR_GET_NO_NEW_PRIVS) != 1 {
         return Err(Error::Unsupported("closing the process to others"));
     }
+    // Only now, when no other can come.
+    if is_debugged()? {
+        return Err(Error::Refused("the vault is being debugged"));
+    }
     Ok(())
 }
 
-fn set(option: libc::c_int, value: libc::c_ulong) -> Result<()> {
+/// Whether a debugger is attached to any thread of this process.
+pub fn is_debugged() -> Result<bool> {
+    for thread in fs::read_dir("/proc/self/task")? {
+        match fs::read(thread?.path().join("status")) {
+            Ok(status) if has_no_debugger(&status) => {}
+            Ok(_) => return Ok(true),
+            // The thread has ended.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
+/// From the `status` file of a thread. False if it doesn't say.
+fn has_no_debugger(status: &[u8]) -> bool {
+    const NONE: &[u8] = b"\nTracerPid:\t0\n";
+    status.windows(NONE.len()).any(|part| part == NONE)
+}
+
+/// For a new process that is still a copy of the browser: closes it until its program starts, and
+/// fails if a debugger is there already. It would stay, even in a vault that is closed from its
+/// first moment. Only makes system calls, so it can run between fork and exec.
+pub fn close_until_exec() -> io::Result<()> {
+    set(libc::PR_SET_DUMPABLE, 0)?;
+    // Only now, when no other can come. The kernel says it far before the end of this.
+    let mut status = [0_u8; 1024];
+    // SAFETY: the name ends with a zero, `status` has room for its own length, and the file is
+    // closed once. Rust's own files would do too, but don't promise to be allowed here.
+    let read = unsafe {
+        let file = libc::open(c"/proc/self/status".as_ptr(), libc::O_RDONLY);
+        if file < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let read = libc::read(file, status.as_mut_ptr().cast(), status.len());
+        libc::close(file);
+        read
+    };
+    if read > 0 && has_no_debugger(&status) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(libc::EPERM))
+    }
+}
+
+fn set(option: libc::c_int, value: libc::c_ulong) -> io::Result<()> {
     let unused: libc::c_ulong = 0;
     // SAFETY: both options used here take a number and no pointers.
     if unsafe { libc::prctl(option, value, unused, unused, unused) } != 0 {
-        return Err(io::Error::last_os_error().into());
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -109,6 +163,11 @@ fn get(option: libc::c_int) -> libc::c_int {
 
 #[cfg(test)]
 mod tests {
+    use std::io::ErrorKind;
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::ptr::null_mut;
+
     use crate::harden::SecretMemory;
 
     /// The kernel's flags for the mapping that holds `address`, from `/proc/self/smaps`.
@@ -135,6 +194,30 @@ mod tests {
         let flags = flags_of(memory.as_ptr() as usize);
         // "Don't dump" and "don't copy".
         assert!(flags.contains(" dd ") && flags.contains(" dc "), "{flags}");
+    }
+
+    #[test]
+    fn a_new_process_notices_a_debugger() {
+        for debugged in [false, true] {
+            let mut command = Command::new("/proc/self/exe");
+            command.arg("--list").stdout(std::process::Stdio::null());
+            // SAFETY: only makes system calls.
+            unsafe {
+                command.pre_exec(move || {
+                    if debugged {
+                        let none = null_mut::<libc::c_void>();
+                        libc::ptrace(libc::PTRACE_TRACEME, 0, none, none);
+                    }
+                    super::close_until_exec()
+                });
+            }
+            let result = command.status();
+            if debugged {
+                assert_eq!(result.unwrap_err().kind(), ErrorKind::PermissionDenied);
+            } else {
+                assert!(result.unwrap().success());
+            }
+        }
     }
 
     #[test]

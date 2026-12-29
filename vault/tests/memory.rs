@@ -5,6 +5,9 @@
 //! weren't for the protection, and one has protected itself. A third hasn't done that yet, but was
 //! started so that it's closed from its first moment, where the system offers that. The attacker
 //! is the parent of its victims, because Ubuntu lets nobody else debug a program ("yama").
+//!
+//! On Linux, another test holds a start in the middle, when the new process is still a copy of the
+//! program that starts it.
 
 use std::env;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -18,6 +21,9 @@ use rustybrowser_vault::launch::{self, Vault};
 const PART: &str = "MEMORY_TEST_PART";
 /// The copy of this program that a system closes from the start, if there is one.
 const CLOSED_COPY: &str = "MEMORY_TEST_CLOSED_COPY";
+/// The copy of this program whose start is held in the middle.
+#[cfg(target_os = "linux")]
+const COPY_TO_START: &str = "MEMORY_TEST_COPY_TO_START";
 /// Set by `launch::start`.
 const VAULT: &str = "RUSTYBROWSER_VAULT_CONNECTION";
 const CONTENTS: [u8; 32] = *b"not a real secret, just for test";
@@ -74,6 +80,60 @@ fn works_when_nothing_may_be_locked() {
     assert!(output.text.contains("works unlocked"));
 }
 
+/// In both installations of `docs/vault.md`: one that the person can't read, and an ordinary one.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_vault_that_is_starting_is_closed_too() {
+    play_the_vault();
+    for ordinary in [false, true] {
+        let folder = tempfile::tempdir().unwrap();
+        let copy = system::copy(folder.path(), ordinary);
+        let part = if ordinary {
+            "start ordinary"
+        } else {
+            "start unreadable"
+        };
+        copy.hold();
+        let mut attacker = command(part);
+        attacker.env(COPY_TO_START, &copy.path);
+        system::drop_rights(&mut attacker);
+        let mut attacker = attacker
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(attacker.stdout.take().unwrap()).lines();
+        let mut next = |expected: &str| {
+            let line = output
+                .by_ref()
+                .map_while(Result::ok)
+                .inspect(|line| println!("{line}"))
+                .find(|line| line == expected);
+            assert!(
+                line.is_some(),
+                "{part}: the attacker never said: {expected}"
+            );
+        };
+        next("starting it");
+        copy.wait_until_wanted();
+        writeln!(attacker.stdin.take().unwrap(), "it waits").unwrap();
+        next("tried everything before its program ran");
+        copy.let_go();
+        next("tried everything");
+        assert!(attacker.wait().unwrap().success(), "{part}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_starts_while_it_is_debugged() {
+    play_the_vault();
+    let output = run("debugger");
+    print!("{}", output.text);
+    assert!(output.succeeded, "{}", output.text);
+    assert!(output.text.contains("all attempts made"));
+}
+
 /// The Hardened Runtime is part of the signature, so this needs a signed copy to compare with.
 #[cfg(target_os = "macos")]
 #[test]
@@ -111,6 +171,18 @@ fn helper() {
         "before the start" => touch(64 * 1024, |start, step| start.wrapping_sub(step)),
         #[cfg(target_os = "linux")]
         "no locking" => system::use_memory_without_locking(),
+        #[cfg(target_os = "linux")]
+        "start unreadable" => attack_the_start(false),
+        #[cfg(target_os = "linux")]
+        "start ordinary" => attack_the_start(true),
+        #[cfg(target_os = "linux")]
+        "debugger" => system::debug_those_who_start(),
+        #[cfg(target_os = "linux")]
+        "browser" => system::start_when_told(|| {
+            launch::start(std::path::Path::new("/proc/self/exe")).map(|_| ())
+        }),
+        #[cfg(target_os = "linux")]
+        "vault" => system::start_when_told(protect_process),
         #[cfg(target_os = "macos")]
         "debugger" => system::debug(),
         #[cfg(target_os = "macos")]
@@ -264,6 +336,41 @@ fn attack() {
     println!("all attempts made");
 }
 
+/// Starts a vault whose program can't be opened until the test lets go of it.
+#[cfg(target_os = "linux")]
+fn attack_the_start(ordinary: bool) {
+    system::prepare_attacker();
+    let open = Victim::start("open");
+    let program = PathBuf::from(env::var_os(COPY_TO_START).unwrap());
+    // Until its own program runs, the vault is a copy of this process, with this in it.
+    let contents = Box::new(CONTENTS);
+    println!("\nstarting it");
+    let start = std::thread::spawn(move || launch_victim(&program));
+    std::io::stdin().read_line(&mut String::new()).unwrap();
+    let target = Target {
+        pid: system::other_child(open.target.pid),
+        address: contents.as_ptr().addr(),
+    };
+    compare(open.target, target, "before its program runs");
+    println!("\ntried everything before its program ran");
+
+    let (vault, target) = start.join().unwrap();
+    assert_eq!(*contents, CONTENTS);
+    if ordinary {
+        // The gap that `docs/vault.md` tells installers to close.
+        println!(
+            "open until it protects itself: {:?}",
+            system::attempts(target)
+        );
+    } else {
+        compare(open.target, target, "from the start");
+    }
+    vault.connection.send(b"protect").unwrap();
+    assert_eq!(answer(&vault), "Ok(())");
+    compare(open.target, target, "once it has protected itself");
+    println!("\ntried everything");
+}
+
 /// Tries everything on both, of which only the first may let it happen.
 fn compare(open: Target, closed: Target, how: &str) {
     let (without, with) = (system::attempts(open), system::attempts(closed));
@@ -289,16 +396,24 @@ fn compare(open: Target, closed: Target, how: &str) {
 #[cfg(target_os = "linux")]
 mod system {
     use std::fs::{File, read_to_string};
-    use std::io;
+    use std::io::{self, BufRead, BufReader, Write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileExt, PermissionsExt};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
-    use std::process::{Command, ExitStatus};
+    use std::process::{Command, ExitStatus, Stdio};
     use std::ptr::null_mut;
+    use std::time::{Duration, Instant};
 
-    use rustybrowser_vault::harden::SecretMemory;
+    use rustybrowser_vault::harden::{SecretMemory, keys_may_be_swapped};
+    use rustybrowser_vault::{Error, Result};
 
-    use super::{CONTENTS, Target};
+    use super::{CONTENTS, Target, command};
+
+    /// Only a failure takes this long. Less than the kernel's limit for a lease.
+    const PLENTY: Duration = Duration::from_secs(30);
+    /// Which signal tells about a lease. `libc` lacks this one.
+    const F_SETSIG: libc::c_int = 10;
 
     /// Works even after giving up the right to look into the folder that the program is in.
     pub fn program_for(_part: &str) -> &'static str {
@@ -307,12 +422,134 @@ mod system {
 
     /// A copy that may be run but not read, as `docs/vault.md` asks of installers.
     pub fn closed_copy(folder: &Path) -> Option<PathBuf> {
-        let copy = folder.join("unreadable");
-        std::fs::copy("/proc/self/exe", &copy).unwrap();
-        // Not even by its owner, which is the person if this test doesn't run as root.
-        std::fs::set_permissions(&copy, PermissionsExt::from_mode(0o111)).unwrap();
+        Some(copy(folder, false).path)
+    }
+
+    /// A copy of this program, which can keep others from opening it for a while.
+    pub struct Copy {
+        pub path: PathBuf,
+        file: File,
+    }
+
+    pub fn copy(folder: &Path, ordinary: bool) -> Copy {
+        let path = folder.join("copy");
+        std::fs::copy("/proc/self/exe", &path).unwrap();
+        // While it may still be read.
+        let file = File::open(&path).unwrap();
+        // SAFETY: only returns a number.
+        let mode = match (ordinary, unsafe { libc::geteuid() }) {
+            (true, _) => 0o755,
+            // As installed: owned by root, and the attacker is somebody else.
+            (false, 0) => 0o711,
+            // Not even by its owner, who is the attacker here.
+            (false, _) => 0o111,
+        };
+        std::fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
         std::fs::set_permissions(folder, PermissionsExt::from_mode(0o755)).unwrap();
-        Some(copy)
+        Copy { path, file }
+    }
+
+    /// With a "lease", the kernel makes everyone who opens the file wait, and `execve` too, until
+    /// its holder lets go, or for 45 seconds.
+    impl Copy {
+        pub fn hold(&self) {
+            // Another test may start a program just now, which has this file open for a moment.
+            let start = Instant::now();
+            // The usual signal would end this program, and this one is ignored.
+            while !(self.control(F_SETSIG, libc::SIGURG).is_ok()
+                && self.control(libc::F_SETLEASE, libc::F_WRLCK).is_ok())
+            {
+                assert!(start.elapsed() < PLENTY, "{}", io::Error::last_os_error());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        pub fn wait_until_wanted(&self) {
+            let start = Instant::now();
+            while self.control(libc::F_GETLEASE, 0).unwrap() == libc::F_WRLCK {
+                assert!(start.elapsed() < PLENTY, "nobody opens the program");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        pub fn let_go(&self) {
+            self.control(libc::F_SETLEASE, libc::F_UNLCK).unwrap();
+        }
+
+        fn control(&self, request: libc::c_int, value: libc::c_int) -> io::Result<libc::c_int> {
+            // SAFETY: the file is open, and these requests take a number.
+            let result = unsafe { libc::fcntl(self.file.as_raw_fd(), request, value) };
+            if result < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(result)
+            }
+        }
+    }
+
+    /// The child of this process that isn't `known`.
+    pub fn other_child(known: u32) -> u32 {
+        let own = format!(" {} ", std::process::id());
+        std::fs::read_dir("/proc")
+            .unwrap()
+            .filter_map(|entry| entry.unwrap().file_name().to_str()?.parse().ok())
+            .find(|pid| {
+                // After the name, which is in brackets, come the state and the parent.
+                let stat = read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+                let rest = stat.rsplit_once(')').map_or("", |(_, rest)| rest);
+                *pid != known && rest.get(2..).is_some_and(|rest| rest.starts_with(&own))
+            })
+            .expect("nothing is starting")
+    }
+
+    pub fn start_when_told(start: impl FnOnce() -> Result<()>) {
+        println!("\nready");
+        io::stdin().read_line(&mut String::new()).unwrap();
+        let answer = match start() {
+            Ok(()) => "started",
+            Err(Error::Refused(_)) => "refused",
+            Err(_) => "failed",
+        };
+        println!("\n{answer}");
+    }
+
+    /// A browser that starts the vault, and a vault that starts, both with and without a debugger.
+    pub fn debug_those_who_start() {
+        prepare_attacker();
+        for (part, debugged) in [
+            ("browser", false),
+            ("browser", true),
+            ("vault", false),
+            ("vault", true),
+        ] {
+            if debugged && let Some(reason) = why_nothing_works() {
+                println!("debugging the {part}: SKIPPED, {reason}");
+                continue;
+            }
+            let mut process = command(part)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut output = BufReader::new(process.stdout.take().unwrap()).lines();
+            assert!(output.any(|line| line.unwrap() == "ready"));
+            let pid = process.id() as libc::pid_t;
+            if debugged {
+                // Only its first thread, and not the one that starts something.
+                assert!(attach(pid), "{}", io::Error::last_os_error());
+                resume(pid, 0);
+            }
+            writeln!(process.stdin.take().unwrap(), "go").unwrap();
+            while debugged && let Some(signal) = next_stop(pid) {
+                resume(pid, signal);
+            }
+            let expected = if debugged { "refused" } else { "started" };
+            let is_expected = output.any(|line| line.unwrap() == expected);
+            assert!(is_expected, "{part}, debugged: {debugged}");
+            let _ = process.wait();
+            println!("{part}, debugged: {debugged}: {expected}");
+        }
+        println!("all attempts made");
     }
 
     /// The protection isn't meant to stop root, so as root, continue as "nobody".
@@ -386,32 +623,69 @@ mod system {
     }
 
     fn debug(pid: libc::pid_t) -> bool {
-        let none = null_mut::<libc::c_void>();
-        // SAFETY: these requests use no memory of this process. `waitpid` accepts null. The victim
-        // is our child, and its `Child` isn't waited for at the same time.
-        unsafe {
-            if libc::ptrace(libc::PTRACE_ATTACH, pid, none, none) != 0 {
-                return false;
-            }
-            libc::waitpid(pid, null_mut(), 0);
-            libc::ptrace(libc::PTRACE_DETACH, pid, none, none);
+        let attached = attach(pid);
+        if attached {
+            let none = null_mut::<libc::c_void>();
+            // SAFETY: this request uses no memory of this process.
+            unsafe { libc::ptrace(libc::PTRACE_DETACH, pid, none, none) };
         }
-        true
+        attached
+    }
+
+    /// Attaches to a child, and waits until it has stopped.
+    fn attach(pid: libc::pid_t) -> bool {
+        let none = null_mut::<libc::c_void>();
+        // SAFETY: this request uses no memory of this process.
+        let result = unsafe { libc::ptrace(libc::PTRACE_ATTACH, pid, none, none) };
+        result == 0 && next_stop(pid).is_some()
+    }
+
+    /// Lets a stopped process go on, with a signal that it would have got.
+    fn resume(pid: libc::pid_t, signal: libc::c_int) {
+        let none = null_mut::<libc::c_void>();
+        // SAFETY: this request takes a number in place of the last pointer.
+        unsafe {
+            libc::ptrace(
+                libc::PTRACE_CONT,
+                pid,
+                none,
+                signal as usize as *mut libc::c_void,
+            )
+        };
+    }
+
+    /// The signal that a debugged child stopped for next, or `None` if it has ended.
+    fn next_stop(pid: libc::pid_t) -> Option<libc::c_int> {
+        let mut status = 0;
+        // SAFETY: `status` has room for the answer. The `Child` isn't waited for at the same time.
+        let result = unsafe { libc::waitpid(pid, &mut status, 0) };
+        (result == pid && libc::WIFSTOPPED(status)).then(|| libc::WSTOPSIG(status))
     }
 
     pub fn use_memory_without_locking() {
-        let none = libc::rlimit {
-            rlim_cur: 0,
-            rlim_max: 0,
+        let use_memory = || {
+            let mut memory = SecretMemory::new(32);
+            memory.copy_from_slice(&CONTENTS);
+            assert_eq!(*memory, CONTENTS);
+            let status = read_to_string("/proc/self/status").unwrap();
+            let locked = status.lines().find(|line| line.starts_with("VmLck:"));
+            !locked.unwrap().contains(" 0 kB")
         };
-        // SAFETY: the pointer is to a whole `rlimit`, which is only read.
-        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &none) }, 0);
-        let mut memory = SecretMemory::new(32);
-        memory.copy_from_slice(&CONTENTS);
-        assert_eq!(*memory, CONTENTS);
-        let status = read_to_string("/proc/self/status").unwrap();
-        let locked = status.lines().find(|line| line.starts_with("VmLck:"));
-        assert!(locked.unwrap().contains(" 0 kB"), "{locked:?}");
+        let limit = |soft, hard| {
+            let limit = libc::rlimit {
+                rlim_cur: soft,
+                rlim_max: hard,
+            };
+            // SAFETY: the pointer is to a whole `rlimit`, which is only read.
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) }, 0);
+        };
+        // The vault may raise this one itself. Every system allows at least this much.
+        limit(0, 64 * 1024);
+        assert!(use_memory(), "the limit wasn't raised");
+        assert!(!keys_may_be_swapped());
+        limit(0, 0);
+        assert!(!use_memory());
+        assert!(keys_may_be_swapped(), "nobody can tell the person");
         println!("works unlocked");
     }
 }

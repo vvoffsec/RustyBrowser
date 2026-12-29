@@ -295,6 +295,19 @@ fn nothing_else_is_inherited() {
     assert_eq!(ask(&vault, "files"), "[0, 1, 2]");
 }
 
+/// Closing the new process must not close the browser, whose own helpers may have to look into it.
+#[cfg(target_os = "linux")]
+#[test]
+fn starting_a_vault_leaves_the_browser_as_it_was() {
+    play_other_roles();
+    // SAFETY: takes no arguments and returns a number.
+    let is_open = || unsafe { libc::prctl(libc::PR_GET_DUMPABLE, 0, 0, 0, 0) };
+    let before = is_open();
+    let vault = start();
+    assert_eq!(ask(&vault, "hello"), "hello");
+    assert_eq!(is_open(), before);
+}
+
 #[cfg(unix)]
 fn make_inheritable(file: &impl std::os::fd::AsRawFd) {
     // SAFETY: the file is open.

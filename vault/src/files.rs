@@ -10,11 +10,32 @@ use zeroize::Zeroizing;
 use crate::model::now;
 use crate::{Error, Result, crypto};
 
+/// Opens a file for reading. Opening or reading a pipe could wait forever, so only a real file will do.
+pub fn open(path: &Path) -> Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    never_wait(&mut options);
+    let file = options.open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(Error::Damaged("something else is in place of a file"))
+    }
+}
+
+/// Opening a pipe with this fails or returns at once. It changes nothing for real files.
+pub fn never_wait(options: &mut OpenOptions) {
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(options, libc::O_NONBLOCK);
+    #[cfg(not(unix))]
+    let _ = options;
+}
+
 /// Reads a file, but not one that is far larger than it could be. The contents are wiped after use.
 pub fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
     const TOO_LARGE: Error = Error::Damaged("the file is too large");
 
-    let mut file = File::open(path)?;
+    let mut file = open(path)?;
     let size = file.metadata()?.len();
     if size > limit {
         return Err(TOO_LARGE);
@@ -54,8 +75,14 @@ pub fn replace_checked(
     let mut name = path.file_name().unwrap_or_default().to_owned();
     name.push(".new");
     let new_path = path.with_file_name(name);
-    // Left over from a crash.
-    let _ = fs::remove_file(&new_path);
+    // Left over from a crash. A folder can't be, and nobody knows whose it is, so it gets another
+    // name.
+    if fs::remove_file(&new_path).is_err() && fs::symlink_metadata(&new_path).is_ok() {
+        let random = u64::from_le_bytes(crypto::random_array());
+        let mut aside = new_path.clone().into_os_string();
+        aside.push(format!(".in-the-way-{random:016x}"));
+        fs::rename(&new_path, aside)?;
+    }
 
     let result = write_and_read(&new_path, data)
         .and_then(|written| check(&written))
@@ -148,6 +175,10 @@ fn old_names(path: &Path) -> OsString {
 }
 
 fn write_and_read(path: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    #[cfg(test)]
+    if FULL_DISK.get() {
+        return Err(std::io::Error::from(ErrorKind::StorageFull).into());
+    }
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -161,6 +192,37 @@ fn write_and_read(path: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         return Err(Error::Damaged("the disk didn't keep what was written"));
     }
     Ok(written)
+}
+
+#[cfg(test)]
+thread_local! {
+    static FULL_DISK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub struct FullDisk(());
+
+/// Until the result is dropped, this thread can't replace any file.
+#[cfg(test)]
+pub fn full_disk() -> FullDisk {
+    FULL_DISK.set(true);
+    FullDisk(())
+}
+
+#[cfg(test)]
+impl Drop for FullDisk {
+    fn drop(&mut self) {
+        FULL_DISK.set(false);
+    }
+}
+
+/// A named pipe, which makes whoever opens it wait for the other end.
+#[cfg(all(test, unix))]
+pub fn make_pipe(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: the path is a string that ends with a zero, and lives until after the call.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
 }
 
 #[cfg(test)]
@@ -214,5 +276,33 @@ mod tests {
         assert!(!has_old(&path).unwrap());
         assert_eq!(contents(), ["of someone else", "third"]);
         assert_eq!(fs::read(&path).unwrap(), b"third");
+    }
+
+    #[test]
+    fn a_folder_in_the_way_stops_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let in_the_way = folder.path().join("file.new");
+        for contents in ["first", "second"] {
+            fs::create_dir(&in_the_way).unwrap();
+            fs::write(in_the_way.join("inside"), "stays").unwrap();
+            replace(&path, contents.as_bytes()).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), contents.as_bytes());
+        }
+        // Nobody knows whose folders these are, so they are still there.
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
+        assert!(!in_the_way.exists() && !has_old(&path).unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_is_not_waited_for() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("pipe");
+        make_pipe(&path);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(read(&path, 10)));
+        let result = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        assert!(matches!(result, Ok(Err(Error::Damaged(_)))));
     }
 }

@@ -59,7 +59,22 @@ fn start() -> Vault {
 
 fn ask(vault: &Vault, request: &Request) -> Answer {
     vault.connection.send(&encode(request).unwrap()).unwrap();
-    decode(&vault.connection.receive().unwrap().unwrap()).unwrap()
+    decode(
+        &vault
+            .connection
+            .receive()
+            .unwrap()
+            .unwrap_or_else(|| gone()),
+    )
+    .unwrap()
+}
+
+/// The vault has ended. Its notes say how far it got.
+fn gone() -> ! {
+    let folder = ["LOCALAPPDATA", "HOME"].map(std::env::var_os);
+    let folder = folder.into_iter().flatten().next().unwrap();
+    let notes = fs::read_to_string(Path::new(&folder).join("test-notes"));
+    panic!("the vault has ended, after: {notes:?}");
 }
 
 fn page(url: &str) -> Origins {
@@ -156,7 +171,11 @@ fn nonsense_does_not_stop_the_vault() {
     let valid = encode(&save("someone")).unwrap();
     for size in 0..valid.len() {
         vault.connection.send(&valid[..size]).unwrap();
-        let answer = vault.connection.receive().unwrap().unwrap();
+        let answer = vault
+            .connection
+            .receive()
+            .unwrap()
+            .unwrap_or_else(|| gone());
         let answer: Answer = decode(&answer).unwrap();
         assert_eq!(answer, Answer::Refused(Reason::Invalid));
     }
@@ -164,7 +183,11 @@ fn nonsense_does_not_stop_the_vault() {
         .connection
         .send(&vec![0xff; launch::MESSAGE_LIMIT])
         .unwrap();
-    let answer = vault.connection.receive().unwrap().unwrap();
+    let answer = vault
+        .connection
+        .receive()
+        .unwrap()
+        .unwrap_or_else(|| gone());
     let answer: Answer = decode(&answer).unwrap();
     assert_eq!(answer, Answer::Refused(Reason::Invalid));
     saved(ask(&vault, &save("someone")));

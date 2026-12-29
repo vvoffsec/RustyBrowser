@@ -48,8 +48,7 @@ pub fn map(length: usize, page: usize) -> Option<NonNull<u8>> {
             libc::munmap(mapping, whole);
             return None;
         }
-        // Fails past the limit; see `SecretMemory`.
-        libc::mlock(middle, length);
+        super::lock(middle, length);
         // The kernel wipes locked pages when the process ends without wiping them, in a crash.
         libc::madvise(middle, length, libc::MADV_ZERO_WIRED_PAGES);
     }
@@ -63,6 +62,41 @@ pub unsafe fn unmap(mapping: NonNull<u8>, length: usize, page: usize) {
     unsafe { libc::munmap(mapping.as_ptr().cast(), length + 2 * page) };
 }
 
+/// Whether a debugger is attached to this process.
+pub fn is_debugged() -> Result<bool> {
+    // From bsd/sys/proc_info.h in Apple's XNU, as `libc` lacks it.
+    const PROC_FLAG_TRACED: u32 = 2;
+
+    // SAFETY: this type is made of numbers, which can all be zero.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = size_of_val(&info) as libc::c_int;
+    // SAFETY: the pointer and the size are those of `info`, which is the type for this request.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            std::process::id() as libc::pid_t,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    if written != size {
+        return Err(io::Error::last_os_error().into());
+    }
+    Ok(info.pbi_flags & PROC_FLAG_TRACED != 0)
+}
+
+/// For a new process that is still a copy of the browser: keeps debuggers out until its program
+/// starts. If one is there already, the system ends the process, and the browser sees a vault that
+/// has ended. Only makes a system call, so it can run between fork and exec.
+pub fn close_until_exec() -> io::Result<()> {
+    // SAFETY: this request is about the process itself and ignores the other arguments.
+    if unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, null_mut(), 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// If a debugger is already attached, the system ends this process here. That request doesn't stop
 /// `task_for_pid`, which only the Hardened Runtime does, so without that a release doesn't start.
 pub fn protect_process() -> Result<()> {
@@ -73,10 +107,7 @@ pub fn protect_process() -> Result<()> {
         }
         eprintln!("Only allowed in a debug build: {UNSIGNED}");
     }
-    // SAFETY: this request is about the process itself and ignores the other arguments.
-    if unsafe { libc::ptrace(libc::PT_DENY_ATTACH, 0, null_mut(), 0) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    close_until_exec()?;
     let none = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

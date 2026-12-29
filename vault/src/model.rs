@@ -168,9 +168,10 @@ pub struct Contents {
     /// The backup keys of earlier recovery codes, so that a restored vault still knows which
     /// backups should be gone.
     pub replaced_backup_keys: Vec<SecretBytes>,
-    /// The names of backups from before a vault was restored. They stay until the person confirms
-    /// that nothing is missing.
-    pub kept_backups: Vec<String>,
+    /// The highest number of a backup from before the vault was restored: see
+    /// [`crate::backup::Backup`]. All up to this one stay until the person confirms that nothing is
+    /// missing.
+    pub kept_up_to: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

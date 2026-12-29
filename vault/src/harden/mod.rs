@@ -6,12 +6,14 @@
 //!
 //! A program that opens the process before `protect_process` has run can keep that access. On
 //! Windows, `launch` therefore closes the vault before it runs. On Linux the installer has to, and
-//! on macOS the signature does: see `docs/vault.md`.
+//! on macOS the signature does: see `docs/vault.md`. A debugger that is there already is noticed on
+//! Linux and macOS, unless it hides that.
 
 use std::alloc::{Layout, handle_alloc_error};
 use std::ops::{Deref, DerefMut};
 use std::ptr::NonNull;
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use zeroize::Zeroize;
 
@@ -27,13 +29,19 @@ mod system;
 
 #[cfg(windows)]
 pub(crate) use system::{AccessAtStart, close_later_threads};
+#[cfg(unix)]
+pub(crate) use system::{close_until_exec, is_debugged};
+
+/// Stays true once it is: what has been in the swap file may still be on the disk later.
+static MAY_BE_SWAPPED: AtomicBool = AtomicBool::new(false);
 
 /// Memory for a small secret, wiped when dropped. It has its own pages, with a page on each side
 /// that nobody can touch, so that a read or write past the end of something else can't reach it.
 ///
 /// The pages are locked, which keeps them out of the swap file. Systems limit how much a program
 /// may lock. Past that limit the memory still works and has every other protection, but the system
-/// may swap it out: a vault that stops working with many items would be worse.
+/// may swap it out: a vault that stops working with many items would be worse. The person can be
+/// told: see [`keys_may_be_swapped`].
 pub struct SecretMemory {
     /// The whole mapping, including the guard pages.
     mapping: NonNull<u8>,
@@ -95,6 +103,43 @@ impl Drop for SecretMemory {
         self.zeroize();
         // SAFETY: `map` returned this mapping for this length, and nothing uses it after this.
         unsafe { system::unmap(self.mapping, self.length, system::page_size()) };
+    }
+}
+
+/// Whether a key was ever in memory that the system may write to the swap file, because it didn't
+/// let the vault lock more. The vault's window should then tell the person, who can encrypt the
+/// disk or raise the limit. Other programs of the person can lower that limit on Linux.
+pub fn keys_may_be_swapped() -> bool {
+    MAY_BE_SWAPPED.load(Ordering::Relaxed)
+}
+
+/// Locks memory, or remembers that it couldn't.
+///
+/// # Safety
+/// These are whole pages that belong to the caller.
+#[cfg(unix)]
+unsafe fn lock(start: *mut libc::c_void, length: usize) {
+    // SAFETY: the caller promises that these pages exist. Locking doesn't change them.
+    let try_it = || unsafe { libc::mlock(start, length) == 0 };
+    if !try_it() && !(raise_limit() && try_it()) {
+        MAY_BE_SWAPPED.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Lets this process lock as much as it may allow itself.
+#[cfg(unix)]
+fn raise_limit() -> bool {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both pointers are to a whole `rlimit`.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut limit) != 0 {
+            return false;
+        }
+        limit.rlim_cur = limit.rlim_max;
+        libc::setrlimit(libc::RLIMIT_MEMLOCK, &limit) == 0
     }
 }
 

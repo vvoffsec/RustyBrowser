@@ -2,6 +2,11 @@
 //! one password, and the keys and the list of everything never leave the vault.
 //!
 //! The browser says which page is asking, from its own records and never from what the page says.
+//!
+//! Every request that finds out something about a website counts that website, and there is a
+//! limit for a few minutes. After it the person has to type the master password, or the answer is
+//! `Locked` if the request doesn't ask them. While all questions are paused, the answer to all of
+//! these is `Paused`, whether there is anything for the website or not.
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -41,7 +46,7 @@ pub enum Request {
         id: ItemId,
     },
     /// Always asks the person. Replaces the password of a login with this user name, if there is
-    /// one for this website itself. One of a related website is never changed.
+    /// one for exactly this host. Any other login stays as it is, and this makes a new one.
     SaveLogin {
         page: Origins,
         username: String,
@@ -69,7 +74,8 @@ pub enum Request {
         allowed: Vec<Vec<u8>>,
         client_data_hash: [u8; 32],
     },
-    /// Whether it's worth asking for the sign-in of a site. Never asks the person anything.
+    /// Whether it's worth asking for the sign-in of a site. Never asks the person anything. After
+    /// very many sites the answer is `Locked`. `LoadSignIn` asks for the master password then.
     ///
     /// In this and the next requests, `site` is an origin such as `https://example.com`.
     MightHaveSignIn {
@@ -77,10 +83,12 @@ pub enum Request {
     },
     /// Asks for the master password if the sign-ins are locked. That doesn't open the passwords.
     /// The person is asked only once: if they don't want to, or it fails, the answer is `Paused`
-    /// until they unlock the vault for something else.
+    /// until they unlock the vault for something else. The same goes for very many sites.
     LoadSignIn {
         site: String,
     },
+    /// This and the next one work during a pause and don't count, so that nothing is lost.
+    /// `NotAllowed` if the website, or all of them together, have too much.
     SaveSignIn {
         site: String,
         cookies: SecretBytes,
@@ -101,7 +109,13 @@ pub enum Answer {
         items_open: bool,
         sign_ins_open: bool,
     },
-    Logins(Vec<Offer>),
+    Logins {
+        /// The best ones first: those for this host, then for its website, then for related ones,
+        /// and of each the newest first.
+        offers: Vec<Offer>,
+        /// There are more that fit, but too many to offer.
+        more: bool,
+    },
     Login {
         username: String,
         password: SecretString,

@@ -10,7 +10,7 @@ use std::path::Path;
 
 use zeroize::Zeroizing;
 
-use super::{Fingerprint, all_there, delete_file, fingerprint, sync_folder_of, to_bytes};
+use super::{FileId, Fingerprint, all_there, fingerprint, sync_folder_of, to_bytes};
 use crate::model::{Contents, Entry, ItemId};
 use crate::secret::Key;
 use crate::{Error, Result, crypto, files};
@@ -43,8 +43,8 @@ pub fn write_sealed(
 }
 
 /// Reads what [`write_sealed`] wrote. Fails with [`Error::WrongKey`] if the code is wrong or the
-/// file was changed: there is no telling which.
-pub fn read_sealed(path: &Path, key: impl FnOnce(&[u8]) -> Key) -> Result<Contents> {
+/// file was changed: there is no telling which. The id is for [`super::delete_file`].
+pub fn read_sealed(path: &Path, key: impl FnOnce(&[u8]) -> Key) -> Result<(Contents, FileId)> {
     let data = files::read(path, (HEADER_SIZE + MOST_BYTES + crypto::OVERHEAD) as u64)?;
     let (header, sealed) = data
         .split_at_checked(HEADER_SIZE)
@@ -52,7 +52,8 @@ pub fn read_sealed(path: &Path, key: impl FnOnce(&[u8]) -> Key) -> Result<Conten
     let salt = header
         .strip_prefix(MAGIC)
         .ok_or(Error::Damaged("this isn't a file from RustyBrowser"))?;
-    unpack(crypto::open_padded(&key(salt), header, sealed)?.reveal())
+    let contents = unpack(crypto::open_padded(&key(salt), header, sealed)?.reveal())?;
+    Ok((contents, FileId::of(&data)))
 }
 
 fn unpack(plain: &[u8]) -> Result<Contents> {
@@ -131,7 +132,8 @@ fn create(path: &Path, data: &[u8]) -> Result<()> {
         }
         sync_folder_of(path)
     });
-    if result.is_err() && delete_file(path).is_err() {
+    if result.is_err() {
+        // It's encrypted, so there is nothing to overwrite.
         let _ = fs::remove_file(path);
     }
     result
@@ -141,6 +143,7 @@ fn create(path: &Path, data: &[u8]) -> Result<()> {
 mod tests {
     use proptest::prelude::*;
 
+    use super::super::delete_file;
     use super::*;
     use crate::model::{Address, Algorithm, Item, Login, Matching, Passkey};
 
@@ -197,11 +200,13 @@ mod tests {
         for (name, contents) in [("some", some()), ("none", contents(vec![]))] {
             let path = folder.path().join(name);
             write_sealed(&path, &contents, key(&[1; 32])).unwrap();
-            assert_eq!(read_sealed(&path, key(&[1; 32])).unwrap(), contents);
             assert!(matches!(
                 read_sealed(&path, key(&[2; 32])),
                 Err(Error::WrongKey)
             ));
+            let (read, file) = read_sealed(&path, key(&[1; 32])).unwrap();
+            assert_eq!(read, contents);
+            delete_file(&path, &file).unwrap();
         }
         assert!(matches!(
             read_sealed(&folder.path().join("missing"), key(&[1; 32])),
@@ -257,7 +262,13 @@ mod tests {
         fails(&[&good[..], b"x"].concat());
         // Not read at all, however large it is.
         let file = OpenOptions::new().write(true).open(&path).unwrap();
-        file.set_len(1 << 40).unwrap();
+        // Windows takes the space for all of it.
+        let size = if cfg!(windows) {
+            MOST_BYTES * 2
+        } else {
+            1 << 40
+        };
+        file.set_len(size as u64).unwrap();
         assert!(matches!(
             read_sealed(&path, key(&[1; 32])),
             Err(Error::Damaged(_))
