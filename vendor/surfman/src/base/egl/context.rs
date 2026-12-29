@@ -416,10 +416,12 @@ impl ContextDescriptor {
             }
 
             // Sanitize configs.
-            let egl_config = configs.into_iter().find(|&egl_config| {
-                required_config_attributes
-                    .chunks(2)
-                    .all(|pair| get_config_attr(egl_display, egl_config, pair[0]) == pair[1])
+            let valid_count = real_config_count.max(0).min(configs.len() as EGLint) as usize;
+            let egl_config = configs[..valid_count].iter().copied().find(|&egl_config| {
+                !egl_config.is_null()
+                    && required_config_attributes
+                        .chunks(2)
+                        .all(|pair| get_config_attr(egl_display, egl_config, pair[0]) == pair[1])
             });
             let egl_config = match egl_config {
                 None => return Err(Error::NoPixelFormatFound),
