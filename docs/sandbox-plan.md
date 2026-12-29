@@ -65,10 +65,27 @@ Known limits:
 - If a message with a channel in it is never received, the broker keeps that channel open until the browser ends.
 - Servo's memory reports stop working after the first content process ends, because Servo expects the launcher to be the content process. Nothing in RustyBrowser uses those reports.
 
+## Requests to the browser process
+
+The sandbox stops a hacked page from acting directly, but the page can still ask the browser process to act for it. So the browser process remembers which site it started each content process for, and checks every request against that. A site is a registered domain, such as `example.com` with everything under it. People who share a domain, such as on `github.io`, count as separate sites.
+
+Servo doesn't do this itself, so it's in our changed copy of its `servo-constellation` crate, `vendor/servo-constellation`. Instead of the browser's own channels, a content process gets channels to a checkpoint, `gate.rs`, that runs in the browser process. The checkpoint:
+
+- only passes on requests for cookies, storage and files of the process's own site. Cookies that are meant only for servers are never handed out.
+- only lets a process load pages of its own site. When a page is redirected to another site, the browser process continues in another content process.
+- makes sure that requests to other sites say truthfully where they come from, and asks the other site first where the web's rules say so.
+- holds back answers with pages and data that another site didn't agree to share. Images, scripts, styles and media can still be used without that agreement, as on every browser (`private_answers.rs`).
+- refuses messages that only the browser itself should send.
+
+The browser process also checks what a content process says about pages and frames, so that it can only speak for its own (`page_messages.rs`).
+
+Known limits:
+
+- The `http` and `https` pages of a site share a process.
+- Answers to a process's own requests can contain cookies of its own site that are meant only for servers.
+- A few messages aren't tied to a site yet, such as those for drawing, the clipboard and message ports.
+- After a redirect to another site, a page's rules about what its frames may load are only checked for the site, not for the full address.
+
 ## Tests
 
-`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `cargo test --test page -- --ignored` opens a browser window and checks that a page, and a frame from another site, still work.
-
-## The next gap: requests to the browser process
-
-The sandbox stops a hacked page from acting directly, but it can still ask the browser process to act for it. The browser process needs to remember which site each content process belongs to, and refuse requests about any other site, such as for its cookies. Until it does, separate processes don't fully protect one site's data from another. That is a change inside Servo.
+`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `tests/checkpoint.rs` sends the checkpoint what a hacked page could send. `cargo test --test page -- --ignored` opens a browser window and checks that a page and a frame still work after redirects to other sites.

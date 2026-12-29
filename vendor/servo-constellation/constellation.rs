@@ -128,7 +128,7 @@ use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
 use net_traits::pub_domains::registered_domain_name;
 use net_traits::request::UpgradeInsecureNavigations;
-use net_traits::{self, AsyncRuntime, FetchThread, ResourceThreads};
+use net_traits::{self, AsyncRuntime, CoreResourceThread, FetchThread, ResourceThreads};
 use paint_api::{
     PaintMessage, PaintProxy, PinchZoomInfos, PipelineExitSource, SendableFrameTree,
     WebRenderExternalImageIdManager,
@@ -164,8 +164,8 @@ use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
-    PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
+    IFrameSizeMsg, LoadData, LoadOrigin, LogEntry, MessagePortMsg, NavigationHistoryBehavior,
+    PaintMetricEvent, PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
     ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
@@ -190,9 +190,15 @@ use crate::browsingcontext::{
 };
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
 use crate::event_loop::EventLoop;
+use crate::gate::GateMessage;
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
+use crate::site::{Site, is_blank_or_srcdoc};
+
+#[path = "page_messages.rs"]
+mod page_messages;
+use page_messages::RelayedFrameLoad;
 
 struct PendingApprovalNavigation {
     load_data: LoadData,
@@ -328,6 +334,18 @@ pub struct Constellation<STF, SWF> {
     /// This is the constellation's view of `script_sender`.
     script_receiver:
         Receiver<Result<(WebViewId, PipelineId, ScriptToConstellationMessage), SendError>>,
+
+    /// Where the checkpoints of page processes pass messages on.
+    pub(crate) gate_sender: Sender<GateMessage>,
+
+    gate_receiver: Receiver<GateMessage>,
+
+    /// The channels for renewing and ending blob tokens, for normal and for private browsing.
+    blob_token_channels: [Option<CoreResourceThread>; 2],
+
+    /// Loads of frames that were sent to the page around the frame, which has to start them. Its
+    /// process gets only what it needs, and can't change the rest.
+    relayed_frame_loads: HashMap<BrowsingContextId, RelayedFrameLoad>,
 
     /// A handle to register components for hang monitoring.
     /// None when in multiprocess mode.
@@ -695,7 +713,13 @@ where
 
                 let broken_image_icon_data = resources::read_bytes(Resource::BrokenImageIcon);
 
+                let (gate_sender, gate_receiver) = unbounded();
+
                 let mut constellation: Constellation<STF, SWF> = Constellation {
+                    gate_sender,
+                    gate_receiver,
+                    blob_token_channels: [None, None],
+                    relayed_frame_loads: Default::default(),
                     event_loops: Default::default(),
                     sw_manager_sender,
                     sw_manager_receiver,
@@ -922,16 +946,10 @@ where
             return None;
         }
 
-        // If this is an about:blank or about:srcdoc load, it must share the creator's
-        // event loop. This must match the logic in the ScriptThread when determining
-        // the proper origin.
-        if load_data.url.as_str() == "about:blank" || load_data.url.as_str() == "about:srcdoc" {
-            if let Some(parent) =
-                parent_pipeline_id.and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
-            {
-                return Some(parent.event_loop.clone());
-            }
-
+        // An about:blank or about:srcdoc load gets the origin of the page that made it, so it must
+        // be in that page's event loop. This must match the logic in the ScriptThread when
+        // determining the proper origin.
+        if is_blank_or_srcdoc(&load_data.url) {
             if let Some(creator) = load_data
                 .creator_pipeline_id
                 .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
@@ -939,8 +957,20 @@ where
                 return Some(creator.event_loop.clone());
             }
 
-            // This might happen if a new Pipeline is requested and in the meantime the parent
-            // Pipeline has shut down. In this case, just make a new ScriptThread.
+            // The page around the frame can be from another site than the one that made it.
+            if let Some(parent) =
+                parent_pipeline_id.and_then(|pipeline_id| self.pipelines.get(&pipeline_id)) &&
+                matches!(
+                    &load_data.load_origin,
+                    LoadOrigin::Script(origin) if origin.immutable().is_tuple() &&
+                        parent.event_loop.site().may_act_as(origin.immutable())
+                )
+            {
+                return Some(parent.event_loop.clone());
+            }
+
+            // This might happen if a new Pipeline is requested and in the meantime the page that
+            // made it has shut down. In this case, just make a new ScriptThread.
             return None;
         }
 
@@ -978,7 +1008,7 @@ where
             return Ok(event_loop);
         }
 
-        let event_loop = EventLoop::spawn(self, is_private)?;
+        let event_loop = EventLoop::spawn(self, is_private, Site::for_load(load_data))?;
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
         }
@@ -1176,6 +1206,7 @@ where
             ServiceWorkerManager(ServiceWorkerManagerMsg),
             PipelineNamespace(PipelineNamespaceRequest),
             Script((WebViewId, PipelineId, ScriptToConstellationMessage)),
+            Gate(GateMessage),
             BackgroundHangMonitor(HangAlert),
             Embedder(EmbedderToConstellationMessage),
             #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
@@ -1198,6 +1229,8 @@ where
         sel.recv(&self.script_receiver);
         sel.recv(&self.background_hang_monitor_receiver);
         sel.recv(&self.embedder_to_constellation_receiver);
+
+        sel.recv(&self.gate_receiver);
 
         #[cfg(feature = "multiprocess")]
         self.process_manager.register(&mut sel);
@@ -1230,9 +1263,13 @@ where
                     oper.recv(&self.embedder_to_constellation_receiver)
                         .expect("Unexpected embedder channel panic in constellation"),
                 )),
+                5 => Ok(Request::Gate(
+                    oper.recv(&self.gate_receiver)
+                        .expect("The constellation keeps a sender for this channel"),
+                )),
                 _ => {
                     // This can only be a error reading on a closed lifeline receiver.
-                    let process_index = index - 5;
+                    let process_index = index - 6;
                     #[cfg(feature = "multiprocess")]
                     let _ = oper.recv(self.process_manager.receiver_at(process_index));
                     Ok(Request::RemoveProcess(process_index))
@@ -1256,6 +1293,7 @@ where
             Request::Script(message) => {
                 self.handle_request_from_script(message);
             },
+            Request::Gate(message) => self.handle_gate_message(message),
             Request::BackgroundHangMonitor(message) => {
                 self.handle_request_from_background_hang_monitor(message);
             },
@@ -2662,6 +2700,14 @@ where
             );
         }
 
+        let mut resource_threads = self.public_resource_threads.clone();
+        if opts::get().multiprocess && !self.sw_managers.contains_key(&origin) {
+            match self.service_worker_channels(&origin) {
+                Ok(resources) => resource_threads = resources,
+                Err(error) => return error!("No checkpoint for a service worker: {error}"),
+            }
+        }
+
         // This match is equivalent to Entry.or_insert_with but allows for early return.
         let sw_manager = match self.sw_managers.entry(origin.clone()) {
             Entry::Occupied(entry) => entry.into_mut(),
@@ -2671,7 +2717,7 @@ where
 
                 let sw_senders = SWManagerSenders {
                     constellation_sender: self.sw_manager_sender.clone(),
-                    resource_threads: self.public_resource_threads.clone(),
+                    resource_threads,
                     own_sender: own_sender.clone(),
                     receiver,
                     paint_api: self.paint_proxy.cross_process_paint_api.clone(),
@@ -3642,7 +3688,11 @@ where
     /// a child being added to the parent browsing context. This message is never
     /// the result of a page navigation.
     #[servo_tracing::instrument(skip_all)]
-    fn handle_script_loaded_url_in_iframe_msg(&mut self, load_info: IFrameLoadInfoWithData) {
+    fn handle_script_loaded_url_in_iframe_msg(&mut self, mut load_info: IFrameLoadInfoWithData) {
+        let cross_site_redirects = self.take_relayed_frame_load(
+            load_info.info.browsing_context_id,
+            &mut load_info.load_data,
+        );
         let IFrameLoadInfo {
             parent_pipeline_id,
             browsing_context_id,
@@ -3726,6 +3776,9 @@ where
             target_snapshot_params,
             name,
         );
+        if let Some(pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
+            pipeline.cross_site_redirects = cross_site_redirects;
+        }
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             warn!("Could not find WebView for script-loaded iframe: ({webview_id:?})");
@@ -4402,26 +4455,15 @@ where
 
         match parent_pipeline_id {
             Some(parent_pipeline_id) => {
-                // Find the script thread for the pipeline containing the iframe
-                // and issue an iframe load through there.
-                let msg = ScriptThreadMessage::NavigateIframe(
+                // The page containing the iframe has to issue the load.
+                self.relay_frame_load(
                     parent_pipeline_id,
                     browsing_context_id,
                     load_data,
                     history_handling,
                     target_snapshot_params,
+                    0,
                 );
-                let result = match self.pipelines.get(&parent_pipeline_id) {
-                    Some(parent_pipeline) => parent_pipeline.event_loop.send(msg),
-                    None => {
-                        warn!("{}: Child loaded after closure", parent_pipeline_id);
-                        return None;
-                    },
-                };
-                if let Err(e) = result {
-                    self.handle_send_error(parent_pipeline_id, e);
-                }
-
                 None
             },
             None => {
@@ -6178,6 +6220,7 @@ where
         };
 
         webview.close_browsing_context(browsing_context_id);
+        self.relayed_frame_loads.remove(&browsing_context_id);
 
         let Some(browsing_context) = self.browsing_contexts.remove(&browsing_context_id) else {
             warn!("fn close_browsing_context: {browsing_context_id}: Closing twice");

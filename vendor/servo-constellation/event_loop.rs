@@ -27,6 +27,8 @@ use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::ServiceWorkerManagerFactory;
 
 use crate::Constellation;
+use crate::gate;
+use crate::site::Site;
 
 /// <https://html.spec.whatwg.org/multipage/#event-loop>
 pub struct EventLoop {
@@ -36,6 +38,8 @@ pub struct EventLoop {
     /// on the other side of the process boundary. When running in the same process, the
     /// BackgroundHangMonitor is shared among all [`EventLoop`]s so this will be `None`.
     background_hang_monitor_sender: Option<GenericSender<BackgroundHangMonitorControlMsg>>,
+    /// The site that this event loop was started for.
+    site: Site,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
 
@@ -53,6 +57,7 @@ impl EventLoop {
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         is_private: bool,
+        site: Site,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
@@ -73,9 +78,29 @@ impl EventLoop {
         };
 
         let event_loop_id = ScriptEventLoopId::new();
+        let script_to_constellation_sender = constellation.script_sender.clone();
+        // A page process doesn't get the real channels, but ones that check what it sends.
+        let (script_to_constellation_sender, resource_threads, storage_threads) =
+            if opts::get().multiprocess {
+                let real = gate::RealChannels {
+                    blob_tokens: constellation.blob_token_channel(is_private)?,
+                    resources: resource_threads,
+                    storage: storage_threads,
+                    constellation: constellation.gate_sender.clone(),
+                };
+                let gated = gate::start(event_loop_id, site.clone(), real)?;
+                (gated.script, gated.resources, gated.storage)
+            } else {
+                (
+                    script_to_constellation_sender,
+                    resource_threads,
+                    storage_threads,
+                )
+            };
+
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
-            script_to_constellation_sender: constellation.script_sender.clone(),
+            script_to_constellation_sender,
             script_to_embedder_sender,
             namespace_request_sender: constellation.namespace_ipc_sender.clone(),
             #[cfg(feature = "devtools")]
@@ -105,12 +130,12 @@ impl EventLoop {
 
         #[cfg(feature = "multiprocess")]
         let event_loop = if opts::get().multiprocess {
-            Self::spawn_in_process(constellation, initial_script_state)?
+            Self::spawn_in_process(constellation, initial_script_state, site)?
         } else {
-            Self::spawn_in_thread(constellation, initial_script_state)
+            Self::spawn_in_thread(constellation, initial_script_state, site)
         };
         #[cfg(not(feature = "multiprocess"))]
-        let event_loop = Self::spawn_in_thread(constellation, initial_script_state);
+        let event_loop = Self::spawn_in_thread(constellation, initial_script_state, site);
 
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
@@ -120,6 +145,7 @@ impl EventLoop {
     fn spawn_in_thread<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
+        site: Site,
     ) -> Self {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -139,6 +165,7 @@ impl EventLoop {
             script_chan,
             id,
             background_hang_monitor_sender: None,
+            site,
             dont_send_or_sync: PhantomData,
         }
     }
@@ -147,6 +174,7 @@ impl EventLoop {
     fn spawn_in_process<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
+        site: Site,
     ) -> Result<Self, SendError> {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -177,12 +205,17 @@ impl EventLoop {
             script_chan,
             id,
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
+            site,
             dont_send_or_sync: PhantomData,
         })
     }
 
     pub(crate) fn id(&self) -> ScriptEventLoopId {
         self.id
+    }
+
+    pub(crate) fn site(&self) -> &Site {
+        &self.site
     }
 
     /// Send a message to the event loop.

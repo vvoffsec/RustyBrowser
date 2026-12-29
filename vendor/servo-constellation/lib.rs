@@ -9,14 +9,18 @@
 #[macro_use]
 mod tracing;
 
+mod blob_tokens;
 mod broadcastchannel;
 mod browsingcontext;
 mod constellation;
 mod constellation_webview;
 mod embedder;
 mod event_loop;
+mod gate;
 mod logging;
+mod page_loads;
 mod pipeline;
+mod private_answers;
 #[cfg(feature = "multiprocess")]
 mod process_manager;
 #[cfg(feature = "multiprocess")]
@@ -24,6 +28,7 @@ mod sandboxing;
 mod screenshot_readiness_request;
 mod serviceworker;
 mod session_history;
+mod site;
 
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;

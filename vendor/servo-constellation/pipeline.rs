@@ -14,7 +14,9 @@ use script_traits::{
 };
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
-use servo_constellation_traits::{LoadData, ServiceWorkerManagerFactory};
+use servo_constellation_traits::{
+    LoadData, ServiceWorkerManagerFactory, TargetSnapshotParams,
+};
 use servo_url::ServoUrl;
 
 use crate::Constellation;
@@ -64,6 +66,12 @@ pub struct Pipeline {
     /// The Load Data used to create this pipeline.
     pub load_data: LoadData,
 
+    /// What the frame allowed when this load started, for continuing it in another process.
+    pub target_snapshot_params: TargetSnapshotParams,
+
+    /// How many times this load has moved to another process because of a redirect.
+    pub cross_site_redirects: u32,
+
     /// The active history state for this pipeline.
     pub history_state_id: Option<HistoryStateId>,
 
@@ -100,7 +108,8 @@ impl Pipeline {
             return Err(error);
         }
 
-        Ok(Self::new_already_spawned(
+        let target_snapshot_params = new_pipeline_info.target_snapshot_params;
+        let mut pipeline = Self::new_already_spawned(
             new_pipeline_info.new_pipeline_id,
             new_pipeline_info.browsing_context_id,
             new_pipeline_info.webview_state.id,
@@ -109,7 +118,9 @@ impl Pipeline {
             constellation.paint_proxy.clone(),
             webview_hidden,
             new_pipeline_info.load_data,
-        ))
+        );
+        pipeline.target_snapshot_params = target_snapshot_params;
+        Ok(pipeline)
     }
 
     /// Creates a new `Pipeline`, after it has been spawned in its [`EventLoop`].
@@ -138,6 +149,8 @@ impl Pipeline {
             worker_callbacks_active: FxHashSet::default(),
             last_callbacks_active_sent_to_paint: false,
             load_data,
+            target_snapshot_params: TargetSnapshotParams::default(),
+            cross_site_redirects: 0,
             history_state_id: None,
             completely_loaded: false,
             load_finished: false,

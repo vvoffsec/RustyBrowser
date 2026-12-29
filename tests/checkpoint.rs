@@ -1,0 +1,18 @@
+//! Runs the tests of the checkpoint between page processes and the browser. They are in the files
+//! below, which are a part of our changed copy of `servo-constellation`.
+
+#![allow(dead_code)]
+
+// Brings the list of domains that are shared by several people, such as `github.io`.
+use servo as _;
+
+#[path = "../vendor/servo-constellation/blob_tokens.rs"]
+mod blob_tokens;
+#[path = "../vendor/servo-constellation/gate.rs"]
+mod gate;
+#[path = "../vendor/servo-constellation/page_loads.rs"]
+mod page_loads;
+#[path = "../vendor/servo-constellation/private_answers.rs"]
+mod private_answers;
+#[path = "../vendor/servo-constellation/site.rs"]
+mod site;
