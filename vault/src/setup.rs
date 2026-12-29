@@ -286,11 +286,11 @@ pub struct Restored {
     pub device: DeviceSecret,
     /// The backup that was restored. Tell the person when it was made, above all if it was renamed.
     pub backup: Backup,
-    /// Backups with other items that this code or an earlier one opens, and that are newer than the
-    /// one that was restored. Show them to the person, who may have wanted one of these.
-    pub newer_backups: Vec<Backup>,
-    /// Backups that seem to be newer than that one too, but need another code. The person may have
-    /// one that replaced this code.
+    /// Backups that this code or an earlier one opens, and that are newer than the one that was
+    /// restored, or have something that it lacks. Show them to the person before asking whether
+    /// anything is missing: [`confirm_restore`] deletes those of earlier codes.
+    pub other_backups: Vec<Backup>,
+    /// Backups that need another code. The person may have one that replaced this code.
     pub of_unknown_codes: Vec<PathBuf>,
 }
 
@@ -313,7 +313,7 @@ pub fn restore(
 ) -> Result<Restored> {
     let mut contents = backup::open(backup, code)?;
     let backup = backup::describe(backup, &code.backup_key())?;
-    let (newer_backups, of_unknown_codes) = remember_others(places, &backup, code, &mut contents)?;
+    let (other_backups, of_unknown_codes) = remember_others(places, &backup, code, &mut contents)?;
     // Everything is finished in a folder of its own before anything here changes.
     let new = places.folder.join(RESTORED);
     remove_folder(&new)?;
@@ -332,13 +332,13 @@ pub fn restore(
     Ok(Restored {
         device: result?,
         backup,
-        newer_backups,
+        other_backups,
         of_unknown_codes,
     })
 }
 
 /// Adds what the vault has to know about the other backups to the contents of the `chosen` one.
-/// Returns those that are newer, and those of unknown codes.
+/// Returns those that the person may miss something of, and those of unknown codes.
 fn remember_others(
     places: &Places,
     chosen: &Backup,
@@ -353,17 +353,21 @@ fn remember_others(
         let highest = found.own.first().map(|backup| backup.number);
         contents.kept_up_to = highest.max(Some(now()));
     }
-    let mut newer: Vec<Backup> = Vec::new();
-    for backup in found.own {
+    let mut others: Vec<Backup> = Vec::new();
+    for (place, backup) in found.own.into_iter().enumerate() {
         let Ok(mut other) = backup::open_with_key(&backup.path, &key) else {
             continue;
         };
         (contents.replaced_backup_keys).append(&mut other.replaced_backup_keys);
-        if backup.number > chosen.number
-            && other.items != contents.items
-            && !newer.iter().any(|it| it.is_copy_of(&backup))
-        {
-            newer.push(backup);
+        // The newest one has what was here last, even if another computer made the chosen one later.
+        // Older ones only have what was deleted since.
+        let is_missed = if backup.number > chosen.number {
+            other.items != contents.items
+        } else {
+            place == 0 && has_more(&other, contents)
+        };
+        if is_missed && !others.iter().any(|it| it.is_copy_of(&backup)) {
+            others.push(backup);
         }
     }
     let mut replaced = Vec::new();
@@ -381,18 +385,26 @@ fn remember_others(
             contents.kept_up_to = contents.kept_up_to.max(Some(now()));
         }
         for backup in found.own {
-            if backup.made >= chosen.made
-                && backup::open_with_key(&backup.path, old)
-                    .is_ok_and(|it| it.items != contents.items)
-                && !newer.iter().any(|it| it.is_copy_of(&backup))
+            // Whatever the time says: they should be gone, so another computer went on with that
+            // code, or one couldn't be deleted.
+            if backup::open_with_key(&backup.path, old).is_ok_and(|it| has_more(&it, contents))
+                && !others.iter().any(|it| it.is_copy_of(&backup))
             {
-                newer.push(backup);
+                others.push(backup);
             }
         }
     }
     contents.replaced_backup_keys = replaced;
-    let unknown = backup::look(&places.backups, &key, &known)?.of_unknown_codes(chosen.made);
-    Ok((newer, unknown))
+    let unknown = backup::look(&places.backups, &key, &known)?.of_unknown_codes(0);
+    Ok((others, unknown))
+}
+
+/// Whether `other` has an item that `chosen` lacks, or a later version of one.
+fn has_more(other: &Contents, chosen: &Contents) -> bool {
+    other.items.iter().any(|entry| {
+        let same = chosen.items.iter().find(|it| it.id == entry.id);
+        same.is_none_or(|it| it != entry && it.changed <= entry.changed)
+    })
 }
 
 fn restore_in(
@@ -800,7 +812,7 @@ mod tests {
             restore(places, &setup.backup, &setup.code, &new, COST, false).unwrap()
         };
         let paths = |restored: Restored| -> Vec<PathBuf> {
-            let backups = restored.newer_backups.into_iter();
+            let backups = restored.other_backups.into_iter();
             backups.map(|backup| backup.path).collect()
         };
         assert!(paths(restore()).iter().eq(newer.iter().rev()));
@@ -865,7 +877,7 @@ mod tests {
             let restored = restore(places, &copy, &setup.code, &new, COST, false).unwrap();
             assert!(restored.backup.is_renamed);
             assert_eq!(restored.backup.made, setup.contents.made);
-            let found: Vec<_> = restored.newer_backups.iter().map(|it| &it.path).collect();
+            let found: Vec<_> = restored.other_backups.iter().map(|it| &it.path).collect();
             assert_eq!(found.len(), 2);
             assert_eq!(found[1], &newer[0]);
             for number in 0..10 {
@@ -928,7 +940,7 @@ mod tests {
             made: 5,
             ..Contents::default()
         };
-        backup::write(&places.backups, &other, &long_ago).unwrap();
+        let long_ago = backup::write(&places.backups, &other, &long_ago).unwrap();
         let nothing = format!("{:?}", Notices::default());
         assert_eq!(format!("{:?}", setup.check("old")), nothing);
 
@@ -954,12 +966,11 @@ mod tests {
         let restore = |backup: &Path, code: &RecoveryCode| {
             restore(places, backup, code, &"x".into(), COST, false).unwrap()
         };
-        assert_eq!(
-            restore(&old_backup, &setup.code).of_unknown_codes,
-            std::slice::from_ref(&newest)
-        );
+        let mut found = restore(&old_backup, &setup.code).of_unknown_codes;
+        found.sort();
+        assert_eq!(found, [long_ago.clone(), newest.clone()]);
         // The new code knows the old one.
-        assert!(restore(&newest, &new).of_unknown_codes.is_empty());
+        assert_eq!(restore(&newest, &new).of_unknown_codes, [long_ago]);
     }
 
     #[test]
@@ -1112,12 +1123,10 @@ mod tests {
         let (store, keys) = open(places, "newer", &setup.device);
         // Such as one that couldn't be deleted then.
         let left_over = setup.save("left over", "newer");
-        let backup = backup::write(
-            &places.backups,
-            &new.backup_key(),
-            &store.contents(&keys.items).unwrap(),
-        )
-        .unwrap();
+        // The clock says that the restored one is newer. That proves nothing about what is in it.
+        let mut contents = store.contents(&keys.items).unwrap();
+        contents.made += 10;
+        let backup = backup::write(&places.backups, &new.backup_key(), &contents).unwrap();
         let password = "new".into();
         let restored = restore(places, &backup, &new, &password, COST, false).unwrap();
         assert!(restored.of_unknown_codes.is_empty());
@@ -1125,7 +1134,7 @@ mod tests {
         let replaced = store.replaced_backup_keys(&keys.items).unwrap();
         assert_eq!(replaced, [setup.code.backup_key()]);
         // It has something that the restored one doesn't, so the person decides.
-        assert_eq!(restored.newer_backups.len(), 1);
+        assert_eq!(restored.other_backups.len(), 1);
         let _ = check_backups(places, &mut store, &keys.items).unwrap();
         assert!(left_over.exists() && backup.exists());
         let finished = confirm_restore(places, &mut store, &keys.items).unwrap();
@@ -1157,7 +1166,7 @@ mod tests {
         let later = setup.save("only here", "old");
         let theirs = backup::list(&others.backups).unwrap().remove(0).path;
         let restored = restore(places, &theirs, &new_code, &"new".into(), COST, false).unwrap();
-        let newer: Vec<_> = (restored.newer_backups.iter()).map(|it| &it.path).collect();
+        let newer: Vec<_> = (restored.other_backups.iter()).map(|it| &it.path).collect();
         assert_eq!(newer, [&later]);
         let (mut store, keys) = open(places, "new", &setup.device);
         for _ in 0..2 {
@@ -1166,6 +1175,29 @@ mod tests {
         }
         let _ = confirm_restore(places, &mut store, &keys.items).unwrap();
         assert!(!later.exists());
+    }
+
+    /// Two computers have the same vault and code. The backup of the other one is newer, but only
+    /// this one has the last login.
+    #[test]
+    fn a_newer_backup_can_lack_something_too() {
+        let setup = setup();
+        let places = &setup.places;
+        let later = setup.save("only here", "old");
+        let (_folder, others) = tests::places();
+        let theirs = Contents {
+            made: now() + 10,
+            ..setup.contents.clone()
+        };
+        let theirs = backup::write(&others.backups, &setup.code.backup_key(), &theirs).unwrap();
+        let restore = |backup: &Path| {
+            let restored = restore(places, backup, &setup.code, &"x".into(), COST, false).unwrap();
+            let paths = restored.other_backups.into_iter().map(|it| it.path);
+            paths.collect::<Vec<_>>()
+        };
+        assert_eq!(restore(&theirs), std::slice::from_ref(&later));
+        // This one has all that is in the others.
+        assert_eq!(restore(&later), [] as [PathBuf; 0]);
     }
 
     #[test]

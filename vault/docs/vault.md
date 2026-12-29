@@ -51,7 +51,7 @@ Someone who can write to the vault's folder can replace the complete vault file 
 
 - The names of backups are only hints for the person. Number and time are encrypted inside, and only those that the vault's own key opens are counted, compared or removed. Empty, damaged or foreign files, copies and renamed backups change nothing.
 - Backups that don't open are never removed just to make room. A new recovery code removes all that an old code of this vault opens, whatever their names are.
-- After a vault was restored, all backups from before stay until the person confirms that nothing is missing.
+- After a vault was restored, all backups from before stay until the person confirms that nothing is missing. The restore names those that have something the restored vault lacks, whatever their dates say.
 
 ## Installing it
 
