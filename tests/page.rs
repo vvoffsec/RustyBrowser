@@ -547,7 +547,8 @@ onload = async () => {
     await loaded("script", "/for_site/profile");
     await loaded("iframe", "http://OTHER_SITE/for_site/page");
     await worker();
-    await fetch("/report/visit?" + location.pathname);
+    // A page that is left before it has the whole answer isn't kept.
+    await (await fetch("/report/visit?" + location.pathname)).text();
     if (count < 3) {
         const other = location.pathname.endsWith("first") ? "second" : "first";
         // A page that is asked for from itself would replace its entry in the history.
