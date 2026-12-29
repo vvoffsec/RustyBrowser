@@ -1,0 +1,220 @@
+//! What the browser can ask the vault. This is the whole list: nothing here gives out more than
+//! one password, and the keys and the list of everything never leave the vault.
+//!
+//! The browser says which page is asking, from its own records and never from what the page says.
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::launch::MESSAGE_LIMIT;
+use crate::model::ItemId;
+use crate::secret::{SecretBytes, SecretString};
+use crate::{Error, Result};
+
+/// The page, or the frame in it, that a request is about.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Origins {
+    /// Such as `https://login.example.com`. The first is the one in the address bar, then come all
+    /// frames on the way down, and the last is the one that asks. A page without frames has one.
+    /// None may be left out, not even one without a real origin, which is written as `null`.
+    pub from_the_tab: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Request {
+    /// Never asks the person anything.
+    Status,
+    /// The logins that fit a page.
+    ///
+    /// With `ask` off, the person is never asked anything, and the answer is `Locked` if they would
+    /// have to be. Use that when a page has a login form, and offer to unlock the vault in the
+    /// browser's own window then. Turn `ask` on only after the person has clicked on that offer:
+    /// otherwise any page could make the vault ask for the master password.
+    FindLogins {
+        page: Origins,
+        ask: bool,
+    },
+    /// Only after the person chose this login. May ask them.
+    FillLogin {
+        page: Origins,
+        id: ItemId,
+    },
+    /// Always asks the person. Replaces the password of a login with this user name, if there is
+    /// one for this website itself. One of a related website is never changed.
+    SaveLogin {
+        page: Origins,
+        username: String,
+        password: SecretString,
+    },
+    /// Always asks the person. An older passkey with the same `rp_id` and `user_handle` stays until
+    /// a request to sign in allows the new one by its id, but not the old one.
+    CreatePasskey {
+        page: Origins,
+        rp_id: String,
+        rp_name: String,
+        user_handle: Vec<u8>,
+        user_name: String,
+        user_display_name: String,
+        /// The COSE numbers of the algorithms that the site accepts, the best one first.
+        algorithms: Vec<i32>,
+        /// Passkeys that the site knows already, and doesn't want a second time.
+        excluded: Vec<Vec<u8>>,
+        client_data_hash: [u8; 32],
+    },
+    SignWithPasskey {
+        page: Origins,
+        rp_id: String,
+        /// The passkeys that the site accepts. Empty means any.
+        allowed: Vec<Vec<u8>>,
+        client_data_hash: [u8; 32],
+    },
+    /// Whether it's worth asking for the sign-in of a site. Never asks the person anything.
+    ///
+    /// In this and the next requests, `site` is an origin such as `https://example.com`.
+    MightHaveSignIn {
+        site: String,
+    },
+    /// Asks for the master password if the sign-ins are locked. That doesn't open the passwords.
+    /// The person is asked only once: if they don't want to, or it fails, the answer is `Paused`
+    /// until they unlock the vault for something else.
+    LoadSignIn {
+        site: String,
+    },
+    SaveSignIn {
+        site: String,
+        cookies: SecretBytes,
+    },
+    RemoveSignIn {
+        site: String,
+    },
+    /// Locks the passwords and passkeys. The sign-ins stay open until the vault ends.
+    Lock,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Answer {
+    Done,
+    Status {
+        /// Whether there is a vault at all.
+        exists: bool,
+        items_open: bool,
+        sign_ins_open: bool,
+    },
+    Logins(Vec<Offer>),
+    Login {
+        username: String,
+        password: SecretString,
+    },
+    Saved {
+        id: ItemId,
+        /// Whether the automatic backup worked too.
+        backed_up: bool,
+    },
+    PasskeyCreated {
+        credential_id: Vec<u8>,
+        attestation_object: Vec<u8>,
+        authenticator_data: Vec<u8>,
+        public_key_cose: Vec<u8>,
+        public_key_der: Vec<u8>,
+        backed_up: bool,
+    },
+    PasskeySignature {
+        credential_id: Vec<u8>,
+        authenticator_data: Vec<u8>,
+        signature: Vec<u8>,
+        user_handle: Vec<u8>,
+    },
+    MightHaveSignIn(bool),
+    SignIn(Option<SecretBytes>),
+    Refused(Reason),
+}
+
+/// A login that fits the page, without its password. The texts are cleaned and shortened to be
+/// shown. The exact user name comes with the password.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Offer {
+    pub id: ItemId,
+    pub name: String,
+    pub username: String,
+    /// It was saved for a related website. The vault asks the person before it fills it here.
+    pub from_related_site: bool,
+}
+
+/// Why there is no answer. The browser must not tell pages which one it was: they could find out
+/// what is in the vault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Reason {
+    /// The request makes no sense.
+    Invalid,
+    /// The person would have to unlock it or type the master password, and this request doesn't
+    /// ask them.
+    Locked,
+    /// The person said no, or didn't prove who they are.
+    Declined,
+    /// The person said no several times, or it failed, so they aren't asked again for a while. If
+    /// they want to go on, they can unlock the vault in its own window, which ends all pauses.
+    Paused,
+    /// The page may not have this.
+    NotAllowed,
+    NotFound,
+    /// The site knows a passkey from this vault already.
+    AlreadyThere,
+    /// Something is broken, such as the disk or the vault file.
+    Failed,
+}
+
+/// Writes a message into memory that is wiped afterwards.
+pub fn encode<T: Serialize>(message: &T) -> Result<Zeroizing<Vec<u8>>> {
+    const FAILED: Error = Error::Refused("the message can't be sent");
+
+    // The size comes first, because a buffer that grows leaves secrets behind.
+    let size = postcard::experimental::serialized_size(message).map_err(|_| FAILED)?;
+    if size > MESSAGE_LIMIT {
+        return Err(FAILED);
+    }
+    let mut data = Zeroizing::new(vec![0; size]);
+    postcard::to_slice(message, &mut data).map_err(|_| FAILED)?;
+    Ok(data)
+}
+
+pub fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    match postcard::take_from_bytes(data) {
+        Ok((message, [])) => Ok(message),
+        _ => Err(Error::Damaged("a message makes no sense")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn messages_arrive_unchanged() {
+        let request = Request::SaveLogin {
+            page: Origins {
+                from_the_tab: vec!["https://example.com".into()],
+            },
+            username: "someone".into(),
+            password: "a password".into(),
+        };
+        let data = encode(&request).unwrap();
+        assert_eq!(decode::<Request>(&data).unwrap(), request);
+
+        let longer = [data.as_slice(), &[0]].concat();
+        assert!(decode::<Request>(&longer).is_err());
+        for size in 0..data.len() {
+            assert!(decode::<Request>(&data[..size]).is_err());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn any_bytes_are_safe(data in proptest::collection::vec(any::<u8>(), 0..300)) {
+            let _ = decode::<Request>(&data);
+            let _ = decode::<Answer>(&data);
+        }
+    }
+}

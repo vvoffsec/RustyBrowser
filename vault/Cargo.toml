@@ -1,0 +1,55 @@
+[package]
+name = "rustybrowser-vault"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MPL-2.0"
+description = "The separate program that keeps RustyBrowser's passwords, passkeys and sign-ins"
+publish = false
+
+# Built apart from the browser, so that the vault contains as little code as possible.
+[workspace]
+
+[features]
+# Answers the vault's questions from a file instead of a person, for the attack tests. Never turn
+# this on in a build that people use.
+test-prompts = []
+
+[dependencies]
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+bip39 = { version = "3", default-features = false, features = ["alloc"] }
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
+minicbor = { version = "2.3", features = ["alloc"] }
+postcard = { version = "1.1", default-features = false, features = ["alloc"] }
+psl = "2.1"
+serde = { version = "1", features = ["derive"] }
+url = "2"
+zeroize = { version = "1.9", features = ["serde"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ErrorReporting", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Pipes", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
+
+[dev-dependencies]
+proptest = "1.12"
+tempfile = "3.27"
+
+[[test]]
+name = "attacks"
+required-features = ["test-prompts"]
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Turning a master password into a key is slow on purpose, and unbearable without optimization.
+[profile.dev.package."*"]
+debug = false
+opt-level = 3
+
+[profile.release]
+overflow-checks = true
+panic = "abort"
+strip = true

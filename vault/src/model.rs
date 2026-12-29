@@ -1,0 +1,199 @@
+//! What the vault keeps.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::secret::{SecretBytes, SecretString};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemId(pub [u8; 16]);
+
+impl ItemId {
+    pub fn random() -> Self {
+        Self(crate::crypto::random_array())
+    }
+}
+
+impl fmt::Debug for ItemId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0
+            .iter()
+            .try_for_each(|byte| write!(formatter, "{byte:02x}"))
+    }
+}
+
+/// Which pages a saved address covers. These are the same choices as in 1Password.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Matching {
+    /// Every page of the website, such as `login.example.com` for `example.com`.
+    #[default]
+    WholeSite,
+    /// Only the same host and port.
+    ExactHost,
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Address {
+    /// The full address, such as `https://example.com/login`.
+    pub url: String,
+    pub matching: Matching,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Login {
+    pub name: String,
+    pub addresses: Vec<Address>,
+    /// Related websites that the person allowed this login on, as hosts.
+    pub approved_sites: Vec<String>,
+    pub username: String,
+    pub password: SecretString,
+    pub note: SecretString,
+    /// Passwords that this one replaced, the newest first, in case the website never took the
+    /// new one.
+    pub previous: Vec<Previous>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Previous {
+    pub password: SecretString,
+    /// Seconds since 1970.
+    pub replaced: u64,
+}
+
+impl Login {
+    const MOST_PREVIOUS: usize = 5;
+
+    /// Changes the password, and keeps the old one.
+    pub fn replace_password(&mut self, new: SecretString) {
+        if self.password == new {
+            return;
+        }
+        let password = std::mem::replace(&mut self.password, new);
+        if !password.reveal().is_empty() {
+            let replaced = now();
+            self.previous.insert(0, Previous { password, replaced });
+            self.previous.truncate(Self::MOST_PREVIOUS);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Algorithm {
+    MlDsa44,
+    MlDsa65,
+    MlDsa87,
+    /// Ordinary elliptic curves, which a quantum computer could break.
+    Es256,
+}
+
+impl Algorithm {
+    pub fn is_quantum_safe(self) -> bool {
+        self != Self::Es256
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Passkey {
+    /// The site that the passkey belongs to, such as `example.com`.
+    pub rp_id: String,
+    pub rp_name: String,
+    pub user_handle: Vec<u8>,
+    pub user_name: String,
+    pub user_display_name: String,
+    pub credential_id: Vec<u8>,
+    pub algorithm: Algorithm,
+    /// The seed for ML-DSA, and PKCS#8 for ES256.
+    pub private_key: SecretBytes,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Item {
+    Login(Login),
+    Passkey(Passkey),
+}
+
+/// What is known about an item without decrypting it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    pub id: ItemId,
+    pub about: About,
+    /// Seconds since 1970.
+    pub changed: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum About {
+    Login {
+        name: String,
+        username: String,
+        addresses: Vec<Address>,
+        approved_sites: Vec<String>,
+    },
+    Passkey {
+        rp_id: String,
+        user_name: String,
+        credential_id: Vec<u8>,
+        algorithm: Algorithm,
+    },
+}
+
+impl Item {
+    pub fn about(&self) -> About {
+        match self {
+            Self::Login(login) => About::Login {
+                name: login.name.clone(),
+                username: login.username.clone(),
+                addresses: login.addresses.clone(),
+                approved_sites: login.approved_sites.clone(),
+            },
+            Self::Passkey(passkey) => About::Passkey {
+                rp_id: passkey.rp_id.clone(),
+                user_name: passkey.user_name.clone(),
+                credential_id: passkey.credential_id.clone(),
+                algorithm: passkey.algorithm,
+            },
+        }
+    }
+}
+
+/// Everything in a vault except the saved sign-ins, for backups and for moving to another
+/// computer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Contents {
+    /// Seconds since 1970.
+    pub made: u64,
+    pub items: Vec<Entry>,
+    /// The backup keys of earlier recovery codes, so that a restored vault still knows which
+    /// backups should be gone.
+    pub replaced_backup_keys: Vec<SecretBytes>,
+    /// The names of backups from before a vault was restored. They stay until the person confirms
+    /// that nothing is missing.
+    pub kept_backups: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: ItemId,
+    /// Seconds since 1970. If two computers changed the same item, this tells which was later.
+    pub changed: u64,
+    pub item: Item,
+}
+
+impl Entry {
+    /// For an item that wasn't in any vault yet.
+    pub fn new(item: Item) -> Self {
+        Self {
+            id: ItemId::random(),
+            changed: now(),
+            item,
+        }
+    }
+}
+
+pub fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |time| time.as_secs())
+}

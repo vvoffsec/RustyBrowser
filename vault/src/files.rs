@@ -1,0 +1,218 @@
+//! Writing files so that a crash or power cut leaves either the old or the new contents.
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Read, Write};
+use std::path::Path;
+
+use zeroize::Zeroizing;
+
+use crate::model::now;
+use crate::{Error, Result, crypto};
+
+/// Reads a file, but not one that is far larger than it could be. The contents are wiped after use.
+pub fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
+    const TOO_LARGE: Error = Error::Damaged("the file is too large");
+
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
+    if size > limit {
+        return Err(TOO_LARGE);
+    }
+    // Made in one go, because a buffer that grows leaves copies behind.
+    let mut data = Zeroizing::new(vec![0; size as usize]);
+    file.read_exact(&mut data)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(TOO_LARGE);
+    }
+    Ok(data)
+}
+
+/// Makes a folder that only the person can open.
+pub fn make_private_folder(path: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)?;
+    #[cfg(unix)]
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
+    Ok(())
+}
+
+/// Replaces a file. The new contents are on the disk, and were read back, before the old ones go.
+pub fn replace(path: &Path, data: &[u8]) -> Result<()> {
+    replace_checked(path, data, |_| Ok(()))
+}
+
+/// Like [`replace`], but the old contents also stay if `check` fails for what was read back.
+pub fn replace_checked(
+    path: &Path,
+    data: &[u8],
+    check: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".new");
+    let new_path = path.with_file_name(name);
+    // Left over from a crash.
+    let _ = fs::remove_file(&new_path);
+
+    let result = write_and_read(&new_path, data)
+        .and_then(|written| check(&written))
+        .and_then(|()| Ok(fs::rename(&new_path, path)?));
+    if result.is_err() {
+        let _ = fs::remove_file(&new_path);
+        return result;
+    }
+    sync_folder_of(path)
+}
+
+/// So that a new or removed name survives a power cut. Windows has no such call for folders.
+pub fn sync_folder_of(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(folder) = path.parent() {
+        let here = folder.as_os_str().is_empty();
+        File::open(if here { Path::new(".") } else { folder })?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Moves a finished file to `path`. What was there gets a name of its own first, so that nothing
+/// is lost: see [`remove_old`].
+pub fn put_in_place(new: &Path, path: &Path) -> Result<()> {
+    set_aside(path)?;
+    fs::rename(new, path)?;
+    sync_folder_of(path)
+}
+
+/// Gives a file another name that nothing ever overwrites, before something new takes its place.
+/// It isn't read, because it may be unreadable. It's fine if there is none.
+pub fn set_aside(path: &Path) -> Result<()> {
+    let mut name = old_names(path);
+    let random = u64::from_le_bytes(crypto::random_array());
+    name.push(format!("{:012}-{random:016x}", now()));
+    let old = path.with_file_name(name);
+    match fs::hard_link(path, &old) {
+        // For a moment the file has both names, so that a crash never leaves it without this one.
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        // Some file systems can't do that. The file is also fine under the other name alone.
+        Err(_) => fs::rename(path, &old)?,
+    }
+    // Whoever put the file there may not have done this. It's no reason to stop if it fails,
+    // because a damaged file is what the recovery code is for.
+    let is_file = fs::symlink_metadata(&old)?.is_file();
+    let mut options = File::options();
+    // Windows only does this for files that are open for writing.
+    options.read(true).write(cfg!(windows));
+    if is_file && let Ok(file) = options.open(&old) {
+        let _ = file.sync_all();
+    }
+    sync_folder_of(&old)
+}
+
+/// Removes everything that was set aside for this path. Tries all before it fails.
+pub fn remove_old(path: &Path) -> Result<()> {
+    let start = old_names(path);
+    let folder = path.parent().unwrap_or(path);
+    let mut result = Ok(());
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let is_old = (entry.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes());
+        if is_old && let Err(error) = fs::remove_file(entry.path()) {
+            result = Err(error.into());
+        }
+    }
+    sync_folder_of(path)?;
+    result
+}
+
+/// Whether anything was set aside for this path.
+pub fn has_old(path: &Path) -> Result<bool> {
+    let start = old_names(path);
+    for entry in fs::read_dir(path.parent().unwrap_or(path))? {
+        if (entry?.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// How the names of old files start.
+fn old_names(path: &Path) -> OsString {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(".old-");
+    name
+}
+
+fn write_and_read(path: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    let written = read(path, data.len() as u64)?;
+    if *written != *data {
+        return Err(Error::Damaged("the disk didn't keep what was written"));
+    }
+    Ok(written)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_files() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        fs::write(folder.path().join("file.new"), "left over from a crash").unwrap();
+        for contents in ["first", "second"] {
+            replace(&path, contents.as_bytes()).unwrap();
+            assert_eq!(**read(&path, 100).unwrap(), *contents.as_bytes());
+        }
+        let refused = replace_checked(&path, b"third", |written| {
+            assert_eq!(written, b"third");
+            Err(Error::WrongKey)
+        });
+        assert!(matches!(refused, Err(Error::WrongKey)));
+        assert_eq!(**read(&path, 100).unwrap(), *b"second");
+        assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        assert!(read(&path, 3).is_err());
+        assert!(matches!(
+            read(&folder.path().join("missing"), 3),
+            Err(Error::NotFound)
+        ));
+    }
+
+    #[test]
+    fn old_files_are_kept_until_they_are_removed() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let new = folder.path().join("new");
+        fs::write(folder.path().join("file.older"), "of someone else").unwrap();
+        for contents in ["first", "second", "third"] {
+            fs::write(&new, contents).unwrap();
+            put_in_place(&new, &path).unwrap();
+        }
+        let contents = || {
+            let entries = fs::read_dir(folder.path()).unwrap();
+            let mut all: Vec<_> = entries
+                .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        assert_eq!(contents(), ["first", "of someone else", "second", "third"]);
+        assert!(has_old(&path).unwrap() && !has_old(&new).unwrap());
+        remove_old(&path).unwrap();
+        assert!(!has_old(&path).unwrap());
+        assert_eq!(contents(), ["of someone else", "third"]);
+        assert_eq!(fs::read(&path).unwrap(), b"third");
+    }
+}

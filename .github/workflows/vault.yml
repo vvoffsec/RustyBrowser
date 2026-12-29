@@ -1,0 +1,45 @@
+name: Vault
+
+on:
+  push:
+    branches: [main, vault]
+    paths: ['vault/**', '.github/workflows/vault.yml']
+  pull_request:
+    paths: ['vault/**', '.github/workflows/vault.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    working-directory: vault
+
+jobs:
+  test:
+    name: ${{ matrix.runner }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test
+        run: cargo test --locked --no-fail-fast -- --show-output
+
+      - name: Attack the real program
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --features test-prompts --test attacks
+
+      - name: Lint
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
