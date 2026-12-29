@@ -27,7 +27,11 @@ use http::header::{
 use log::{error, warn};
 use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError, UrlWithBlobClaim};
 use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
-use net_traits::request::{Origin, RedirectMode, Referrer, RequestBuilder, RequestId, RequestMode};
+use net_traits::pub_domains::Site as NetworkSite;
+use net_traits::request::{
+    InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBuilder, RequestClient,
+    RequestId, RequestMode,
+};
 use net_traits::{
     BlobTokenRefreshRequest, BlobTokenRevocationRequest, CookieSource, CoreResourceMsg,
     CoreResourceThread, FetchChannels, FetchResponseMsg, NetworkError, ResourceFetchTiming,
@@ -212,6 +216,7 @@ pub(crate) fn start(
     let gate = Gate {
         event_loop_id,
         state_owner: StateOwner::new(event_loop_id, &site, real.is_private),
+        own_partition: NetworkSite::Opaque(ImmutableOrigin::new_opaque()),
         site,
         given_loads,
         real,
@@ -277,6 +282,8 @@ struct Inputs {
 struct Gate {
     event_loop_id: ScriptEventLoopId,
     site: Site,
+    /// The part of the web cache for requests that belong to no site. No other process uses it.
+    own_partition: NetworkSite,
     given_loads: GivenLoads,
     real: RealChannels,
     /// The process's own channel for client storage, for the answers that carry it.
@@ -1019,9 +1026,20 @@ impl Gate {
         // The network code would give the answer to any request that names it, without asking
         // whether it may have it.
         request.preload_id = None;
-        if let Some(client) = &mut request.client {
-            client.preloaded_resources.clear();
-        }
+        let partition = self.partition(request);
+        // Requests for the icon of a page come without a client.
+        let client = request.client.get_or_insert_with(|| RequestClient {
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: request.origin.clone(),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: None,
+        });
+        client.preloaded_resources.clear();
+        client.network_partition_key = Some(partition);
         for name in [COOKIE, HOST, ORIGIN, PROXY_AUTHORIZATION, REFERER] {
             request.headers.remove(name);
         }
@@ -1035,6 +1053,22 @@ impl Gate {
             request.headers.remove(name);
         }
         Ok(())
+    }
+
+    /// The part of the web cache for a request, by the main page of its tab. The network code
+    /// parts it again by the origin that asks, which `check_request` looks at.
+    fn partition(&self, request: &RequestBuilder) -> NetworkSite {
+        let (page, tab) = (request.pipeline_id, request.target_webview_id);
+        let top_site = self.real.pages.top_site(self.event_loop_id, page, tab);
+        match top_site {
+            // Sites are the same for http and https here, and a page can be sent on from one to
+            // the other. The origin that asks has a scheme, so what they load is still apart.
+            Some(host) => NetworkSite::Tuple {
+                scheme: String::new(),
+                host,
+            },
+            None => self.own_partition.clone(),
+        }
     }
 
     /// The network code also knows addresses that are only for the browser itself.
@@ -1375,14 +1409,13 @@ fn body_type(headers: &HeaderMap) -> Option<String> {
 mod tests {
     use std::time::Duration;
 
+    use content_security_policy::sandboxing_directive::SandboxingFlagSet;
     use embedder_traits::{EmbedderControlId, FilePickerRequest};
     use http::HeaderValue;
     use http::header::SET_COOKIE;
     use net_traits::filemanager_thread::RelativePos;
     use net_traits::http_status::HttpStatus;
-    use net_traits::request::{
-        InsecureRequestsPolicy, PreloadId, PreloadKey, PreloadedResources, Referrer, RequestClient,
-    };
+    use net_traits::request::{PreloadId, PreloadKey, PreloadedResources};
     use net_traits::response::ResponseInit;
     use net_traits::{FetchMetadata, Metadata};
     use servo_base::Epoch;
@@ -1415,6 +1448,7 @@ mod tests {
         constellation: Receiver<GateMessage>,
         canvases: GenericReceiver<ScriptToConstellationMessage>,
         claims: Claims,
+        pages: PaintRules,
     }
 
     fn url(address: &str) -> ServoUrl {
@@ -1426,6 +1460,12 @@ mod tests {
     }
 
     fn between() -> Between {
+        between_for(&LoadData::new_for_new_unrelated_webview(url(OWN)))
+    }
+
+    /// A checkpoint for the process that this load gets, with the page for it.
+    fn between_for(load_data: &LoadData) -> Between {
+        let site = Site::for_load(load_data);
         let (network_sender, network) = generic_channel::channel().unwrap();
         let (client_storage_sender, client_storage) = generic_channel::channel().unwrap();
         let (indexed_db_sender, indexed_db) = generic_channel::channel().unwrap();
@@ -1436,7 +1476,7 @@ mod tests {
         let claims = Claims::default();
         claims.add_namespace(OWN_NAMESPACE, TEST_SCRIPT_EVENT_LOOP_ID);
         let (pages, _) = paint_messages::tests::rules();
-        let _paint = pages.start(TEST_SCRIPT_EVENT_LOOP_ID).unwrap();
+        let _paint = pages.start(TEST_SCRIPT_EVENT_LOOP_ID, &site).unwrap();
         pages.page_opened(
             TEST_PIPELINE_ID,
             TEST_SCRIPT_EVENT_LOOP_ID,
@@ -1446,7 +1486,7 @@ mod tests {
         let real = RealChannels {
             blob_tokens: network_sender.clone(),
             claims: claims.clone(),
-            pages,
+            pages: pages.clone(),
             is_private: false,
             resources: ResourceThreads::new(network_sender),
             storage: StorageThreads::new(
@@ -1458,7 +1498,6 @@ mod tests {
             constellation: constellation_sender,
             canvases: Some(canvas_sender),
         };
-        let site = Site::for_load(&LoadData::new_for_new_unrelated_webview(url(OWN)));
         let given_loads = GivenLoads::default();
         Between {
             page: start(TEST_SCRIPT_EVENT_LOOP_ID, site, given_loads.clone(), real).unwrap(),
@@ -1470,6 +1509,7 @@ mod tests {
             constellation,
             canvases,
             claims,
+            pages,
         }
     }
 
@@ -2270,6 +2310,116 @@ mod tests {
         let passed = between.fetch(preload).unwrap();
         assert!(passed.preload_id.is_none());
         assert!(passed.client.unwrap().preloaded_resources.is_empty());
+    }
+
+    /// The part of the web cache that a request gets. The page always claims that of [`OTHER`].
+    fn partition(between: &Between, mut request: RequestBuilder) -> NetworkSite {
+        let claimed = NetworkSite::from_origin(&origin(OTHER));
+        let mut client = page_load(OWN).client.unwrap();
+        client.origin = request.origin.clone();
+        client.network_partition_key = Some(claimed.clone());
+        request = request.client(client);
+        let passed = between.fetch(request).unwrap();
+        let partition = passed.client.unwrap().network_partition_key.unwrap();
+        assert_ne!(partition, claimed);
+        partition
+    }
+
+    fn site_partition(address: &str) -> NetworkSite {
+        NetworkSite::Tuple {
+            scheme: String::new(),
+            host: url(address).host().unwrap().to_owned(),
+        }
+    }
+
+    #[test]
+    fn requests_use_the_web_cache_of_the_main_page() {
+        let between = between();
+        let ask = |page, tab| {
+            let mut request = request(OTHER, RequestMode::CorsMode).pipeline_id(page);
+            request.target_webview_id = tab;
+            partition(&between, request)
+        };
+        let (own, tab) = (site_partition(OWN), Some(TEST_WEBVIEW_ID));
+        assert_eq!(ask(Some(TEST_PIPELINE_ID), None), own);
+        // Fonts only name the tab.
+        assert_eq!(ask(None, tab), own);
+        // The process has just made this frame, and the constellation hasn't heard of it.
+        let new_frame = PipelineId {
+            namespace_id: OWN_NAMESPACE,
+            index: Index::new(1).unwrap(),
+        };
+        between
+            .pages
+            .add_namespace(OWN_NAMESPACE, TEST_SCRIPT_EVENT_LOOP_ID);
+        assert_eq!(ask(Some(new_frame), tab), own);
+        let nobody = ask(None, None);
+        assert!(matches!(nobody, NetworkSite::Opaque(_)));
+        assert_eq!(ask(None, None), nobody);
+
+        // A frame in a page of another site, in the same tab.
+        let other_process = ScriptEventLoopId::new();
+        let site = Site::for_origin(&origin(OTHER));
+        let _paint = between.pages.start(other_process, &site).unwrap();
+        let page = |number| PipelineId {
+            namespace_id: PipelineNamespaceId(1),
+            index: Index::new(number).unwrap(),
+        };
+        let (main_page, frame) = (page(1), page(2));
+        between
+            .pages
+            .page_opened(main_page, other_process, TEST_WEBVIEW_ID, None);
+        between.pages.page_opened(
+            frame,
+            TEST_SCRIPT_EVENT_LOOP_ID,
+            TEST_WEBVIEW_ID,
+            Some(main_page),
+        );
+        assert_eq!(ask(Some(frame), tab), site_partition(OTHER));
+        assert_eq!(ask(Some(TEST_PIPELINE_ID), tab), own);
+        // Now the tab alone doesn't tell which page it is, and other pages can't be named.
+        assert_eq!(ask(None, tab), nobody);
+        assert_eq!(ask(Some(main_page), None), nobody);
+
+        // Icons are asked for without a client.
+        let icon = request(OTHER, RequestMode::NoCors).pipeline_id(Some(TEST_PIPELINE_ID));
+        let client = between.fetch(icon).unwrap().client.unwrap();
+        assert_eq!(client.network_partition_key, Some(own));
+        assert_eq!(client.origin, Origin::Origin(origin(OWN)));
+    }
+
+    #[test]
+    fn page_loads_use_the_web_cache_of_the_main_page() {
+        let between = between();
+        let load_data = LoadData::new_for_new_unrelated_webview(url("http://a.example/page"));
+        between.load_and_redirect(&load_data, 302, OWN);
+        let Some(CoreResourceMsg::FetchRedirect(request, ..)) = between.follow() else {
+            panic!("expected the redirect");
+        };
+        let partition = request.client.unwrap().network_partition_key;
+        assert_eq!(partition, Some(site_partition(OWN)));
+    }
+
+    #[test]
+    fn pages_without_a_site_have_a_web_cache_of_their_own() {
+        let mut sandboxed = LoadData::new_for_new_unrelated_webview(url(OWN));
+        sandboxed.creation_sandboxing_flag_set = SandboxingFlagSet::all();
+        let file = LoadData::new_for_new_unrelated_webview(url("file:///page"));
+        let mut seen = vec![];
+        for load_data in [&sandboxed, &sandboxed, &file] {
+            let between = between_for(load_data);
+            let ask = |page| {
+                let request = request(OTHER, RequestMode::CorsMode)
+                    .origin(ImmutableOrigin::new_opaque())
+                    .pipeline_id(page);
+                partition(&between, request)
+            };
+            let own = ask(Some(TEST_PIPELINE_ID));
+            assert!(matches!(own, NetworkSite::Opaque(_)));
+            assert_eq!(ask(None), own);
+            assert!(!seen.contains(&own));
+            seen.push(own);
+        }
     }
 
     #[test]

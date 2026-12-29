@@ -1883,7 +1883,12 @@ async fn block_for_cache_ready<'a>(
     revalidating_flag: &mut bool,
     response: &mut Option<Response>,
 ) -> CachedResourcesOrGuard<'a> {
+    // Step 8.23 Set httpCache to the result of determining the HTTP cache partition, given httpRequest.
     let entry_key = CacheKey::new(http_request);
+    // Step 8.24 If httpCache is null, then set httpRequest’s cache mode to "no-store".
+    if !entry_key.has_partition() {
+        http_request.cache_mode = CacheMode::NoStore;
+    }
     let guard_result = context.state.http_cache.get_or_guard(entry_key).await;
 
     match guard_result {
@@ -1891,8 +1896,6 @@ async fn block_for_cache_ready<'a>(
             *done_chan = None;
         },
         CachedResourcesOrGuard::Value(ref cached_resources) => {
-            // TODO(#33616): Step 8.23 Set httpCache to the result of determining the
-            // HTTP cache partition, given httpRequest.
             // Step 8.25.1 Set storedResponse to the result of selecting a response from the httpCache,
             //              possibly needing validation, as per the "Constructing Responses from Caches"
             //              chapter of HTTP Caching, if any.

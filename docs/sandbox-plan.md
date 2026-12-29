@@ -115,7 +115,7 @@ Known limits:
 
 ## Requests to the browser process
 
-The sandbox stops a hacked page from acting directly, but the page can still ask the browser process to act for it. So the browser process remembers which site it started each content process for, and checks every request against that. A site is a registered domain, such as `example.com` with everything under it. People who share a domain, such as on `github.io`, count as separate sites.
+The sandbox stops a hacked page from acting directly, but the page can still ask the browser process to act for it. So the browser process remembers which site it started each content process for, and checks every request against that. A site is a registered domain, such as `example.com` with everything under it. People who share a domain, such as on `github.io`, count as separate sites. The list of these domains is in our copy of `servo-default-resources` and [has to be kept current](../vendor/README.md#the-list-of-shared-domains): on a shared domain that is missing there, everyone counts as one site.
 
 Servo doesn't do this itself, so it's in our changed copy of its `servo-constellation` crate, `vendor/servo-constellation`. Instead of the browser's own channels, a content process gets channels to a checkpoint, `gate.rs`, that runs in the browser process. The checkpoint:
 
@@ -143,13 +143,16 @@ The browser process also checks what a content process says about pages and fram
 
 Servo draws canvases in the browser process. Here, each content process draws its own (`canvases.rs`), and only the finished pictures go to the browser process, with the same checks as other images.
 
-The web cache keeps answers to requests with cookies or passwords apart from answers to requests without them, and never uses one in place of the other. When it asks for a new answer in the background, the cookies are picked anew for each address, also after a redirect. That's in our changed copy of Servo's network crate, `vendor/servo-net`.
+Each site has its own part of the web cache. An answer is only used again for the same site, in a tab whose main page is from the same site as before. So a page and its frames from other sites share nothing, and a frame shares nothing with the same frame in a page of another site. The site that asks counts with `http` or `https`. For every request, the checkpoint says which site the main page is from, whatever the content process says. Sandboxed frames, files and pages without a site have a part for their process alone, and so do requests that could belong to several pages. The same goes for what the browser remembers about which requests another site allows.
+
+The web cache also keeps answers to requests with cookies or passwords apart from answers to requests without them, and never uses one in place of the other. When it asks for a new answer in the background, the cookies are picked anew for each address, also after a redirect. That's in our changed copy of Servo's network crate, `vendor/servo-net`.
 
 The pages of a site share a process, also when they have different origins, such as `a.example.com` and `b.example.com`. There, only the page code keeps them apart. Our copy of Servo's page code, `vendor/servo-script`, takes the origin, the referrer and the rules of a new load from the page that asks for it. So a `javascript:` address only runs in a page of the same origin, whichever way it's opened.
 
+Each address and state in the history of a tab belongs to the page that made it (`session_history.rs`). When another page takes its place, also because the server now sends the browser somewhere else, the new page only gets the current entry. The others stay with the old page, which loads again when someone goes back to it. Besides that, both the browser process and the page code only take an address from the history if it has the origin of the page.
+
 Known limits:
 
-- All sites share one web cache.
 - The `http` and `https` pages of a site share a process.
 - If the type and the first bytes of an answer from another site don't show that it's private, the page's process gets it, as in Chrome. Sites can prevent that with the `Cross-Origin-Resource-Policy` header.
 - Each request takes up to four open files in the browser process, which asks the system for 8192. Several hacked pages together could use them up.
@@ -158,6 +161,7 @@ Known limits:
 - A request from a style sheet of another site doesn't say where it comes from (`Referer`).
 - What a page preloads is loaded a second time when the page uses it.
 - A site keeps at most 1000 states for the back and forward buttons. After that the oldest ones are lost. There's no limit for all sites together.
+- A page that is loaded again when someone goes back to it doesn't get the state that it had saved for that address.
 - Service workers don't work, even with their preference on. The checkpoint doesn't cover them yet, so it refuses them.
 - A page that nests more than 500 effects, 2000 scrolling or moving parts or 1000 clips isn't drawn, or keeps its last picture. The browser can't draw much deeper safely.
 - If a page is too busy to handle Ctrl+V within five seconds, nothing is pasted.
@@ -168,4 +172,4 @@ Known limits:
 
 ## Tests
 
-`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `tests/checkpoint.rs` sends the checkpoint what a hacked page could send. `tests/channels.rs` sends messages that aren't valid, and starts a second process that doesn't read its messages. `tests/broker.rs` hands the broker on Windows what an honest process wouldn't. `cargo test --test page -- --ignored` opens a browser window and checks that a page and a frame still work after redirects to other sites, that they can send each other message ports and data, that scripts for another page only run if it has the same origin, that sandboxed frames, forms, quick navigations, the history and canvases work, that only the page or frame that crashes is replaced, that answers to requests with and without cookies are kept apart, and that cookies don't follow a redirect to another site. On Linux, it also stops the process of a frame, to see that the browser goes on and replaces the frame, reads the window title while pages change it, and checks what page processes get from the browser and that they end with it.
+`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `tests/checkpoint.rs` sends the checkpoint what a hacked page could send. `tests/channels.rs` sends messages that aren't valid, and starts a second process that doesn't read its messages. `tests/broker.rs` hands the broker on Windows what an honest process wouldn't. `cargo test --test page -- --ignored` opens a browser window and checks that a page and a frame still work after redirects to other sites, that they can send each other message ports and data, that scripts for another page only run if it has the same origin, that sandboxed frames, forms, quick navigations, the history and canvases work, that a page never gets the address or the history of another one, that going back and forward leads to the right pages, that only the page or frame that crashes is replaced, that a site gets nothing from the web cache of another but still uses its own, that answers to requests with and without cookies are kept apart, and that cookies don't follow a redirect to another site. On Linux, it also stops the process of a frame, to see that the browser goes on and replaces the frame, reads the window title while pages change it, and checks what page processes get from the browser and that they end with it.

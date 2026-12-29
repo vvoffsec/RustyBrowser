@@ -99,6 +99,10 @@ impl History {
         // Steps 5
         let document = self.window.Document();
         let old_url = document.url();
+        // An entry of another document must not change the address of this one.
+        if !Self::can_have_url_rewritten(&old_url, &url) {
+            return warn!("Ignoring a history entry with a URL of another origin.");
+        }
         document.set_url(url.clone());
 
         // Step 6

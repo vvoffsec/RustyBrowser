@@ -196,7 +196,7 @@ use crate::event_loop::EventLoop;
 use crate::gate::GateMessage;
 use crate::paint_messages::PaintRules;
 use crate::pipeline::Pipeline;
-use crate::page_loads::{change_address, is_sandboxed, shorten_referrer};
+use crate::page_loads::{change_address, is_sandboxed, may_have_address, shorten_referrer};
 use crate::ports::Ports;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
@@ -4870,10 +4870,11 @@ where
         new_url: ServoUrl,
         history_handling: NavigationHistoryBehavior,
     ) {
-        let (webview_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
+        let (webview_id, browsing_context_id, old_url) = match self.pipelines.get_mut(&pipeline_id)
+        {
             Some(pipeline) => {
                 let old_url = replace(&mut pipeline.url, new_url.clone());
-                (pipeline.webview_id, old_url)
+                (pipeline.webview_id, pipeline.browsing_context_id, old_url)
             },
             None => {
                 return warn!("{}: Navigated to fragment after closure", pipeline_id);
@@ -4888,6 +4889,7 @@ where
             NavigationHistoryBehavior::Replace => {},
             _ => {
                 let diff = SessionHistoryDiff::Hash {
+                    browsing_context_id,
                     pipeline_reloader: NeedsToReload::No(pipeline_id),
                     new_url,
                     old_url,
@@ -5220,6 +5222,14 @@ where
                 load_data.history_navigation = true;
                 load_data.reload_navigation = false;
 
+                // Going back must not send a form again, and what it held is gone after the first
+                // load. The server would wait for it, and the tab with it.
+                if load_data.method != Method::GET {
+                    load_data.method = Method::GET;
+                    load_data.headers = HeaderMap::new();
+                    load_data.data = None;
+                }
+
                 let (webview_id, old_pipeline_id, parent_pipeline_id, viewport_details, is_private) =
                     match self.browsing_contexts.get(&browsing_context_id) {
                         Some(ctx) => (
@@ -5356,6 +5366,10 @@ where
         url: ServoUrl,
     ) {
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
+            // The entry should never be that of another page. If it is, the page stays as it is.
+            if !may_have_address(&pipeline.url, &url) {
+                return error!("{pipeline_id}: The history has an address of another origin");
+            }
             pipeline.history_state_id = history_state_id;
             pipeline.url = url.clone();
         }
@@ -5384,26 +5398,33 @@ where
         history_state_id: HistoryStateId,
         url: ServoUrl,
     ) {
-        let (webview_id, old_state_id, old_url) = match self.pipelines.get_mut(&pipeline_id) {
-            Some(pipeline) => {
-                let old_history_state_id = pipeline.history_state_id;
-                let old_url = replace(&mut pipeline.url, url.clone());
-                pipeline.history_state_id = Some(history_state_id);
-                (pipeline.webview_id, old_history_state_id, old_url)
-            },
-            None => {
-                return warn!(
-                    "{}: Push history state {} for closed pipeline",
-                    pipeline_id, history_state_id,
-                );
-            },
-        };
+        let (webview_id, browsing_context_id, old_state_id, old_url) =
+            match self.pipelines.get_mut(&pipeline_id) {
+                Some(pipeline) => {
+                    let old_history_state_id = pipeline.history_state_id;
+                    let old_url = replace(&mut pipeline.url, url.clone());
+                    pipeline.history_state_id = Some(history_state_id);
+                    (
+                        pipeline.webview_id,
+                        pipeline.browsing_context_id,
+                        old_history_state_id,
+                        old_url,
+                    )
+                },
+                None => {
+                    return warn!(
+                        "{}: Push history state {} for closed pipeline",
+                        pipeline_id, history_state_id,
+                    );
+                },
+            };
 
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
 
         let diff = SessionHistoryDiff::Pipeline {
+            browsing_context_id,
             pipeline_reloader: NeedsToReload::No(pipeline_id),
             new_history_state_id: history_state_id,
             new_url: url,
@@ -6067,9 +6088,11 @@ where
                 let (pipelines_to_close, states_to_close) = if let Some(replace_reloader) =
                     change.replace
                 {
-                    webview.session_history.replace_reloader(
-                        replace_reloader.clone(),
-                        NeedsToReload::No(change.new_pipeline_id),
+                    self.replace_in_history(
+                        change.webview_id,
+                        change.browsing_context_id,
+                        &replace_reloader,
+                        change.new_pipeline_id,
                     );
 
                     match replace_reloader {
@@ -6144,6 +6167,64 @@ where
 
         self.notify_history_changed(change.webview_id);
         self.set_frame_tree_for_webview(change.webview_id);
+    }
+
+    /// Puts a new page in the place of `replaced` in the history, and removes the history states
+    /// that nobody can go to any more.
+    fn replace_in_history(
+        &mut self,
+        webview_id: WebViewId,
+        browsing_context_id: BrowsingContextId,
+        replaced: &NeedsToReload,
+        new_pipeline_id: PipelineId,
+    ) {
+        let (load_data, state) = match replaced {
+            NeedsToReload::No(pipeline_id) => (
+                self.refresh_load_data(*pipeline_id),
+                self.pipelines
+                    .get(pipeline_id)
+                    .and_then(|pipeline| pipeline.history_state_id),
+            ),
+            NeedsToReload::Yes(_, load_data) => (Some(load_data.clone()), None),
+        };
+        let (Some(load_data), Some(new_pipeline), Some(webview)) = (
+            load_data,
+            self.pipelines.get(&new_pipeline_id),
+            self.webviews.get_mut(&webview_id),
+        ) else {
+            return warn!("{new_pipeline_id}: Replaced a page after closure");
+        };
+
+        // A page that was loaded again keeps all of its entries. If the server sent the browser on
+        // to another address, it's another page:
+        // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
+        let is_loaded_again = (replaced.alive_pipeline_id().is_none() ||
+            new_pipeline.load_data.reload_navigation) &&
+            new_pipeline.load_data.crash.is_none() &&
+            new_pipeline.url.is_equal_excluding_fragments(&load_data.url);
+
+        let history = &mut webview.session_history;
+        let mut states = history.history_states();
+        states.extend(state);
+        if is_loaded_again {
+            history.replace_reloader(replaced.clone(), NeedsToReload::No(new_pipeline_id));
+        } else {
+            history.replace_document(browsing_context_id, replaced, &load_data, new_pipeline_id);
+        }
+        let unused: Vec<_> = states
+            .difference(&history.history_states())
+            .copied()
+            .collect();
+        // Without the old page, nobody is left who may remove them.
+        if let NeedsToReload::No(pipeline_id) = *replaced &&
+            !unused.is_empty()
+        {
+            self.send_message_to_pipeline(
+                pipeline_id,
+                ScriptThreadMessage::RemoveHistoryStates(pipeline_id, unused),
+                "Removed history states after closure",
+            );
+        }
     }
 
     /// Update the focus state of the specified pipeline that recently became

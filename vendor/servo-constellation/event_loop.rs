@@ -121,7 +121,7 @@ impl EventLoop {
                 gated.namespaces,
                 gated.resources,
                 gated.storage,
-                constellation.paint_rules.start(event_loop_id)?,
+                constellation.paint_rules.start(event_loop_id, &site)?,
                 font_messages::start(
                     event_loop_id,
                     constellation.paint_rules.clone(),

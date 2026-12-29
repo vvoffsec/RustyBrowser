@@ -36,5 +36,13 @@ mod ports;
 mod posted_data;
 #[path = "../vendor/servo-constellation/private_answers.rs"]
 mod private_answers;
+#[path = "../vendor/servo-constellation/session_history.rs"]
+mod session_history;
 #[path = "../vendor/servo-constellation/site.rs"]
 mod site;
+
+/// The original needs the rest of the crate. The history only passes it on.
+mod browsingcontext {
+    #[derive(Clone, Debug)]
+    pub struct NewBrowsingContextInfo;
+}

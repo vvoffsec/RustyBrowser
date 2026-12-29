@@ -154,6 +154,21 @@ pub(crate) fn change_address(load_data: &mut LoadData, url: ServoUrl) {
     load_data.url = url;
 }
 
+/// Whether an entry of the history can give the page at `page` this address:
+/// <https://html.spec.whatwg.org/multipage/#can-have-its-url-rewritten>.
+pub(crate) fn may_have_address(page: &ServoUrl, address: &ServoUrl) -> bool {
+    page.scheme() == address.scheme()
+        && page.username() == address.username()
+        && page.password() == address.password()
+        && page.host() == address.host()
+        && page.port() == address.port()
+        && match page.scheme() {
+            "http" | "https" => true,
+            "file" => page.path() == address.path(),
+            _ => page.is_equal_excluding_fragments(address),
+        }
+}
+
 /// Changes a load as the answer of the server asks, like the network code does:
 /// <https://fetch.spec.whatwg.org/#concept-http-redirect-fetch>.
 pub(crate) fn follow(load_data: &mut LoadData, answer: &ResponseInit, location: ServoUrl) {
@@ -400,6 +415,34 @@ mod tests {
         );
         for other in ["https://b.example/page", "foo://b.example/page"] {
             assert_eq!(referrer_after(other), Referrer::NoReferrer);
+        }
+    }
+
+    #[test]
+    fn the_history_only_changes_an_address_within_the_origin() {
+        for (page, address, may) in [
+            (
+                "https://a.example/page",
+                "https://a.example/other?a#b",
+                true,
+            ),
+            ("https://a.example", "http://a.example", false),
+            ("https://a.example", "https://www.a.example", false),
+            ("https://a.example", "https://a.example:444", false),
+            ("https://a.example", "https://b.example", false),
+            ("https://a.example", "https://name@a.example", false),
+            ("file:///page", "file:///page?a#b", true),
+            ("file:///page", "file:///other", false),
+            ("about:blank", "about:blank#part", true),
+            ("about:blank", "about:srcdoc", false),
+            ("data:text/html,a", "data:text/html,a#part", true),
+            ("data:text/html,a", "data:text/html,b", false),
+        ] {
+            assert_eq!(
+                may_have_address(&url(page), &url(address)),
+                may,
+                "{address}"
+            );
         }
     }
 

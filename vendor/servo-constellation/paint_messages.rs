@@ -30,6 +30,7 @@ use servo_base::generic_channel::{
 };
 use servo_base::id::{PainterId, PipelineId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
+use servo_url::Host;
 use webrender_api::{
     BuiltDisplayList, DisplayListPayload, FontInstanceKey, FontKey, FontVariation, IdNamespace,
     ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey,
@@ -37,6 +38,7 @@ use webrender_api::{
 
 use crate::display_lists::{self, Depth, Drawing, finite_vector, page_id};
 use crate::font_messages;
+use crate::site::Site;
 
 pub(crate) type Refused = &'static str;
 
@@ -79,6 +81,9 @@ struct Page {
     tab: WebViewId,
     /// The page around this frame.
     parent: Option<PipelineId>,
+    /// The site of the tab's main page, unless that one has none. It stays the same as long as
+    /// the page exists.
+    top_site: Option<Host>,
     /// The constellation doesn't know this page yet.
     is_early: bool,
     exited: PipelineExitSource,
@@ -96,6 +101,7 @@ impl Page {
             process,
             tab,
             parent,
+            top_site: None,
             is_early: false,
             exited: PipelineExitSource::empty(),
             closed_frames: VecDeque::new(),
@@ -130,6 +136,8 @@ enum FontInstance {
 
 #[derive(Default)]
 struct Process {
+    /// The site whose data the process may use.
+    site: Option<Host>,
     images: HashMap<ImageKey, Image>,
     /// Images that are gone, but that a display list can still name.
     ended_images: BTreeSet<(u32, u32)>,
@@ -865,9 +873,14 @@ impl PaintRules {
     pub(crate) fn start(
         &self,
         process: ScriptEventLoopId,
+        site: &Site,
     ) -> Result<CrossProcessPaintApi, SendError> {
         let (sender, receiver) = GenericCallback::new_blocking()?;
-        self.lock().processes.insert(process, Process::default());
+        let details = Process {
+            site: site.data().cloned(),
+            ..Default::default()
+        };
+        self.lock().processes.insert(process, details);
         let checkpoint = Checkpoint {
             process,
             rules: self.clone(),
@@ -894,21 +907,30 @@ impl PaintRules {
         parent: Option<PipelineId>,
     ) {
         let mut rules = self.lock();
-        if !rules.processes.contains_key(&process) {
+        let Some(details) = rules.processes.get(&process) else {
             return;
-        }
+        };
+        let top_site = match parent {
+            Some(parent) => rules
+                .pages
+                .get(&parent)
+                .and_then(|page| page.top_site.clone()),
+            None => details.site.clone(),
+        };
         match rules.pages.get_mut(&id) {
             // The process has drawn it already.
             Some(page) if page.process == process && page.tab == tab => {
                 page.parent = parent;
+                page.top_site = top_site;
                 page.is_early = false;
             }
-            Some(_) => {
-                rules.show(id, Vec::new(), HashSet::new(), Depth::default());
-                rules.pages.insert(id, Page::new(process, tab, parent));
-            }
-            None => {
-                rules.pages.insert(id, Page::new(process, tab, parent));
+            known => {
+                if known.is_some() {
+                    rules.show(id, Vec::new(), HashSet::new(), Depth::default());
+                }
+                let mut page = Page::new(process, tab, parent);
+                page.top_site = top_site;
+                rules.pages.insert(id, page);
             }
         }
     }
@@ -949,6 +971,34 @@ impl PaintRules {
         known.map_or(rules.may_name(process, page), |page| {
             page.process == process
         })
+    }
+
+    /// The site of the main page around `page`. A page that isn't known yet, or that a request
+    /// doesn't name, counts as one of the process's pages in `tab` if they all have the same.
+    /// There's none for processes without a site of their own.
+    pub(crate) fn top_site(
+        &self,
+        process: ScriptEventLoopId,
+        page: Option<PipelineId>,
+        tab: Option<WebViewId>,
+    ) -> Option<Host> {
+        let rules = self.lock();
+        rules.processes.get(&process)?.site.as_ref()?;
+        let is_own = |page: &&Page| page.process == process && !page.is_early;
+        if let Some(page) = page.and_then(|id| rules.pages.get(&id)).filter(is_own) {
+            return page.top_site.clone();
+        }
+        let mut sites = rules
+            .pages
+            .values()
+            .filter(is_own)
+            .filter(|page| Some(page.tab) == tab)
+            .map(|page| &page.top_site);
+        let first = sites.next()?;
+        sites
+            .all(|site| site == first)
+            .then(|| first.clone())
+            .flatten()
     }
 
     // For `font_messages`.
@@ -2005,7 +2055,7 @@ pub(crate) mod tests {
     fn the_channels_work() {
         let browser = Browser::new();
         let process = browser.a.process;
-        let api = browser.rules.start(process).unwrap();
+        let api = browser.rules.start(process, &Site::default()).unwrap();
         browser
             .rules
             .page_opened(page(1, 7), process, browser.tab, None);

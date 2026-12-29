@@ -173,6 +173,7 @@ pub(crate) mod tests {
     use webrender_api::{FontInstanceKey, FontKey, FontVariation};
 
     use super::*;
+    use crate::site::Site;
 
     /// A font with a single letter, made for these tests.
     pub(crate) const FONT: &[u8] = include_bytes!("../../tests/tiny.ttf");
@@ -230,7 +231,7 @@ pub(crate) mod tests {
             event_loop_waker: Box::new(NoWaker),
         });
         let process = ScriptEventLoopId::new();
-        let _paint_api = rules.start(process).unwrap();
+        let _paint_api = rules.start(process, &Site::default()).unwrap();
         let tab = WebViewId::mock_for_testing(TEST_BROWSING_CONTEXT_ID);
         let page = PipelineId {
             namespace_id: PipelineNamespaceId(1),

@@ -6,6 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
@@ -468,6 +469,98 @@ for (const to of ["_parent", "_top"])
     open(`javascript:void fetch("/report/${name}-to-${to}?ran")`, to);
 </script>"#;
 
+/// Tries to share a cookie and its origin with everyone who has a name under the same domain.
+const PAGE_ON_SHARED_DOMAIN: &str = r#"<body><script>
+const shared = location.hostname.split(".").slice(1).join(".");
+document.cookie = "own=a";
+document.cookie = "shared=a; Domain=" + shared;
+let domain = "refused";
+try { document.domain = shared; domain = document.domain; } catch {}
+fetch("/report/" + location.hostname + "?" + document.cookie + "," + domain);
+</script>"#;
+
+/// Loads what is only for its own site from a server of that site, and goes to a page of another
+/// site, which asks for the same. The port of the server is in the address.
+const PAGE_WITH_PRIVATE_ANSWERS: &str = r#"<!DOCTYPE html>
+<body><script>
+const server = "http://localhost:" + location.search.slice(1) + "/for_site/";
+SHARED
+(async () => {
+    await (await fetch(server + "account", { headers: { "X-Auth-Token": "a" } })).text();
+    await loaded("script", server + "profile");
+    await loaded("iframe", server + "page");
+    location = "http://OTHER_SITE/without_private_answers" + location.search;
+})();
+</script>
+"#;
+
+const PAGE_WITHOUT_PRIVATE_ANSWERS: &str = r#"<!DOCTYPE html>
+<body><script>
+const server = "http://localhost:" + location.search.slice(1) + "/for_site/";
+SHARED
+(async () => {
+    const account = await (await fetch(server + "account", { cache: "force-cache" })).text();
+    await loaded("script", server + "profile");
+    await loaded("iframe", server + "page");
+    const headers = { "X-Forwarded-Host": "other" };
+    await (await fetch(server + "loader", { headers, cache: "reload" })).text();
+    await fetch("/report/other?" + new URLSearchParams({ account, profile: window.profile }));
+    location = "http://OTHER_SITE/after_other_site" + location.search;
+})();
+</script>
+"#;
+
+const PAGE_AFTER_OTHER_SITE: &str = r#"<!DOCTYPE html>
+<body><script>
+const server = "http://localhost:" + location.search.slice(1) + "/for_site/";
+SHARED
+loaded("script", server + "loader", "anonymous").then(() =>
+    fetch("/report/own?" + new URLSearchParams({ loader: window.loader })));
+</script>
+"#;
+
+/// Puts an element with this address in the page, and waits until it's there.
+const LOADED: &str = r#"
+const loaded = (name, src, crossOrigin = null) => new Promise(done => {
+    const element = Object.assign(document.createElement(name), { onload: done, onerror: done });
+    if (crossOrigin) element.crossOrigin = crossOrigin;
+    element.src = src;
+    document.body.append(element);
+});
+"#;
+
+/// Two pages of a site that use the same things, each opened twice by the other one. After that,
+/// the person's steps back and forward are taken too.
+const PAGE_WITH_SHARED_PARTS: &str = r#"<!DOCTYPE html>
+<style>@font-face { font-family: tiny; src: url(/for_site/font); }</style>
+<body style="font-family: tiny">text<script>
+SHARED
+const count = +(sessionStorage.getItem("count") ?? 0);
+sessionStorage.setItem("count", count + 1);
+const worker = () => new Promise(done => {
+    const source = `importScripts("${location.origin}/for_site/in_worker"); postMessage("")`;
+    new Worker(URL.createObjectURL(new Blob([source]))).onmessage = done;
+});
+const shown = () => new Promise(done => addEventListener("pageshow", done, { once: true }));
+onload = async () => {
+    await loaded("script", "/for_site/profile");
+    await loaded("iframe", "http://OTHER_SITE/for_site/page");
+    await worker();
+    await fetch("/report/visit?" + location.pathname);
+    if (count < 3) {
+        const other = location.pathname.endsWith("first") ? "second" : "first";
+        // A page that is asked for from itself would replace its entry in the history.
+        setTimeout(() => location = "/for_site/" + other, 0);
+    } else {
+        history.back();
+    }
+    await shown();
+    if (count === 2) history.forward();
+    else fetch("/report/end?" + location.pathname);
+};
+</script>
+"#;
+
 /// What [`PAGE`] reports when everything works.
 const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=true&image=true\
      &ports=true&broadcast=true";
@@ -798,6 +891,91 @@ fn scripts_for_other_pages_only_run_in_the_same_origin() {
     assert_eq!(results, BTreeMap::from(expected));
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+fn people_who_share_a_domain_do_not_share_cookies_or_origins() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("shared");
+    let site = "someone.webflow.io";
+    let hosts = temporary.join("hosts");
+    std::fs::write(&hosts, format!("127.0.0.1 {site}")).unwrap();
+    let address = format!("http://{site}:{port}/on_shared_domain");
+    let browser = Browser::start(Browser::command(&address, &temporary).env("HOST_FILE", hosts));
+    let results = wait_for_reports(&reports, 1);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    let expected = [(site.to_owned(), "own=a,refused".to_owned())];
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_site_gets_nothing_from_the_cache_of_another() {
+    let (port, reports) = serve();
+    let (server_port, requests) = serve();
+    let temporary = temporary_folder("cache");
+    let address = format!("http://localhost:{port}/with_private_answers?{server_port}");
+    let browser = Browser::open(&address, &temporary);
+    let results = wait_for_reports(&reports, 2);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+
+    let requests: Vec<_> = requests.try_iter().map(|(_, request)| request).collect();
+    let expected = [
+        ("other", "account=sign+in&profile=undefined"),
+        ("own", "loader=own"),
+    ]
+    .map(|(site, report)| (site.to_owned(), report.to_owned()));
+    assert_eq!(results, BTreeMap::from(expected), "{requests:#?}");
+    let expected = [
+        "account same-site",
+        "profile same-site",
+        "page same-site",
+        "account cross-site",
+        "profile cross-site",
+        "page cross-site",
+        "loader cross-site",
+        "loader same-site",
+    ];
+    assert_eq!(requests, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_site_loads_from_its_own_cache() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("own-cache");
+    let address = format!("http://localhost:{port}/for_site/first");
+    let browser = Browser::open(&address, &temporary);
+    let (mut requests, mut visits, mut end) = (Vec::new(), Vec::new(), None);
+    while let Ok((name, report)) = reports.recv_timeout(Duration::from_secs(60)) {
+        match name.as_str() {
+            "asked" => requests.push(report),
+            "visit" => visits.push(report),
+            _ => {
+                end = Some(report);
+                break;
+            }
+        }
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+
+    let (first, second) = ("/for_site/first", "/for_site/second");
+    assert_eq!(visits, [first, second, first, second], "{requests:#?}");
+    assert_eq!(end.as_deref(), Some(second), "{requests:#?}");
+    requests.sort();
+    let expected = [
+        "first cross-site",
+        "font same-origin",
+        "in_worker same-origin",
+        "page cross-site",
+        "profile same-origin",
+        "second same-origin",
+    ];
+    assert_eq!(requests, expected);
+}
+
 /// Opens a page, and returns the given number of reports.
 fn open_and_report(path: &str, name: &str, count: usize) -> BTreeMap<String, String> {
     let (port, reports) = serve();
@@ -1006,6 +1184,298 @@ fn title_of_window(display: &impl Connection, root: u32, process: u32) -> Option
     String::from_utf8(property(window, name)?.value).ok()
 }
 
+/// What the server of [`follow_steps`] answers when a page is asked for.
+#[derive(Clone, Copy)]
+enum Step {
+    /// A page that runs this once it has loaded.
+    Page(&'static str),
+    /// Sends the browser on to another address.
+    Moved(&'static str),
+}
+
+/// Opens `/page/first` and gives each page that the browser asks for the next step, whatever its
+/// address is. Returns what the pages `say`, each time with the number of its step. The steps have
+/// `FIRST` for the origin of the first page, and `OTHER` for another one of the same site or of
+/// another site.
+fn follow_steps(
+    name: &str,
+    other_host: &str,
+    in_frame: bool,
+    steps: &[Step],
+    count: usize,
+) -> Vec<String> {
+    let servers = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
+    let [first, other] = [0, 1].map(|i| servers[i].local_addr().unwrap().port());
+    let origins = [
+        ("FIRST", format!("http://localhost:{first}")),
+        ("OTHER", format!("http://{other_host}:{other}")),
+    ];
+    let address = if in_frame { "around" } else { "page/first" };
+    let address = format!("{}/{address}", origins[0].1);
+    let names = origins.clone();
+    let with_origins = move |text: String| {
+        let replace = |text: String, (name, origin): &(&str, String)| text.replace(name, origin);
+        origins.iter().fold(text, replace)
+    };
+    let steps = Arc::new(Mutex::new((1..).zip(steps.to_vec()).collect::<Vec<_>>()));
+    let (sender, reports) = channel();
+    for server in servers {
+        let (steps, sender) = (steps.clone(), sender.clone());
+        let with_origins = with_origins.clone();
+        std::thread::spawn(move || {
+            for connection in server.incoming() {
+                let (steps, sender) = (steps.clone(), sender.clone());
+                let with_origins = with_origins.clone();
+                std::thread::spawn(move || {
+                    let mut connection = connection.unwrap();
+                    let mut reader = BufReader::new(connection.try_clone().unwrap());
+                    let lines = reader.by_ref().lines();
+                    let headers: Vec<_> = lines
+                        .map_while(Result::ok)
+                        .take_while(|line| !line.is_empty())
+                        .collect();
+                    // Like real servers, wait for all of a form.
+                    let length = headers.iter().find_map(|line| {
+                        let (name, value) = line.split_once(": ")?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.parse().unwrap())
+                    });
+                    let _ = reader.read_exact(&mut vec![0; length.unwrap_or(0)]);
+                    let path = headers.first().and_then(|line| line.split(' ').nth(1));
+                    let (mut status, mut body) = ("200 OK".to_owned(), String::new());
+                    match path {
+                        Some("/around") => body = r#"<iframe src="/page/first"></iframe>"#.into(),
+                        Some(path) if path.starts_with("/page/") => {
+                            let mut steps = steps.lock().unwrap();
+                            if steps.is_empty() {
+                                let _ = sender.send(format!("asked for {path} too"));
+                            } else {
+                                match steps.remove(0) {
+                                    (number, Step::Page(script)) => {
+                                        body = STEP
+                                            .replace("NUMBER", &number.to_string())
+                                            .replace("SCRIPT", script)
+                                            .replace("CRASH", CRASH);
+                                    }
+                                    (_, Step::Moved(to)) => {
+                                        status = format!("302 Found\r\nLocation: {to}");
+                                    }
+                                }
+                            }
+                        }
+                        Some(path) => {
+                            if let Some(said) = path.strip_prefix("/say?") {
+                                let _ = sender.send(said.to_owned());
+                            }
+                        }
+                        // Browsers may open a connection and not use it.
+                        None => return,
+                    }
+                    let (status, body) = (with_origins(status), with_origins(body));
+                    let _ = write!(
+                        connection,
+                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                });
+            }
+        });
+    }
+
+    let temporary = temporary_folder(name);
+    let browser = Browser::open(&address, &temporary);
+    let mut said = Vec::new();
+    while said.len() < count
+        && let Ok(text) = reports.recv_timeout(Duration::from_secs(60))
+    {
+        let replace = |text: String, (name, origin): &(&str, String)| text.replace(origin, name);
+        said.push(names.iter().fold(text, replace));
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    said
+}
+
+/// Says its number, its address, the number of entries in the history, and its state. The part after
+/// `#` wouldn't reach the server.
+const STEP: &str = r#"<!DOCTYPE html>
+<body><script>
+const next = name => new Promise(done => addEventListener(name, done, { once: true }));
+const wait = time => new Promise(done => setTimeout(done, time));
+const say = () => fetch(`FIRST/say?NUMBER,${location.href.replace('#', '~')},${history.length},${history.state}`,
+    { mode: "no-cors" });
+// An address that is set before the page has loaded doesn't get an entry of its own.
+onload = () => setTimeout(async () => { SCRIPT });
+</script>"#;
+
+/// Goes back, and says its address again if it's still there after that.
+const SAY_AND_GO_BACK: Step = Step::Page("await say(); history.back(); await wait(3000); say();");
+const SAY: Step = Step::Page("say()");
+
+/// Checks steps with another origin of the same site and with another site, on their own and in a
+/// frame.
+fn check_steps(name: &str, steps: &[Step], expected: &[&str]) {
+    for other_host in ["localhost", "127.0.0.1"] {
+        for in_frame in [false, true] {
+            let said = follow_steps(name, other_host, in_frame, steps, expected.len());
+            assert_eq!(
+                said, expected,
+                "{name}, {other_host}, in a frame: {in_frame}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_does_not_get_the_history_of_the_one_it_replaces() {
+    // Going back loads the first page again, at its first address.
+    let expected = ["2,OTHER/page/second,2,null", "3,FIRST/page/first,2,null"];
+    let with_hash = "location.hash = 'part'; await next('hashchange');
+         location.replace('OTHER/page/second');";
+    let with_state = "history.pushState('private', '', '/page/private');
+         location.replace('OTHER/page/second');";
+    for (name, first) in [("hash", with_hash), ("state", with_state)] {
+        check_steps(name, &[Step::Page(first), SAY_AND_GO_BACK, SAY], &expected);
+    }
+
+    // The page is replaced between two of its addresses, so it's on both sides of the new one.
+    let first = "history.pushState(1, '', '/page/1'); history.pushState(2, '', '/page/2');
+         history.back(); await next('popstate'); location.replace('OTHER/page/second');";
+    let second = "await say(); onpageshow = async () => { await say(); history.forward(); };
+         history.back(); await wait(3000); say();";
+    let back = "await say(); history.forward();";
+    let steps = [Step::Page(first), Step::Page(second), Step::Page(back), SAY];
+    let expected = [
+        "2,OTHER/page/second,3,null",
+        "3,FIRST/page/first,3,null",
+        "2,OTHER/page/second,3,null",
+        "4,FIRST/page/2,3,null",
+    ];
+    check_steps("middle", &steps, &expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_that_moved_does_not_pass_its_history_on() {
+    // The server sends the browser on when the page is loaded again.
+    let moved = Step::Moved("OTHER/page/second");
+    let first = "location.hash = 'part'; await next('hashchange'); location.reload();";
+    let steps = [Step::Page(first), moved, SAY_AND_GO_BACK, SAY];
+    let expected = [
+        "3,OTHER/page/second~part,2,null",
+        "4,FIRST/page/first,2,null",
+    ];
+    check_steps("reloaded", &steps, &expected);
+
+    // The same when someone goes back to a page that was closed.
+    let first = "onbeforeunload = () => {}; location.hash = 'part'; await next('hashchange');
+         location = '/page/next';";
+    let steps = [
+        Step::Page(first),
+        SAY_AND_GO_BACK,
+        moved,
+        SAY_AND_GO_BACK,
+        SAY,
+    ];
+    let expected = [
+        "2,FIRST/page/next,3,null",
+        "4,OTHER/page/second~part,3,null",
+        "5,FIRST/page/first,3,null",
+    ];
+    check_steps("back", &steps, &expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_keeps_its_own_history() {
+    // Reloads itself, goes through its addresses, and is closed before someone goes back to it.
+    let first = "history.pushState('one', '', '/page/1'); location.hash = 'part';
+         await next('hashchange'); location.reload();";
+    let through_addresses = "await say();
+         history.back(); await wait(500); await say();
+         history.back(); await wait(500); await say();
+         history.forward(); await wait(500); await say();
+         history.replaceState('changed', '', '/page/changed'); await say();
+         onbeforeunload = () => {}; location = '/page/next';";
+    let next = "await say(); history.back(); await wait(3000); say();";
+    let again = "await say(); history.back(); await wait(500); await say();
+         history.forward(); await wait(500); await say();";
+    let steps = [first, through_addresses, next, again].map(Step::Page);
+    let expected = [
+        "2,FIRST/page/1~part,3,null",
+        "2,FIRST/page/1,3,null",
+        "2,FIRST/page/first,3,null",
+        "2,FIRST/page/1,3,one",
+        "2,FIRST/page/changed,3,changed",
+        "3,FIRST/page/next,3,null",
+        "4,FIRST/page/changed,3,null",
+        "4,FIRST/page/first,3,null",
+        "4,FIRST/page/changed,3,changed",
+    ];
+    check_steps("own", &steps, &expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn going_back_to_a_sent_form_does_not_send_it_again() {
+    let form = "const form = document.createElement('form'); form.method = 'POST';
+         form.action = '/page/sent'; form.innerHTML = '<input name=amount value=100>';
+         document.body.append(form); form.submit();";
+    let replaced = "location.hash = 'part'; await next('hashchange');
+         location.replace('/page/done');";
+    let left = "onbeforeunload = () => {}; location = '/page/done';";
+    for (name, sent) in [("replaced", replaced), ("left", left)] {
+        let steps = [form, sent].map(Step::Page);
+        let steps = [&steps[..], &[SAY_AND_GO_BACK, SAY]].concat();
+        let expected = ["3,FIRST/page/done,3,null", "4,FIRST/page/sent,3,null"];
+        let said = follow_steps(name, "localhost", false, &steps, 2);
+        assert_eq!(said, expected, "{name}");
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn going_back_from_a_crash_page_loads_the_page_again() {
+    let around = "const frame = document.createElement('iframe'); frame.src = 'OTHER/page/frame';
+         document.body.append(frame); await next('message');
+         // The next page in the frame is the crash page.
+         frame.onload = () => { frame.onload = null; history.back(); };";
+    let frame = "history.pushState(1, '', '/page/1'); parent.postMessage('', '*'); CRASH";
+    let steps = [Step::Page(around), Step::Page(frame), SAY];
+    let expected = ["3,OTHER/page/frame,2,null"];
+    assert_eq!(
+        follow_steps("crash", "127.0.0.1", false, &steps, 1),
+        expected
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_take_their_history_along_when_their_page_is_replaced() {
+    let first = "onpageshow = say; location = '/page/second';";
+    let second = "const frame = document.createElement('iframe'); frame.src = 'OTHER/page/frame';
+         document.body.append(frame); await next('message'); await say();
+         location.replace('/page/last');";
+    let frame = "location.hash = 'part'; await next('hashchange'); parent.postMessage('', '*');";
+    let steps = [
+        Step::Page(first),
+        Step::Page(second),
+        Step::Page(frame),
+        SAY_AND_GO_BACK,
+    ];
+    let expected = [
+        "2,FIRST/page/second,3,null",
+        "4,FIRST/page/last,2,null",
+        "1,FIRST/page/first,2,null",
+    ];
+    assert_eq!(
+        follow_steps("frames", "127.0.0.1", false, &steps, expected.len()),
+        expected
+    );
+}
+
 /// Starts a web server. Returns its port and what pages report to it.
 fn serve() -> (u16, Receiver<(String, String)>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1087,6 +1557,9 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
             "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         return;
+    }
+    if let Some(name) = path.strip_prefix("/for_site/") {
+        return answer_for_site(connection, &request, name, &headers, &other_site, reports);
     }
     if path.starts_with("/by_cookie") {
         return answer_by_cookie(connection, &request, path, &headers, reports);
@@ -1243,8 +1716,22 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/late_refresh" {
         body = PAGE_WITH_LATE_REFRESH.to_owned();
     }
+    for (name, page) in [
+        ("/with_private_answers?", PAGE_WITH_PRIVATE_ANSWERS),
+        ("/without_private_answers?", PAGE_WITHOUT_PRIVATE_ANSWERS),
+        ("/after_other_site?", PAGE_AFTER_OTHER_SITE),
+    ] {
+        if path.starts_with(name) {
+            body = page
+                .replace("SHARED", LOADED)
+                .replace("OTHER_SITE", &other_site);
+        }
+    }
     if path == "/with_and_without_cookies" {
         body = PAGE_WITH_AND_WITHOUT_COOKIES.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/on_shared_domain" {
+        body = PAGE_ON_SHARED_DOMAIN.to_owned();
     }
     if path == "/slow" {
         std::thread::sleep(Duration::from_millis(700));
@@ -1309,4 +1796,74 @@ fn answer_by_cookie(
          Content-Location: /by_cookie?{name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
+}
+
+/// Answers that depend on who asks, without saying so to the browser. All may be kept.
+fn answer_for_site(
+    mut connection: TcpStream,
+    request: &str,
+    name: &str,
+    headers: &str,
+    other_site: &str,
+    reports: &Sender<(String, String)>,
+) {
+    if request.starts_with("OPTIONS") {
+        let _ = write!(
+            connection,
+            "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n\
+             Access-Control-Allow-Headers: x-auth-token, x-forwarded-host\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    let header = |name: &str| {
+        headers
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+    };
+    let from = header("sec-fetch-site").unwrap_or("none");
+    let _ = reports.send(("asked".to_owned(), format!("{name} {from}")));
+
+    let mut status = "200 OK";
+    let mut kept = "Cache-Control: max-age=600";
+    let mut content_type = "text/javascript";
+    let mut body = Vec::new();
+    match name {
+        "account" => {
+            kept = "ETag: \"tag\"";
+            content_type = "text/plain";
+            body = match header("x-auth-token") {
+                Some(_) => "private".into(),
+                None => "sign in".into(),
+            };
+        }
+        "profile" if from == "cross-site" => status = "403 Forbidden",
+        "profile" => body = "window.profile = 'private'".into(),
+        "loader" => {
+            let host = header("x-forwarded-host").unwrap_or("own");
+            body = format!("window.loader = '{host}'").into();
+        }
+        "font" => {
+            content_type = "font/ttf";
+            body = include_bytes!("tiny.ttf").into();
+        }
+        "page" => {
+            content_type = "text/html";
+            body = "text".into();
+        }
+        "first" | "second" => {
+            content_type = "text/html";
+            body = PAGE_WITH_SHARED_PARTS
+                .replace("SHARED", LOADED)
+                .replace("OTHER_SITE", other_site)
+                .into();
+        }
+        _ => {}
+    }
+    let _ = write!(
+        connection,
+        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\n{kept}\r\n\
+         Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = connection.write_all(&body);
 }

@@ -91,6 +91,11 @@ impl Site {
         registered_domain_name(url).is_none_or(|host| Some(host) == self.address)
     }
 
+    /// The site whose data the process may use, if it has one.
+    pub(crate) fn data(&self) -> Option<&Host> {
+        self.data.as_ref()
+    }
+
     pub(crate) fn is_file(&self) -> bool {
         self.is_file
     }
@@ -117,6 +122,7 @@ fn site_of_origin(origin: &ImmutableOrigin) -> Option<Host> {
 
 #[cfg(test)]
 mod tests {
+    use embedder_traits::resources::{self, Resource};
     use servo_url::MutableOrigin;
 
     use super::*;
@@ -171,6 +177,42 @@ mod tests {
         let site = Site::for_load(&load("https://someone.github.io"));
         assert!(!site.may_show(&url("https://someone-else.github.io")));
         assert!(!site.may_use_data_of(&url("https://someone-else.github.io")));
+    }
+
+    #[test]
+    fn the_list_of_shared_domains_is_current() {
+        for (address, expected) in [
+            // On the list for long.
+            ("a.b.co.uk", "b.co.uk"),
+            ("a.b.github.io", "b.github.io"),
+            // Newer ones.
+            ("a.b.netlify.app", "b.netlify.app"),
+            ("a.b.pages.dev", "b.pages.dev"),
+            ("a.b.vercel.app", "b.vercel.app"),
+            ("a.b.webflow.io", "b.webflow.io"),
+            // The shared domain itself.
+            ("vercel.app", "vercel.app"),
+            // `*.ck` is on the list, and `!www.ck`.
+            ("a.b.c.ck", "b.c.ck"),
+            ("a.www.ck", "www.ck"),
+            // An international name.
+            ("a.b.公司.cn", "b.xn--55qx5d.cn"),
+            // Not shared.
+            ("a.b.example.com", "example.com"),
+        ] {
+            let site = registered_domain_name(&url(&format!("https://{address}")));
+            assert_eq!(site, Some(Host::Domain(expected.to_owned())), "{address}");
+        }
+    }
+
+    /// A name that is written in another way than in addresses would never be found.
+    #[test]
+    fn shared_domains_are_written_as_in_addresses() {
+        let list = resources::read_string(Resource::DomainList);
+        for line in list.lines().filter(|line| !line.starts_with("//")) {
+            let name = line.trim_start_matches("*.").trim_start_matches('!');
+            assert_eq!(Host::parse(name).unwrap().to_string(), name);
+        }
     }
 
     #[test]

@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cmp::PartialEq;
+use std::collections::HashSet;
 use std::fmt;
 
 use embedder_traits::ViewportDetails;
@@ -12,6 +13,7 @@ use servo_constellation_traits::LoadData;
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::NewBrowsingContextInfo;
+use crate::page_loads::change_address;
 
 /// Represents the joint session history
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
@@ -56,6 +58,83 @@ impl JointSessionHistory {
         }
     }
 
+    /// Puts a new document in the place of the one that `replaced` stands for. The new one only
+    /// gets the current entry. The other entries of the old document hold its addresses, so they
+    /// stay with it, and `load_data` loads it again when someone goes there.
+    pub fn replace_document(
+        &mut self,
+        browsing_context_id: BrowsingContextId,
+        replaced: &NeedsToReload,
+        load_data: &LoadData,
+        new_pipeline_id: PipelineId,
+    ) {
+        for (diffs, is_past) in [(&mut self.past, true), (&mut self.future, false)] {
+            // The document can be on both sides of the new one. They're loaded one at a time, so
+            // each side gets an id of its own.
+            let old_id = PipelineId::new();
+            let mut load_data = load_data.clone();
+            // What the entry shows that is next to `diff`, on the side of the new document.
+            let mut nearer = NeedsToReload::No(new_pipeline_id);
+            for diff in diffs.iter_mut().rev() {
+                let (SessionHistoryDiff::Pipeline {
+                    pipeline_reloader,
+                    old_url,
+                    new_url,
+                    ..
+                }
+                | SessionHistoryDiff::Hash {
+                    pipeline_reloader,
+                    old_url,
+                    new_url,
+                    ..
+                }) = diff
+                else {
+                    diff.replace_reloader(replaced, &nearer);
+                    continue;
+                };
+                if pipeline_reloader != replaced {
+                    continue;
+                }
+                let url = if is_past { old_url } else { new_url };
+                change_address(&mut load_data, url.clone());
+                let farther = NeedsToReload::Yes(old_id, load_data.clone());
+                if nearer.alive_pipeline_id().is_none() {
+                    *pipeline_reloader = farther.clone();
+                } else {
+                    let (old_reloader, new_reloader) = if is_past {
+                        (farther.clone(), nearer)
+                    } else {
+                        (nearer, farther.clone())
+                    };
+                    *diff = SessionHistoryDiff::BrowsingContext {
+                        browsing_context_id,
+                        old_reloader,
+                        new_reloader,
+                    };
+                }
+                nearer = farther;
+            }
+        }
+    }
+
+    /// The history states that someone can still go to.
+    pub fn history_states(&self) -> HashSet<HistoryStateId> {
+        self.past
+            .iter()
+            .chain(&self.future)
+            .filter_map(|diff| match diff {
+                SessionHistoryDiff::Pipeline {
+                    old_history_state_id,
+                    new_history_state_id,
+                    ..
+                } => Some([*old_history_state_id, Some(*new_history_state_id)]),
+                _ => None,
+            })
+            .flatten()
+            .flatten()
+            .collect()
+    }
+
     pub fn replace_history_state(
         &mut self,
         pipeline_id: PipelineId,
@@ -95,20 +174,10 @@ impl JointSessionHistory {
 
     pub fn remove_entries_for_browsing_context(&mut self, context_id: BrowsingContextId) {
         debug!("{}: Removing entries for browsing context", context_id);
-        self.past.retain(|diff| match diff {
-            SessionHistoryDiff::BrowsingContext {
-                browsing_context_id,
-                ..
-            } => *browsing_context_id != context_id,
-            _ => true,
-        });
-        self.future.retain(|diff| match diff {
-            SessionHistoryDiff::BrowsingContext {
-                browsing_context_id,
-                ..
-            } => *browsing_context_id != context_id,
-            _ => true,
-        });
+        self.past
+            .retain(|diff| diff.browsing_context_id() != context_id);
+        self.future
+            .retain(|diff| diff.browsing_context_id() != context_id);
     }
 }
 
@@ -198,6 +267,8 @@ pub enum SessionHistoryDiff {
     },
     /// Represents a diff where the active state of a pipeline changed.
     Pipeline {
+        /// The browsing context that shows the pipeline.
+        browsing_context_id: BrowsingContextId,
         /// The pipeline whose history state changed.
         pipeline_reloader: NeedsToReload,
         /// The old history state id.
@@ -210,6 +281,7 @@ pub enum SessionHistoryDiff {
         new_url: ServoUrl,
     },
     Hash {
+        browsing_context_id: BrowsingContextId,
         pipeline_reloader: NeedsToReload,
         old_url: ServoUrl,
         new_url: ServoUrl,
@@ -217,6 +289,23 @@ pub enum SessionHistoryDiff {
 }
 
 impl SessionHistoryDiff {
+    fn browsing_context_id(&self) -> BrowsingContextId {
+        match *self {
+            SessionHistoryDiff::BrowsingContext {
+                browsing_context_id,
+                ..
+            }
+            | SessionHistoryDiff::Pipeline {
+                browsing_context_id,
+                ..
+            }
+            | SessionHistoryDiff::Hash {
+                browsing_context_id,
+                ..
+            } => browsing_context_id,
+        }
+    }
+
     /// Returns the old pipeline id if that pipeline is still alive, otherwise returns `None`
     pub fn alive_old_pipeline(&self) -> Option<PipelineId> {
         match *self {
@@ -261,7 +350,7 @@ impl SessionHistoryDiff {
                 if *new_reloader == *replaced_reloader {
                     *new_reloader = reloader.clone();
                 }
-            },
+            }
             SessionHistoryDiff::Pipeline {
                 ref mut pipeline_reloader,
                 ..
@@ -269,7 +358,7 @@ impl SessionHistoryDiff {
                 if *pipeline_reloader == *replaced_reloader {
                     *pipeline_reloader = reloader.clone();
                 }
-            },
+            }
             SessionHistoryDiff::Hash {
                 ref mut pipeline_reloader,
                 ..
@@ -277,7 +366,149 @@ impl SessionHistoryDiff {
                 if *pipeline_reloader == *replaced_reloader {
                     *pipeline_reloader = reloader.clone();
                 }
-            },
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::id::{Index, PipelineNamespace, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID};
+
+    use super::*;
+
+    fn url(address: &str) -> ServoUrl {
+        ServoUrl::parse("https://a.example")
+            .unwrap()
+            .join(address)
+            .unwrap()
+    }
+
+    fn state(number: u32) -> HistoryStateId {
+        HistoryStateId {
+            namespace_id: PipelineNamespaceId(5),
+            index: Index::new(number).unwrap(),
+        }
+    }
+
+    fn push(page: PipelineId, from: (u32, &str), to: (u32, &str)) -> SessionHistoryDiff {
+        SessionHistoryDiff::Pipeline {
+            browsing_context_id: TEST_BROWSING_CONTEXT_ID,
+            pipeline_reloader: NeedsToReload::No(page),
+            old_history_state_id: Some(state(from.0)),
+            old_url: url(from.1),
+            new_history_state_id: state(to.0),
+            new_url: url(to.1),
+        }
+    }
+
+    fn open(frame: BrowsingContextId, from: PipelineId, to: PipelineId) -> SessionHistoryDiff {
+        SessionHistoryDiff::BrowsingContext {
+            browsing_context_id: frame,
+            old_reloader: NeedsToReload::No(from),
+            new_reloader: NeedsToReload::No(to),
+        }
+    }
+
+    fn hash(frame: BrowsingContextId, page: PipelineId) -> SessionHistoryDiff {
+        SessionHistoryDiff::Hash {
+            browsing_context_id: frame,
+            pipeline_reloader: NeedsToReload::No(page),
+            old_url: url("/frame"),
+            new_url: url("/frame#part"),
+        }
+    }
+
+    /// Which page and address each step leads from and to. Pages that load again have no name.
+    fn describe(diffs: &[SessionHistoryDiff], names: &[(PipelineId, &str)]) -> Vec<String> {
+        let describe = |entry: &NeedsToReload| match entry {
+            NeedsToReload::No(id) => names.iter().find(|(page, _)| page == id).unwrap().1.into(),
+            NeedsToReload::Yes(_, load_data) => load_data.url.path().to_owned(),
+        };
+        diffs
+            .iter()
+            .map(|diff| match diff {
+                SessionHistoryDiff::BrowsingContext {
+                    old_reloader,
+                    new_reloader,
+                    ..
+                } => format!("{} to {}", describe(old_reloader), describe(new_reloader)),
+                SessionHistoryDiff::Pipeline {
+                    pipeline_reloader: page,
+                    old_url,
+                    new_url,
+                    ..
+                }
+                | SessionHistoryDiff::Hash {
+                    pipeline_reloader: page,
+                    old_url,
+                    new_url,
+                    ..
+                } => format!(
+                    "{}: {} to {}",
+                    describe(page),
+                    old_url.path(),
+                    new_url.path()
+                ),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_replaced_page_keeps_its_other_entries() {
+        PipelineNamespace::install(PipelineNamespaceId(5));
+        let [before, old, after, in_frame, new] = [(); 5].map(|()| PipelineId::new());
+        let frame = BrowsingContextId::new();
+        let names = [
+            (before, "before"),
+            (after, "after"),
+            (in_frame, "frame"),
+            (new, "new"),
+        ];
+        // The entries of the old page are /1 to /5, and the current one is /3.
+        let mut history = JointSessionHistory::new();
+        history.past = vec![
+            open(TEST_BROWSING_CONTEXT_ID, before, old),
+            push(old, (1, "/1"), (2, "/2")),
+            hash(frame, in_frame),
+            push(old, (2, "/2"), (3, "/3")),
+        ];
+        history.future = vec![
+            open(TEST_BROWSING_CONTEXT_ID, old, after),
+            push(old, (4, "/4"), (5, "/5")),
+            push(old, (3, "/3"), (4, "/4")),
+        ];
+        let load_data = LoadData::new_for_new_unrelated_webview(url("/3"));
+        let replaced = NeedsToReload::No(old);
+        history.replace_document(TEST_BROWSING_CONTEXT_ID, &replaced, &load_data, new);
+
+        assert_eq!(
+            describe(&history.past, &names),
+            [
+                "before to /1",
+                "/1: /1 to /2",
+                "frame: /frame to /frame",
+                "/2 to new"
+            ]
+        );
+        assert_eq!(
+            describe(&history.future, &names),
+            ["/5 to after", "/5: /4 to /5", "new to /4"]
+        );
+        assert_eq!(
+            history.history_states(),
+            HashSet::from([1, 2, 4, 5].map(state))
+        );
+
+        // A page that is loaded again takes over the entries on its side only.
+        let SessionHistoryDiff::BrowsingContext { old_reloader, .. } = &history.past[3] else {
+            unreachable!();
+        };
+        history.replace_reloader(old_reloader.clone(), NeedsToReload::No(before));
+        assert_eq!(describe(&history.past, &names)[1], "before: /1 to /2");
+        assert_eq!(describe(&history.future, &names)[1], "/5: /4 to /5");
+
+        history.remove_entries_for_browsing_context(frame);
+        assert_eq!(history.history_length(), 7);
     }
 }

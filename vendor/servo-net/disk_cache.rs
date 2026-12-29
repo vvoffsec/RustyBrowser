@@ -148,11 +148,10 @@ impl DiskCache {
                 return (None, MemoryCacheLifecycle::empty());
             }
 
-            // Earlier versions stored only the URL as the key. It's not known whether those
-            // entries are for requests with credentials.
+            // Earlier versions stored less in the key. It's not known who those entries are for.
             let (query, values) = Query::delete()
                 .from_table(DiskCacheTable::Table)
-                .and_where(Expr::col(DiskCacheTable::Key).not_like("_ %"))
+                .and_where(Expr::col(DiskCacheTable::Key).not_like("_ % % %"))
                 .build_rusqlite(SqliteQueryBuilder);
             if let Err(e) = db.execute(query.as_str(), &*values.as_params()) {
                 error!("Could not delete old entries. DB Error {:?}", e);
@@ -205,6 +204,7 @@ impl DiskCache {
     /// Deletes the entry from the disk cache
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn get(&self, key: CacheKey) -> Option<Arc<TokioRwLock<Vec<CachedResource>>>> {
+        let disk_key = key.to_disk()?;
         let bytes = {
             // we lock the metadata before we update the sqlite database so that
             // the database and metadata are consistent when this lock is released.
@@ -214,11 +214,11 @@ impl DiskCache {
                 let (query, query_values) = Query::select()
                     .columns([DiskCacheTable::Data])
                     .from(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.to_disk()))
+                    .and_where(Expr::col(DiskCacheTable::Key).eq(disk_key.as_str()))
                     .build_rusqlite(SqliteQueryBuilder);
                 let (delete, delete_values) = Query::delete()
                     .from_table(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.to_disk()))
+                    .and_where(Expr::col(DiskCacheTable::Key).eq(disk_key.as_str()))
                     .build_rusqlite(SqliteQueryBuilder);
 
                 let mut st = inner.db.prepare(query.as_str()).ok()?;
@@ -268,6 +268,9 @@ impl DiskCache {
     /// Stores a [`CacheEntry`]` to disk.
     #[servo_tracing::instrument(skip(self))]
     pub(crate) async fn store(&self, key: CacheKey, entry: CacheEntry) {
+        let Some(disk_key) = key.to_disk() else {
+            return;
+        };
         let entry = entry.read().await;
         let data_to_serialize: Vec<&CachedResource> = entry
             .iter()
@@ -305,7 +308,7 @@ impl DiskCache {
                         .to_owned(),
                 )
                 .values_panic([
-                    key.to_disk().into(),
+                    disk_key.into(),
                     data.into(),
                     (data_size as u32).into(),
                     timestamp.into(),
@@ -338,7 +341,7 @@ impl DiskCache {
             }
         }
 
-        let keys_ref = keys_to_delete.iter().map(|key| key.to_disk());
+        let keys_ref = keys_to_delete.iter().filter_map(|key| key.to_disk());
         let (query, values) = Query::delete()
             .from_table(DiskCacheTable::Table)
             .and_where(Expr::col(DiskCacheTable::Key).is_in(keys_ref))

@@ -22,7 +22,8 @@ use log::{debug, error, info};
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::http_status::HttpStatus;
-use net_traits::request::{CacheMode, Request};
+use net_traits::pub_domains::Site;
+use net_traits::request::{CacheMode, Origin, Request, RequestMode};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
@@ -31,11 +32,12 @@ use quick_cache::{DefaultHashBuilder, Lifecycle, UnitWeighter};
 use serde::{Deserialize, Serialize};
 use servo_arc::Arc;
 use servo_config::pref;
-use servo_url::ServoUrl;
+use servo_url::{Host, ServoUrl};
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
 use crate::disk_cache::DiskCache;
+use crate::fetch::cors_cache::network_partition_key_for_request;
 use crate::fetch::methods::{Data, DoneChannel};
 use crate::http_loader::request_includes_credentials;
 
@@ -109,10 +111,42 @@ impl std::ops::Div<u64> for ApproxDuration {
 ///
 /// A server may answer a request with credentials differently, and the CORS check relies on
 /// knowing which of the two an answer is for. So neither may be used in place of the other.
+///
+/// An answer can also depend on who asked for it, so each site has its own answers, and they are
+/// apart again for each site that shows it in a frame.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct CacheKey {
     url: ServoUrl,
     includes_credentials: bool,
+    partition: Option<CachePartition>,
+}
+
+/// The part of the cache that a request may use.
+/// <https://fetch.spec.whatwg.org/#http-cache-partitions>
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+struct CachePartition {
+    top_level_site: Site,
+    /// The site of the page or frame that asks, or for a page load the one that is loaded.
+    site: Site,
+}
+
+impl CachePartition {
+    /// <https://fetch.spec.whatwg.org/#determine-the-http-cache-partition>
+    fn new(request: &Request) -> Option<CachePartition> {
+        let top_level_site = network_partition_key_for_request(request)?;
+        let site = match &request.origin {
+            // The origin is that of the page that started the load.
+            _ if request.mode == RequestMode::Navigate => {
+                Site::from_origin(&request.current_url().origin())
+            },
+            Origin::Origin(origin) => Site::from_origin(origin),
+            Origin::Client => return None,
+        };
+        Some(CachePartition {
+            top_level_site,
+            site,
+        })
+    }
 }
 
 impl CacheKey {
@@ -121,30 +155,66 @@ impl CacheKey {
         CacheKey {
             url: request.current_url(),
             includes_credentials: request_includes_credentials(request),
+            partition: CachePartition::new(request),
         }
     }
 
-    /// Create the cache-keys that requests for a resolved URL can have.
-    fn all_for_url(url: ServoUrl) -> [CacheKey; 2] {
+    /// Whether the request has a part of the cache that it may use.
+    pub(crate) fn has_partition(&self) -> bool {
+        self.partition.is_some()
+    }
+
+    /// The cache-keys that requests for a resolved URL can have in the same partition.
+    fn all_for_url(&self, url: ServoUrl) -> [CacheKey; 2] {
         [false, true].map(|includes_credentials| CacheKey {
             url: url.clone(),
             includes_credentials,
+            partition: self.partition.clone(),
         })
     }
 
-    /// The text that stands for this key in the disk cache.
-    pub(crate) fn to_disk(&self) -> String {
-        format!("{} {}", u8::from(self.includes_credentials), self.url)
+    /// The text that stands for this key in the disk cache. Opaque origins have none, because
+    /// they never come back after a restart.
+    pub(crate) fn to_disk(&self) -> Option<String> {
+        let partition = self.partition.as_ref()?;
+        Some(format!(
+            "{} {} {} {}",
+            u8::from(self.includes_credentials),
+            site_to_disk(&partition.top_level_site)?,
+            site_to_disk(&partition.site)?,
+            self.url
+        ))
     }
 
     /// The opposite of [`Self::to_disk`].
     pub(crate) fn from_disk(text: &str) -> Option<CacheKey> {
-        let (includes_credentials, url) = text.split_once(' ')?;
+        let mut parts = text.splitn(4, ' ');
+        let includes_credentials = parts.next()? == "1";
+        let partition = CachePartition {
+            top_level_site: site_from_disk(parts.next()?)?,
+            site: site_from_disk(parts.next()?)?,
+        };
         Some(CacheKey {
-            url: ServoUrl::parse(url).ok()?,
-            includes_credentials: includes_credentials == "1",
+            url: ServoUrl::parse(parts.next()?).ok()?,
+            includes_credentials,
+            partition: Some(partition),
         })
     }
+}
+
+fn site_to_disk(site: &Site) -> Option<String> {
+    match site {
+        Site::Opaque(_) => None,
+        Site::Tuple { scheme, host } => Some(format!("{scheme}://{host}")),
+    }
+}
+
+fn site_from_disk(text: &str) -> Option<Site> {
+    let (scheme, host) = text.split_once("://")?;
+    Some(Site::Tuple {
+        scheme: scheme.to_owned(),
+        host: Host::parse(host).ok()?,
+    })
 }
 
 /// A complete cached resource.
@@ -1139,7 +1209,7 @@ impl HttpCache {
     }
 
     /// Invalidate the cache entries for the request's URL, and for those in the
-    /// Location/Content-Location headers.
+    /// Location/Content-Location headers, in the request's partition.
     ///
     /// This locks one entry after the other, so the caller must not hold any itself.
     pub(crate) async fn invalidate_urls(&self, request: &Request, response: &Response) {
@@ -1149,7 +1219,8 @@ impl HttpCache {
             .into_iter()
             .flatten()
             .chain([request.current_url()]);
-        for key in urls.flat_map(CacheKey::all_for_url) {
+        let request_key = CacheKey::new(request);
+        for key in urls.flat_map(|url| request_key.all_for_url(url)) {
             if let CachedResourcesOrGuard::Value(mut resources) = self.get_or_guard(key).await {
                 invalidate_cached_resources(&mut resources);
             }
