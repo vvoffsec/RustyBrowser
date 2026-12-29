@@ -7,10 +7,14 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+pub use super::send_queue::{
+    Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
+};
+use super::send_queue::{self, TrySendError};
 use crate::ipc::IpcMessage;
 use libc::{
-    self, cmsghdr, linger, CMSG_DATA, CMSG_LEN, CMSG_SPACE, MAP_FAILED, MAP_SHARED, MSG_EOR,
-    PROT_READ, PROT_WRITE, SOCK_SEQPACKET, SOL_SOCKET,
+    self, linger, CMSG_DATA, CMSG_LEN, CMSG_SPACE, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
+    SOCK_SEQPACKET, SOL_SOCKET,
 };
 use libc::{c_char, c_int, c_void, getsockopt, SO_LINGER, S_IFMT, S_IFSOCK};
 use libc::{iovec, msghdr, off_t, recvmsg, sendmsg};
@@ -19,9 +23,10 @@ use libc::{EAGAIN, EWOULDBLOCK};
 use mio::unix::SourceFd;
 use mio::{Events, Interest, Poll, Token};
 use rustc_hash::FxHasher;
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::TryInto;
 use std::ffi::{c_uint, CString};
 use std::fmt::{self, Debug, Formatter};
@@ -32,14 +37,29 @@ use std::ops::{Deref, RangeFrom};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 use tempfile::{Builder, TempDir};
 use thiserror::Error;
+pub(super) use UnixError as OsError;
 
 const MAX_FDS_IN_CMSG: u32 = 64;
+
+/// The largest message there can be. The receiver copies it, so there has to be a limit.
+const MAX_MESSAGE_SIZE: usize = 1 << 30;
+
+/// How many messages of one channel are read before it is the turn of the others.
+const MESSAGES_PER_TURN: usize = 32;
+
+/// How much is read from all channels together before it is handled, in bytes. A single message
+/// can be larger. Files count too, because a process can only have so many of them open.
+const MAX_PER_TURN: usize = 4 * 1024 * 1024;
+
+/// Space for the file descriptors of a message, aligned for the headers in it.
+const CONTROL_LENGTH: usize = unsafe { CMSG_SPACE(MAX_FDS_IN_CMSG * 4) } as usize / 8 + 1;
+type ControlBuffer = [u64; CONTROL_LENGTH];
 
 // The value of SO_SNDBUF is not the size we are actually allowed to use...
 // Empirically, we have to deduct 32 bytes from that on Linux.
@@ -114,10 +134,11 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), UnixError> {
             &mut results[0],
         ) >= 0
         {
-            Ok((
-                OsIpcSender::from_fd(results[0]),
-                OsIpcReceiver::from_fd(results[1]),
-            ))
+            let mut sender = OsIpcSender::from_fd(results[0]);
+            let receiver = OsIpcReceiver::from_fd(results[1]);
+            sender.receiver_is_here = receiver.is_here.clone();
+            receiver.is_here.store(true, Ordering::Relaxed);
+            Ok((sender, receiver))
         } else {
             Err(UnixError::last())
         }
@@ -133,6 +154,8 @@ struct PollEntry {
 #[derive(Debug)]
 pub struct OsIpcReceiver {
     fd: Cell<c_int>,
+    /// Tells the sender from the same `channel` call whether this is still in the same process.
+    is_here: Arc<AtomicBool>,
 }
 
 impl Drop for OsIpcReceiver {
@@ -154,7 +177,10 @@ impl Drop for OsIpcReceiver {
 
 impl OsIpcReceiver {
     fn from_fd(fd: c_int) -> OsIpcReceiver {
-        OsIpcReceiver { fd: Cell::new(fd) }
+        OsIpcReceiver {
+            fd: Cell::new(fd),
+            is_here: Arc::default(),
+        }
     }
 
     fn consume_fd(&self) -> c_int {
@@ -164,7 +190,10 @@ impl OsIpcReceiver {
     }
 
     pub fn consume(&self) -> OsIpcReceiver {
-        OsIpcReceiver::from_fd(self.consume_fd())
+        OsIpcReceiver {
+            fd: Cell::new(self.consume_fd()),
+            is_here: self.is_here.clone(),
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -183,8 +212,13 @@ impl OsIpcReceiver {
     }
 }
 
-#[derive(PartialEq, Debug)]
-struct SharedFileDescriptor(c_int);
+/// How much memory and other files may be on their way in one socket, because they don't count for
+/// its size. A single message may have more.
+const MAX_ATTACHED: usize = 32 * 1024 * 1024;
+
+/// The second value is how much was attached to messages since the socket was last empty.
+#[derive(Debug)]
+struct SharedFileDescriptor(c_int, AtomicUsize);
 
 impl Drop for SharedFileDescriptor {
     fn drop(&mut self) {
@@ -198,12 +232,14 @@ impl Drop for SharedFileDescriptor {
 #[derive(Debug, Clone)]
 pub struct OsIpcSender {
     fd: Arc<SharedFileDescriptor>,
+    receiver_is_here: Arc<AtomicBool>,
 }
 
 impl OsIpcSender {
     fn from_fd(fd: c_int) -> OsIpcSender {
         OsIpcSender {
-            fd: Arc::new(SharedFileDescriptor(fd)),
+            fd: Arc::new(SharedFileDescriptor(fd, AtomicUsize::new(0))),
+            receiver_is_here: Arc::default(),
         }
     }
 
@@ -229,36 +265,15 @@ impl OsIpcSender {
         }
     }
 
-    /// Calculate maximum payload data size per fragment.
-    ///
-    /// It is the total size of the kernel buffer, minus the part reserved by the kernel.
-    ///
-    /// The `sendbuf_size` passed in should usually be the maximum kernel buffer size,
-    /// i.e. the value of *SYSTEM_SENDBUF_SIZE --
-    /// except after getting ENOBUFS, in which case it needs to be reduced.
-    fn fragment_size(sendbuf_size: usize) -> usize {
-        sendbuf_size - RESERVED_SIZE
-    }
-
-    /// Calculate maximum payload data size of first fragment.
-    ///
-    /// This one is smaller than regular fragments, because it carries the message (size) header.
-    fn first_fragment_size(sendbuf_size: usize) -> usize {
-        (Self::fragment_size(sendbuf_size) - 2 * mem::size_of::<usize>()) & (!8usize + 1)
-        // Ensure optimal alignment.
-    }
-
     /// Maximum data size that can be transferred over this channel in a single packet.
     ///
     /// This is the size of the main data chunk only --
     /// it's independent of any auxiliary data (FDs) transferred along with it.
     ///
-    /// A send on this channel won't block for transfers up to this size
-    /// under normal circumstances.
-    /// (It might still block if heavy memory pressure causes ENOBUFS,
-    /// forcing us to reduce the packet size.)
+    /// It is the total size of the kernel buffer, minus the part reserved by the kernel and the
+    /// header. Larger data travels in a memory file.
     pub fn get_max_fragment_size() -> usize {
-        Self::first_fragment_size(*SYSTEM_SENDBUF_SIZE)
+        *SYSTEM_SENDBUF_SIZE - RESERVED_SIZE - mem::size_of::<usize>()
     }
 
     pub fn send(
@@ -267,199 +282,104 @@ impl OsIpcSender {
         channels: Vec<OsIpcChannel>,
         shared_memory_regions: Vec<OsIpcSharedMemory>,
     ) -> Result<(), UnixError> {
-        let mut fds = Vec::new();
-        for channel in channels.iter() {
-            fds.push(channel.fd());
+        let message = OutgoingMessage::new(data, channels, shared_memory_regions)?;
+        send_queue::send(self, message)
+    }
+
+    /// Sends a message, and waits while there is no space for it.
+    pub(super) fn send_and_wait(&self, mut message: OutgoingMessage) -> Result<(), UnixError> {
+        let mut has_waited = false;
+        loop {
+            match self.send_now(message) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Failed(error)) => return Err(error),
+                Err(TrySendError::Full(unsent)) => message = unsent,
+            }
+            poll(self.fd.0, libc::POLLOUT, -1)?;
+            // It can also be something else than the socket that is full.
+            if has_waited {
+                thread::sleep(Duration::from_millis(1));
+            }
+            has_waited = true;
         }
-        for shared_memory_region in shared_memory_regions.iter() {
-            fds.push(shared_memory_region.store.fd());
-        }
+    }
 
-        // `len` is the total length of the message.
-        // Its value will be sent as a message header before the payload data.
-        //
-        // Not to be confused with the length of the data to send in this packet
-        // (i.e. the length of the data buffer passed in),
-        // which in a fragmented send will be smaller than the total message length.
-        fn send_first_fragment(
-            sender_fd: c_int,
-            fds: &[c_int],
-            data_buffer: &[u8],
-            len: usize,
-        ) -> Result<(), UnixError> {
-            assert!(fds.len() <= MAX_FDS_IN_CMSG as usize);
-
-            let mut fragment_size: usize = 0;
-            fragment_size =
-                mem::size_of_val(&fragment_size) + mem::size_of_val(&len) + data_buffer.len();
-
-            let result = unsafe {
-                let cmsg_length = mem::size_of_val(fds) as c_uint;
-                let (cmsg_buffer, cmsg_space) = if cmsg_length > 0 {
-                    let cmsg_buffer =
-                        libc::malloc(CMSG_SPACE(cmsg_length) as usize) as *mut cmsghdr;
-                    if cmsg_buffer.is_null() {
-                        return Err(UnixError::last());
-                    }
-                    (*cmsg_buffer).cmsg_len = CMSG_LEN(cmsg_length) as MsgControlLen;
-                    (*cmsg_buffer).cmsg_level = libc::SOL_SOCKET;
-                    (*cmsg_buffer).cmsg_type = libc::SCM_RIGHTS;
-
-                    ptr::copy_nonoverlapping(
-                        fds.as_ptr(),
-                        CMSG_DATA(cmsg_buffer) as *mut c_int,
-                        fds.len(),
-                    );
-                    (cmsg_buffer, CMSG_SPACE(cmsg_length))
-                } else {
-                    (ptr::null_mut(), 0)
-                };
-
-                let mut iovec = [
-                    // First fragment begins with a header recording the fragment size
-                    // (including the header) and the total data length.
-                    //
-                    // The receiver uses this to determine if the fragment has been fully
-                    // read, and afterwards whether it already got the entire message,
-                    // or needs to receive additional fragments -- and if so, how much.
-                    iovec {
-                        iov_base: &fragment_size as *const _ as *mut c_void,
-                        iov_len: mem::size_of_val(&fragment_size),
-                    },
-                    iovec {
-                        iov_base: &len as *const _ as *mut c_void,
-                        iov_len: mem::size_of_val(&len),
-                    },
-                    iovec {
-                        iov_base: data_buffer.as_ptr() as *mut c_void,
-                        iov_len: data_buffer.len(),
-                    },
-                ];
-
-                let msghdr = new_msghdr(&mut iovec, cmsg_buffer, cmsg_space as MsgControlLen);
-                let result = sendmsg(sender_fd, &msghdr, MSG_EOR);
-                libc::free(cmsg_buffer as *mut c_void);
-                result
-            };
-
-            if result > 0 {
-                assert_eq!(fragment_size, result.try_into().unwrap());
-                Ok(())
-            } else {
-                Err(UnixError::last())
+    /// Sends a message if there is space for it.
+    pub(super) fn try_send<'a>(
+        &self,
+        message: OutgoingMessage<'a>,
+    ) -> Result<(), TrySendError<OutgoingMessage<'a>, UnixError>> {
+        let attached = message.attached();
+        if attached > 0 {
+            if self.is_empty() {
+                self.fd.1.store(0, Ordering::Relaxed);
+            }
+            let before = self.fd.1.load(Ordering::Relaxed);
+            if before > 0 && before + attached > MAX_ATTACHED {
+                return Err(TrySendError::Full(message));
             }
         }
-
-        fn send_followup_fragment(sender_fd: c_int, data_buffer: &[u8]) -> Result<(), UnixError> {
-            let result = unsafe {
-                libc::send(
-                    sender_fd,
-                    data_buffer.as_ptr() as *const c_void,
-                    data_buffer.len(),
-                    0,
-                )
-            };
-
-            if result > 0 {
-                assert_eq!(data_buffer.len(), result.try_into().unwrap());
-                Ok(())
-            } else {
-                Err(UnixError::last())
-            }
-        }
-
-        let mut sendbuf_size = *SYSTEM_SENDBUF_SIZE;
-
-        /// Reduce send buffer size after getting ENOBUFS,
-        /// i.e. when the kernel failed to allocate a large enough buffer.
-        ///
-        /// (If the buffer already was significantly smaller
-        /// than the memory page size though,
-        /// if means something else must have gone wrong;
-        /// so there is no point in further downsizing,
-        /// and we error out instead.)
-        fn downsize(sendbuf_size: &mut usize, sent_size: usize) -> Result<(), ()> {
-            if sent_size > 2000 {
-                *sendbuf_size /= 2;
-                // Make certain we end up with less than what we tried before...
-                if *sendbuf_size >= sent_size {
-                    *sendbuf_size = sent_size / 2;
-                }
-                Ok(())
-            } else {
-                Err(())
-            }
-        }
-
-        // If the message is small enough, try sending it in a single fragment.
-        if data.len() <= Self::get_max_fragment_size() {
-            match send_first_fragment(self.fd.0, &fds[..], data, data.len()) {
-                Ok(_) => return Ok(()),
-                Err(error) => {
-                    // ENOBUFS means the kernel failed to allocate a buffer large enough
-                    // to actually transfer the message,
-                    // although the message was small enough to fit the maximum send size --
-                    // so we have to proceed with a fragmented send nevertheless,
-                    // using a reduced send buffer size.
-                    //
-                    // Any other errors we might get here are non-recoverable.
-                    if !(matches!(error, UnixError::Errno(libc::ENOBUFS))
-                        && downsize(&mut sendbuf_size, data.len()).is_ok())
-                    {
-                        return Err(error);
-                    }
-                },
-            }
-        }
-
-        // The packet is too big. Fragmentation time!
-        //
-        // Create dedicated channel to send all but the first fragment.
-        // This way we avoid fragments of different messages interleaving in the receiver.
-        //
-        // The receiver end of the channel is sent with the first fragment
-        // along any other file descriptors that are to be transferred in the message.
-        let (dedicated_tx, dedicated_rx) = channel()?;
-        // Extract FD handle without consuming the Receiver, so the FD doesn't get closed.
-        fds.push(dedicated_rx.fd.get());
-
-        // Split up the packet into fragments.
-        let mut byte_position = 0;
-        while byte_position < data.len() {
-            let end_byte_position;
-            let result = if byte_position == 0 {
-                // First fragment. No offset; but contains message header (total size).
-                // The auxiliary data (FDs) is also sent along with this one.
-
-                // This fragment always uses the full allowable buffer size.
-                end_byte_position = Self::first_fragment_size(sendbuf_size);
-                send_first_fragment(self.fd.0, &fds[..], &data[..end_byte_position], data.len())
-            } else {
-                // Followup fragment. No header; but offset by amount of data already sent.
-
-                end_byte_position = cmp::min(
-                    byte_position + Self::fragment_size(sendbuf_size),
-                    data.len(),
-                );
-                send_followup_fragment(dedicated_tx.fd.0, &data[byte_position..end_byte_position])
-            };
-
-            if let Err(error) = result {
-                if matches!(error, UnixError::Errno(libc::ENOBUFS))
-                    && downsize(&mut sendbuf_size, end_byte_position - byte_position).is_ok()
-                {
-                    // If the kernel failed to allocate a buffer large enough for the packet,
-                    // retry with a smaller size (if possible).
-                    continue;
-                } else {
-                    return Err(error);
-                }
-            }
-
-            byte_position = end_byte_position;
-        }
-
+        self.send_now(message)?;
+        self.fd.1.fetch_add(attached, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the receiver has taken everything out of the socket.
+    fn is_empty(&self) -> bool {
+        let mut unread: c_int = 0;
+        // SAFETY: `unread` can hold the result.
+        let result = unsafe { libc::ioctl(self.fd.0, libc::TIOCOUTQ, &mut unread) };
+        result == 0 && unread == 0
+    }
+
+    fn send_now<'a>(
+        &self,
+        mut message: OutgoingMessage<'a>,
+    ) -> Result<(), TrySendError<OutgoingMessage<'a>, UnixError>> {
+        loop {
+            match message.send(self.fd.0) {
+                Ok(()) => return Ok(()),
+                Err(UnixError::Errno(libc::EINTR)) => {},
+                // The last one means that too many files are on their way, in all sockets together.
+                Err(UnixError::Errno(code))
+                    if code == EAGAIN || code == EWOULDBLOCK || code == libc::ETOOMANYREFS =>
+                {
+                    return Err(TrySendError::Full(message));
+                },
+                // The kernel has no memory in one piece for a packet of this size.
+                Err(UnixError::Errno(libc::ENOBUFS)) if message.data.len() > 2000 => {
+                    message.move_to_file().map_err(TrySendError::Failed)?;
+                },
+                Err(error) => return Err(TrySendError::Failed(error)),
+            }
+        }
+    }
+
+    /// A number for this channel, which all of its senders in this process have in common.
+    pub(super) fn channel_id(&self) -> Result<u64, UnixError> {
+        let mut cookie = 0u64;
+        let mut size = mem::size_of_val(&cookie) as socklen_t;
+        let result = unsafe {
+            getsockopt(
+                self.fd.0,
+                SOL_SOCKET,
+                libc::SO_COOKIE,
+                &mut cookie as *mut _ as *mut c_void,
+                &mut size,
+            )
+        };
+        if result < 0 {
+            return Err(UnixError::last());
+        }
+        Ok(cookie)
+    }
+
+    pub(super) fn receiver_is_here(&self) -> bool {
+        self.receiver_is_here.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn receiver_is_gone(&self) -> bool {
+        poll(self.fd.0, 0, 0).map_or(true, |events| events != 0)
     }
 
     pub fn connect(name: String) -> Result<OsIpcSender, UnixError> {
@@ -491,6 +411,153 @@ pub enum OsIpcChannel {
     Receiver(OsIpcReceiver),
 }
 
+/// A message for a socket. It always goes in one piece, so that the receiver never has to wait for
+/// the rest of it: the other process could keep it waiting forever.
+pub struct OutgoingMessage<'a> {
+    /// The size of the data, which is sent along with it.
+    size: usize,
+    /// Empty if the data is in a file.
+    data: Cow<'a, [u8]>,
+    /// A memory file with the data, if there is too much for a packet.
+    file: Option<BackingStore>,
+    channels: Vec<OsIpcChannel>,
+    shared_memory_regions: Vec<OsIpcSharedMemory>,
+}
+
+impl<'a> OutgoingMessage<'a> {
+    fn new(
+        data: &'a [u8],
+        channels: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+    ) -> Result<Self, UnixError> {
+        for channel in &channels {
+            if let OsIpcChannel::Receiver(receiver) = channel {
+                receiver.is_here.store(false, Ordering::Relaxed);
+            }
+        }
+        let mut message = Self {
+            size: data.len(),
+            data: data.into(),
+            file: None,
+            channels,
+            shared_memory_regions,
+        };
+        if data.len() > OsIpcSender::get_max_fragment_size() {
+            message.move_to_file()?;
+        }
+        Ok(message)
+    }
+
+    fn move_to_file(&mut self) -> Result<(), UnixError> {
+        if self.size > MAX_MESSAGE_SIZE {
+            return Err(UnixError::Errno(libc::EMSGSIZE));
+        }
+        let store = BackingStore::new(0)?;
+        let mut written = 0;
+        while written < self.size {
+            let rest = &self.data[written..];
+            // The kernel copies the data, which is faster than mapping the file.
+            let result = unsafe {
+                libc::pwrite(
+                    store.fd(),
+                    rest.as_ptr() as *const c_void,
+                    rest.len(),
+                    written as off_t,
+                )
+            };
+            match result.cmp(&0) {
+                cmp::Ordering::Greater => written += result as usize,
+                cmp::Ordering::Equal => return Err(UnixError::Errno(libc::EIO)),
+                cmp::Ordering::Less => match UnixError::last() {
+                    UnixError::Errno(libc::EINTR) => {},
+                    error => return Err(error),
+                },
+            }
+        }
+        self.data = Cow::default();
+        self.file = Some(store);
+        Ok(())
+    }
+
+    fn send(&self, fd: c_int) -> Result<(), UnixError> {
+        let fds: Vec<c_int> = self
+            .channels
+            .iter()
+            .map(OsIpcChannel::fd)
+            .chain(
+                self.shared_memory_regions
+                    .iter()
+                    .map(|region| region.store.fd()),
+            )
+            .chain(self.file.iter().map(BackingStore::fd))
+            .collect();
+        if fds.len() > MAX_FDS_IN_CMSG as usize {
+            return Err(UnixError::Errno(libc::E2BIG));
+        }
+
+        let mut iovec = [
+            iovec {
+                iov_base: &self.size as *const _ as *mut c_void,
+                iov_len: mem::size_of_val(&self.size),
+            },
+            iovec {
+                iov_base: self.data.as_ptr() as *mut c_void,
+                iov_len: self.data.len(),
+            },
+        ];
+        let mut control = [0; CONTROL_LENGTH];
+        let mut msghdr = new_msghdr(&mut iovec, &mut control);
+        // SAFETY: `control` is aligned, and has space for as many file descriptors as were
+        // checked above. All pointers in `msghdr` are to values that outlive the calls.
+        let result = unsafe {
+            if fds.is_empty() {
+                msghdr.msg_controllen = 0;
+            } else {
+                let length = mem::size_of_val(&fds[..]) as c_uint;
+                let header = libc::CMSG_FIRSTHDR(&msghdr);
+                (*header).cmsg_len = CMSG_LEN(length) as MsgControlLen;
+                (*header).cmsg_level = SOL_SOCKET;
+                (*header).cmsg_type = libc::SCM_RIGHTS;
+                ptr::copy_nonoverlapping(fds.as_ptr(), CMSG_DATA(header) as *mut c_int, fds.len());
+                msghdr.msg_controllen = CMSG_SPACE(length) as MsgControlLen;
+            }
+            // Other processes can have the same socket, so whether this waits can't be left to
+            // its settings.
+            sendmsg(fd, &msghdr, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL)
+        };
+        if result < 0 {
+            return Err(UnixError::last());
+        }
+        Ok(())
+    }
+
+    /// How much memory and other resources this holds, roughly, in bytes.
+    pub(super) fn weight(&self) -> usize {
+        let shared: usize = self
+            .shared_memory_regions
+            .iter()
+            .map(|region| region.len())
+            .sum();
+        let files = self.channels.len() + self.shared_memory_regions.len();
+        self.size + shared + files * send_queue::WEIGHT_OF_CHANNEL
+    }
+
+    /// How much of that doesn't count for the size of the socket.
+    fn attached(&self) -> usize {
+        self.weight() - self.data.len()
+    }
+
+    pub(super) fn into_owned(self) -> OutgoingMessage<'static> {
+        OutgoingMessage {
+            size: self.size,
+            data: self.data.into_owned().into(),
+            file: self.file,
+            channels: self.channels,
+            shared_memory_regions: self.shared_memory_regions,
+        }
+    }
+}
+
 impl OsIpcChannel {
     fn fd(&self) -> c_int {
         match *self {
@@ -505,6 +572,9 @@ pub struct OsIpcReceiverSet {
     poll: Poll,
     pollfds: HashMap<Token, PollEntry, BuildHasherDefault<FxHasher>>,
     events: Events,
+    /// Channels that may have more messages, in the order of their turns. The kernel only tells
+    /// about them once.
+    ready: VecDeque<Token>,
 }
 
 impl Drop for OsIpcReceiverSet {
@@ -524,6 +594,7 @@ impl OsIpcReceiverSet {
             poll: Poll::new()?,
             pollfds: HashMap::with_hasher(fx),
             events: Events::with_capacity(10),
+            ready: VecDeque::new(),
         })
     }
 
@@ -540,28 +611,22 @@ impl OsIpcReceiverSet {
         Ok(last_index)
     }
 
+    pub fn remove(&mut self, id: u64) -> Option<OsIpcReceiver> {
+        let (&token, &PollEntry { fd, .. }) =
+            self.pollfds.iter().find(|(_, entry)| entry.id == id)?;
+        let _ = self.poll.registry().deregister(&mut SourceFd(&fd));
+        self.pollfds.remove(&token);
+        self.ready.retain(|&ready| ready != token);
+        Some(OsIpcReceiver::from_fd(fd))
+    }
+
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, UnixError> {
-        // Poll until we receive at least one event.
+        // Poll until there is a result. A malformed message gives none.
         loop {
-            match self.poll.poll(&mut self.events, None) {
-                Ok(()) if !self.events.is_empty() => break,
-                Ok(()) => {},
-                Err(ref error) => {
-                    if error.kind() != io::ErrorKind::Interrupted {
-                        return Err(UnixError::last());
-                    }
-                },
+            let results = self.poll(None)?;
+            if !results.is_empty() {
+                return Ok(results);
             }
-
-            if !self.events.is_empty() {
-                break;
-            }
-        }
-
-        match self.selection_results() {
-            Ok(v) => Ok(v),
-            Err(OsTrySelectError::Empty) => panic!("Blocking select cannot return Empty"),
-            Err(OsTrySelectError::IoError(e)) => Err(e),
         }
     }
 
@@ -575,62 +640,76 @@ impl OsIpcReceiverSet {
         duration: Duration,
     ) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
         // Poll for the specified duration until we receive zero or more events.
-        match self.poll.poll(&mut self.events, Some(duration)) {
-            Ok(()) => (),
-            Err(ref error) => {
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(OsTrySelectError::IoError(UnixError::last()));
-                }
-            },
-        }
-
-        let v = self.selection_results()?;
-        if v.is_empty() {
+        let results = self.poll(Some(duration))?;
+        if results.is_empty() {
             Err(OsTrySelectError::Empty)
         } else {
-            Ok(v)
+            Ok(results)
         }
     }
 
-    fn selection_results(&mut self) -> Result<Vec<OsIpcSelectionResult>, OsTrySelectError> {
+    fn poll(&mut self, duration: Option<Duration>) -> Result<Vec<OsIpcSelectionResult>, UnixError> {
+        let duration = if self.ready.is_empty() {
+            duration
+        } else {
+            Some(Duration::ZERO)
+        };
+        self.events.clear();
+        match self.poll.poll(&mut self.events, duration) {
+            Err(error) if error.kind() != io::ErrorKind::Interrupted => return Err(error.into()),
+            _ => {},
+        }
+        for event in &self.events {
+            if !self.ready.contains(&event.token()) {
+                self.ready.push_back(event.token());
+            }
+        }
+
         let mut selection_results = Vec::new();
-        for event in self.events.iter() {
-            // We only register this `Poll` for readable events.
-            assert!(event.is_readable());
-
-            let event_token = event.token();
-            let poll_entry = *self
-                .pollfds
-                .get(&event_token)
-                .expect("Got event for unknown token.");
+        let mut received = 0;
+        for _ in 0..self.ready.len() {
+            if received >= MAX_PER_TURN {
+                break;
+            }
+            let Some(token) = self.ready.pop_front() else {
+                break;
+            };
+            let Some(&PollEntry { id, fd }) = self.pollfds.get(&token) else {
+                continue;
+            };
+            let mut turns = 0..MESSAGES_PER_TURN;
             loop {
-                match recv(poll_entry.fd, BlockingMode::Nonblocking) {
+                if turns.next().is_none() || received >= MAX_PER_TURN {
+                    // A process that sends all the time must not keep the others waiting.
+                    self.ready.push_back(token);
+                    break;
+                }
+                match recv(fd, BlockingMode::Nonblocking) {
                     Ok(ipc_message) => {
-                        selection_results.push(OsIpcSelectionResult::DataReceived(
-                            poll_entry.id,
-                            ipc_message,
-                        ));
+                        let files = ipc_message.os_ipc_channels.len()
+                            + ipc_message.os_ipc_shared_memory_regions.len();
+                        received += ipc_message.data.len() + files * send_queue::WEIGHT_OF_CHANNEL;
+                        selection_results.push(OsIpcSelectionResult::DataReceived(id, ipc_message));
                     },
-                    Err(err) if err.channel_is_closed() => {
-                        self.pollfds.remove(&event_token).unwrap();
-                        self.poll
-                            .registry()
-                            .deregister(&mut SourceFd(&poll_entry.fd))
-                            .unwrap();
-                        unsafe {
-                            libc::close(poll_entry.fd);
-                        }
-
-                        selection_results.push(OsIpcSelectionResult::ChannelClosed(poll_entry.id));
-                        break;
-                    },
-                    Err(UnixError::Errno(code)) if code == EWOULDBLOCK => {
+                    Err(UnixError::Errno(code)) if code == EWOULDBLOCK || code == EAGAIN => {
                         // We tried to read another message from the file descriptor and
                         // it would have blocked, so we have exhausted all of the data
                         // pending to read.
                         break;
                     },
-                    Err(e) => return Err(OsTrySelectError::IoError(e)),
+                    // Several processes can send on the same channel, so it stays open.
+                    Err(UnixError::MalformedMessage) => {},
+                    // Whatever happens to one channel, the others have to go on.
+                    Err(_) => {
+                        self.pollfds.remove(&token);
+                        let _ = self.poll.registry().deregister(&mut SourceFd(&fd));
+                        unsafe {
+                            libc::close(fd);
+                        }
+
+                        selection_results.push(OsIpcSelectionResult::ChannelClosed(id));
+                        break;
+                    },
                 }
             }
         }
@@ -662,26 +741,30 @@ pub struct OsOpaqueIpcChannel {
 
 impl Drop for OsOpaqueIpcChannel {
     fn drop(&mut self) {
-        // Make sure we don't leak!
-        //
-        // The `OsOpaqueIpcChannel` objects should always be used,
-        // i.e. converted with `to_sender()` or `to_receiver()` --
-        // so the value should already be unset before the object gets dropped.
-        debug_assert!(self.fd == -1);
+        // Another process decides how many channels it sends, so there can be some that the
+        // message doesn't use.
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
     }
 }
 
 impl OsOpaqueIpcChannel {
-    fn from_fd(fd: c_int) -> OsOpaqueIpcChannel {
-        OsOpaqueIpcChannel { fd }
+    /// `None` if this channel has already been taken.
+    pub fn to_sender(&mut self) -> Option<OsIpcSender> {
+        self.take_fd().map(OsIpcSender::from_fd)
     }
 
-    pub fn to_sender(&mut self) -> OsIpcSender {
-        OsIpcSender::from_fd(mem::replace(&mut self.fd, -1))
+    /// `None` if this channel has already been taken.
+    pub fn to_receiver(&mut self) -> Option<OsIpcReceiver> {
+        self.take_fd().map(OsIpcReceiver::from_fd)
     }
 
-    pub fn to_receiver(&mut self) -> OsIpcReceiver {
-        OsIpcReceiver::from_fd(mem::replace(&mut self.fd, -1))
+    fn take_fd(&mut self) -> Option<c_int> {
+        let fd = mem::replace(&mut self.fd, -1);
+        (fd >= 0).then_some(fd)
     }
 }
 
@@ -742,20 +825,63 @@ impl OsIpcOneShotServer {
 
     #[allow(clippy::type_complexity)]
     pub fn accept(self) -> Result<(OsIpcReceiver, IpcMessage), UnixError> {
+        let receiver = self.accept_connection()?;
+        let ipc_message = receiver.recv()?;
+        Ok((receiver, ipc_message))
+    }
+
+    /// Accepts only the process with this id.
+    pub fn accept_from(self, process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), UnixError> {
+        loop {
+            let receiver = self.accept_connection()?;
+            if connected_process(receiver.fd.get()) == Some(process_id) {
+                let ipc_message = receiver.recv()?;
+                return Ok((receiver, ipc_message));
+            }
+        }
+    }
+
+    fn accept_connection(&self) -> Result<OsIpcReceiver, UnixError> {
         unsafe {
             let sockaddr: *mut sockaddr = ptr::null_mut();
             let sockaddr_len: *mut socklen_t = ptr::null_mut();
-            let client_fd = libc::accept(self.fd, sockaddr, sockaddr_len);
-            if client_fd < 0 {
-                return Err(UnixError::last());
-            }
+            let client_fd = loop {
+                let client_fd = libc::accept(self.fd, sockaddr, sockaddr_len);
+                if client_fd >= 0 {
+                    break client_fd;
+                }
+                match UnixError::last() {
+                    // The second one means that the other side is already gone.
+                    UnixError::Errno(libc::EINTR | libc::ECONNABORTED) => {},
+                    error => return Err(error),
+                }
+            };
             let receiver = OsIpcReceiver::from_fd(client_fd);
             make_socket_lingering(client_fd)?;
-
-            let ipc_message = receiver.recv()?;
-            Ok((receiver, ipc_message))
+            Ok(receiver)
         }
     }
+}
+
+/// The process that connected a socket, as the kernel remembers it.
+fn connected_process(fd: c_int) -> Option<u32> {
+    let mut peer = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut size = mem::size_of_val(&peer) as socklen_t;
+    // SAFETY: `peer` has the size that the call gets.
+    let result = unsafe {
+        getsockopt(
+            fd,
+            SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut peer as *mut _ as *mut c_void,
+            &mut size,
+        )
+    };
+    (result == 0).then_some(peer.pid as u32)
 }
 
 // Make sure that the kernel doesn't return errors to readers if there's still data left after we
@@ -813,7 +939,7 @@ struct BackingStore {
 }
 
 impl BackingStore {
-    pub fn new(length: usize) -> BackingStore {
+    pub fn new(length: usize) -> Result<BackingStore, UnixError> {
         let count = SHM_COUNT.fetch_add(1, Ordering::Relaxed);
         let timestamp = UNIX_EPOCH.elapsed().unwrap();
         let name = CString::new(format!(
@@ -824,8 +950,7 @@ impl BackingStore {
             timestamp.subsec_nanos()
         ))
         .unwrap();
-        let fd = create_shmem(name, length);
-        Self::from_fd(fd)
+        create_shmem(name, length).map(Self::from_fd)
     }
 
     pub fn from_fd(fd: c_int) -> BackingStore {
@@ -836,17 +961,14 @@ impl BackingStore {
         self.fd
     }
 
-    pub unsafe fn map_file(&self, length: Option<size_t>) -> (*mut u8, size_t) {
-        let length = length.unwrap_or_else(|| {
-            let mut st = mem::MaybeUninit::uninit();
-            if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
-                panic!("error stating fd {}: {}", self.fd, UnixError::last());
-            }
-            st.assume_init().st_size as size_t
-        });
+    fn into_fd(self) -> c_int {
+        mem::ManuallyDrop::new(self).fd
+    }
+
+    pub unsafe fn map_file(&self, length: size_t) -> Result<*mut u8, UnixError> {
         if length == 0 {
             // This will cause `mmap` to fail, so handle it explicitly.
-            return (ptr::null_mut(), length);
+            return Ok(ptr::null_mut());
         }
         let address = libc::mmap(
             ptr::null_mut(),
@@ -856,9 +978,51 @@ impl BackingStore {
             self.fd,
             0,
         );
-        assert!(!address.is_null());
-        assert!(address != MAP_FAILED);
-        (address as *mut u8, length)
+        if address == MAP_FAILED {
+            return Err(UnixError::last());
+        }
+        Ok(address as *mut u8)
+    }
+
+    /// The size of the file, and how much of it is really there. The rest only takes space once
+    /// it's used.
+    fn sizes(&self) -> Result<(usize, usize), UnixError> {
+        let mut st = mem::MaybeUninit::uninit();
+        let st = unsafe {
+            if libc::fstat(self.fd, st.as_mut_ptr()) != 0 {
+                return Err(UnixError::last());
+            }
+            st.assume_init()
+        };
+        Ok((st.st_size as usize, st.st_blocks as usize * 512))
+    }
+
+    /// Reads the data of a message.
+    fn read(&self, size: usize) -> Result<Vec<u8>, UnixError> {
+        // Only memory files have seals. Other files could keep us waiting.
+        let is_memory = unsafe { libc::fcntl(self.fd, libc::F_GET_SEALS) } >= 0;
+        let (length, in_use) = self.sizes()?;
+        if !is_memory || size > MAX_MESSAGE_SIZE || size != length || size > in_use {
+            return Err(UnixError::MalformedMessage);
+        }
+        let mut data = Vec::new();
+        data.try_reserve_exact(size)
+            .map_err(|_| UnixError::MalformedMessage)?;
+        while data.len() < size {
+            let rest = size - data.len();
+            let space = &mut data.spare_capacity_mut()[..rest];
+            let (address, length) = (space.as_mut_ptr(), space.len());
+            // SAFETY: the kernel writes only to that space, and says how much of it.
+            unsafe {
+                let result =
+                    libc::pread(self.fd, address as *mut c_void, length, data.len() as off_t);
+                if result <= 0 {
+                    return Err(UnixError::MalformedMessage);
+                }
+                data.set_len(data.len() + result as usize);
+            }
+        }
+        Ok(data)
     }
 }
 
@@ -895,7 +1059,7 @@ impl Clone for OsIpcSharedMemory {
     fn clone(&self) -> OsIpcSharedMemory {
         unsafe {
             let store = BackingStore::from_fd(libc::dup(self.store.fd()));
-            let (address, _) = store.map_file(Some(self.length));
+            let address = store.map_file(self.length).unwrap();
             OsIpcSharedMemory::from_raw_parts(address, self.length, store)
         }
     }
@@ -947,16 +1111,29 @@ impl OsIpcSharedMemory {
         OsIpcSharedMemory { ptr, length, store }
     }
 
-    unsafe fn from_fd(fd: c_int) -> OsIpcSharedMemory {
-        let store = BackingStore::from_fd(fd);
-        let (ptr, length) = store.map_file(None);
-        OsIpcSharedMemory::from_raw_parts(ptr, length, store)
+    /// Maps memory that another process sent.
+    fn from_received(store: BackingStore) -> Result<OsIpcSharedMemory, UnixError> {
+        // Reading memory whose file has become shorter would end this process.
+        let sealed = unsafe {
+            libc::fcntl(store.fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK);
+            let seals = libc::fcntl(store.fd(), libc::F_GET_SEALS);
+            seals >= 0 && seals & libc::F_SEAL_SHRINK != 0
+        };
+        let (length, in_use) = store.sizes()?;
+        // Senders write to all of it. Whoever copies it needs as much memory.
+        if !sealed || length == 0 || length > in_use || length > MAX_MESSAGE_SIZE {
+            return Err(UnixError::MalformedMessage);
+        }
+        unsafe {
+            let address = store.map_file(length)?;
+            Ok(OsIpcSharedMemory::from_raw_parts(address, length, store))
+        }
     }
 
     pub fn from_byte(byte: u8, length: usize) -> OsIpcSharedMemory {
         unsafe {
-            let store = BackingStore::new(length);
-            let (address, _) = store.map_file(Some(length));
+            let store = BackingStore::new(length).unwrap();
+            let address = store.map_file(length).unwrap();
             for element in slice::from_raw_parts_mut(address, length) {
                 *element = byte;
             }
@@ -966,8 +1143,8 @@ impl OsIpcSharedMemory {
 
     pub fn from_bytes(bytes: &[u8]) -> OsIpcSharedMemory {
         unsafe {
-            let store = BackingStore::new(bytes.len());
-            let (address, _) = store.map_file(Some(bytes.len()));
+            let store = BackingStore::new(bytes.len()).unwrap();
+            let address = store.map_file(bytes.len()).unwrap();
             ptr::copy_nonoverlapping(bytes.as_ptr(), address, bytes.len());
             OsIpcSharedMemory::from_raw_parts(address, bytes.len(), store)
         }
@@ -978,10 +1155,17 @@ impl OsIpcSharedMemory {
 pub enum UnixError {
     Errno(c_int),
     ChannelClosed,
+    /// Another process sent something that isn't a message. The channel stays usable.
+    MalformedMessage,
     IoError(io::Error),
 }
 
 impl UnixError {
+    /// For channels that `send_queue` gave up.
+    pub(super) fn given_up() -> UnixError {
+        UnixError::Errno(libc::EPIPE)
+    }
+
     fn last() -> UnixError {
         UnixError::Errno(io::Error::last_os_error().raw_os_error().unwrap())
     }
@@ -1008,6 +1192,7 @@ impl fmt::Display for UnixError {
                 fmt::Display::fmt(&io::Error::from_raw_os_error(*errno), fmt)
             },
             UnixError::ChannelClosed => write!(fmt, "All senders for this socket closed"),
+            UnixError::MalformedMessage => write!(fmt, "Received a malformed message"),
             UnixError::IoError(e) => write!(fmt, "{e}"),
         }
     }
@@ -1018,6 +1203,7 @@ impl From<UnixError> for io::Error {
         match unix_error {
             UnixError::Errno(errno) => io::Error::from_raw_os_error(errno),
             UnixError::ChannelClosed => io::Error::new(io::ErrorKind::ConnectionReset, unix_error),
+            UnixError::MalformedMessage => io::Error::new(io::ErrorKind::InvalidData, unix_error),
             UnixError::IoError(e) => e,
         }
     }
@@ -1055,163 +1241,140 @@ enum BlockingMode {
     Timeout(Duration),
 }
 
-#[allow(clippy::uninit_vec, clippy::type_complexity)]
 fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError> {
+    if let BlockingMode::Timeout(duration) = blocking_mode {
+        let events = libc::POLLIN | libc::POLLPRI | libc::POLLRDHUP;
+        let timeout = duration.as_millis().try_into().unwrap_or(-1);
+        if poll(fd, events, timeout)? == 0 {
+            return Err(UnixError::Errno(EAGAIN));
+        }
+    }
+
+    let capacity = OsIpcSender::get_max_fragment_size();
+    let mut data: Vec<u8> = Vec::with_capacity(capacity);
+    let mut size = 0usize;
+    let mut control = [0; CONTROL_LENGTH];
+    let mut iovec = [
+        iovec {
+            iov_base: &mut size as *mut _ as *mut c_void,
+            iov_len: mem::size_of_val(&size),
+        },
+        iovec {
+            iov_base: data.as_mut_ptr() as *mut c_void,
+            iov_len: capacity,
+        },
+    ];
+    let mut msghdr = new_msghdr(&mut iovec, &mut control);
+    let bytes_read = loop {
+        // The other end can have this same socket, so whether this waits can't be left to its
+        // settings.
+        let result = unsafe { recvmsg(fd, &mut msghdr, RECVMSG_FLAGS | libc::MSG_DONTWAIT) };
+        if result >= 0 {
+            break result as usize;
+        }
+        match UnixError::last() {
+            UnixError::Errno(libc::EINTR) => {},
+            UnixError::Errno(code)
+                if (code == EAGAIN || code == EWOULDBLOCK)
+                    && !matches!(blocking_mode, BlockingMode::Nonblocking) =>
+            {
+                poll(fd, libc::POLLIN | libc::POLLRDHUP, -1)?;
+            },
+            error => return Err(error),
+        }
+    };
+
+    // Take the files first, so that they get closed whatever the message looks like.
+    let mut stores = received_files(&msghdr);
+
+    if bytes_read == 0 {
+        // The end of the channel looks the same as an empty message.
+        let events = poll(fd, libc::POLLRDHUP, 0)?;
+        return Err(if events == 0 {
+            UnixError::MalformedMessage
+        } else {
+            UnixError::ChannelClosed
+        });
+    }
+    if msghdr.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0 {
+        return Err(UnixError::MalformedMessage);
+    }
+    let length = bytes_read
+        .checked_sub(mem::size_of_val(&size))
+        .ok_or(UnixError::MalformedMessage)?;
+    // SAFETY: the kernel has filled in this much of it.
+    unsafe { data.set_len(length) };
+    if size != length {
+        // The data is in a file.
+        let file = stores.pop().filter(|_| length == 0);
+        data = file.ok_or(UnixError::MalformedMessage)?.read(size)?;
+    }
+
     let (mut channels, mut shared_memory_regions) = (Vec::new(), Vec::new());
+    for store in stores {
+        if is_socket(store.fd()) {
+            channels.push(OsOpaqueIpcChannel {
+                fd: store.into_fd(),
+            });
+        } else {
+            shared_memory_regions.push(OsIpcSharedMemory::from_received(store)?);
+        }
+    }
+    Ok(IpcMessage::new(data, channels, shared_memory_regions))
+}
 
-    // First fragments begins with a header recording the total data length.
-    //
-    // We use this to determine whether we already got the entire message,
-    // or need to receive additional fragments -- and if so, how much.
-    let mut total_size = 0usize;
-    let mut main_data_buffer;
+/// The files that came with a message.
+fn received_files(msghdr: &msghdr) -> Vec<BackingStore> {
+    let mut stores = Vec::new();
+    // SAFETY: the kernel has filled in the headers and says how long they are. Nothing else owns
+    // the new file descriptors.
     unsafe {
-        // Allocate a buffer without initialising the memory.
-        main_data_buffer = Vec::with_capacity(OsIpcSender::get_max_fragment_size());
-        main_data_buffer.set_len(OsIpcSender::get_max_fragment_size());
-
-        let mut fragment_size: usize = 0;
-
-        let mut bytes_read: usize = 0;
-
-        let mut blocking_mode = blocking_mode;
-
-        loop {
-            let mut iovec = [
-                iovec {
-                    iov_base: &mut fragment_size as *mut _ as *mut c_void,
-                    iov_len: mem::size_of_val(&fragment_size),
-                },
-                iovec {
-                    iov_base: &mut total_size as *mut _ as *mut c_void,
-                    iov_len: mem::size_of_val(&total_size),
-                },
-                iovec {
-                    iov_base: main_data_buffer.as_mut_ptr() as *mut c_void,
-                    iov_len: main_data_buffer.len(),
-                },
-            ];
-
-            let mut iovec: &mut [iovec] = &mut iovec;
-
-            let mut offset = bytes_read;
-            while offset > 0 {
-                let change = offset.min(iovec[0].iov_len);
-                iovec[0].iov_base = iovec[0].iov_base.offset(change.try_into().unwrap());
-                iovec[0].iov_len -= change;
-                offset -= change;
-
-                if iovec[0].iov_len == 0 {
-                    iovec = &mut iovec[1..];
+        let mut header = libc::CMSG_FIRSTHDR(msghdr);
+        while !header.is_null() {
+            // There are other kinds, whose data isn't file descriptors.
+            if (*header).cmsg_level == SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let length = (*header).cmsg_len as usize - CMSG_LEN(0) as usize;
+                let fds = CMSG_DATA(header) as *const c_int;
+                for index in 0..length / mem::size_of::<c_int>() {
+                    stores.push(BackingStore::from_fd(fds.add(index).read_unaligned()));
                 }
             }
-
-            let mut cmsg = UnixCmsg::new(iovec)?;
-
-            bytes_read += cmsg.recv(fd, blocking_mode).inspect_err(|_| {
-                assert_eq!(bytes_read, 0);
-            })?;
-
-            let cmsg_fds = CMSG_DATA(cmsg.cmsg_buffer) as *const c_int;
-            let cmsg_length = cmsg.msghdr.msg_controllen;
-            let channel_length = if cmsg_length == 0 {
-                0
-            } else {
-                // The control header is followed by an array of FDs. The size of the control header is
-                // determined by CMSG_SPACE. (On Linux this would the same as CMSG_ALIGN, but that isn't
-                // exposed by libc. CMSG_SPACE(0) is the portable version of that.)
-                (cmsg.cmsg_len() - CMSG_SPACE(0) as size_t) / mem::size_of::<c_int>()
-            };
-            for index in 0..channel_length {
-                let fd = *cmsg_fds.add(index);
-                if is_socket(fd) {
-                    channels.push(OsOpaqueIpcChannel::from_fd(fd));
-                    continue;
-                }
-                shared_memory_regions.push(OsIpcSharedMemory::from_fd(fd));
-            }
-
-            if bytes_read >= mem::size_of_val(&fragment_size) && bytes_read == fragment_size {
-                break;
-            }
-
-            // Block on subsequent reads, to avoid returning mid-fragment
-            blocking_mode = BlockingMode::Blocking;
-        }
-
-        main_data_buffer
-            .set_len(bytes_read - mem::size_of_val(&fragment_size) - mem::size_of_val(&total_size));
-    }
-
-    if total_size == main_data_buffer.len() {
-        // Fast path: no fragments.
-        return Ok(IpcMessage::new(
-            main_data_buffer,
-            channels,
-            shared_memory_regions,
-        ));
-    }
-
-    // Reassemble fragments.
-    //
-    // The initial fragment carries the receive end of a dedicated channel
-    // through which all the remaining fragments will be coming in.
-    let dedicated_rx = channels.pop().unwrap().to_receiver();
-
-    // Extend the buffer to hold the entire message, without initialising the memory.
-    let len = main_data_buffer.len();
-    main_data_buffer.reserve_exact(total_size - len);
-
-    // Receive followup fragments directly into the main buffer.
-    while main_data_buffer.len() < total_size {
-        let write_pos = main_data_buffer.len();
-        let end_pos = cmp::min(
-            write_pos + OsIpcSender::fragment_size(*SYSTEM_SENDBUF_SIZE),
-            total_size,
-        );
-        let result = unsafe {
-            assert!(end_pos <= main_data_buffer.capacity());
-            main_data_buffer.set_len(end_pos);
-
-            // Integer underflow could make the following code unsound...
-            assert!(end_pos >= write_pos);
-
-            // Note: we always use blocking mode for followup fragments,
-            // to make sure that once we start receiving a multi-fragment message,
-            // we don't abort in the middle of it...
-            let result = libc::recv(
-                dedicated_rx.fd.get(),
-                main_data_buffer[write_pos..].as_mut_ptr() as *mut c_void,
-                end_pos - write_pos,
-                0,
-            );
-            main_data_buffer.set_len(write_pos + cmp::max(result, 0) as usize);
-            result
-        };
-
-        match result.cmp(&0) {
-            cmp::Ordering::Greater => continue,
-            cmp::Ordering::Equal => return Err(UnixError::ChannelClosed),
-            cmp::Ordering::Less => return Err(UnixError::last()),
+            header = libc::CMSG_NXTHDR(msghdr, header);
         }
     }
+    stores
+}
 
-    Ok(IpcMessage::new(
-        main_data_buffer,
-        channels,
-        shared_memory_regions,
-    ))
+/// Waits for one of the events, and returns those that happened. They always include that the
+/// other side is gone.
+fn poll(fd: c_int, events: i16, timeout: c_int) -> Result<i16, UnixError> {
+    let mut entry = libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    };
+    loop {
+        // SAFETY: the pointer is to one entry.
+        if unsafe { libc::poll(&mut entry, 1, timeout) } >= 0 {
+            return Ok(entry.revents);
+        }
+        match UnixError::last() {
+            UnixError::Errno(libc::EINTR) => {},
+            error => return Err(error),
+        }
+    }
 }
 
 // https://github.com/servo/ipc-channel/issues/192
-fn new_msghdr(iovec: &mut [iovec], cmsg_buffer: *mut cmsghdr, cmsg_space: MsgControlLen) -> msghdr {
+fn new_msghdr(iovec: &mut [iovec], control: &mut ControlBuffer) -> msghdr {
     let mut msghdr: msghdr = unsafe { mem::zeroed() };
     msghdr.msg_name = ptr::null_mut();
     msghdr.msg_namelen = 0;
     msghdr.msg_iov = iovec.as_mut_ptr();
     msghdr.msg_iovlen = iovec.len() as IovLen;
-    msghdr.msg_control = cmsg_buffer as *mut c_void;
-    msghdr.msg_controllen = cmsg_space;
+    msghdr.msg_control = control.as_mut_ptr() as *mut c_void;
+    msghdr.msg_controllen =
+        unsafe { CMSG_SPACE(MAX_FDS_IN_CMSG * mem::size_of::<c_int>() as c_uint) } as MsgControlLen;
     msghdr.msg_flags = 0;
     msghdr
 }
@@ -1225,90 +1388,16 @@ unsafe fn memfd_create(name: *const c_char, flags: c_uint) -> Result<c_int, Unix
     }
 }
 
-fn create_shmem(name: CString, length: usize) -> c_int {
+fn create_shmem(name: CString, length: usize) -> Result<c_int, UnixError> {
     unsafe {
-        let fd = memfd_create(name.as_ptr(), libc::MFD_CLOEXEC).unwrap();
-        assert_eq!(libc::ftruncate(fd, length as off_t), 0);
-        fd
-    }
-}
-
-struct UnixCmsg {
-    cmsg_buffer: *mut cmsghdr,
-    msghdr: msghdr,
-}
-
-unsafe impl Send for UnixCmsg {}
-
-impl Drop for UnixCmsg {
-    fn drop(&mut self) {
-        unsafe {
-            libc::free(self.cmsg_buffer as *mut c_void);
+        // The receiver makes sure that the file can't get shorter.
+        let fd = memfd_create(name.as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)?;
+        if libc::ftruncate(fd, length as off_t) != 0 {
+            let error = UnixError::last();
+            libc::close(fd);
+            return Err(error);
         }
-    }
-}
-
-impl UnixCmsg {
-    unsafe fn new(iovec: &mut [iovec]) -> Result<UnixCmsg, UnixError> {
-        let cmsg_length = CMSG_SPACE(MAX_FDS_IN_CMSG * (mem::size_of::<c_int>() as c_uint));
-        let cmsg_buffer = libc::malloc(cmsg_length as usize) as *mut cmsghdr;
-        if cmsg_buffer.is_null() {
-            return Err(UnixError::last());
-        }
-        Ok(UnixCmsg {
-            cmsg_buffer,
-            msghdr: new_msghdr(iovec, cmsg_buffer, cmsg_length as MsgControlLen),
-        })
-    }
-
-    unsafe fn recv(&mut self, fd: c_int, blocking_mode: BlockingMode) -> Result<usize, UnixError> {
-        match blocking_mode {
-            BlockingMode::Nonblocking => {
-                if libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) < 0 {
-                    return Err(UnixError::last());
-                }
-            },
-            BlockingMode::Timeout(duration) => {
-                let events = libc::POLLIN | libc::POLLPRI | libc::POLLRDHUP;
-
-                let mut fd = [libc::pollfd {
-                    fd,
-                    events,
-                    revents: 0,
-                }];
-                let result = libc::poll(
-                    fd.as_mut_ptr(),
-                    fd.len() as _,
-                    duration.as_millis().try_into().unwrap_or(-1),
-                );
-
-                match result.cmp(&0) {
-                    cmp::Ordering::Equal => return Err(UnixError::Errno(EAGAIN)),
-                    cmp::Ordering::Less => return Err(UnixError::last()),
-                    cmp::Ordering::Greater => {},
-                }
-            },
-            BlockingMode::Blocking => {},
-        }
-
-        let result = recvmsg(fd, &mut self.msghdr, RECVMSG_FLAGS);
-
-        let result = match result.cmp(&0) {
-            cmp::Ordering::Equal => Err(UnixError::ChannelClosed),
-            cmp::Ordering::Less => Err(UnixError::last()),
-            cmp::Ordering::Greater => Ok(result as usize),
-        };
-
-        if let BlockingMode::Nonblocking = blocking_mode {
-            if libc::fcntl(fd, libc::F_SETFL, 0) < 0 {
-                return Err(UnixError::last());
-            }
-        }
-        result
-    }
-
-    unsafe fn cmsg_len(&self) -> size_t {
-        (*(self.msghdr.msg_control as *const cmsghdr)).cmsg_len as size_t
+        Ok(fd)
     }
 }
 

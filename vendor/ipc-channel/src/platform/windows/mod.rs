@@ -6,10 +6,16 @@
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
+pub use super::send_queue::{
+    Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
+};
+use super::send_queue::{self, TrySendError};
 use crate::ipc::IpcMessage;
 use postcard;
 use serde_core;
 use thiserror::Error;
+
+pub(super) use WinIpcError as OsError;
 
 use std::{
     cell::RefCell,
@@ -18,13 +24,16 @@ use std::{
     env,
     ffi::CString,
     fmt, io,
-    marker::{Send, Sync},
+    marker::{PhantomData, Send, Sync},
     mem,
     ops::{Deref, DerefMut, RangeFrom},
     ptr, slice,
-    sync::LazyLock,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use uuid::Uuid;
 use windows::{
@@ -33,8 +42,9 @@ use windows::{
         Foundation::{
             CloseHandle, CompareObjectHandles, DuplicateHandle, GetLastError,
             DUPLICATE_CLOSE_SOURCE, DUPLICATE_HANDLE_OPTIONS, DUPLICATE_SAME_ACCESS,
-            ERROR_BROKEN_PIPE, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_NOT_FOUND,
-            ERROR_NO_DATA, ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+            ERROR_BROKEN_PIPE, ERROR_INVALID_DATA, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+            ERROR_MORE_DATA, ERROR_NOT_FOUND, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
+            ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, STATUS_PENDING, WAIT_TIMEOUT,
         },
         Storage::FileSystem::{
             CreateFileA, ReadFile, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED,
@@ -43,12 +53,14 @@ use windows::{
         },
         System::{
             Memory::{
-                CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-                MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE, SEC_COMMIT,
+                CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, VirtualQuery,
+                FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+                MEM_COMMIT, PAGE_READWRITE, SEC_COMMIT,
             },
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeA, GetNamedPipeServerProcessId,
-                PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                ConnectNamedPipe, CreateNamedPipeA, DisconnectNamedPipe,
+                GetNamedPipeClientProcessId, GetNamedPipeServerProcessId, PeekNamedPipe,
+                PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
             },
             Threading::{
                 CreateEventA, GetCurrentProcess, OpenProcess, ResetEvent, INFINITE,
@@ -126,26 +138,37 @@ const MAX_FRAGMENT_SIZE: usize = 64 * 1024;
 /// Size of the pipe's write buffer, with excess room for the header.
 const PIPE_BUFFER_SIZE: usize = MAX_FRAGMENT_SIZE + 4 * 1024;
 
+/// Goes into the pipe with large memory, which doesn't count for the size of the pipe. This way,
+/// only a few such messages are on their way at a time.
+static PADDING: [u8; MAX_FRAGMENT_SIZE / 4] = [0; MAX_FRAGMENT_SIZE / 4];
+
+/// The largest message there can be. The receiver copies it, so there has to be a limit.
+const MAX_MESSAGE_SIZE: usize = 1 << 30;
+
 pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
-    if broker::is_sandboxed() {
+    let (mut sender, receiver) = if broker::is_sandboxed() {
         let (sender, receiver) = broker::create_unnamed_pair()?;
-        return Ok((
+        (
             OsIpcSender::from_handle(sender),
             OsIpcReceiver::from_handle(receiver),
-        ));
-    }
+        )
+    } else {
+        let pipe_id = make_pipe_id();
+        let pipe_name = make_pipe_name(&pipe_id);
 
-    let pipe_id = make_pipe_id();
-    let pipe_name = make_pipe_name(&pipe_id);
-
-    let receiver = OsIpcReceiver::new_named(&pipe_name)?;
-    let sender = OsIpcSender::connect_named(&pipe_name)?;
-
+        let receiver = OsIpcReceiver::new_named(&pipe_name)?;
+        let sender = OsIpcSender::connect_named(&pipe_name)?;
+        (sender, receiver)
+    };
+    sender.receiver_is_here = receiver.is_here.clone();
+    receiver.is_here.store(true, Ordering::Relaxed);
     Ok((sender, receiver))
 }
 
 /// Unify the creation of sender and receiver duplex pipes to allow for either to be spawned first.
 /// Requires the use of a duplex and therefore lets both sides read and write.
+///
+/// The pipe keeps messages apart, so that a sender can't damage those of the others.
 unsafe fn create_duplex(pipe_name: &CString) -> Result<HANDLE, WinError> {
     CreateFileA(
         PCSTR::from_raw(pipe_name.as_ptr() as *const u8),
@@ -153,14 +176,14 @@ unsafe fn create_duplex(pipe_name: &CString) -> Result<HANDLE, WinError> {
         FILE_SHARE_MODE(0),
         None, // lpSecurityAttributes
         OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
         None,
     )
     .or_else(|_| {
         CreateNamedPipeA(
             PCSTR::from_raw(pipe_name.as_ptr() as *const u8),
             PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_REJECT_REMOTE_CLIENTS,
             // 1 max instance of this pipe
             1,
             // out/in buffer sizes
@@ -218,18 +241,25 @@ impl<'data> Message<'data> {
         &self.bytes[(mem::size_of::<MessageHeader>() + self.data_len)..]
     }
 
-    fn oob_data(&self) -> Option<OutOfBandMessage> {
-        if self.oob_len > 0 {
-            let mut oob = postcard::from_bytes::<OutOfBandMessage>(self.oob_bytes())
-                .expect("Failed to deserialize OOB data");
-            if let Err(e) = oob.recover_handles() {
-                win32_trace!("Failed to recover handles: {:?}", e);
-                return None;
-            }
-            Some(oob)
-        } else {
-            None
+    /// `None` if the message is not valid.
+    fn contents(&self) -> Option<IpcMessage> {
+        if self.oob_len == 0 {
+            return Some(IpcMessage::new(self.data().to_vec(), vec![], vec![]));
         }
+        let oob = postcard::from_bytes::<OutOfBandMessage>(self.oob_bytes()).ok()?;
+        let (channels, shmems, big_data) = oob.recover_handles().ok()?;
+        let channels = channels.into_iter().map(OsOpaqueIpcChannel::new).collect();
+        let shmems = shmems
+            .into_iter()
+            .map(|(handle, length)| OsIpcSharedMemory::from_other_process(handle, length))
+            .collect::<Option<_>>()?;
+        let data = match big_data {
+            Some((handle, length)) => {
+                OsIpcSharedMemory::from_other_process(handle, length)?.to_vec()
+            },
+            None => self.data().to_vec(),
+        };
+        Some(IpcMessage::new(data, channels, shmems))
     }
 
     fn size(&self) -> usize {
@@ -252,8 +282,16 @@ struct OutOfBandMessage {
     // With a broker, these are tickets while the message is on its way.
     channel_handles: Vec<u128>,
     shmem_handles: Vec<(u128, u64)>, // handle and size
-    big_data_receiver_handle: Option<(u128, u64)>, // handle and size
+    /// The data of the message, if it is too large for the pipe.
+    big_data_handle: Option<(u128, u64)>, // handle and size
 }
+
+/// The handles for channels, shared memory and data that came with a message.
+type RecoveredHandles = (
+    Vec<WinHandle>,
+    Vec<(WinHandle, u64)>,
+    Option<(WinHandle, u64)>,
+);
 
 impl OutOfBandMessage {
     fn new(target_id: u32) -> OutOfBandMessage {
@@ -261,51 +299,57 @@ impl OutOfBandMessage {
             target_process_id: target_id,
             channel_handles: vec![],
             shmem_handles: vec![],
-            big_data_receiver_handle: None,
+            big_data_handle: None,
         }
     }
 
     fn needs_to_be_sent(&self) -> bool {
         !self.channel_handles.is_empty()
             || !self.shmem_handles.is_empty()
-            || self.big_data_receiver_handle.is_some()
+            || self.big_data_handle.is_some()
     }
 
     /// Turns the handles in the message into handles of the current process.
-    fn recover_handles(&mut self) -> Result<(), WinError> {
-        let handles = self
-            .channel_handles
-            .iter_mut()
-            .chain(self.shmem_handles.iter_mut().map(|(handle, _)| handle))
-            .chain(self.big_data_receiver_handle.iter_mut().map(|(handle, _)| handle));
-
-        if broker::is_used() {
-            for handle in handles {
-                *handle = handle_to_number(broker::collect(*handle)?);
-            }
-            return Ok(());
-        }
-
+    fn recover_handles(self) -> Result<RecoveredHandles, WinError> {
         // Without a broker, the sender put them into the target process.
-        let target_process = WinHandle::new(unsafe {
-            OpenProcess(PROCESS_DUP_HANDLE, false, self.target_process_id)?
-        });
-        for handle in handles {
+        let target_process = if broker::is_used() {
+            WinHandle::invalid()
+        } else {
+            WinHandle::new(unsafe {
+                OpenProcess(PROCESS_DUP_HANDLE, false, self.target_process_id)?
+            })
+        };
+        let recover = |handle| {
+            if broker::is_used() {
+                return broker::collect(handle);
+            }
             let mut new_handle = INVALID_HANDLE_VALUE;
             unsafe {
                 DuplicateHandle(
                     target_process.as_raw(),
-                    number_to_handle(*handle),
+                    number_to_handle(handle),
                     GetCurrentProcess(),
                     &mut new_handle,
                     0,
                     false,
-                    DUPLICATE_SAME_ACCESS,
+                    // The sender's copy would keep the channel open forever.
+                    DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE,
                 )?;
             }
-            *handle = handle_to_number(WinHandle::new(new_handle));
-        }
-        Ok(())
+            Ok(WinHandle::new(new_handle))
+        };
+        let recover_with_size = |(handle, size)| Ok((recover(handle)?, size));
+        Ok((
+            self.channel_handles
+                .into_iter()
+                .map(recover)
+                .collect::<Result<_, WinError>>()?,
+            self.shmem_handles
+                .into_iter()
+                .map(recover_with_size)
+                .collect::<Result<_, WinError>>()?,
+            self.big_data_handle.map(recover_with_size).transpose()?,
+        ))
     }
 }
 
@@ -335,7 +379,7 @@ impl serde_core::Serialize for OutOfBandMessage {
             self.target_process_id,
             &self.channel_handles,
             &self.shmem_handles,
-            &self.big_data_receiver_handle,
+            &self.big_data_handle,
         )
             .serialize(serializer)
     }
@@ -346,13 +390,13 @@ impl<'de> serde_core::Deserialize<'de> for OutOfBandMessage {
     where
         D: serde_core::Deserializer<'de>,
     {
-        let (target_process_id, channel_handles, shmem_handles, big_data_receiver_handle) =
+        let (target_process_id, channel_handles, shmem_handles, big_data_handle) =
             serde_core::Deserialize::deserialize(deserializer)?;
         Ok(OutOfBandMessage {
             target_process_id,
             channel_handles,
             shmem_handles,
-            big_data_receiver_handle,
+            big_data_handle,
         })
     }
 }
@@ -597,6 +641,9 @@ struct MessageReader {
     ///
     /// `None` if this `MessageReader` is not part of any set.
     entry_id: Option<u64>,
+
+    /// Whether the next data is the rest of a message that is too large.
+    is_skipping: bool,
 }
 
 // We need to explicitly declare this, because of the raw pointer
@@ -625,6 +672,7 @@ impl MessageReader {
             read_buf: Vec::new(),
             r#async: None,
             entry_id: None,
+            is_skipping: false,
         }
     }
 
@@ -723,9 +771,8 @@ impl MessageReader {
 
         win32_trace!("[$ {:?}] start_read", self.handle);
 
-        if self.read_buf.len() == self.read_buf.capacity() {
-            self.read_buf.reserve(PIPE_BUFFER_SIZE);
-        }
+        // A read has to have space for the whole message.
+        self.read_buf.reserve(PIPE_BUFFER_SIZE);
 
         unsafe {
             // Temporarily extend the vector to span its entire capacity,
@@ -742,6 +789,11 @@ impl MessageReader {
                     // Create a manually reset event. The documentation for GetOverlappedResultEx
                     // states you must do this in the remarks section.
                     overlapped.hEvent = CreateEventA(None, true, false, None)?;
+                    if self.entry_id.is_none() {
+                        // With the lowest bit, the read is not reported to a completion port.
+                        // The process that the pipe comes from could have set one.
+                        overlapped.hEvent = HANDLE((overlapped.hEvent.0 as usize | 1) as _);
+                    }
                     Overlapped::new(overlapped)
                 })),
                 buf: std::mem::take(&mut self.read_buf),
@@ -788,7 +840,8 @@ impl MessageReader {
                 // special handling for sync-completed operations.
                 Ok(_) => Ok(()),
                 Err(err) => {
-                    if err == ERROR_IO_PENDING.to_hresult() {
+                    // A read that got a part of a message completes like others.
+                    if err == ERROR_IO_PENDING.to_hresult() || err == ERROR_MORE_DATA.to_hresult() {
                         Ok(())
                     } else if err == ERROR_BROKEN_PIPE.to_hresult() {
                         win32_trace!("[$ {:?}] BROKEN_PIPE straight from ReadFile", self.handle);
@@ -844,8 +897,17 @@ impl MessageReader {
         self.read_buf = async_data.buf;
 
         match io_result {
+            Ok(()) if self.is_skipping => {
+                self.is_skipping = false;
+                return Ok(());
+            },
             Ok(()) => {},
             Err(err) => {
+                if err.code() == ERROR_MORE_DATA.to_hresult() {
+                    // No sender of ours writes messages this large.
+                    self.is_skipping = true;
+                    return Ok(());
+                }
                 if err.code() == ERROR_BROKEN_PIPE.to_hresult() {
                     // Remote end closed the channel.
                     return Err(WinIpcError::ChannelClosed);
@@ -942,62 +1004,18 @@ impl MessageReader {
         }
     }
 
-    fn get_message(&mut self) -> Result<Option<IpcMessage>, WinIpcError> {
+    /// The next message that was read. Skips those that are not valid, because there may be other
+    /// senders.
+    fn get_message(&mut self) -> Option<IpcMessage> {
         // Never touch the buffer while it's still mutably aliased by the kernel!
         if self.r#async.is_some() {
-            return Ok(None);
+            return None;
         }
 
-        let drain_bytes;
-        let result;
-        if let Some(message) = Message::from_bytes(&self.read_buf) {
-            let mut channels: Vec<OsOpaqueIpcChannel> = vec![];
-            let mut shmems: Vec<OsIpcSharedMemory> = vec![];
-            let mut big_data = None;
+        while let Some(message) = Message::from_bytes(&self.read_buf) {
+            let size = message.size();
+            let contents = message.contents();
 
-            if let Some(oob) = message.oob_data() {
-                win32_trace!("[$ {:?}] msg with total {} bytes, {} channels, {} shmems, big data handle {:?}",
-                     self.handle, message.data_len, oob.channel_handles.len(), oob.shmem_handles.len(),
-                     oob.big_data_receiver_handle);
-
-                for handle in oob.channel_handles {
-                    channels.push(OsOpaqueIpcChannel::new(WinHandle::new(number_to_handle(handle))));
-                }
-
-                for (handle, size) in oob.shmem_handles {
-                    shmems.push(
-                        OsIpcSharedMemory::from_handle(
-                            WinHandle::new(number_to_handle(handle)),
-                            size as usize,
-                        )
-                        .unwrap(),
-                    );
-                }
-
-                if oob.big_data_receiver_handle.is_some() {
-                    let (handle, big_data_size) = oob.big_data_receiver_handle.unwrap();
-                    let receiver = OsIpcReceiver::from_handle(WinHandle::new(number_to_handle(handle)));
-                    big_data = Some(receiver.recv_raw(big_data_size as usize)?);
-                }
-            }
-
-            let buf_data = big_data.unwrap_or_else(|| message.data().to_vec());
-
-            win32_trace!(
-                "[$ {:?}] get_message success -> {} bytes, {} channels, {} shmems",
-                self.handle,
-                buf_data.len(),
-                channels.len(),
-                shmems.len()
-            );
-            drain_bytes = Some(message.size());
-            result = Some(IpcMessage::new(buf_data, channels, shmems));
-        } else {
-            drain_bytes = None;
-            result = None;
-        }
-
-        if let Some(size) = drain_bytes {
             // If the only valid bytes in the buffer are what we just
             // consumed, then just set the vector's length to 0.  This
             // avoids reallocations as in the drain() case, and is
@@ -1007,9 +1025,15 @@ impl MessageReader {
             } else {
                 self.read_buf.drain(0..size);
             }
+
+            if contents.is_some() {
+                return contents;
+            }
         }
 
-        Ok(result)
+        // Reads only get whole messages, so this is not the start of one.
+        self.read_buf.clear();
+        None
     }
 
     fn add_to_iocp(&mut self, iocp: &WinHandle, entry_id: u64) -> Result<(), WinIpcError> {
@@ -1033,42 +1057,6 @@ impl MessageReader {
         self.start_read()
     }
 
-    /// Specialized read for out-of-band data ports.
-    ///
-    /// Here the buffer size is known in advance,
-    /// and the transfer doesn't have our typical message framing.
-    ///
-    /// It's only valid to call this as the one and only call after creating a MessageReader.
-    fn read_raw_sized(mut self, size: usize) -> Result<Vec<u8>, WinIpcError> {
-        assert!(self.read_buf.is_empty());
-
-        self.read_buf.reserve(size);
-        while self.read_buf.len() < size {
-            // Because our handle is asynchronous, we have to do a two-part read --
-            // first issue the operation, then wait for its completion.
-            match self.start_read() {
-                Err(WinIpcError::ChannelClosed) => {
-                    // If the helper channel closes unexpectedly
-                    // (i.e. before supplying the expected amount of data),
-                    // don't report that as a "sender closed" condition on the main channel:
-                    // rather, fail with the actual raw error code.
-                    return Err(WinError::new(ERROR_BROKEN_PIPE.to_hresult(), "ReadFile").into());
-                },
-                Err(err) => return Err(err),
-                Ok(()) => {},
-            };
-            match self.fetch_async_result(BlockingMode::Blocking) {
-                Err(WinIpcError::ChannelClosed) => {
-                    return Err(WinError::new(ERROR_BROKEN_PIPE.to_hresult(), "ReadFile").into());
-                },
-                Err(err) => return Err(err),
-                Ok(()) => {},
-            };
-        }
-
-        Ok(std::mem::take(&mut self.read_buf))
-    }
-
     /// Get raw handle of the receive port.
     ///
     /// This is only for debug tracing purposes, and must not be used for anything else.
@@ -1077,47 +1065,59 @@ impl MessageReader {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-enum AtomicMode {
-    Atomic,
-    Nonatomic,
+/// A write to a pipe, which the kernel completes when there is space.
+struct PendingWrite {
+    handle: Arc<WinHandle>,
+    ov: *mut Overlapped,
+    bytes: Vec<u8>,
 }
 
-/// Write data to a handle.
-///
-/// In `Atomic` mode, this panics if the data can't be written in a single system call.
-fn write_buf(handle: &WinHandle, bytes: &[u8], atomic: AtomicMode) -> Result<(), WinError> {
-    let total = bytes.len();
-    if total == 0 {
-        return Ok(());
-    }
+// SAFETY: nothing else has the pointer, except for the kernel.
+unsafe impl Send for PendingWrite {}
 
-    let mut written = 0;
-    while written < total {
-        let mut sz: u32 = 0;
-        let bytes_to_write = &bytes[written..];
-        unsafe { WriteFile(handle.as_raw(), Some(bytes_to_write), Some(&mut sz), None)? }
-        written += sz as usize;
-        match atomic {
-            AtomicMode::Atomic => {
-                if written != total {
-                    panic!("Windows IPC write_buf expected to write full buffer, but only wrote partial (wrote {} out of {} bytes)", written, total);
-                }
-            },
-            AtomicMode::Nonatomic => {
-                win32_trace!(
-                    "[c {:?}] ... wrote {} bytes, total {}/{} err {}",
-                    handle.as_raw(),
-                    sz,
-                    written,
-                    total,
-                    WinError::from_thread()
-                );
-            },
+impl PendingWrite {
+    fn start(handle: Arc<WinHandle>, bytes: Vec<u8>) -> Result<PendingWrite, WinError> {
+        // SAFETY: both the structure and the data stay in place until the write is complete.
+        unsafe {
+            let mut ov: OVERLAPPED = mem::zeroed();
+            // With the lowest bit, the write is not reported to a completion port, because
+            // another process that has the same pipe could have set one.
+            let event = CreateEventA(None, true, false, None)?;
+            ov.hEvent = HANDLE((event.0 as usize | 1) as _);
+            let mut ov = Box::new(Overlapped::new(ov));
+            match WriteFile(handle.as_raw(), Some(&bytes), None, Some(&mut ov.0)) {
+                Err(error) if error.code() != ERROR_IO_PENDING.to_hresult() => Err(error),
+                _ => Ok(PendingWrite {
+                    handle,
+                    ov: Box::into_raw(ov),
+                    bytes,
+                }),
+            }
         }
     }
 
-    Ok(())
+    /// How much was written, or `ERROR_IO_INCOMPLETE` if it is not complete yet.
+    fn result(&self, wait: bool) -> Result<usize, WinError> {
+        let mut written = 0;
+        // SAFETY: the structure belongs to a write with this handle.
+        unsafe {
+            GetOverlappedResult(self.handle.as_raw(), &(*self.ov).0, &mut written, wait)?;
+        }
+        Ok(written as usize)
+    }
+}
+
+impl Drop for PendingWrite {
+    fn drop(&mut self) {
+        // SAFETY: the kernel doesn't use the structure anymore once the write is complete.
+        unsafe {
+            if ptr::addr_of!((*self.ov).0.Internal).read_volatile() == STATUS_PENDING.0 as usize {
+                let _ = CancelIoEx(self.handle.as_raw(), Some(&(*self.ov).0));
+                let _ = self.result(true);
+            }
+            drop(Box::from_raw(self.ov));
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1140,6 +1140,9 @@ pub struct OsIpcReceiver {
     /// since the `consume()` method needs to move out the reader
     /// despite only getting a shared reference to `self`.
     reader: RefCell<MessageReader>,
+
+    /// Tells the sender from the same `channel` call whether this is still in the same process.
+    is_here: Arc<AtomicBool>,
 }
 
 impl PartialEq for OsIpcReceiver {
@@ -1152,6 +1155,7 @@ impl OsIpcReceiver {
     fn from_handle(handle: WinHandle) -> OsIpcReceiver {
         OsIpcReceiver {
             reader: RefCell::new(MessageReader::new(handle)),
+            is_here: Arc::default(),
         }
     }
 
@@ -1160,9 +1164,7 @@ impl OsIpcReceiver {
             // create the pipe server
             let handle = create_duplex(pipe_name)?;
 
-            Ok(OsIpcReceiver {
-                reader: RefCell::new(MessageReader::new(WinHandle::new(handle))),
-            })
+            Ok(OsIpcReceiver::from_handle(WinHandle::new(handle)))
         }
     }
 
@@ -1177,24 +1179,27 @@ impl OsIpcReceiver {
     pub fn consume(&self) -> OsIpcReceiver {
         let mut reader = self.reader.borrow_mut();
         assert!(reader.r#async.is_none());
-        OsIpcReceiver::from_handle(reader.handle.take())
+        OsIpcReceiver {
+            is_here: self.is_here.clone(),
+            ..OsIpcReceiver::from_handle(reader.handle.take())
+        }
     }
 
     // This is only used for recv/try_recv/try_recv_timeout.  When this is added to an IpcReceiverSet, then
     // the implementation in select() is used.  It does much the same thing, but across multiple
     // channels.
-    fn receive_message(&self, mut blocking_mode: BlockingMode) -> Result<IpcMessage, WinIpcError> {
+    fn receive_message(&self, blocking_mode: BlockingMode) -> Result<IpcMessage, WinIpcError> {
         let mut reader = self.reader.borrow_mut();
         assert!(
             reader.entry_id.is_none(),
             "receive_message is only valid before this OsIpcReceiver was added to a Set"
         );
-        // This function loops, because in the case of a blocking read, we may need to
-        // read multiple sets of bytes from the pipe to receive a complete message.
+        let start = Instant::now();
+        // This function loops, because a message may turn out not to be valid.
         loop {
             // First, try to fetch a message, in case we have one pending
             // in the reader's receive buffer
-            if let Some(ipc_message) = reader.get_message()? {
+            if let Some(ipc_message) = reader.get_message() {
                 return Ok(ipc_message);
             }
 
@@ -1207,11 +1212,12 @@ impl OsIpcReceiver {
             // The async read remains in flight in that case;
             // and another attempt at getting a result
             // can be done the next time we are called.
-            reader.fetch_async_result(blocking_mode)?;
-
-            // If we're not blocking, pretend that we are blocking, since we got part of
-            // a message already.  Keep reading until we get a complete message.
-            blocking_mode = BlockingMode::Blocking;
+            reader.fetch_async_result(match blocking_mode {
+                BlockingMode::Timeout(duration) => {
+                    BlockingMode::Timeout(duration.saturating_sub(start.elapsed()))
+                },
+                mode => mode,
+            })?;
         }
     }
 
@@ -1283,25 +1289,12 @@ impl OsIpcReceiver {
             result
         }
     }
-
-    /// Does a single explicitly-sized recv from the handle,
-    /// consuming the receiver in the process.
-    ///
-    /// This is used for receiving data from the out-of-band big data buffer.
-    fn recv_raw(self, size: usize) -> Result<Vec<u8>, WinIpcError> {
-        self.reader.into_inner().read_raw_sized(size)
-    }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct OsIpcSender {
-    handle: WinHandle,
-}
-
-impl Clone for OsIpcSender {
-    fn clone(&self) -> OsIpcSender {
-        OsIpcSender::from_handle(dup_handle(&self.handle).unwrap())
-    }
+    handle: Arc<WinHandle>,
+    receiver_is_here: Arc<AtomicBool>,
 }
 
 impl OsIpcSender {
@@ -1318,7 +1311,10 @@ impl OsIpcSender {
     }
 
     fn from_handle(handle: WinHandle) -> OsIpcSender {
-        OsIpcSender { handle }
+        OsIpcSender {
+            handle: Arc::new(handle),
+            receiver_is_here: Arc::default(),
+        }
     }
 
     /// Connect to a pipe server.
@@ -1352,150 +1348,222 @@ impl OsIpcSender {
         }
     }
 
-    fn needs_fragmentation(data_len: usize, oob: &OutOfBandMessage) -> bool {
-        let oob_size = if oob.needs_to_be_sent() {
-            postcard::experimental::serialized_size(oob).unwrap()
-        } else {
-            0
-        };
-
-        // make sure we don't have too much oob data to begin with
-        assert!(
-            (oob_size as usize) <= (PIPE_BUFFER_SIZE - mem::size_of::<MessageHeader>()),
-            "too much oob data"
-        );
-
-        let bytes_left_for_data =
-            (PIPE_BUFFER_SIZE - mem::size_of::<MessageHeader>()) - (oob_size as usize);
-        data_len >= bytes_left_for_data
-    }
-
-    /// An internal-use-only send method that sends just raw data, with no header.
-    fn send_raw(&self, data: &[u8]) -> Result<(), WinError> {
-        win32_trace!(
-            "[c {:?}] writing {} bytes raw to (pid {}->{})",
-            self.handle.as_raw(),
-            data.len(),
-            *CURRENT_PROCESS_ID,
-            self.get_pipe_server_process_id()?
-        );
-
-        // Write doesn't need to be atomic,
-        // since the pipe is exclusive for this message,
-        // so we don't have to fear intermixing with parts of other messages.
-        write_buf(&self.handle, data, AtomicMode::Nonatomic)
-    }
-
     pub fn send(
         &self,
         data: &[u8],
         ports: Vec<OsIpcChannel>,
         shared_memory_regions: Vec<OsIpcSharedMemory>,
     ) -> Result<(), WinIpcError> {
-        // We limit the max size we can send here; we can fix this
-        // just by upping the header to be 2x u64 if we really want
-        // to.
-        assert!(data.len() <= u32::MAX as usize);
+        let message = OutgoingMessage::new(self, data, ports, shared_memory_regions)?;
+        send_queue::send(self, message)
+    }
 
-        let has_handles = !shared_memory_regions.is_empty() || !ports.is_empty();
+    /// Sends a message, and waits while there is no space for it.
+    pub(super) fn send_and_wait(&self, message: OutgoingMessage) -> Result<(), WinIpcError> {
+        match self.write(message, true) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Failed(error)) => Err(error),
+            Err(TrySendError::Full(_)) => Err(WinIpcError::GivenUp),
+        }
+    }
+
+    /// Sends a message if there is space for it. Otherwise, the write stays with the message, and
+    /// may still complete.
+    pub(super) fn try_send<'a>(
+        &self,
+        message: OutgoingMessage<'a>,
+    ) -> Result<(), TrySendError<OutgoingMessage<'a>, WinIpcError>> {
+        self.write(message, false)
+    }
+
+    fn write<'a>(
+        &self,
+        mut message: OutgoingMessage<'a>,
+        wait: bool,
+    ) -> Result<(), TrySendError<OutgoingMessage<'a>, WinIpcError>> {
+        loop {
+            let mut write = match message.write.take() {
+                Some(write) => write,
+                None => PendingWrite::start(self.handle.clone(), mem::take(&mut message.bytes))
+                    .map_err(|error| TrySendError::Failed(error.into()))?,
+            };
+            match write.result(wait) {
+                Ok(written) if written == write.bytes.len() => {
+                    // The handles are the receiver's now.
+                    message.tickets.clear();
+                    return Ok(());
+                },
+                Err(error) if error.code() == ERROR_IO_INCOMPLETE.to_hresult() => {
+                    message.write = Some(write);
+                    return Err(TrySendError::Full(message));
+                },
+                // Nothing was written. Either a process that has the same pipe changed its mode,
+                // or the thread that started the write has ended, which cancels it.
+                Ok(0) => {},
+                Err(error) if error.code() == ERROR_OPERATION_ABORTED.to_hresult() => {},
+                Ok(_) => return Err(TrySendError::Failed(WinIpcError::GivenUp)),
+                Err(error) => return Err(TrySendError::Failed(error.into())),
+            }
+            message.bytes = mem::take(&mut write.bytes);
+            if !wait {
+                return Err(TrySendError::Full(message));
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// A number for this channel, which the clones of a sender have in common.
+    pub(super) fn channel_id(&self) -> Result<u64, WinIpcError> {
+        Ok(Arc::as_ptr(&self.handle) as u64)
+    }
+
+    pub(super) fn receiver_is_here(&self) -> bool {
+        self.receiver_is_here.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn receiver_is_gone(&self) -> bool {
+        // SAFETY: the call gets no pointers.
+        unsafe { PeekNamedPipe(self.handle.as_raw(), None, 0, None, None, None).is_err() }
+    }
+}
+
+/// A message on its way to a pipe.
+pub struct OutgoingMessage<'a> {
+    /// What to write. Empty while there is a `write`, which has it then.
+    bytes: Vec<u8>,
+    write: Option<PendingWrite>,
+    /// The handles that the broker keeps for this message.
+    tickets: Vec<u128>,
+    weight: usize,
+    /// On other systems, this can borrow the data.
+    data: PhantomData<&'a [u8]>,
+}
+
+impl Drop for OutgoingMessage<'_> {
+    fn drop(&mut self) {
+        // The message wasn't sent, so nobody else will collect these.
+        for ticket in self.tickets.drain(..) {
+            let _ = broker::collect(ticket);
+        }
+    }
+}
+
+impl<'a> OutgoingMessage<'a> {
+    fn new(
+        sender: &OsIpcSender,
+        data: &'a [u8],
+        ports: Vec<OsIpcChannel>,
+        shared_memory_regions: Vec<OsIpcSharedMemory>,
+    ) -> Result<Self, WinIpcError> {
+        if data.len() > MAX_MESSAGE_SIZE {
+            return Err(WinIpcError::TooLarge);
+        }
+        let mut message = Self {
+            bytes: vec![],
+            write: None,
+            tickets: vec![],
+            weight: data.len(),
+            data: PhantomData,
+        };
+
+        let shared: usize = shared_memory_regions
+            .iter()
+            .map(|region| region.length)
+            .sum();
+        message.weight += shared;
+        // Each handle takes less than 32 bytes.
+        let is_large = data.len() + 32 * (ports.len() + shared_memory_regions.len() + 1)
+            >= PIPE_BUFFER_SIZE - mem::size_of::<MessageHeader>()
+            || shared >= MAX_FRAGMENT_SIZE;
+        let has_handles = is_large || !shared_memory_regions.is_empty() || !ports.is_empty();
         let (server_h, server_pid) = if has_handles && !broker::is_used() {
-            self.get_pipe_server_process_handle_and_pid()?
+            sender.get_pipe_server_process_handle_and_pid()?
         } else {
             (WinHandle::invalid(), 0)
+        };
+        let mut export = |handle| {
+            let number = export_handle(handle, &server_h)?;
+            message.weight += send_queue::WEIGHT_OF_CHANNEL;
+            if broker::is_used() {
+                message.tickets.push(number);
+            }
+            Ok::<_, WinError>(number)
         };
 
         let mut oob = OutOfBandMessage::new(server_pid);
 
-        for ref shmem in shared_memory_regions {
+        for shmem in &shared_memory_regions {
             // shmem.handle, shmem.length
-            let handle = export_handle(dup_handle(&shmem.handle)?, &server_h)?;
+            let handle = export(dup_handle(&shmem.handle)?)?;
             oob.shmem_handles.push((handle, shmem.length as u64));
         }
 
         for port in ports {
-            match port {
-                OsIpcChannel::Sender(s) => {
-                    oob.channel_handles
-                        .push(export_handle(s.handle, &server_h)?);
-                },
+            let handle = match port {
+                OsIpcChannel::Sender(s) => dup_handle(&s.handle)?,
                 OsIpcChannel::Receiver(r) => {
                     if !(r.prepare_for_transfer()?) {
                         panic!("Sending receiver with outstanding partial read buffer, noooooo!  What should even happen?");
                     }
-
-                    let handle = r.reader.into_inner().handle.take();
-                    oob.channel_handles.push(export_handle(handle, &server_h)?);
+                    r.is_here.store(false, Ordering::Relaxed);
+                    r.reader.into_inner().handle.take()
                 },
-            }
+            };
+            oob.channel_handles.push(export(handle)?);
         }
 
-        // Do we need to fragment?
-        let big_data_sender: Option<OsIpcSender> =
-            if OsIpcSender::needs_fragmentation(data.len(), &oob) {
-                // We need to create a channel for the big data
-                let (sender, receiver) = channel()?;
-
-                let (server_h, server_pid) = if server_h.is_valid() || broker::is_used() {
-                    (server_h, server_pid)
-                } else {
-                    self.get_pipe_server_process_handle_and_pid()?
-                };
-
-                // Put the receiver in the OOB data
-                let handle = receiver.reader.into_inner().handle.take();
-                oob.big_data_receiver_handle =
-                    Some((export_handle(handle, &server_h)?, data.len() as u64));
-                oob.target_process_id = server_pid;
-
-                Some(sender)
-            } else {
-                None
-            };
+        let in_band_data = if is_large {
+            // Put the data in shared memory.
+            let mut memory = OsIpcSharedMemory::new(data.len().max(1))?;
+            // SAFETY: nothing else has this memory yet.
+            unsafe { memory.deref_mut()[..data.len()].copy_from_slice(data) };
+            let handle = export(dup_handle(&memory.handle)?)?;
+            oob.big_data_handle = Some((handle, data.len() as u64));
+            &PADDING[..]
+        } else {
+            data
+        };
 
         // If we need to send OOB data, serialize it
-        let mut oob_data: Vec<u8> = vec![];
-        if oob.needs_to_be_sent() {
-            oob_data = postcard::to_allocvec(&oob).unwrap();
-        }
-
-        let in_band_data_len = if big_data_sender.is_none() {
-            data.len()
+        let oob_data = if oob.needs_to_be_sent() {
+            postcard::to_allocvec(&oob).map_err(|_| WinIpcError::TooLarge)?
         } else {
-            0
+            vec![]
         };
+
         let header = MessageHeader {
-            data_len: in_band_data_len as u32,
+            data_len: in_band_data.len() as u32,
             oob_len: oob_data.len() as u32,
         };
         let full_in_band_len = header.total_message_bytes_needed();
-        assert!(full_in_band_len <= PIPE_BUFFER_SIZE);
-        let mut full_message = Vec::<u8>::with_capacity(full_in_band_len);
-
-        {
-            let header_bytes = unsafe {
-                slice::from_raw_parts(&header as *const _ as *const u8, mem::size_of_val(&header))
-            };
-            full_message.extend_from_slice(header_bytes);
+        if full_in_band_len > PIPE_BUFFER_SIZE {
+            return Err(WinIpcError::TooLarge);
         }
+        message.bytes.reserve_exact(full_in_band_len);
+        message
+            .bytes
+            .extend_from_slice(&header.data_len.to_ne_bytes());
+        message
+            .bytes
+            .extend_from_slice(&header.oob_len.to_ne_bytes());
+        message.bytes.extend_from_slice(in_band_data);
+        message.bytes.extend_from_slice(&oob_data);
+        Ok(message)
+    }
 
-        if let Some(big_data_sender) = big_data_sender {
-            full_message.extend_from_slice(&oob_data);
-            assert!(full_message.len() == full_in_band_len);
+    /// How much memory and other resources this holds, roughly, in bytes.
+    pub(super) fn weight(&self) -> usize {
+        self.weight
+    }
 
-            write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;
-            big_data_sender.send_raw(data)?;
-        } else {
-            full_message.extend_from_slice(data);
-            full_message.extend_from_slice(&oob_data);
-            assert!(full_message.len() == full_in_band_len);
-
-            // Write needs to be atomic, since otherwise concurrent sending
-            // could result in parts of different messages getting intermixed,
-            // and the receiver would not be able to extract the individual messages.
-            write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;
+    pub(super) fn into_owned(mut self) -> OutgoingMessage<'static> {
+        OutgoingMessage {
+            bytes: mem::take(&mut self.bytes),
+            write: self.write.take(),
+            tickets: mem::take(&mut self.tickets),
+            weight: self.weight,
+            data: PhantomData,
         }
-
-        Ok(())
     }
 }
 
@@ -1596,6 +1664,11 @@ impl OsIpcReceiverSet {
         Ok(entry_id)
     }
 
+    /// Windows ties a pipe to its completion port for good, so it always stays in the set.
+    pub fn remove(&mut self, _id: u64) -> Option<OsIpcReceiver> {
+        None
+    }
+
     /// Conclude an async read operation on any of the receivers in the set.
     ///
     /// This fetches a completion event from the set's IOCP;
@@ -1616,10 +1689,13 @@ impl OsIpcReceiverSet {
     /// the respective reader remains a member of the set,
     /// and the caller should add it back to the list of active readers
     /// after kicking off a new read operation on it.
+    ///
+    /// `None` if the event was for something else. Another process that has the same pipe can
+    /// cause such events, so the kernel's own record of the read decides.
     fn fetch_iocp_result(
         &mut self,
         wait: u32,
-    ) -> Result<(MessageReader, Result<(), WinIpcError>), WinError> {
+    ) -> Result<Option<(MessageReader, Result<(), WinIpcError>)>, WinError> {
         unsafe {
             let mut nbytes: u32 = 0;
             let mut completion_key = 0;
@@ -1641,35 +1717,30 @@ impl OsIpcReceiverSet {
                 nbytes,
                 completion_key
             );
-            let io_result = if let Err(err) = result {
+            if let Err(err) = result {
                 // If the OVERLAPPED result is NULL, then the
                 // function call itself failed or timed out.
                 // Otherwise, the async IO operation failed, and
-                // we want to hand the error to notify_completion below.
+                // we get the error from the operation below.
                 if ov_ptr.is_null() {
                     return Err(err);
                 }
-
-                Err(err)
-            } else {
-                Ok(())
-            };
-
-            assert!(!ov_ptr.is_null());
-            assert!(completion_key != 0);
+            }
 
             // Find the matching receiver
-            let (reader_index, _) = self
-                .readers
-                .iter()
-                .enumerate()
-                .find(|(_, reader)| {
-                    let raw_handle = reader.r#async.as_ref().unwrap().alias().handle.as_raw();
-                    raw_handle.0 as usize == completion_key
-                })
-                .expect(
-                    "Windows IPC ReceiverSet got notification for a receiver it doesn't know about",
-                );
+            let Some(reader_index) = self.readers.iter().position(|reader| {
+                let raw_handle = reader.r#async.as_ref().unwrap().alias().handle.as_raw();
+                raw_handle.0 as usize == completion_key
+            }) else {
+                return Ok(None);
+            };
+            let data = self.readers[reader_index].r#async.as_ref().unwrap().alias();
+            let overlapped = ptr::addr_of!(data.ov.0.deref().0);
+            if ptr::addr_of!((*overlapped).Internal).read_volatile() == STATUS_PENDING.0 as usize {
+                return Ok(None);
+            }
+            let io_result =
+                GetOverlappedResult(data.handle.as_raw(), overlapped, &mut nbytes, false);
 
             // Remove the entry from the set for now -- we will re-add it later,
             // if we can successfully initiate another async read operation.
@@ -1684,7 +1755,7 @@ impl OsIpcReceiverSet {
             // tell it about the completed IO op
             let result = reader.notify_completion(io_result);
 
-            Ok((reader, result))
+            Ok(Some((reader, result)))
         }
     }
 
@@ -1713,17 +1784,16 @@ impl OsIpcReceiverSet {
         // Do this in a loop, because we may need to dequeue multiple packets to
         // read a complete message.
         while selection_results.is_empty() {
-            let (mut reader, result) = self.fetch_iocp_result(INFINITE)?;
-
-            let mut closed = match result {
-                Ok(()) => false,
-                Err(WinIpcError::ChannelClosed) => true,
-                Err(err) => return Err(err),
+            let Some((mut reader, result)) = self.fetch_iocp_result(INFINITE)? else {
+                continue;
             };
+
+            // The other channels go on after an error in this one.
+            let mut closed = result.is_err();
 
             if !closed {
                 // Drain as many messages as we can.
-                while let Some(ipc_message) = reader.get_message()? {
+                while let Some(ipc_message) = reader.get_message() {
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
                         self.iocp.as_raw(),
@@ -1754,8 +1824,7 @@ impl OsIpcReceiverSet {
                         self.readers.push(reader.take());
                         false
                     },
-                    Err(WinIpcError::ChannelClosed) => true,
-                    Err(err) => return Err(err),
+                    Err(_) => true,
                 };
             }
 
@@ -1851,18 +1920,18 @@ impl OsIpcReceiverSet {
                 }
                 Err(OsTrySelectError::IoError(winerr.into()))?
             } else {
-                r.unwrap()
+                match r.unwrap() {
+                    Some(event) => event,
+                    None => continue,
+                }
             };
 
-            let mut closed = match result {
-                Ok(()) => false,
-                Err(WinIpcError::ChannelClosed) => true,
-                Err(e) => return Err(e.into()),
-            };
+            // The other channels go on after an error in this one.
+            let mut closed = result.is_err();
 
             if !closed {
                 // Drain as many messages as we can.
-                while let Some(ipc_message) = reader.get_message()? {
+                while let Some(ipc_message) = reader.get_message() {
                     win32_trace!(
                         "[# {:?}] receiver {:?} ({}) got a message",
                         self.iocp.as_raw(),
@@ -1893,8 +1962,7 @@ impl OsIpcReceiverSet {
                         self.readers.push(reader.take());
                         false
                     },
-                    Err(WinIpcError::ChannelClosed) => true,
-                    Err(e) => return Err(e.into()),
+                    Err(_) => true,
                 };
             }
 
@@ -2015,6 +2083,27 @@ impl OsIpcSharedMemory {
         }
     }
 
+    /// Checks what another process says about its memory. `None` if that isn't true.
+    fn from_other_process(handle: WinHandle, length: u64) -> Option<OsIpcSharedMemory> {
+        if length > MAX_MESSAGE_SIZE as u64 {
+            return None;
+        }
+        let length = length as usize;
+        let memory = OsIpcSharedMemory::from_handle(handle, length).ok()?;
+        let mut information = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: `information` has the size that the call gets.
+        unsafe {
+            VirtualQuery(
+                Some(memory.view_handle.Value),
+                &mut information,
+                mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            );
+        }
+        // Reading memory that isn't there would end this process.
+        let is_there = information.State == MEM_COMMIT && information.RegionSize >= length;
+        is_there.then_some(memory)
+    }
+
     // There is no easy way to query the size of the mapping -- you
     // can use NtQuerySection, but that's an undocumented NT kernel
     // API.  Instead we'll just always pass the length along.
@@ -2023,7 +2112,8 @@ impl OsIpcSharedMemory {
     // when finished.
     fn from_handle(handle: WinHandle, length: usize) -> Result<OsIpcSharedMemory, WinError> {
         unsafe {
-            let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, 0);
+            // This fails if there is less memory than that. Zero would mean all there is.
+            let address = MapViewOfFile(handle.as_raw(), FILE_MAP_ALL_ACCESS, 0, 0, length.max(1));
             if address.Value.is_null() {
                 return Err(WinError::from_thread());
             }
@@ -2075,6 +2165,25 @@ impl OsIpcOneShotServer {
         let ipc_message = receiver.recv()?;
         Ok((receiver, ipc_message))
     }
+
+    /// Accepts only the process with this id. It's the one that opened the pipe, also if another
+    /// process has inherited the handle and uses it.
+    pub fn accept_from(self, process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), WinIpcError> {
+        let receiver = self.receiver;
+        loop {
+            receiver.accept()?;
+            let handle = receiver.reader.borrow().handle.as_raw();
+            let mut client = 0;
+            // SAFETY: `client` can hold the result.
+            let result = unsafe { GetNamedPipeClientProcessId(handle, &mut client) };
+            if result.is_ok() && client == process_id {
+                let ipc_message = receiver.recv()?;
+                return Ok((receiver, ipc_message));
+            }
+            // SAFETY: the call gets no pointers.
+            unsafe { DisconnectNamedPipe(handle)? };
+        }
+    }
 }
 
 pub enum OsIpcChannel {
@@ -2087,28 +2196,26 @@ pub struct OsOpaqueIpcChannel {
     handle: WinHandle,
 }
 
-impl Drop for OsOpaqueIpcChannel {
-    fn drop(&mut self) {
-        // Make sure we don't leak!
-        //
-        // The `OsOpaqueIpcChannel` objects should always be used,
-        // i.e. converted with `to_sender()` or `to_receiver()` --
-        // so the value should already be unset before the object gets dropped.
-        debug_assert!(!self.handle.is_valid());
-    }
-}
-
 impl OsOpaqueIpcChannel {
     fn new(handle: WinHandle) -> OsOpaqueIpcChannel {
         OsOpaqueIpcChannel { handle }
     }
 
-    pub fn to_receiver(&mut self) -> OsIpcReceiver {
-        OsIpcReceiver::from_handle(self.handle.take())
+    /// `None` if this has already been taken, or if another process can still read from it. It
+    /// could interfere with our reads. Those who send a receiver don't keep it.
+    pub fn to_receiver(&mut self) -> Option<OsIpcReceiver> {
+        self.take()
+            .filter(|handle| !broker::is_used() || broker::is_only_handle(handle))
+            .map(OsIpcReceiver::from_handle)
     }
 
-    pub fn to_sender(&mut self) -> OsIpcSender {
-        OsIpcSender::from_handle(self.handle.take())
+    /// `None` if this has already been taken.
+    pub fn to_sender(&mut self) -> Option<OsIpcSender> {
+        self.take().map(OsIpcSender::from_handle)
+    }
+
+    fn take(&mut self) -> Option<WinHandle> {
+        self.handle.is_valid().then(|| self.handle.take())
     }
 }
 
@@ -2120,9 +2227,18 @@ pub enum WinIpcError {
     ChannelClosed,
     #[error("No Data.")]
     NoData,
+    #[error("The message is too large.")]
+    TooLarge,
+    #[error("The receiver doesn't read its messages.")]
+    GivenUp,
 }
 
 impl WinIpcError {
+    /// For channels that `send_queue` gave up.
+    pub(super) fn given_up() -> WinIpcError {
+        WinIpcError::GivenUp
+    }
+
     pub fn channel_is_closed(&self) -> bool {
         matches!(self, Self::ChannelClosed)
     }
@@ -2162,6 +2278,8 @@ impl From<WinIpcError> for io::Error {
                 io::ErrorKind::WouldBlock,
                 "Win channel has no data available",
             ),
+            WinIpcError::TooLarge => io::Error::from_raw_os_error(ERROR_INVALID_DATA.0 as i32),
+            WinIpcError::GivenUp => io::ErrorKind::TimedOut.into(),
             WinIpcError::WinError(err) => io::Error::from_raw_os_error(err.code().0),
         }
     }

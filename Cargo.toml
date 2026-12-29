@@ -8,9 +8,14 @@ description = "A security-focused desktop web browser built on Servo"
 publish = false
 
 [dependencies]
+env_logger = "0.11"
 euclid = "0.22"
+ipc-channel = "0.23"
+net_traits = { package = "servo-net-traits", version = "=0.9.0" }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
-servo = "=0.9.0"
+# The default features without "bundled_freetype". That's an old FreeType with known holes, and the
+# browser process opens fonts with it. The FreeType of the Linux system gets security updates.
+servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "clipboard", "default_tooling", "harfrust", "js_jit", "multiprocess"] }
 url = "2"
 winit = "0.30.13"
 
@@ -20,36 +25,43 @@ bytes = "1"
 content-security-policy = "0.9"
 crossbeam-channel = "0.5"
 embedder_traits = { package = "servo-embedder-traits", version = "=0.9.0" }
+fonts = { package = "servo-fonts", version = "=0.9.0" }
+fontsan = { version = "0.7", default-features = false, features = ["libz-sys", "wuff"] }
 headers = "0.4"
 http = "1"
 hyper_serde = { package = "servo-hyper-serde", version = "=0.9.0" }
+keyboard-types = "0.8"
 log = "0.4"
-net_traits = { package = "servo-net-traits", version = "=0.9.0" }
+net = { package = "servo-net", version = "=0.9.0" }
+paint_api = { package = "servo-paint-api", version = "=0.9.0" }
 profile_traits = { package = "servo-profile-traits", version = "=0.9.0" }
 serde = "1"
 servo-base = "=0.9.0"
+servo-config = "=0.9.0"
 servo-constellation-traits = "=0.9.0"
 servo-url = "=0.9.0"
 storage_traits = { package = "servo-storage-traits", version = "=0.9.0" }
 uuid = "1"
+webrender_api = "0.70"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = "0.4.8"
-libc = "0.2"
 seccompiler = "0.5"
 
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-ipc-channel = "0.23"
-libc = "0.2"
+# For tests/page.rs. winit uses it already.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+x11rb = "0.13"
 
 [target.'cfg(windows)'.dependencies]
-ipc-channel = "0.23"
 # Draws through Direct3D, because OpenGL needs a full graphics driver.
-servo = { version = "=0.9.0", features = ["no-wgl"] }
+servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Memory"] }
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes"] }
 
 # For build.rs. The features are the ones that Servo uses, so that it's built only once.
 [target.'cfg(windows)'.build-dependencies]
@@ -58,6 +70,7 @@ mozangle = { version = "0.7", features = ["build_dlls", "egl"] }
 # Our changed copies. See vendor/README.md.
 [patch.crates-io]
 ipc-channel = { path = "vendor/ipc-channel" }
+mozjs = { path = "vendor/mozjs" }
 servo-constellation = { path = "vendor/servo-constellation" }
 surfman = { path = "vendor/surfman" }
 
@@ -67,3 +80,11 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 opt-level = 1
+
+# A wrong size stops the code instead of going unnoticed.
+[profile.release]
+overflow-checks = true
+
+# Draws SVG images, and would take five times as long.
+[profile.release.package."tiny-skia@0.12.0"]
+overflow-checks = false

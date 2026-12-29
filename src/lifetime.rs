@@ -4,13 +4,34 @@
 use std::time::Duration;
 
 /// Called when the browser window closes. Ends the browser if Servo takes longer than `limit` to
-/// shut down: it waits for every page to finish, so a page process that crashed would keep the
+/// shut down: it waits for every page to finish, so a page process that hangs could keep the
 /// browser running forever. Nothing is lost, because the browser doesn't save anything yet.
 pub fn exit_within(limit: Duration) {
     std::thread::spawn(move || {
         std::thread::sleep(limit);
         std::process::exit(0);
     });
+}
+
+/// Called in the browser process before Servo starts. Each request of a page takes about three open
+/// files, and systems often allow only 1024 or 256 unless a program asks for more. Without this, a
+/// page with a few hundred images can end the browser. Servo only does it without content processes.
+#[cfg(unix)]
+pub fn allow_many_open_files() {
+    // As many as Chrome and Servo ask for.
+    const WANTED: libc::rlim_t = 8192;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only use `limit`, which outlives them.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 && limit.rlim_cur < WANTED {
+            limit.rlim_cur = limit.rlim_max.min(WANTED);
+            // If this fails, everything but large pages still works.
+            libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+        }
+    }
 }
 
 /// Called in the browser process before Servo starts any content process.
@@ -53,14 +74,31 @@ pub fn tie_children_to_browser() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Called in the browser process. Unix content processes watch the browser themselves instead.
+/// Called in the browser process. On other systems, content processes do this for themselves.
 #[cfg(unix)]
 pub fn tie_children_to_browser() -> std::io::Result<()> {
     Ok(())
 }
 
-/// Called in a content process: exits as soon as the browser that started it is gone.
-#[cfg(unix)]
+/// Called in a content process before it connects to the browser: has the system end it together
+/// with the browser. Nothing in this process can stop that, because the sandbox doesn't let it
+/// change this setting.
+///
+/// If the browser ended just before this call, connecting to it fails, which ends the process too.
+/// The system really watches the thread that started this process. That is the constellation, which
+/// runs until the browser closes.
+#[cfg(target_os = "linux")]
+pub fn exit_with_browser() -> std::io::Result<()> {
+    // SAFETY: the call takes no pointers.
+    match unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Called in a content process: exits as soon as the browser that started it is gone. A process
+/// that a page has taken over can stop this, and macOS has no other way.
+#[cfg(target_os = "macos")]
 pub fn exit_with_browser() -> std::io::Result<()> {
     use std::os::unix::process::parent_id;
 

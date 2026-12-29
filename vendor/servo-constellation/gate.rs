@@ -12,11 +12,12 @@
 //! Channels that come from a process, or that an answer would give to it, are replaced: an answer
 //! may never carry a real channel, and the browser may never depend on a channel of a page.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Select, Sender, never, unbounded};
+use embedder_traits::{EmbedderMsg, EventLoopWaker, ScriptToEmbedderChan};
 use http::Method;
 use http::header::{
     ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, CONTENT_LANGUAGE, CONTENT_TYPE, COOKIE, HOST,
@@ -24,51 +25,103 @@ use http::header::{
     REFERER,
 };
 use log::{error, warn};
-use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
-use net_traits::filemanager_thread::FileManagerThreadMsg;
-use net_traits::request::{Origin, RedirectMode, RequestBuilder, RequestId, RequestMode};
-use net_traits::response::ResponseInit;
+use net_traits::blob_url_store::{BlobTokenCommunicator, BlobURLStoreError, UrlWithBlobClaim};
+use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
+use net_traits::request::{Origin, RedirectMode, Referrer, RequestBuilder, RequestId, RequestMode};
 use net_traits::{
-    BlobTokenRevocationRequest, CookieSource, CoreResourceMsg, CoreResourceThread, FetchChannels,
-    FetchResponseMsg, NetworkError, ResourceFetchTiming, ResourceThreads, ResourceTimingType,
+    BlobTokenRefreshRequest, BlobTokenRevocationRequest, CookieSource, CoreResourceMsg,
+    CoreResourceThread, FetchChannels, FetchResponseMsg, NetworkError, ResourceFetchTiming,
+    ResourceThreads, ResourceTimingType,
 };
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendError};
-use servo_base::id::{PipelineId, ScriptEventLoopId, WebViewId};
-use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_base::id::{
+    CookieStoreId, HistoryStateId, PipelineId, PipelineNamespaceRequest, ScriptEventLoopId,
+    WebViewId,
+};
+use servo_constellation_traits::{LoadData, ScriptToConstellationMessage};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::cache_storage::CacheStorageThreadMessage;
 use storage_traits::client_storage::{ClientStorageThreadMessage, StorageProxyMap};
-use storage_traits::indexeddb::{IndexedDBThreadMsg, SyncOperation};
+use storage_traits::indexeddb::{
+    AsyncOperation, AsyncReadOnlyOperation, AsyncReadWriteOperation, AsyncSchemaOperation,
+    IndexedDBThreadMsg, SyncOperation,
+};
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
+use uuid::Uuid;
 
-use crate::private_answers::AnswerFilter;
+use crate::answers::{Answers, Delivery};
+use crate::claims::{Claims, StateOwner};
+use crate::given_loads::{GivenLoads, Redirect};
+use crate::page_answers::{Callback, PassOn, ask, pass_on_later, stand_between};
+use crate::paint_messages::PaintRules;
 use crate::site::Site;
+
+/// How many requests of a process run at once. Each one takes about three open files, of which
+/// the browser can have a few thousand.
+const MOST_RUNNING: usize = 1000;
+
+/// How many more wait for their turn.
+const MOST_WAITING: usize = 3000;
 
 type Routed<T> = Receiver<Result<T, SendError>>;
 type FromScript = (WebViewId, PipelineId, ScriptToConstellationMessage);
+/// Sends an answer to the page. The constellation leaves this to the thread of the page's own
+/// checkpoint, so that a page which doesn't read its answers only holds up itself.
+pub(crate) type SendAnswer = Box<dyn FnOnce() + Send>;
+
+/// How many addresses can lead to a page load. The network code gives up the next one without
+/// telling the page, which then waits forever.
+const MOST_HOPS: usize = 20;
+
+/// Limits for one process, far above what pages need. Each of these stays in the browser until
+/// the process ends, or longer.
+const MOST_TOKENS: usize = 10_000;
+const MOST_SLICES: usize = 10_000;
+const MOST_COOKIE_STORES: usize = 1000;
+const MOST_STORAGE_USERS: usize = 1000;
 
 /// What the checkpoint passes on to the constellation.
-#[derive(Debug)]
 #[expect(clippy::large_enum_variant)]
 pub(crate) enum GateMessage {
     /// A message from the page process with this event loop.
-    Script(
-        ScriptEventLoopId,
-        WebViewId,
-        PipelineId,
-        ScriptToConstellationMessage,
-    ),
+    Script(ScriptEventLoopId, PipelineId, ScriptToConstellationMessage),
     /// A page is being sent to another site, so it has to continue in another process.
     Redirect(ScriptEventLoopId, Box<CrossSiteRedirect>),
+    /// A page was sent to another address of its site. This is what its load is now.
+    Moved(ScriptEventLoopId, PipelineId, Box<LoadData>),
+    /// A page process wants to make ids of its own.
+    Namespace(
+        ScriptEventLoopId,
+        PipelineNamespaceRequest,
+        Sender<SendAnswer>,
+    ),
+    /// A message for the window. The channel is for the answer if it's refused.
+    Embedder(ScriptEventLoopId, EmbedderMsg, Sender<SendAnswer>),
+}
+
+impl fmt::Debug for GateMessage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Script(id, page, message) => {
+                write!(formatter, "Script({id:?}, {page}, {message:?})")
+            }
+            Self::Redirect(id, redirect) => write!(formatter, "Redirect({id:?}, {redirect:?})"),
+            Self::Moved(id, page, _) => write!(formatter, "Moved({id:?}, {page})"),
+            Self::Namespace(id, ..) => write!(formatter, "Namespace({id:?})"),
+            Self::Embedder(id, message, _) => {
+                let name: &'static str = message.into();
+                write!(formatter, "Embedder({id:?}, {name})")
+            }
+        }
+    }
 }
 
 pub(crate) struct CrossSiteRedirect {
     pub(crate) pipeline_id: PipelineId,
-    /// The answer that sends the page somewhere else.
-    pub(crate) answer: ResponseInit,
-    pub(crate) location: ServoUrl,
+    /// The load as the other site gets it.
+    pub(crate) load_data: LoadData,
     request_id: RequestId,
     page: GenericCallback<FetchResponseMsg>,
 }
@@ -98,6 +151,8 @@ fn fail(page: &GenericCallback<FetchResponseMsg>, id: RequestId, error: NetworkE
 /// The channels for a new page process.
 pub(crate) struct GatedChannels {
     pub(crate) script: GenericSender<FromScript>,
+    pub(crate) embedder: ScriptToEmbedderChan,
+    pub(crate) namespaces: GenericSender<PipelineNamespaceRequest>,
     pub(crate) resources: ResourceThreads,
     pub(crate) storage: StorageThreads,
 }
@@ -108,39 +163,81 @@ pub(crate) struct RealChannels {
     pub(crate) storage: StorageThreads,
     /// Made by [`crate::blob_tokens::start`].
     pub(crate) blob_tokens: CoreResourceThread,
+    pub(crate) claims: Claims,
+    /// Knows which pages the process has.
+    pub(crate) pages: PaintRules,
+    pub(crate) is_private: bool,
     pub(crate) constellation: Sender<GateMessage>,
+    /// Leads back to the process, which draws its canvases itself.
+    pub(crate) canvases: Option<GenericSender<ScriptToConstellationMessage>>,
+}
+
+/// The thread of the checkpoint notices messages by itself.
+struct NoWaker;
+
+impl EventLoopWaker for NoWaker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(NoWaker)
+    }
+
+    fn wake(&self) {}
 }
 
 /// Starts the checkpoint for a process that belongs to `site`.
 pub(crate) fn start(
     event_loop_id: ScriptEventLoopId,
     site: Site,
+    given_loads: GivenLoads,
     real: RealChannels,
 ) -> Result<GatedChannels, SendError> {
     let (script, from_script) = routed()?;
+    let (namespaces, from_namespaces) = routed()?;
+    let (embedder, from_embedder) = unbounded();
+    let (later, from_constellation) = unbounded();
     let (network, from_network) = routed()?;
     let (client_storage, from_client_storage) = routed()?;
     let (indexed_db, from_indexed_db) = routed()?;
     let (web_storage, from_web_storage) = routed()?;
     let (cache_storage, from_cache_storage) = routed()?;
-    let (answers, to_page) = unbounded();
+    let (tokens, from_tokens) = routed()?;
+    let (deliveries, to_page) = unbounded();
+    let network_thread = real.resources.core_thread.clone();
+    let answers = Answers::new(
+        site.clone(),
+        given_loads.clone(),
+        network_thread,
+        deliveries,
+    )?;
 
     let gate = Gate {
         event_loop_id,
+        state_owner: StateOwner::new(event_loop_id, &site, real.is_private),
         site,
+        given_loads,
         real,
         client_storage: client_storage.clone(),
         bottles: HashSet::new(),
+        storage_users: HashSet::new(),
+        cookie_stores: HashSet::new(),
+        token_channel: tokens,
+        tokens: HashMap::new(),
+        slices: 0,
         answers,
+        waiting_fetches: VecDeque::new(),
+        later,
     };
     let inputs = Inputs {
         from_script,
+        from_namespaces,
+        from_embedder,
         from_network,
         from_client_storage,
         from_indexed_db,
         from_web_storage,
         from_cache_storage,
         to_page,
+        from_constellation,
+        from_tokens,
     };
     thread::Builder::new()
         .name("PageGate".to_owned())
@@ -148,6 +245,8 @@ pub(crate) fn start(
 
     Ok(GatedChannels {
         script,
+        embedder: ScriptToEmbedderChan::new(embedder, Box::new(NoWaker)),
+        namespaces,
         resources: ResourceThreads::new(network),
         storage: StorageThreads::new(client_storage, indexed_db, web_storage, cache_storage),
     })
@@ -163,24 +262,45 @@ where
 
 struct Inputs {
     from_script: Routed<FromScript>,
+    from_namespaces: Routed<PipelineNamespaceRequest>,
+    from_embedder: Receiver<EmbedderMsg>,
     from_network: Routed<CoreResourceMsg>,
     from_client_storage: Routed<ClientStorageThreadMessage>,
     from_indexed_db: Routed<IndexedDBThreadMsg>,
     from_web_storage: Routed<WebStorageThreadMsg>,
     from_cache_storage: Routed<CacheStorageThreadMessage>,
-    to_page: Receiver<(GenericCallback<FetchResponseMsg>, FetchResponseMsg)>,
+    to_page: Receiver<Delivery>,
+    from_constellation: Receiver<SendAnswer>,
+    from_tokens: Routed<CoreResourceMsg>,
 }
 
 struct Gate {
     event_loop_id: ScriptEventLoopId,
     site: Site,
+    given_loads: GivenLoads,
     real: RealChannels,
     /// The process's own channel for client storage, for the answers that carry it.
     client_storage: GenericSender<ClientStorageThreadMessage>,
     /// The storage areas that this process has been given.
     bottles: HashSet<i64>,
-    /// For answers that are looked at before the page gets them.
-    answers: Sender<(GenericCallback<FetchResponseMsg>, FetchResponseMsg)>,
+    /// The tabs and origins that this process has used storage for.
+    storage_users: HashSet<(Option<WebViewId>, ImmutableOrigin)>,
+    /// Who this process keeps history states for.
+    state_owner: StateOwner,
+    /// The process's channels for changes of cookies.
+    cookie_stores: HashSet<CookieStoreId>,
+    /// Where the process renews and ends its tokens for files.
+    token_channel: CoreResourceThread,
+    /// The files and tokens that this process holds, and how often.
+    tokens: HashMap<(Uuid, Uuid), usize>,
+    /// How many parts of files this process has made.
+    slices: usize,
+    /// The answers to requests, which are looked at before the page gets them.
+    answers: Answers,
+    waiting_fetches: VecDeque<(RequestBuilder, GenericCallback<FetchResponseMsg>)>,
+    /// For answers of the constellation, and those of the network and storage code that take
+    /// longer.
+    later: Sender<SendAnswer>,
 }
 
 /// Why a message was refused.
@@ -191,8 +311,9 @@ const BROWSER_ONLY: Refused = "only the browser itself may send it";
 
 impl Gate {
     fn run(mut self, mut inputs: Inputs) {
-        // The channel for client storage never closes, because this thread holds it too.
-        let mut open_channels = 5;
+        // The channels for client storage and for tokens never close, because this thread holds
+        // them too.
+        let mut open_channels = 7;
         while open_channels > 0 {
             let mut select = Select::new();
             select.recv(&inputs.from_script);
@@ -201,7 +322,11 @@ impl Gate {
             select.recv(&inputs.from_indexed_db);
             select.recv(&inputs.from_web_storage);
             select.recv(&inputs.from_cache_storage);
+            select.recv(&inputs.from_namespaces);
+            select.recv(&inputs.from_embedder);
+            select.recv(&inputs.from_constellation);
             select.recv(&inputs.to_page);
+            select.recv(&inputs.from_tokens);
             let operation = select.select();
 
             macro_rules! handle {
@@ -228,32 +353,141 @@ impl Gate {
                 3 => handle!(from_indexed_db, indexed_db),
                 4 => handle!(from_web_storage, web_storage),
                 5 => handle!(from_cache_storage, cache_storage),
-                _ => {
-                    if let Ok((page, message)) = operation.recv(&inputs.to_page) {
-                        let _ = page.send(message);
+                6 => handle!(from_namespaces, namespace),
+                7 => {
+                    match operation.recv(&inputs.from_embedder) {
+                        Ok(message) => self.embedder(message),
+                        Err(_) => {
+                            inputs.from_embedder = never();
+                            open_channels -= 1;
+                        }
                     }
                     Ok(())
                 }
+                8 => {
+                    if let Ok(send_answer) = operation.recv(&inputs.from_constellation) {
+                        send_answer();
+                    }
+                    Ok(())
+                }
+                9 => {
+                    if let Ok(delivery) = operation.recv(&inputs.to_page) {
+                        delivery.send();
+                    }
+                    self.start_waiting_fetches()
+                }
+                _ => handle!(from_tokens, token),
             };
             if let Err(reason) = result {
                 error!("Refused a message from a page process: {reason}");
             }
         }
+        self.clean_up();
     }
 
-    fn script(&mut self, (webview_id, pipeline_id, message): FromScript) -> Result<(), Refused> {
-        // The constellation knows which pages are in which process, so it does the checks.
+    /// Ends what the process had, which it can't do itself if it was stopped.
+    fn clean_up(mut self) {
+        for id in std::mem::take(&mut self.cookie_stores) {
+            self.to_network(CoreResourceMsg::RemoveCookieListener(id));
+        }
+        let running = self.answers.end();
+        if !running.is_empty() {
+            self.to_network(CoreResourceMsg::Cancel(running));
+        }
+        let states = self.real.claims.end_process(self.event_loop_id);
+        if !states.is_empty() {
+            self.to_network(CoreResourceMsg::RemoveHistoryStates(states));
+        }
+        for ((blob_id, token), count) in std::mem::take(&mut self.tokens) {
+            for _ in 0..count {
+                self.end_token(BlobTokenRevocationRequest { token, blob_id });
+            }
+        }
+    }
+
+    fn script(&mut self, (_, pipeline_id, message): FromScript) -> Result<(), Refused> {
+        if matches!(
+            message,
+            ScriptToConstellationMessage::CreateCanvasPaintThread(..)
+        ) {
+            let canvases = self
+                .real
+                .canvases
+                .as_ref()
+                .ok_or("it can't have canvases")?;
+            let _ = canvases.send(message);
+            return Ok(());
+        }
+        // The constellation knows which pages are in which process, so it does the checks. It also
+        // knows the tab of each page.
         let _ = self.real.constellation.send(GateMessage::Script(
             self.event_loop_id,
-            webview_id,
             pipeline_id,
             message,
         ));
         Ok(())
     }
 
+    fn namespace(&mut self, request: PipelineNamespaceRequest) -> Result<(), Refused> {
+        let _ = self.real.constellation.send(GateMessage::Namespace(
+            self.event_loop_id,
+            request,
+            self.later.clone(),
+        ));
+        Ok(())
+    }
+
+    fn embedder(&mut self, message: EmbedderMsg) {
+        // The constellation knows which pages are in which tab, so it does these checks too.
+        let _ = self.real.constellation.send(GateMessage::Embedder(
+            self.event_loop_id,
+            message,
+            self.later.clone(),
+        ));
+    }
+
     fn check_origin(&self, origin: &ImmutableOrigin) -> Result<(), Refused> {
         self.site.may_act_as(origin).then_some(()).ok_or(OTHER_SITE)
+    }
+
+    /// Storage is only for pages with an origin of their own. Others get an error before they ask.
+    fn check_storage(
+        &mut self,
+        tab: Option<WebViewId>,
+        origin: &ImmutableOrigin,
+    ) -> Result<(), Refused> {
+        if !origin.is_tuple() {
+            return Err("it's about storage without an origin");
+        }
+        self.check_origin(origin)?;
+        let user = (tab, origin.clone());
+        if !self.storage_users.contains(&user) {
+            if self.storage_users.len() >= MOST_STORAGE_USERS {
+                return Err("the process uses the storage of too many origins");
+            }
+            self.storage_users.insert(user);
+        }
+        Ok(())
+    }
+
+    fn check_cookies_of(&self, url: &ServoUrl) -> Result<(), Refused> {
+        self.site
+            .may_use_cookies_of(url)
+            .then_some(())
+            .ok_or(OTHER_SITE)
+    }
+
+    fn check_cookie_store(&self, id: &CookieStoreId, url: &ServoUrl) -> Result<(), Refused> {
+        self.check_cookies_of(url)?;
+        self.cookie_stores
+            .contains(id)
+            .then_some(())
+            .ok_or("it would answer to another process")
+    }
+
+    /// Makes the answer go through the thread of this process.
+    fn pass_on<C: Callback>(&self, page: &mut C) -> Result<(), Refused> {
+        pass_on_later(page, &self.later)
     }
 
     fn check_data_of(&self, url: &ServoUrl) -> Result<(), Refused> {
@@ -263,61 +497,109 @@ impl Gate {
             .ok_or(OTHER_SITE)
     }
 
-    fn network(&mut self, message: CoreResourceMsg) -> Result<(), Refused> {
-        let message = match message {
-            CoreResourceMsg::Fetch(request, channels) => return self.fetch(request, channels),
-            CoreResourceMsg::FetchRedirect(request, answer, page) => {
-                return self.follow_redirect(request, answer, page);
+    fn network(&mut self, mut message: CoreResourceMsg) -> Result<(), Refused> {
+        let mut answer: Option<PassOn> = None;
+        match &mut message {
+            CoreResourceMsg::Fetch(..)
+            | CoreResourceMsg::FetchRedirect(..)
+            | CoreResourceMsg::ToFileManager(_) => {
+                return match message {
+                    CoreResourceMsg::Fetch(request, channels) => self.fetch(request, channels),
+                    CoreResourceMsg::FetchRedirect(request, _, page) => {
+                        self.follow_redirect(request, page)
+                    }
+                    CoreResourceMsg::ToFileManager(message) => self.file(message),
+                    _ => Ok(()),
+                };
             }
 
             // Scripts can't read cookies that are only for servers, so neither can the process.
-            CoreResourceMsg::GetCookieStringForUrl(url, answer, _) => {
-                if let Err(reason) = self.check_data_of(&url) {
-                    let _ = answer.send(None);
+            CoreResourceMsg::GetCookieStringForUrl(url, page, source) => {
+                if let Err(reason) = self.check_cookies_of(url) {
+                    let _ = page.send(None);
                     return Err(reason);
                 }
-                CoreResourceMsg::GetCookieStringForUrl(url, answer, CookieSource::NonHTTP)
+                *source = CookieSource::NonHTTP;
+                answer = Some(stand_between(page)?);
             }
-            CoreResourceMsg::SetCookieForUrl(url, cookie, _, answer) => {
-                self.check_data_of(&url)?;
-                CoreResourceMsg::SetCookieForUrl(url, cookie, CookieSource::NonHTTP, answer)
+            CoreResourceMsg::SetCookieForUrl(url, _, source, page) => {
+                self.check_cookies_of(url)?;
+                *source = CookieSource::NonHTTP;
+                if let Some(page) = page {
+                    answer = Some(stand_between(page)?);
+                }
             }
-            CoreResourceMsg::SetCookiesForUrl(url, cookies, _) => {
-                self.check_data_of(&url)?;
-                CoreResourceMsg::SetCookiesForUrl(url, cookies, CookieSource::NonHTTP)
+            CoreResourceMsg::SetCookiesForUrl(url, _, source) => {
+                self.check_cookies_of(url)?;
+                *source = CookieSource::NonHTTP;
             }
-            CoreResourceMsg::SetCookieForUrlAsync(id, url, cookie, _) => {
-                self.check_data_of(&url)?;
-                CoreResourceMsg::SetCookieForUrlAsync(id, url, cookie, CookieSource::NonHTTP)
+            CoreResourceMsg::SetCookieForUrlAsync(id, url, _, source) => {
+                self.check_cookie_store(id, url)?;
+                *source = CookieSource::NonHTTP;
             }
-            CoreResourceMsg::GetCookieDataForUrlAsync(_, ref url, _)
-            | CoreResourceMsg::GetAllCookieDataForUrlAsync(_, ref url, _)
-            | CoreResourceMsg::NewCookieListener(_, _, ref url) => {
-                self.check_data_of(url)?;
-                message
+            CoreResourceMsg::GetCookieDataForUrlAsync(id, url, _)
+            | CoreResourceMsg::GetAllCookieDataForUrlAsync(id, url, _) => {
+                self.check_cookie_store(id, url)?;
+            }
+            // The ids are numbers that others can guess, so a process can only use its own.
+            CoreResourceMsg::NewCookieListener(id, page, url) => {
+                self.check_cookies_of(url)?;
+                if !self
+                    .real
+                    .claims
+                    .has_namespace(self.event_loop_id, id.namespace_id)
+                {
+                    return Err("the id belongs to another process");
+                }
+                if self.cookie_stores.len() >= MOST_COOKIE_STORES {
+                    return Err("the process has too many cookie stores");
+                }
+                self.pass_on(page)?;
+                self.cookie_stores.insert(*id);
+            }
+            CoreResourceMsg::RemoveCookieListener(id) => {
+                if !self.cookie_stores.remove(id) {
+                    return Err("the id belongs to another process");
+                }
             }
 
-            CoreResourceMsg::NetworkMediator(_, ref origin) => {
-                self.check_origin(origin)?;
-                message
+            CoreResourceMsg::GetHistoryState(id, page) => {
+                if !self.real.claims.has_state(&self.state_owner, *id) {
+                    let _ = page.send(None);
+                    return Err("the history state isn't there, or belongs to another site");
+                }
+                answer = Some(stand_between(page)?);
             }
-            CoreResourceMsg::ToFileManager(message) => match self.file(message)? {
-                Some(message) => CoreResourceMsg::ToFileManager(message),
-                None => return Ok(()),
-            },
+            CoreResourceMsg::SetHistoryState(id, state) => self.keep_history_state(*id, state)?,
+            CoreResourceMsg::RemoveHistoryStates(ids) => {
+                *ids = self.real.claims.remove_states(&self.state_owner, ids);
+            }
+
+            CoreResourceMsg::NetworkMediator(_, origin) => self.check_origin(origin)?,
 
             CoreResourceMsg::RevokeTokenForFile(_) | CoreResourceMsg::RefreshTokenForFile(_) => {
-                let _ = self.real.blob_tokens.send(message);
-                return Ok(());
+                return self.token(message);
             }
 
-            // These name something by an id that can't be guessed.
-            CoreResourceMsg::Cancel(_)
-            | CoreResourceMsg::RemoveCookieListener(_)
-            | CoreResourceMsg::GetHistoryState(..)
-            | CoreResourceMsg::SetHistoryState(..)
-            | CoreResourceMsg::RemoveHistoryStates(_)
-            | CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(..) => message,
+            // Requests have ids that can't be guessed.
+            CoreResourceMsg::Cancel(ids) => {
+                self.answers.cut_off(ids);
+                self.waiting_fetches.retain(|(request, page)| {
+                    let is_cancelled = ids.contains(&request.id);
+                    if is_cancelled {
+                        fail(page, request.id, NetworkError::LoadCancelled);
+                    }
+                    !is_cancelled
+                });
+            }
+            // This only tells how much is being sent.
+            CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(id, page) => {
+                if !self.real.pages.has_page(self.event_loop_id, *id) {
+                    let _ = page.send(0);
+                    return Err("it's about a page in another process");
+                }
+                answer = Some(stand_between(page)?);
+            }
 
             CoreResourceMsg::GetCookiesForUrl(..)
             | CoreResourceMsg::EmbedderGetCookiesForUrl(..)
@@ -334,8 +616,23 @@ impl Gate {
             | CoreResourceMsg::StoreCacheToDisk(_)
             | CoreResourceMsg::CollectMemoryReport(_)
             | CoreResourceMsg::Exit(_) => return Err(BROWSER_ONLY),
-        };
+        }
         self.to_network(message);
+        if let Some(answer) = answer {
+            answer();
+        }
+        Ok(())
+    }
+
+    fn keep_history_state(&self, id: HistoryStateId, state: &[u8]) -> Result<(), Refused> {
+        let given_up = self
+            .real
+            .claims
+            .set_state(&self.state_owner, self.event_loop_id, id, state.len())
+            .ok_or("the history state is too large, or its id belongs to another process")?;
+        if !given_up.is_empty() {
+            self.to_network(CoreResourceMsg::RemoveHistoryStates(given_up));
+        }
         Ok(())
     }
 
@@ -343,48 +640,156 @@ impl Gate {
         let _ = self.real.resources.core_thread.send(message);
     }
 
-    /// Returns the message to pass on, or None if it has been answered here.
-    fn file(&self, message: FileManagerThreadMsg) -> Result<Option<FileManagerThreadMsg>, Refused> {
-        match message {
-            FileManagerThreadMsg::SelectFiles(id, mut request, answer) => {
+    fn file(&mut self, mut message: FileManagerThreadMsg) -> Result<(), Refused> {
+        let mut answer: Option<PassOn> = None;
+        match &mut message {
+            FileManagerThreadMsg::SelectFiles(_, request, page) => {
                 self.check_origin(&request.origin)?;
                 // The browser always asks the person. These two are only for Servo's own tests.
                 request.accept_current_paths_for_testing = false;
                 request.current_paths.clear();
-                Ok(Some(FileManagerThreadMsg::SelectFiles(id, request, answer)))
+                self.pass_on(page)?;
             }
-            FileManagerThreadMsg::GetTokenForFile(..) => {
-                let _ = self
-                    .real
-                    .blob_tokens
-                    .send(CoreResourceMsg::ToFileManager(message));
-                Ok(None)
+            FileManagerThreadMsg::GetTokenForFile(file, page) => {
+                let token = self.new_token(*file);
+                let _ = page.send(GetTokenForFileReply {
+                    token,
+                    revoke_sender: self.token_channel.clone(),
+                    refresh_sender: self.token_channel.clone(),
+                });
+                return Ok(());
             }
             FileManagerThreadMsg::RevokeTokenForFile(token, blob_id) => {
-                let request = BlobTokenRevocationRequest { token, blob_id };
-                let _ = self
-                    .real
-                    .blob_tokens
-                    .send(CoreResourceMsg::RevokeTokenForFile(request));
-                Ok(None)
+                let request = BlobTokenRevocationRequest {
+                    token: *token,
+                    blob_id: *blob_id,
+                };
+                return self.token(CoreResourceMsg::RevokeTokenForFile(request));
             }
-            FileManagerThreadMsg::ReadFile(_, _, ref origin)
-            | FileManagerThreadMsg::PromoteMemory(_, _, _, ref origin)
-            | FileManagerThreadMsg::AddSlicedURLEntry(_, _, _, ref origin)
-            | FileManagerThreadMsg::DecRef(_, ref origin, _)
-            | FileManagerThreadMsg::ActivateBlobURL(_, _, ref origin)
-            | FileManagerThreadMsg::RevokeBlobURL(_, ref origin, _) => {
+            FileManagerThreadMsg::ReadFile(page, _, origin) => {
                 self.check_origin(origin)?;
-                Ok(Some(message))
+                self.pass_on(page)?;
+            }
+            FileManagerThreadMsg::PromoteMemory(_, blob, _, origin) => {
+                self.check_origin(origin)?;
+                if blob.size != blob.bytes.len() as u64 {
+                    return Err("the size of a blob is wrong");
+                }
+            }
+            FileManagerThreadMsg::AddSlicedURLEntry(..) => return self.slice(message),
+            FileManagerThreadMsg::DecRef(_, origin, page)
+            | FileManagerThreadMsg::ActivateBlobURL(_, page, origin)
+            | FileManagerThreadMsg::RevokeBlobURL(_, origin, page) => {
+                self.check_origin(origin)?;
+                answer = Some(stand_between(page)?);
             }
         }
+        self.to_network(CoreResourceMsg::ToFileManager(message));
+        if let Some(answer) = answer {
+            answer();
+        }
+        Ok(())
+    }
+
+    /// Makes a part of a file into a file of its own.
+    fn slice(&mut self, message: FileManagerThreadMsg) -> Result<(), Refused> {
+        let FileManagerThreadMsg::AddSlicedURLEntry(file, range, page, origin) = message else {
+            return Ok(());
+        };
+        self.check_origin(&origin)?;
+        if self.slices >= MOST_SLICES || !self.real.claims.may_slice(&file) {
+            let _ = page.send(Err(BlobURLStoreError::InvalidFileID));
+            return Err("it makes too many parts of files");
+        }
+        let slice = ask(|sender| {
+            let question = FileManagerThreadMsg::AddSlicedURLEntry(file, range, sender, origin);
+            self.to_network(CoreResourceMsg::ToFileManager(question));
+        });
+        let Some(slice) = slice else { return Ok(()) };
+        if let Ok(slice) = &slice {
+            self.slices += 1;
+            self.real.claims.add_slice(&file, *slice);
+        }
+        let _ = page.send(slice);
+        Ok(())
+    }
+
+    /// Handles what the process says about tokens for files that it already has.
+    fn token(&mut self, message: CoreResourceMsg) -> Result<(), Refused> {
+        match message {
+            CoreResourceMsg::RefreshTokenForFile(request) => {
+                let file = request.blob_id;
+                if self.tokens.len() >= MOST_TOKENS {
+                    // The process needs an answer. This one won't give access to anything.
+                    let _ = request.new_token_sender.send(Uuid::new_v4());
+                    return Err("the process has too many tokens");
+                }
+                let token = ask(|new_token_sender| {
+                    let question = CoreResourceMsg::RefreshTokenForFile(BlobTokenRefreshRequest {
+                        blob_id: file,
+                        new_token_sender,
+                    });
+                    let _ = self.real.blob_tokens.send(question);
+                });
+                let Some(token) = token else { return Ok(()) };
+                self.hold_token(file, token);
+                let _ = request.new_token_sender.send(token);
+                Ok(())
+            }
+            CoreResourceMsg::RevokeTokenForFile(request) => {
+                self.let_go_of_token(request.blob_id, request.token)?;
+                self.end_token(request);
+                Ok(())
+            }
+            _ => Err("this channel is only for tokens"),
+        }
+    }
+
+    fn new_token(&mut self, file: Uuid) -> Option<Uuid> {
+        if self.tokens.len() >= MOST_TOKENS {
+            return None;
+        }
+        let reply: GetTokenForFileReply = ask(|sender| {
+            let question = FileManagerThreadMsg::GetTokenForFile(file, sender);
+            let _ = self
+                .real
+                .blob_tokens
+                .send(CoreResourceMsg::ToFileManager(question));
+        })?;
+        self.hold_token(file, reply.token?);
+        reply.token
+    }
+
+    fn hold_token(&mut self, file: Uuid, token: Uuid) {
+        *self.tokens.entry((file, token)).or_default() += 1;
+    }
+
+    fn let_go_of_token(&mut self, file: Uuid, token: Uuid) -> Result<(), Refused> {
+        let Some(count) = self.tokens.get_mut(&(file, token)) else {
+            return Err("it's about a token that the process doesn't have");
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.tokens.remove(&(file, token));
+        }
+        Ok(())
+    }
+
+    fn end_token(&self, request: BlobTokenRevocationRequest) {
+        let _ = self
+            .real
+            .blob_tokens
+            .send(CoreResourceMsg::RevokeTokenForFile(request));
     }
 
     fn fetch(
         &mut self,
         mut request: RequestBuilder,
-        channels: FetchChannels,
+        mut channels: FetchChannels,
     ) -> Result<(), Refused> {
+        // The network code would load the last of these instead of the address that is checked
+        // below. For a first request it's the same one.
+        request.url_list.clear();
         if let Err(reason) = self.check_request(&mut request, &channels) {
             if let FetchChannels::ResponseMsg(page) = channels {
                 let error = NetworkError::ResourceLoadError(reason.to_owned());
@@ -392,42 +797,59 @@ impl Gate {
             }
             return Err(reason);
         }
+        if let FetchChannels::WebSocket { event_sender, .. } = &mut channels {
+            self.pass_on(event_sender)?;
+        }
 
-        let channels = match channels {
-            FetchChannels::ResponseMsg(page) if request.mode == RequestMode::NoCors => {
-                FetchChannels::ResponseMsg(self.filtered(&request, page)?)
-            }
-            channels => channels,
+        let FetchChannels::ResponseMsg(page) = channels else {
+            self.to_network(CoreResourceMsg::Fetch(request, channels));
+            return Ok(());
         };
-        self.to_network(CoreResourceMsg::Fetch(request, channels));
-        Ok(())
+        if self.waiting_fetches.len() >= MOST_WAITING {
+            let reason = "it has too many requests already";
+            let error = NetworkError::ResourceLoadError(reason.to_owned());
+            fail(&page, request.id, error);
+            return Err(reason);
+        }
+        self.waiting_fetches.push_back((request, page));
+        self.start_waiting_fetches()
     }
 
-    /// A channel that looks at the answer of the network before `page` gets it.
-    fn filtered(
+    fn start_waiting_fetches(&mut self) -> Result<(), Refused> {
+        let mut result = Ok(());
+        while !self.waiting_fetches.is_empty()
+            && self.answers.count() < MOST_RUNNING
+            && let Some((request, page)) = self.waiting_fetches.pop_front()
+        {
+            match self.expect_answer(&request, page) {
+                Ok(channel) => {
+                    let channels = FetchChannels::ResponseMsg(channel);
+                    self.to_network(CoreResourceMsg::Fetch(request, channels));
+                }
+                Err(reason) => result = Err(reason),
+            }
+        }
+        result
+    }
+
+    /// Returns a channel that looks at the answer of the network before `page` gets it.
+    fn expect_answer(
         &self,
         request: &RequestBuilder,
         page: GenericCallback<FetchResponseMsg>,
     ) -> Result<GenericCallback<FetchResponseMsg>, Refused> {
-        let mut filter =
-            AnswerFilter::new(self.site.clone(), request.url.url(), request.destination);
-        let answers = self.answers.clone();
-        // This runs on a thread that all channels share, so sending to the page, which could
-        // refuse to read, happens on the thread of this process.
-        GenericCallback::new(move |message| {
-            let Ok(message) = message else { return };
-            for message in filter.next(message) {
-                let _ = answers.send((page.clone(), message));
-            }
+        self.answers.expect(request, page.clone()).ok_or_else(|| {
+            let reason = "there's no channel for the answer";
+            let error = NetworkError::ResourceLoadError(reason.to_owned());
+            fail(&page, request.id, error);
+            reason
         })
-        .map_err(|_| "there's no channel for the answer")
     }
 
     /// The page's own load was answered with another address.
     fn follow_redirect(
         &mut self,
         mut request: RequestBuilder,
-        mut answer: ResponseInit,
         page: GenericCallback<FetchResponseMsg>,
     ) -> Result<(), Refused> {
         let request_id = request.id;
@@ -439,44 +861,55 @@ impl Gate {
         if request.mode != RequestMode::Navigate {
             return refuse("only page loads follow redirects themselves");
         }
-        let Some(Ok(location)) = answer.location_url.clone() else {
-            return refuse("there's no address to go to");
+        let Some(pipeline_id) = request.pipeline_id else {
+            return refuse("there's no page to redirect");
         };
-        if !matches!(location.scheme(), "http" | "https") {
-            return refuse("a website can't send people to this kind of address");
-        }
-        if !self.site.may_show(&location) {
-            let Some(pipeline_id) = request.pipeline_id else {
-                return refuse("there's no page to redirect");
-            };
-            let redirect = CrossSiteRedirect {
-                pipeline_id,
-                answer,
-                location,
-                request_id,
-                page,
-            };
-            let _ = self.real.constellation.send(GateMessage::Redirect(
-                self.event_loop_id,
-                Box::new(redirect),
-            ));
-            return Ok(());
-        }
+        let (mut answer, load_data) = match self.given_loads.redirect(&mut request, &self.site) {
+            Ok(Redirect::Within(answer, load_data)) => (answer, load_data),
+            Ok(Redirect::Away(load_data)) => {
+                let redirect = CrossSiteRedirect {
+                    pipeline_id,
+                    load_data: *load_data,
+                    request_id,
+                    page,
+                };
+                let _ = self.real.constellation.send(GateMessage::Redirect(
+                    self.event_loop_id,
+                    Box::new(redirect),
+                ));
+                return Ok(());
+            }
+            Ok(Redirect::Failed(error)) => {
+                fail(&page, request_id, error);
+                return Ok(());
+            }
+            Err(reason) => return refuse(reason),
+        };
 
         // The network code reads the address from this header, not from `location_url`.
-        let Ok(value) = HeaderValue::from_str(location.as_str()) else {
+        let Ok(value) = HeaderValue::from_str(load_data.url.as_str()) else {
             return refuse("the address isn't valid");
         };
+        // The network code gives up on these without telling the page.
+        if !load_data.url.username().is_empty() || load_data.url.password().is_some() {
+            return refuse("the server sent it to an address with a password");
+        }
         answer.headers.insert(LOCATION, value);
         if let Err(reason) = self.check_navigation(&mut request) {
             return refuse(reason);
         }
-        self.to_network(CoreResourceMsg::FetchRedirect(request, answer, page));
+        let channel = self.expect_answer(&request, page)?;
+        let _ = self.real.constellation.send(GateMessage::Moved(
+            self.event_loop_id,
+            pipeline_id,
+            load_data,
+        ));
+        self.to_network(CoreResourceMsg::FetchRedirect(request, answer, channel));
         Ok(())
     }
 
     fn check_request(
-        &self,
+        &mut self,
         request: &mut RequestBuilder,
         channels: &FetchChannels,
     ) -> Result<(), Refused> {
@@ -485,6 +918,7 @@ impl Gate {
             return Err("its kind doesn't fit its channels");
         }
         if request.mode == RequestMode::Navigate {
+            self.given_loads.start(request)?;
             return self.check_navigation(request);
         }
         self.clean_request(request)?;
@@ -500,12 +934,26 @@ impl Gate {
         if request.origin == Origin::Client && !matches!(client_origin, Some(Origin::Origin(_))) {
             return Err("it doesn't say which site it's from");
         }
+        // The network code relies on this.
+        if client_origin.is_some_and(|origin| *origin != request.origin)
+            && request.origin != Origin::Client
+        {
+            return Err("it says two different things about where it's from");
+        }
+        // A style sheet names itself, and it can be from another site. The other site then hears
+        // of no page at all, because it couldn't tell whether the name is true.
+        if let Referrer::Client(page) | Referrer::ReferrerUrl(page) = &request.referrer
+            && !self.site.may_be_referrer(page)
+        {
+            request.referrer = Referrer::NoReferrer;
+        }
 
         let url = request.url.url();
-        match url.scheme() {
-            "file" if !self.site.is_file() => return Err("websites can't read local files"),
-            "blob" => self.check_data_of(&url)?,
-            _ => {}
+        if is_web_socket != matches!(url.scheme(), "ws" | "wss") {
+            return Err("its kind doesn't fit its address");
+        }
+        if url.scheme() == "blob" {
+            self.check_data_of(&url)?;
         }
 
         let safe_method = matches!(request.method, Method::GET | Method::HEAD | Method::POST);
@@ -532,16 +980,10 @@ impl Gate {
         Ok(())
     }
 
-    fn check_navigation(&self, request: &mut RequestBuilder) -> Result<(), Refused> {
+    fn check_navigation(&mut self, request: &mut RequestBuilder) -> Result<(), Refused> {
         self.clean_request(request)?;
-        // The origin is that of the page with the link, so it may be another site.
-        if !matches!(request.origin, Origin::Origin(_))
-            && !request
-                .client
-                .as_ref()
-                .is_some_and(|client| matches!(client.origin, Origin::Origin(_)))
-        {
-            return Err("it doesn't say which site it's from");
+        if matches!(request.url.scheme(), "ws" | "wss") {
+            return Err("there are no pages at this kind of address");
         }
         // Each redirect has to come by here.
         if request.redirect_mode != RedirectMode::Manual {
@@ -554,9 +996,31 @@ impl Gate {
     }
 
     /// Takes out what a page process has no say in.
-    fn clean_request(&self, request: &mut RequestBuilder) -> Result<(), Refused> {
+    fn clean_request(&mut self, request: &mut RequestBuilder) -> Result<(), Refused> {
         for url in std::iter::once(&request.url).chain(&request.url_list) {
             self.clean_blob(url)?;
+        }
+        self.check_scheme(&request.url)?;
+        // The addresses that led here. Each of them was loaded by this process, or by one before
+        // it, because a redirect to another site starts over.
+        if request.url_list.len() > MOST_HOPS
+            || !request.url_list.iter().all(|url| self.site.may_show(url))
+        {
+            return Err("it doesn't say truthfully how it got here");
+        }
+        // The browser asks for a password in this tab. A page that has just closed can still send
+        // something, but not ask.
+        let is_own_tab = |tab| self.real.pages.has_page_in(self.event_loop_id, tab);
+        request.target_webview_id = request.target_webview_id.filter(|tab| is_own_tab(*tab));
+        // What is still being sent when a page closes counts for that page.
+        let is_own_page = |page| self.real.pages.has_page(self.event_loop_id, page);
+        request.pipeline_id = request.pipeline_id.filter(|page| is_own_page(*page));
+        request.keep_alive &= request.pipeline_id.is_some();
+        // The network code would give the answer to any request that names it, without asking
+        // whether it may have it.
+        request.preload_id = None;
+        if let Some(client) = &mut request.client {
+            client.preloaded_resources.clear();
         }
         for name in [COOKIE, HOST, ORIGIN, PROXY_AUTHORIZATION, REFERER] {
             request.headers.remove(name);
@@ -573,10 +1037,26 @@ impl Gate {
         Ok(())
     }
 
-    fn clean_blob(&self, url: &UrlWithBlobClaim) -> Result<(), Refused> {
+    /// The network code also knows addresses that are only for the browser itself.
+    fn check_scheme(&self, url: &ServoUrl) -> Result<(), Refused> {
+        match url.scheme() {
+            "http" | "https" | "ws" | "wss" | "data" | "blob" => Ok(()),
+            "about" if url.path() == "blank" => Ok(()),
+            "file" if self.site.is_file() => Ok(()),
+            "file" => Err("websites can't read local files"),
+            _ => Err("websites can't load this kind of address"),
+        }
+    }
+
+    fn clean_blob(&mut self, url: &UrlWithBlobClaim) -> Result<(), Refused> {
         let Some(token) = url.token() else {
             return Ok(());
         };
+        // From here on the token isn't the process's any more: it ends together with `url`.
+        if token.disowned {
+            return Err("it has a token that nobody would end");
+        }
+        self.let_go_of_token(token.file_id, token.token)?;
         // Passing the token on asks for a new one through these, so they must be real.
         *token.communicator.lock() = BlobTokenCommunicator {
             revoke_sender: self.real.blob_tokens.clone(),
@@ -585,7 +1065,7 @@ impl Gate {
         self.check_origin(&token.origin)
     }
 
-    fn client_storage(&mut self, message: ClientStorageThreadMessage) -> Result<(), Refused> {
+    fn client_storage(&mut self, mut message: ClientStorageThreadMessage) -> Result<(), Refused> {
         let real = self.real.storage.client_storage_handle();
         match message {
             ClientStorageThreadMessage::ObtainBottleMap {
@@ -595,7 +1075,7 @@ impl Gate {
                 origin,
                 sender,
             } => {
-                self.check_origin(&origin)?;
+                self.check_storage(webview, &origin)?;
                 let reply = real.obtain_a_storage_bottle_map(
                     storage_type,
                     webview,
@@ -616,10 +1096,24 @@ impl Gate {
                 let _ = sender.send(reply);
                 return Ok(());
             }
-            ClientStorageThreadMessage::Persisted { ref origin, .. }
-            | ClientStorageThreadMessage::Persist { ref origin, .. }
-            | ClientStorageThreadMessage::Estimate { ref origin, .. } => {
-                self.check_origin(origin)?;
+            ClientStorageThreadMessage::Persisted {
+                ref origin,
+                ref mut sender,
+            }
+            | ClientStorageThreadMessage::Persist {
+                ref origin,
+                ref mut sender,
+                ..
+            } => {
+                self.check_storage(None, origin)?;
+                self.pass_on(sender)?;
+            }
+            ClientStorageThreadMessage::Estimate {
+                ref origin,
+                ref mut sender,
+            } => {
+                self.check_storage(None, origin)?;
+                self.pass_on(sender)?;
             }
             // The storage threads do this themselves. The answer is a path on this computer.
             ClientStorageThreadMessage::CreateDatabase { .. }
@@ -640,77 +1134,189 @@ impl Gate {
     }
 
     fn indexed_db(&mut self, mut message: IndexedDBThreadMsg) -> Result<(), Refused> {
+        let mut answer = None;
         match &mut message {
-            IndexedDBThreadMsg::Sync(operation) => self.indexed_db_sync(operation)?,
-            IndexedDBThreadMsg::Async(origin, ..)
-            | IndexedDBThreadMsg::AsyncSchemaOperation { origin, .. } => {
-                self.check_origin(origin)?
+            IndexedDBThreadMsg::Sync(operation) => answer = self.indexed_db_sync(operation)?,
+            IndexedDBThreadMsg::Async(origin, .., operation) => {
+                self.check_storage(None, origin)?;
+                self.indexed_db_async(operation)?;
+            }
+            IndexedDBThreadMsg::AsyncSchemaOperation {
+                origin, operation, ..
+            } => {
+                self.check_storage(None, origin)?;
+                self.indexed_db_schema(operation)?;
             }
             IndexedDBThreadMsg::EngineTxnBatchComplete { .. }
             | IndexedDBThreadMsg::CollectMemoryReport(_) => return Err(BROWSER_ONLY),
         }
         let _ = GenericSend::send(&self.real.storage, message);
+        if let Some(answer) = answer {
+            answer();
+        }
         Ok(())
     }
 
-    fn indexed_db_sync(&self, operation: &mut SyncOperation) -> Result<(), Refused> {
+    fn indexed_db_sync(
+        &mut self,
+        operation: &mut SyncOperation,
+    ) -> Result<Option<PassOn>, Refused> {
         match operation {
-            SyncOperation::OpenDatabase(_, origin, _, _, _, area)
-            | SyncOperation::DeleteDatabase(_, origin, _, area, _)
-            | SyncOperation::AbortPendingUpgrades {
+            SyncOperation::OpenDatabase(page, origin, _, _, _, area) => {
+                self.check_storage(None, origin)?;
+                self.clean_area(area)?;
+                self.pass_on(page)?;
+            }
+            SyncOperation::DeleteDatabase(page, origin, _, area, _) => {
+                self.check_storage(None, origin)?;
+                self.clean_area(area)?;
+                self.pass_on(page)?;
+            }
+            SyncOperation::AbortPendingUpgrades {
+                origin, proxy_map, ..
+            } => {
+                self.check_storage(None, origin)?;
+                self.clean_area(proxy_map)?;
+            }
+            SyncOperation::GetDatabases(page, origin) => {
+                self.check_storage(None, origin)?;
+                self.pass_on(page)?;
+            }
+            SyncOperation::Commit(page, origin, ..) | SyncOperation::Abort(page, origin, ..) => {
+                self.check_storage(None, origin)?;
+                self.pass_on(page)?;
+            }
+            SyncOperation::GetObjectStore(page, origin, ..) => {
+                self.check_storage(None, origin)?;
+                return stand_between(page).map(Some);
+            }
+            SyncOperation::UpgradeVersion(page, origin, ..)
+            | SyncOperation::Version(page, origin, _)
+            | SyncOperation::CreateTransaction {
+                sender: page,
                 origin,
-                proxy_map: area,
                 ..
             } => {
-                self.check_origin(origin)?;
-                self.clean_area(area)
+                self.check_storage(None, origin)?;
+                return stand_between(page).map(Some);
             }
-            SyncOperation::GetDatabases(_, origin)
-            | SyncOperation::UpgradeVersion(_, origin, ..)
-            | SyncOperation::GetObjectStore(_, origin, ..)
-            | SyncOperation::Commit(_, origin, ..)
-            | SyncOperation::Abort(_, origin, ..)
-            | SyncOperation::UpgradeTransactionFinished { origin, .. }
+            SyncOperation::UpgradeTransactionFinished { origin, .. }
             | SyncOperation::RequestHandled { origin, .. }
-            | SyncOperation::CreateTransaction { origin, .. }
             | SyncOperation::TxnMaybeCommit { origin, .. }
             | SyncOperation::TransactionFinished { origin, .. }
             | SyncOperation::CloseDatabase(origin, ..)
-            | SyncOperation::Version(_, origin, _)
-            | SyncOperation::NotifyEndOfVersionChange { origin, .. } => self.check_origin(origin),
-            SyncOperation::Exit(_) => Err(BROWSER_ONLY),
+            | SyncOperation::NotifyEndOfVersionChange { origin, .. } => {
+                self.check_storage(None, origin)?;
+            }
+            SyncOperation::Exit(_) => return Err(BROWSER_ONLY),
+        }
+        Ok(None)
+    }
+
+    fn indexed_db_async(&self, operation: &mut AsyncOperation) -> Result<(), Refused> {
+        match operation {
+            AsyncOperation::ReadOnly(operation) => match operation {
+                AsyncReadOnlyOperation::GetKey { callback, .. } => self.pass_on(callback),
+                AsyncReadOnlyOperation::GetItem { callback, .. } => self.pass_on(callback),
+                AsyncReadOnlyOperation::GetAllKeys { callback, .. } => self.pass_on(callback),
+                AsyncReadOnlyOperation::GetAllItems { callback, .. } => self.pass_on(callback),
+                AsyncReadOnlyOperation::Count { callback, .. } => self.pass_on(callback),
+                AsyncReadOnlyOperation::Iterate { callback, .. } => self.pass_on(callback),
+            },
+            AsyncOperation::ReadWrite(operation) => match operation {
+                AsyncReadWriteOperation::PutItem { callback, .. } => self.pass_on(callback),
+                AsyncReadWriteOperation::RemoveItem { callback, .. }
+                | AsyncReadWriteOperation::Clear(callback) => self.pass_on(callback),
+            },
+            AsyncOperation::Schema(operation) => self.indexed_db_schema(operation),
         }
     }
 
-    fn web_storage(&mut self, message: WebStorageThreadMsg) -> Result<(), Refused> {
-        match &message {
-            WebStorageThreadMsg::Length(_, _, _, origin)
-            | WebStorageThreadMsg::Key(_, _, _, origin, _)
-            | WebStorageThreadMsg::Keys(_, _, _, origin)
-            | WebStorageThreadMsg::GetItem(_, _, _, origin, _)
-            | WebStorageThreadMsg::SetItem(_, _, _, origin, ..)
-            | WebStorageThreadMsg::RemoveItem(_, _, _, origin, _)
-            | WebStorageThreadMsg::Clear(_, _, _, origin) => self.check_origin(origin)?,
-            // Copies the session of a tab to one that it opens. It shows nothing to the process.
-            WebStorageThreadMsg::Clone { .. } => {}
+    fn indexed_db_schema(&self, operation: &mut AsyncSchemaOperation) -> Result<(), Refused> {
+        match operation {
+            AsyncSchemaOperation::CreateIndex { callback, .. }
+            | AsyncSchemaOperation::RenameIndex { callback, .. }
+            | AsyncSchemaOperation::DeleteIndex { callback, .. }
+            | AsyncSchemaOperation::CreateObjectStore { callback, .. }
+            | AsyncSchemaOperation::DeleteObjectStore { callback } => self.pass_on(callback),
+        }
+    }
+
+    fn web_storage(&mut self, mut message: WebStorageThreadMsg) -> Result<(), Refused> {
+        let answer = match &mut message {
+            WebStorageThreadMsg::Length(page, _, tab, origin) => {
+                self.check_storage(Some(*tab), origin)?;
+                stand_between(page)
+            }
+            WebStorageThreadMsg::Keys(page, _, tab, origin) => {
+                self.check_storage(Some(*tab), origin)?;
+                stand_between(page)
+            }
+            WebStorageThreadMsg::Key(page, _, tab, origin, _)
+            | WebStorageThreadMsg::GetItem(page, _, tab, origin, _)
+            | WebStorageThreadMsg::RemoveItem(page, _, tab, origin, _) => {
+                self.check_storage(Some(*tab), origin)?;
+                stand_between(page)
+            }
+            WebStorageThreadMsg::SetItem(page, _, tab, origin, ..) => {
+                self.check_storage(Some(*tab), origin)?;
+                stand_between(page)
+            }
+            WebStorageThreadMsg::Clear(page, _, tab, origin) => {
+                self.check_storage(Some(*tab), origin)?;
+                stand_between(page)
+            }
+            // A tab that a page opens starts with a copy of the page's session.
+            WebStorageThreadMsg::Clone { sender, src, dest } => {
+                if !self
+                    .real
+                    .claims
+                    .take_new_tab(self.event_loop_id, *src, *dest)
+                {
+                    return Err("the process hasn't just opened this tab");
+                }
+                stand_between(sender)
+            }
             WebStorageThreadMsg::ListOrigins(..)
             | WebStorageThreadMsg::ClearDataForSites(..)
             | WebStorageThreadMsg::CollectMemoryReport(_)
             | WebStorageThreadMsg::Exit(_) => return Err(BROWSER_ONLY),
-        }
+        }?;
         let _ = GenericSend::send(&self.real.storage, message);
+        answer();
         Ok(())
     }
 
     fn cache_storage(&mut self, mut message: CacheStorageThreadMessage) -> Result<(), Refused> {
         match &mut message {
-            CacheStorageThreadMessage::HasCache { proxy, origin, .. }
-            | CacheStorageThreadMessage::OpenCache { proxy, origin, .. }
-            | CacheStorageThreadMessage::DeleteCache { proxy, origin, .. } => {
-                self.check_origin(origin)?;
-                self.clean_area(proxy)?;
+            CacheStorageThreadMessage::HasCache {
+                callback,
+                proxy,
+                origin,
+                ..
             }
-            CacheStorageThreadMessage::Keys { origin, .. } => self.check_origin(origin)?,
+            | CacheStorageThreadMessage::OpenCache {
+                callback,
+                proxy,
+                origin,
+                ..
+            }
+            | CacheStorageThreadMessage::DeleteCache {
+                callback,
+                proxy,
+                origin,
+                ..
+            } => {
+                self.check_storage(None, origin)?;
+                self.clean_area(proxy)?;
+                self.pass_on(callback)?;
+            }
+            CacheStorageThreadMessage::Keys {
+                callback, origin, ..
+            } => {
+                self.check_storage(None, origin)?;
+                self.pass_on(callback)?;
+            }
             CacheStorageThreadMessage::Exit(_) => return Err(BROWSER_ONLY),
         }
         let _ = GenericSend::send(&self.real.storage, message);
@@ -740,7 +1346,7 @@ fn only_simple(headers: &HeaderMap) -> HeaderMap {
 }
 
 /// Whether the body has a type that a form can send too.
-fn has_simple_type(headers: &HeaderMap) -> bool {
+pub(crate) fn has_simple_type(headers: &HeaderMap) -> bool {
     body_type(headers).is_none_or(|essence| {
         matches!(
             essence.as_str(),
@@ -771,28 +1377,44 @@ mod tests {
 
     use embedder_traits::{EmbedderControlId, FilePickerRequest};
     use http::HeaderValue;
-    use net_traits::request::Referrer;
+    use http::header::SET_COOKIE;
+    use net_traits::filemanager_thread::RelativePos;
+    use net_traits::http_status::HttpStatus;
+    use net_traits::request::{
+        InsecureRequestsPolicy, PreloadId, PreloadKey, PreloadedResources, Referrer, RequestClient,
+    };
+    use net_traits::response::ResponseInit;
+    use net_traits::{FetchMetadata, Metadata};
     use servo_base::Epoch;
     use servo_base::generic_channel::GenericReceiver;
-    use servo_base::id::{TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID};
-    use servo_constellation_traits::LoadData;
+    use servo_base::id::{
+        Index, PainterId, PipelineNamespace, PipelineNamespaceId, TEST_PIPELINE_ID,
+        TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID,
+    };
+    use servo_constellation_traits::LoadOrigin;
+    use servo_url::MutableOrigin;
     use storage_traits::client_storage::StorageType;
     use storage_traits::webstorage_thread::WebStorageType;
     use uuid::Uuid;
 
     use super::*;
+    use crate::{embedder_messages, paint_messages};
 
     const OWN: &str = "https://a.example/page";
     const OTHER: &str = "https://b.example/page";
+    const OWN_NAMESPACE: PipelineNamespaceId = PipelineNamespaceId(77);
 
     /// A checkpoint for a page of [`OWN`]. The tests are both the page and the browser.
     struct Between {
         page: GatedChannels,
+        given_loads: GivenLoads,
         network: GenericReceiver<CoreResourceMsg>,
         client_storage: GenericReceiver<ClientStorageThreadMessage>,
         indexed_db: GenericReceiver<IndexedDBThreadMsg>,
         web_storage: GenericReceiver<WebStorageThreadMsg>,
         constellation: Receiver<GateMessage>,
+        canvases: GenericReceiver<ScriptToConstellationMessage>,
+        claims: Claims,
     }
 
     fn url(address: &str) -> ServoUrl {
@@ -810,8 +1432,22 @@ mod tests {
         let (web_storage_sender, web_storage) = generic_channel::channel().unwrap();
         let (cache_storage_sender, _) = generic_channel::channel().unwrap();
         let (constellation_sender, constellation) = unbounded();
+        let (canvas_sender, canvases) = generic_channel::channel().unwrap();
+        let claims = Claims::default();
+        claims.add_namespace(OWN_NAMESPACE, TEST_SCRIPT_EVENT_LOOP_ID);
+        let (pages, _) = paint_messages::tests::rules();
+        let _paint = pages.start(TEST_SCRIPT_EVENT_LOOP_ID).unwrap();
+        pages.page_opened(
+            TEST_PIPELINE_ID,
+            TEST_SCRIPT_EVENT_LOOP_ID,
+            TEST_WEBVIEW_ID,
+            None,
+        );
         let real = RealChannels {
             blob_tokens: network_sender.clone(),
+            claims: claims.clone(),
+            pages,
+            is_private: false,
             resources: ResourceThreads::new(network_sender),
             storage: StorageThreads::new(
                 client_storage_sender,
@@ -820,22 +1456,27 @@ mod tests {
                 cache_storage_sender,
             ),
             constellation: constellation_sender,
+            canvases: Some(canvas_sender),
         };
         let site = Site::for_load(&LoadData::new_for_new_unrelated_webview(url(OWN)));
+        let given_loads = GivenLoads::default();
         Between {
-            page: start(TEST_SCRIPT_EVENT_LOOP_ID, site, real).unwrap(),
+            page: start(TEST_SCRIPT_EVENT_LOOP_ID, site, given_loads.clone(), real).unwrap(),
+            given_loads,
             network,
             client_storage,
             indexed_db,
             web_storage,
             constellation,
+            canvases,
+            claims,
         }
     }
 
     impl Between {
         /// What the network code gets when the page sends `message`, if anything.
         fn network(&self, message: CoreResourceMsg) -> Option<CoreResourceMsg> {
-            // This one always arrives, so once it's there, `message` was let through or not.
+            // This one always arrives, so if it's the first, `message` wasn't let through.
             let end = RequestId::default();
             self.page.resources.core_thread.send(message).unwrap();
             self.page
@@ -843,12 +1484,46 @@ mod tests {
                 .core_thread
                 .send(CoreResourceMsg::Cancel(vec![end]))
                 .unwrap();
-            let mut passed = None;
             loop {
                 match self.network.recv().unwrap() {
-                    CoreResourceMsg::Cancel(ids) if ids == [end] => return passed,
-                    message => passed = Some(message),
+                    CoreResourceMsg::Cancel(ids) if ids == [end] => return None,
+                    // From an earlier call.
+                    CoreResourceMsg::Cancel(_) => {}
+                    message => return Some(message),
                 }
+            }
+        }
+
+        /// Lets the page load `address`, and the network answer with `redirect`.
+        fn load_and_redirect(&self, load_data: &LoadData, status: u16, location: &str) {
+            self.given_loads.give(TEST_PIPELINE_ID, load_data);
+            let request = page_load(OWN);
+            let id = request.id;
+            let (network, _answers) = asked(self, request).unwrap();
+            answer_with_redirect(&network, id, load_data.url.as_str(), status, location);
+        }
+
+        /// The page follows the redirect that it was sent.
+        fn follow(&self) -> Option<CoreResourceMsg> {
+            // A taken-over page can claim any answer.
+            self.network(CoreResourceMsg::FetchRedirect(
+                page_load(OTHER),
+                redirect_to("https://a.example/made-up"),
+                page_callback(),
+            ))
+        }
+
+        fn redirected_load(&self) -> LoadData {
+            match self.constellation.recv().unwrap() {
+                GateMessage::Redirect(_, redirect) => {
+                    assert_eq!(redirect.pipeline_id, TEST_PIPELINE_ID);
+                    redirect.load_data
+                }
+                GateMessage::Moved(_, page, load_data) => {
+                    assert_eq!(page, TEST_PIPELINE_ID);
+                    *load_data
+                }
+                _ => panic!("expected the redirect"),
             }
         }
 
@@ -868,6 +1543,43 @@ mod tests {
         (FetchChannels::ResponseMsg(page.unwrap()), receiver)
     }
 
+    fn page_callback() -> GenericCallback<FetchResponseMsg> {
+        match page_channel().0 {
+            FetchChannels::ResponseMsg(page) => page,
+            _ => unreachable!(),
+        }
+    }
+
+    fn answer_with_redirect(
+        channel: &GenericCallback<FetchResponseMsg>,
+        id: RequestId,
+        from: &str,
+        status: u16,
+        to: &str,
+    ) {
+        let mut answer = Metadata::default(url(from));
+        answer.status = HttpStatus::new_raw(status, vec![]);
+        answer.location_url = Some(Ok(url(to)));
+        let answer = Ok(FetchMetadata::Unfiltered(answer));
+        channel
+            .send(FetchResponseMsg::ProcessResponse(id, answer))
+            .unwrap();
+    }
+
+    /// A load of `address` that was started by a page at `from`.
+    fn load(from: &str, address: &str) -> LoadData {
+        let mut load_data = LoadData::new_for_new_unrelated_webview(url(address));
+        load_data.load_origin = LoadOrigin::Script(MutableOrigin::new(origin(from)).snapshot());
+        load_data
+    }
+
+    fn started_by(load_data: &LoadData) -> &ImmutableOrigin {
+        match &load_data.load_origin {
+            LoadOrigin::Script(origin) => origin.immutable(),
+            _ => panic!("the page started this load"),
+        }
+    }
+
     fn request(address: &str, mode: RequestMode) -> RequestBuilder {
         let address = UrlWithBlobClaim::from_url_without_having_claimed_blob(url(address));
         RequestBuilder::new(None, address, Referrer::NoReferrer)
@@ -876,7 +1588,18 @@ mod tests {
     }
 
     fn page_load(address: &str) -> RequestBuilder {
+        let client = RequestClient {
+            preloaded_resources: PreloadedResources::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin(OTHER)),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: None,
+        };
         request(address, RequestMode::Navigate)
+            .client(client)
             .redirect_mode(RedirectMode::Manual)
             .pipeline_id(Some(TEST_PIPELINE_ID))
     }
@@ -1020,15 +1743,40 @@ mod tests {
     }
 
     #[test]
-    fn a_process_only_loads_pages_of_its_site() {
+    fn a_process_only_loads_pages_that_it_was_given() {
         let between = between();
-        assert!(between.fetch(page_load(OWN)).is_some());
-        assert!(between.fetch(page_load("https://www.a.example")).is_some());
-        assert!(between.fetch(page_load(OTHER)).is_none());
+        assert!(between.fetch(page_load(OWN)).is_none());
+
+        let mut load_data = load(OTHER, OWN);
+        load_data.referrer = Referrer::ReferrerUrl(url("https://b.example"));
+        let give = |load_data| between.given_loads.give(TEST_PIPELINE_ID, load_data);
+        give(&load_data);
+        let mut request = page_load("https://a.example/other")
+            .method(Method::DELETE)
+            .url_list(vec![
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(url(OTHER)),
+            ]);
+        request
+            .headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        request
+            .headers
+            .insert(ACCEPT, HeaderValue::from_static("text/html"));
+        let passed = between.fetch(request).unwrap().build();
+        assert_eq!(passed.current_url(), url(OWN));
+        assert_eq!(passed.method, Method::GET);
+        assert_eq!(passed.headers.len(), 1);
+        assert_eq!(passed.referrer, load_data.referrer);
+        assert_eq!(passed.origin, Origin::Origin(origin(OTHER)));
+        // It gets each page once.
+        assert!(between.fetch(page_load(OWN)).is_none());
+
         // Otherwise the network code would go to another site by itself.
+        give(&load_data);
         let follows = page_load(OWN).redirect_mode(RedirectMode::Follow);
         assert!(between.fetch(follows).is_none());
 
+        give(&load(OWN, OTHER));
         let (channel, answers) = page_channel();
         let refused = CoreResourceMsg::Fetch(page_load(OTHER), channel);
         assert!(between.network(refused).is_none());
@@ -1039,39 +1787,259 @@ mod tests {
         ));
     }
 
+    /// The channel that the network code gets for the answer to `request`.
+    fn asked(
+        between: &Between,
+        request: RequestBuilder,
+    ) -> Option<(
+        GenericCallback<FetchResponseMsg>,
+        Receiver<FetchResponseMsg>,
+    )> {
+        let (channel, answers) = page_channel();
+        match between.network(CoreResourceMsg::Fetch(request, channel))? {
+            CoreResourceMsg::Fetch(_, FetchChannels::ResponseMsg(network)) => {
+                Some((network, answers))
+            }
+            _ => panic!("expected a request"),
+        }
+    }
+
+    fn body(id: RequestId, size: usize) -> FetchResponseMsg {
+        FetchResponseMsg::ProcessResponseChunk(id, vec![b' '; size].into())
+    }
+
+    fn end(id: RequestId) -> FetchResponseMsg {
+        let timing = ResourceFetchTiming::new(ResourceTimingType::Resource);
+        FetchResponseMsg::ProcessResponseEOF(id, Ok(()), timing)
+    }
+
+    fn next(answers: &Receiver<FetchResponseMsg>) -> FetchResponseMsg {
+        answers.recv_timeout(Duration::from_secs(10)).unwrap()
+    }
+
     #[test]
-    fn redirects_to_other_sites_leave_the_process() {
+    fn answers_reach_the_right_page_without_cookies() {
         let between = between();
-        let redirect = |address: &str| {
-            let FetchChannels::ResponseMsg(page) = page_channel().0 else {
-                unreachable!();
+        between.given_loads.give(TEST_PIPELINE_ID, &load(OWN, OWN));
+        let requests = [
+            request(OWN, RequestMode::CorsMode),
+            request(OWN, RequestMode::NoCors),
+            page_load(OWN),
+        ];
+        let ids = requests.each_ref().map(|request| request.id);
+        let channels = requests.map(|request| asked(&between, request).unwrap());
+        // The network code uses any of the channels, because they are the same one.
+        for id in ids {
+            let mut metadata = Metadata::default(url(OWN));
+            let cookie = [(SET_COOKIE, HeaderValue::from_static("secret=1"))];
+            metadata.headers = Some(hyper_serde::Serde(HeaderMap::from_iter(cookie)));
+            let answer = Ok(FetchMetadata::Unfiltered(metadata));
+            let network = &channels[0].0;
+            network
+                .send(FetchResponseMsg::ProcessResponse(id, answer))
+                .unwrap();
+            network.send(end(id)).unwrap();
+        }
+        for ((_, answers), expected) in channels.iter().zip(ids) {
+            let FetchResponseMsg::ProcessResponse(id, Ok(answer)) = next(answers) else {
+                panic!("expected an answer");
             };
-            between.network(CoreResourceMsg::FetchRedirect(
-                page_load(OWN),
-                redirect_to(address),
-                page,
-            ))
+            assert_eq!(id, expected);
+            assert!(answer.metadata().headers.as_ref().unwrap().is_empty());
+            assert!(matches!(
+                next(answers),
+                FetchResponseMsg::ProcessResponseEOF(..)
+            ));
+            assert!(answers.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn two_requests_cannot_share_an_answer() {
+        let between = between();
+        let first = request(OWN, RequestMode::NoCors);
+        let id = first.id;
+        let second = first.clone();
+        let (network, _answers) = asked(&between, first).unwrap();
+        assert!(asked(&between, second.clone()).is_none());
+        network.send(end(id)).unwrap();
+        assert!(asked(&between, second).is_some());
+
+        // A redirect can come before the first answer ends.
+        between.given_loads.give(TEST_PIPELINE_ID, &load(OWN, OWN));
+        let page = page_load(OWN);
+        let (network, _answers) = asked(&between, page.clone()).unwrap();
+        answer_with_redirect(&network, page.id, OWN, 302, OWN);
+        let redirect = CoreResourceMsg::FetchRedirect(page, redirect_to(OWN), page_callback());
+        assert!(between.network(redirect).is_some());
+    }
+
+    #[test]
+    fn a_page_that_takes_no_answers_only_holds_up_itself() {
+        let between = between();
+        let (let_go, held_up) = unbounded::<()>();
+        let (sender, answers) = unbounded();
+        let page = GenericCallback::new(move |message| {
+            // Until the test drops the other end.
+            let _ = held_up.recv();
+            let _ = sender.send(message.unwrap());
+        });
+        let request = request(OWN, RequestMode::CorsMode);
+        let id = request.id;
+        let channels = FetchChannels::ResponseMsg(page.unwrap());
+        let Some(CoreResourceMsg::Fetch(_, FetchChannels::ResponseMsg(network))) =
+            between.network(CoreResourceMsg::Fetch(request, channels))
+        else {
+            panic!("expected the request");
         };
 
-        let Some(CoreResourceMsg::FetchRedirect(_, answer, _)) =
-            redirect("https://a.example/moved")
-        else {
+        let answer = Ok(FetchMetadata::Unfiltered(Metadata::default(url(OWN))));
+        network
+            .send(FetchResponseMsg::ProcessResponse(id, answer))
+            .unwrap();
+        for _ in 0..300 {
+            network.send(body(id, 1024 * 1024)).unwrap();
+        }
+        loop {
+            match between.network.recv().unwrap() {
+                CoreResourceMsg::Cancel(ids) if ids == [id] => break,
+                // From `network`.
+                CoreResourceMsg::Cancel(_) => {}
+                _ => panic!("expected the end of the request"),
+            }
+        }
+        network.send(end(id)).unwrap();
+        drop(let_go);
+
+        let mut size = 0;
+        loop {
+            match next(&answers) {
+                FetchResponseMsg::ProcessResponseChunk(_, chunk) => size += chunk.len(),
+                FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
+                    assert_eq!(result, Err(NetworkError::DecompressionError));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(size <= 100 * 1024 * 1024);
+        assert!(answers.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn too_many_requests_wait_for_their_turn() {
+        let between = between();
+        let new = || request(OWN, RequestMode::NoCors);
+        let first = new();
+        let first_id = first.id;
+        let (network, _answers) = asked(&between, first).unwrap();
+        for _ in 1..MOST_RUNNING {
+            assert!(between.fetch(new()).is_some());
+        }
+        let (cancelled, waits) = (new(), new());
+        let (cancelled_id, waits_id) = (cancelled.id, waits.id);
+        let (channel, answers) = page_channel();
+        let fetch = CoreResourceMsg::Fetch(cancelled, channel);
+        assert!(between.network(fetch).is_none());
+        assert!(between.fetch(waits).is_none());
+
+        between.network(CoreResourceMsg::Cancel(vec![cancelled_id]));
+        assert!(matches!(
+            next(&answers),
+            FetchResponseMsg::ProcessResponse(_, Err(NetworkError::LoadCancelled))
+        ));
+        network.send(end(first_id)).unwrap();
+        let CoreResourceMsg::Fetch(started, _) = between.network.recv().unwrap() else {
+            panic!("expected the request that waited");
+        };
+        assert_eq!(started.id, waits_id);
+
+        for _ in 0..MOST_WAITING {
+            assert!(between.fetch(new()).is_none());
+        }
+        let (channel, answers) = page_channel();
+        let fetch = CoreResourceMsg::Fetch(new(), channel);
+        assert!(between.network(fetch).is_none());
+        assert!(matches!(
+            next(&answers),
+            FetchResponseMsg::ProcessResponse(_, Err(_))
+        ));
+    }
+
+    #[test]
+    fn only_a_server_can_redirect_a_page() {
+        let between = between();
+        between.given_loads.give(TEST_PIPELINE_ID, &load(OWN, OWN));
+        assert!(between.follow().is_none());
+        assert!(between.fetch(page_load(OWN)).is_some());
+        assert!(between.follow().is_none());
+
+        between.load_and_redirect(&load(OWN, OWN), 302, "https://a.example/moved");
+        let Some(CoreResourceMsg::FetchRedirect(request, answer, _)) = between.follow() else {
             panic!("expected the redirect");
         };
         assert_eq!(answer.headers[LOCATION], "https://a.example/moved");
+        // The network code goes on from there.
+        assert_eq!(request.build().current_url(), url(OWN));
+        assert_eq!(
+            between.redirected_load().url,
+            url("https://a.example/moved")
+        );
+        assert!(between.follow().is_none());
 
-        assert!(redirect(OTHER).is_none());
-        let GateMessage::Redirect(event_loop, redirect_message) =
-            between.constellation.recv().unwrap()
-        else {
+        between.load_and_redirect(&load(OWN, OWN), 302, OTHER);
+        assert!(between.follow().is_none());
+        assert_eq!(between.redirected_load().url, url(OTHER));
+        between.load_and_redirect(&load(OWN, OWN), 302, "file:///etc/passwd");
+        assert!(between.follow().is_none());
+        assert!(between.constellation.try_recv().is_err());
+    }
+
+    #[test]
+    fn each_redirect_goes_on_from_the_one_before() {
+        let between = between();
+        let mut form = load(OWN, OWN);
+        form.method = Method::POST;
+        form.headers
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+        between.load_and_redirect(&form, 303, "https://a.example/done");
+        let Some(CoreResourceMsg::FetchRedirect(request, _, page)) = between.follow() else {
             panic!("expected the redirect");
         };
-        assert_eq!(event_loop, TEST_SCRIPT_EVENT_LOOP_ID);
-        assert_eq!(redirect_message.location, url(OTHER));
-        assert_eq!(redirect_message.pipeline_id, TEST_PIPELINE_ID);
+        assert_eq!(request.method, Method::POST);
+        assert_eq!(between.redirected_load().method, Method::GET);
 
-        assert!(redirect("file:///etc/passwd").is_none());
-        assert!(between.constellation.try_recv().is_err());
+        answer_with_redirect(
+            &page,
+            request.id,
+            "https://a.example/done",
+            307,
+            "https://a.example/on",
+        );
+        let Some(CoreResourceMsg::FetchRedirect(request, _, page)) = between.follow() else {
+            panic!("expected the redirect");
+        };
+        assert_eq!(request.method, Method::GET);
+        assert!(!request.headers.contains_key(CONTENT_TYPE));
+        between.redirected_load();
+
+        answer_with_redirect(&page, request.id, "https://a.example/on", 307, OTHER);
+        assert!(between.follow().is_none());
+        let away = between.redirected_load();
+        assert_eq!(away.method, Method::GET);
+        assert!(away.headers.is_empty());
+    }
+
+    #[test]
+    fn only_the_first_server_speaks_for_the_page() {
+        let between = between();
+        between.load_and_redirect(&load(OWN, OWN), 302, OTHER);
+        between.follow();
+        assert_eq!(*started_by(&between.redirected_load()), origin(OWN));
+
+        between.load_and_redirect(&load(OTHER, OWN), 302, "https://c.example");
+        between.follow();
+        assert!(!started_by(&between.redirected_load()).is_tuple());
     }
 
     #[test]
@@ -1154,5 +2122,435 @@ mod tests {
             ClientStorageThreadMessage::CreateDatabase { .. }
         ));
         assert!(own_messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn refused_messages_to_the_window_are_answered() {
+        let between = between();
+        let (sender, answer) = GenericCallback::new_blocking().unwrap();
+        let read = EmbedderMsg::GetClipboardText(TEST_WEBVIEW_ID, sender);
+        between.page.embedder.send(read).unwrap();
+        let GateMessage::Embedder(event_loop, message, later) =
+            between.constellation.recv().unwrap()
+        else {
+            panic!("expected the message");
+        };
+        assert_eq!(event_loop, TEST_SCRIPT_EVENT_LOOP_ID);
+        let send_answer: SendAnswer = Box::new(|| embedder_messages::refuse(message));
+        later.send(send_answer).unwrap();
+        assert!(answer.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn a_process_draws_its_own_canvases() {
+        let between = between();
+        let (sender, _answer) = generic_channel::channel().unwrap();
+        let message =
+            ScriptToConstellationMessage::CreateCanvasPaintThread(Default::default(), sender);
+        between
+            .page
+            .script
+            .send((TEST_WEBVIEW_ID, TEST_PIPELINE_ID, message))
+            .unwrap();
+        assert!(matches!(
+            between.canvases.recv().unwrap(),
+            ScriptToConstellationMessage::CreateCanvasPaintThread(..)
+        ));
+        assert!(between.constellation.try_recv().is_err());
+    }
+
+    #[test]
+    fn the_network_loads_the_address_that_was_checked() {
+        let between = between();
+        let addresses = |addresses: &[&str]| -> Vec<_> {
+            addresses
+                .iter()
+                .map(|address| UrlWithBlobClaim::from_url_without_having_claimed_blob(url(address)))
+                .collect()
+        };
+        between.given_loads.give(TEST_PIPELINE_ID, &load(OWN, OWN));
+        for request in [page_load(OWN), request(OWN, RequestMode::CorsMode)] {
+            let two_minds = request.url_list(addresses(&[OWN, "file:///etc/passwd"]));
+            let passed = between.fetch(two_minds).unwrap();
+            assert_eq!(passed.build().current_url(), url(OWN));
+        }
+    }
+
+    #[test]
+    fn a_page_load_has_a_limited_number_of_redirects() {
+        let between = between();
+        between.load_and_redirect(&load(OWN, OWN), 302, OWN);
+        let mut hops = 1;
+        while let Some(CoreResourceMsg::FetchRedirect(request, _, page)) = between.follow() {
+            // The list of the page itself isn't used.
+            assert_eq!(request.url_list.len(), hops);
+            assert!(request.url_list.iter().all(|hop| hop.url() == url(OWN)));
+            hops += 1;
+            assert!(hops < 100, "there's no limit");
+            answer_with_redirect(&page, request.id, OWN, 302, OWN);
+        }
+        // With the one that is refused. The network code allows 20 redirects.
+        assert_eq!(hops, 21);
+    }
+
+    #[test]
+    fn a_redirect_to_an_address_with_a_password_fails() {
+        let between = between();
+        between.load_and_redirect(&load(OWN, OWN), 302, "https://user:word@a.example/");
+        assert!(between.follow().is_none());
+    }
+
+    #[test]
+    fn requests_name_one_origin() {
+        let between = between();
+        let with_client = |origin| {
+            let mut client = page_load(OWN).client.unwrap();
+            client.origin = origin;
+            request(OWN, RequestMode::NoCors).client(client)
+        };
+        let own = Origin::Origin(origin(OWN));
+        assert!(between.fetch(with_client(own.clone())).is_some());
+        for other in [origin("https://www.a.example"), origin(OTHER)] {
+            assert!(between.fetch(with_client(Origin::Origin(other))).is_none());
+        }
+        assert!(between.fetch(with_client(Origin::Client)).is_none());
+        let mut from_client = with_client(own);
+        from_client.origin = Origin::Client;
+        assert!(between.fetch(from_client).is_some());
+    }
+
+    #[test]
+    fn requests_only_name_pages_and_tabs_of_the_process() {
+        PipelineNamespace::install(PipelineNamespaceId(79));
+        let between = between();
+        let other_page = PipelineId {
+            namespace_id: PipelineNamespaceId(78),
+            index: Index::new(1).unwrap(),
+        };
+        let mut request = request(OWN, RequestMode::CorsMode).pipeline_id(Some(TEST_PIPELINE_ID));
+        request.target_webview_id = Some(TEST_WEBVIEW_ID);
+        request.keep_alive = true;
+        let passed = between.fetch(request.clone()).unwrap();
+        assert_eq!(passed.target_webview_id, Some(TEST_WEBVIEW_ID));
+        assert_eq!(passed.pipeline_id, Some(TEST_PIPELINE_ID));
+        assert!(passed.keep_alive);
+
+        let mut other = request.pipeline_id(Some(other_page));
+        other.id = RequestId::default();
+        other.target_webview_id = Some(WebViewId::new(PainterId::next()));
+        let passed = between.fetch(other).unwrap();
+        assert_eq!(passed.target_webview_id, None);
+        assert_eq!(passed.pipeline_id, None);
+        assert!(!passed.keep_alive);
+
+        let (sender, answer) = generic_channel::channel().unwrap();
+        let question = CoreResourceMsg::TotalSizeOfInFlightKeepAliveRecords(other_page, sender);
+        assert!(between.network(question).is_none());
+        assert_eq!(answer.recv().unwrap(), 0);
+    }
+
+    #[test]
+    fn requests_dont_share_preloaded_answers() {
+        let between = between();
+        let mut preload = request(OTHER, RequestMode::CorsMode).preload_id(PreloadId::default());
+        let mut client = RequestClient {
+            preloaded_resources: Default::default(),
+            policy_container: Default::default(),
+            origin: Origin::Origin(origin(OWN)),
+            is_nested_browsing_context: false,
+            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+            upgrade_insecure_navigations_set: Default::default(),
+            has_trustworthy_ancestor_origin: false,
+            network_partition_key: Default::default(),
+        };
+        client
+            .preloaded_resources
+            .insert(PreloadKey::new(&preload), PreloadId::default());
+        preload = preload.client(client);
+        let passed = between.fetch(preload).unwrap();
+        assert!(passed.preload_id.is_none());
+        assert!(passed.client.unwrap().preloaded_resources.is_empty());
+    }
+
+    #[test]
+    fn cookies_are_only_for_web_addresses() {
+        let between = between();
+        let address = || url("other://b.example/");
+        let (sender, answer) = generic_channel::channel().unwrap();
+        let ask = CoreResourceMsg::GetCookieStringForUrl(address(), sender, CookieSource::NonHTTP);
+        assert!(between.network(ask).is_none());
+        assert_eq!(answer.recv().unwrap(), None);
+        let set = CoreResourceMsg::SetCookiesForUrl(address(), vec![], CookieSource::NonHTTP);
+        assert!(between.network(set).is_none());
+    }
+
+    #[test]
+    fn answers_come_through_the_checkpoint() {
+        let between = between();
+        // The storage code can't deal with a page that has closed its end.
+        let (sender, closed) = generic_channel::channel().unwrap();
+        drop(closed);
+        let question = WebStorageThreadMsg::Length(
+            sender,
+            WebStorageType::Local,
+            TEST_WEBVIEW_ID,
+            origin(OWN),
+        );
+        GenericSend::send(&between.page.storage, question).unwrap();
+        let WebStorageThreadMsg::Length(answer, ..) = between.web_storage.recv().unwrap() else {
+            panic!("expected the question");
+        };
+        assert!(answer.send(1).is_ok());
+
+        // Only the thread of the process may wait for the page.
+        let (sender, threads) = unbounded();
+        let page = profile_traits::generic_callback::GenericCallback::new(move |_| {
+            let _ = sender.send(thread::current().name().map(str::to_owned));
+        })
+        .unwrap();
+        let question = IndexedDBThreadMsg::Sync(SyncOperation::GetDatabases(page, origin(OWN)));
+        GenericSend::send(&between.page.storage, question).unwrap();
+        let IndexedDBThreadMsg::Sync(SyncOperation::GetDatabases(answer, _)) =
+            between.indexed_db.recv().unwrap()
+        else {
+            panic!("expected the question");
+        };
+        answer.send(Ok(vec![])).unwrap();
+        let thread = threads.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(thread.as_deref(), Some("PageGate"));
+    }
+
+    #[test]
+    fn requests_only_name_pages_of_the_site() {
+        let between = between();
+        let from = |address: &str| {
+            let mut request = request(OTHER, RequestMode::CorsMode);
+            request.referrer = Referrer::ReferrerUrl(url(address));
+            between.fetch(request).unwrap().referrer
+        };
+        assert!(matches!(from(OWN), Referrer::ReferrerUrl(page) if page == url(OWN)));
+        // An honest style sheet from another site does this.
+        assert!(matches!(from(OTHER), Referrer::NoReferrer));
+        assert!(matches!(from("other://b.example"), Referrer::NoReferrer));
+    }
+
+    #[test]
+    fn only_some_kinds_of_addresses_are_for_websites() {
+        let between = between();
+        let give = |address| {
+            let load_data = load(OWN, address);
+            between.given_loads.give(TEST_PIPELINE_ID, &load_data);
+        };
+        for refused in [
+            "chrome:allowcert",
+            "about:memory",
+            "resource://file",
+            "other://a.example",
+            "ws://a.example",
+        ] {
+            let load = request(refused, RequestMode::NoCors);
+            assert!(between.fetch(load).is_none(), "{refused}");
+            give(refused);
+            assert!(between.fetch(page_load(refused)).is_none(), "{refused}");
+        }
+        for allowed in ["data:text/plain,hi", "about:blank", "http://a.example"] {
+            let load = request(allowed, RequestMode::NoCors);
+            assert!(between.fetch(load).is_some(), "{allowed}");
+            // The browser doesn't ask the network for blank pages.
+            give(allowed);
+            let page = between.fetch(page_load(allowed));
+            assert_eq!(page.is_some(), allowed != "about:blank", "{allowed}");
+        }
+    }
+
+    #[test]
+    fn pages_without_an_origin_have_no_storage() {
+        let between = between();
+        let (sender, answer) = generic_channel::channel().unwrap();
+        let question = WebStorageThreadMsg::Length(
+            sender,
+            WebStorageType::Local,
+            TEST_WEBVIEW_ID,
+            ImmutableOrigin::new_opaque(),
+        );
+        GenericSend::send(&between.page.storage, question).unwrap();
+        assert!(answer.recv().is_err());
+        assert!(between.web_storage.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_process_cant_overwrite_the_session_of_a_tab() {
+        let between = between();
+        let copy = || {
+            let (sender, answer) = generic_channel::channel().unwrap();
+            let message = WebStorageThreadMsg::Clone {
+                sender,
+                src: TEST_WEBVIEW_ID,
+                dest: TEST_WEBVIEW_ID,
+            };
+            GenericSend::send(&between.page.storage, message).unwrap();
+            answer
+        };
+        assert!(copy().recv().is_err());
+        assert!(between.web_storage.try_recv().is_err());
+
+        // A tab that the page has just opened gets a copy once.
+        between
+            .claims
+            .add_new_tab(TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID, TEST_WEBVIEW_ID);
+        let answer = copy();
+        let WebStorageThreadMsg::Clone { sender, .. } = between.web_storage.recv().unwrap() else {
+            panic!("expected the message");
+        };
+        sender.send(()).unwrap();
+        assert!(answer.recv().is_ok());
+        assert!(copy().recv().is_err());
+    }
+
+    #[test]
+    fn history_states_of_other_sites_are_refused() {
+        let between = between();
+        let state = |namespace_id| HistoryStateId {
+            namespace_id,
+            index: Index::new(1).unwrap(),
+        };
+        let (own, other) = (state(OWN_NAMESPACE), state(PipelineNamespaceId(78)));
+        let set = |id| between.network(CoreResourceMsg::SetHistoryState(id, vec![1]));
+        let get = |id| {
+            let (sender, answer) = generic_channel::channel().unwrap();
+            let passed = between.network(CoreResourceMsg::GetHistoryState(id, sender));
+            (passed, answer)
+        };
+        assert!(set(other).is_none());
+        assert_eq!(get(other).1.recv().unwrap(), None);
+        assert!(set(own).is_some());
+        let (Some(CoreResourceMsg::GetHistoryState(_, sender)), answer) = get(own) else {
+            panic!("expected the question");
+        };
+        sender.send(Some(vec![1])).unwrap();
+        assert_eq!(answer.recv().unwrap(), Some(vec![1]));
+
+        let remove = CoreResourceMsg::RemoveHistoryStates(vec![other, own]);
+        assert!(matches!(
+            between.network(remove),
+            Some(CoreResourceMsg::RemoveHistoryStates(ids)) if ids == [own]
+        ));
+    }
+
+    #[test]
+    fn cookie_stores_belong_to_a_process() {
+        let between = between();
+        let store = |namespace_id| CookieStoreId {
+            namespace_id,
+            index: Index::new(1).unwrap(),
+        };
+        let (own, other) = (store(OWN_NAMESPACE), store(PipelineNamespaceId(78)));
+        let listen = |id| {
+            let page = GenericCallback::new(|_| {}).unwrap();
+            between.network(CoreResourceMsg::NewCookieListener(id, page, url(OWN)))
+        };
+        let read = |id| {
+            between.network(CoreResourceMsg::GetAllCookieDataForUrlAsync(
+                id,
+                url(OWN),
+                None,
+            ))
+        };
+        assert!(listen(other).is_none());
+        assert!(read(other).is_none());
+        assert!(
+            between
+                .network(CoreResourceMsg::RemoveCookieListener(other))
+                .is_none()
+        );
+        assert!(listen(own).is_some());
+        assert!(read(own).is_some());
+
+        // The page can't take its listener away itself if its process was stopped.
+        let Between { page, network, .. } = between;
+        drop(page);
+        loop {
+            match network.recv().unwrap() {
+                CoreResourceMsg::RemoveCookieListener(id) => break assert_eq!(id, own),
+                CoreResourceMsg::Cancel(_) => {}
+                _ => panic!("expected the end of the listener"),
+            }
+        }
+    }
+
+    #[test]
+    fn tokens_for_files_end_with_the_process() {
+        let between = between();
+        let (file, token) = (Uuid::new_v4(), Uuid::new_v4());
+        let end = |token| {
+            CoreResourceMsg::RevokeTokenForFile(BlobTokenRevocationRequest {
+                token,
+                blob_id: file,
+            })
+        };
+        assert!(between.network(end(token)).is_none());
+
+        let (sender, answer) = generic_channel::channel().unwrap();
+        let question = FileManagerThreadMsg::GetTokenForFile(file, sender);
+        let Some(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(_, sender))) =
+            between.network(CoreResourceMsg::ToFileManager(question))
+        else {
+            panic!("expected the question");
+        };
+        let (unused, _) = generic_channel::channel().unwrap();
+        sender
+            .send(GetTokenForFileReply {
+                token: Some(token),
+                revoke_sender: unused.clone(),
+                refresh_sender: unused,
+            })
+            .unwrap();
+        assert_eq!(answer.recv().unwrap().token, Some(token));
+
+        let Between { page, network, .. } = between;
+        drop(page);
+        loop {
+            match network.recv().unwrap() {
+                CoreResourceMsg::RevokeTokenForFile(request) => {
+                    break assert_eq!((request.blob_id, request.token), (file, token));
+                }
+                CoreResourceMsg::Cancel(_) => {}
+                _ => panic!("expected the end of the token"),
+            }
+        }
+    }
+
+    #[test]
+    fn parts_of_parts_of_files_have_a_limit() {
+        let between = between();
+        let mut file = Uuid::new_v4();
+        let mut made = 0;
+        loop {
+            let (sender, answer) = generic_channel::channel().unwrap();
+            let slice = FileManagerThreadMsg::AddSlicedURLEntry(
+                file,
+                RelativePos::full_range(),
+                sender,
+                origin(OWN),
+            );
+            let Some(passed) = between.network(CoreResourceMsg::ToFileManager(slice)) else {
+                assert!(answer.recv().unwrap().is_err());
+                break;
+            };
+            let CoreResourceMsg::ToFileManager(FileManagerThreadMsg::AddSlicedURLEntry(
+                _,
+                _,
+                sender,
+                _,
+            )) = passed
+            else {
+                panic!("expected the question");
+            };
+            sender.send(Ok(Uuid::new_v4())).unwrap();
+            file = answer.recv().unwrap().unwrap();
+            made += 1;
+            assert!(made < 100, "there's no limit");
+        }
+        assert!(made > 1);
     }
 }

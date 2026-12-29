@@ -4,21 +4,26 @@
 
 //! Which page loads a process may start, and how a load changes when it moves to another site.
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use headers::HeaderMapExt;
 use http::Method;
 use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION,
     CONTENT_TYPE,
 };
+use net::http_loader::determine_requests_referrer;
+use net_traits::ReferrerPolicy;
+use net_traits::pub_domains::registered_domain_name;
+use net_traits::request::{InsecureRequestsPolicy, Referrer};
 use net_traits::response::ResponseInit;
-use net_traits::{NetworkError, ReferrerPolicy};
 use servo_base::id::PipelineId;
 use servo_constellation_traits::{LoadData, LoadOrigin};
-use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use servo_url::ServoUrl;
 
+use crate::gate::has_simple_type;
 use crate::site::{Site, is_blank_or_srcdoc};
 
-/// Whether a page of `site` may start this load.
+/// Whether a page of `site` may start this load. `owns` says whether the process has a page.
 pub(crate) fn check_load(
     load_data: &LoadData,
     site: &Site,
@@ -34,26 +39,124 @@ pub(crate) fn check_load(
     if !load_data.creator_pipeline_id.is_none_or(owns) {
         return Err("it's in the name of a page in another process");
     }
-    // The result of a script is shown as the page that has this address.
-    if load_data.js_eval_result.is_some()
-        && !is_blank_or_srcdoc(&load_data.url)
-        && !site.may_show(&load_data.url)
-    {
+    if load_data.js_eval_result.is_some() && !may_replace(load_data, site) {
         return Err("it would change a page of another site");
     }
-    if load_data.url.scheme() == "file" && !site.is_file() {
-        return Err("websites can't open local files");
+    if load_data.is_initial_about_blank && load_data.url.as_str() != "about:blank" {
+        return Err("only a blank page can be the first one");
+    }
+    match load_data.url.scheme() {
+        "file" if !site.is_file() => return Err("websites can't open local files"),
+        // Honest pages run these themselves, and only load the result.
+        "javascript" => return Err("a script isn't a page"),
+        _ => {}
+    }
+    // The text would show at the address of another site.
+    if load_data.crash.is_some() {
+        return Err("only the browser itself can say that a page crashed");
+    }
+    check_request(load_data)
+}
+
+/// The result of a script is shown as the page that has the address of the load.
+fn may_replace(load_data: &LoadData, site: &Site) -> bool {
+    let url = &load_data.url;
+    is_blank_or_srcdoc(url) ||
+        site.may_act_as(&url.origin()) ||
+        // A sandboxed page may change itself, but the result has to stay sandboxed.
+        (is_sandboxed(load_data) && registered_domain_name(url).is_some() && site.may_show(url))
+}
+
+pub(crate) fn is_sandboxed(load_data: &LoadData) -> bool {
+    load_data
+        .creation_sandboxing_flag_set
+        .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+}
+
+/// Another site can get this request with its cookies, and without being asked first. So it has
+/// to be one that a link or a form can send.
+fn check_request(load_data: &LoadData) -> Result<(), &'static str> {
+    let has_body = match load_data.method {
+        Method::GET => false,
+        Method::POST => true,
+        _ => return Err("links and forms can't send this kind of request"),
+    };
+    if load_data.data.is_some() && !has_body {
+        return Err("this kind of request has no content");
+    }
+    // The result of a script comes with its own type, and isn't sent anywhere.
+    let is_sent = load_data.js_eval_result.is_none();
+    let headers = &load_data.headers;
+    if headers.len() > 1
+        || headers.keys().any(|name| name != CONTENT_TYPE)
+        || (is_sent && !has_simple_type(headers))
+    {
+        return Err("links and forms can't send these headers");
     }
     Ok(())
 }
 
-/// Changes a load as the answer of the server asks, like the network code does for redirects
-/// within a site: <https://fetch.spec.whatwg.org/#concept-http-redirect-fetch>.
-pub(crate) fn follow(
+/// Takes out what only an honest mistake or a taken-over page can put into a load.
+pub(crate) fn clean_load(
     load_data: &mut LoadData,
-    answer: &ResponseInit,
-    location: ServoUrl,
-) -> Result<(), NetworkError> {
+    site: &Site,
+    still_exists: impl Fn(PipelineId) -> bool,
+) {
+    // The page that made it can have closed in the meantime. Without it, the new page gets a
+    // process of its own if it can't be in that of the page around it.
+    load_data.creator_pipeline_id = load_data.creator_pipeline_id.filter(|id| still_exists(*id));
+    if let Referrer::Client(url) | Referrer::ReferrerUrl(url) = &load_data.referrer {
+        let is_own = registered_domain_name(url).is_some()
+            && (site.may_show(url) || site.may_use_data_of(url));
+        if !is_own {
+            load_data.referrer = Referrer::NoReferrer;
+        }
+    }
+}
+
+/// Leaves only as much of the referrer as the site that gets the load may see. The network code
+/// does this too, but only after the process of that site has the load.
+pub(crate) fn shorten_referrer(load_data: &mut LoadData) {
+    if !matches!(load_data.url.scheme(), "http" | "https") {
+        return;
+    }
+    let policy = match load_data.referrer_policy {
+        ReferrerPolicy::EmptyString => load_data
+            .policy_container
+            .as_ref()
+            .map(|container| container.get_referrer_policy())
+            .unwrap_or_default(),
+        policy => policy,
+    };
+    let mut target = load_data.url.clone();
+    if load_data.inherited_insecure_requests_policy == Some(InsecureRequestsPolicy::Upgrade) {
+        // If the network code doesn't use https after all, it takes the referrer out.
+        let _ = target.as_mut_url().set_scheme("https");
+    }
+    load_data.referrer = match std::mem::replace(&mut load_data.referrer, Referrer::NoReferrer) {
+        Referrer::NoReferrer => None,
+        Referrer::Client(url) | Referrer::ReferrerUrl(url) => {
+            determine_requests_referrer(policy, url, target)
+        }
+    }
+    .map_or(Referrer::NoReferrer, Referrer::ReferrerUrl);
+}
+
+/// Changes the address of a load that brings a page back.
+pub(crate) fn change_address(load_data: &mut LoadData, url: ServoUrl) {
+    // The page can say that it has another address, but its text isn't what is there.
+    if !load_data.url.is_equal_excluding_fragments(&url)
+        && load_data.js_eval_result.take().is_some()
+    {
+        load_data.crash = None;
+        load_data.headers.clear();
+    }
+    load_data.url = url;
+}
+
+/// Changes a load as the answer of the server asks, like the network code does:
+/// <https://fetch.spec.whatwg.org/#concept-http-redirect-fetch>.
+pub(crate) fn follow(load_data: &mut LoadData, answer: &ResponseInit, location: ServoUrl) {
     let becomes_get = match answer.status_code {
         301 | 302 => load_data.method == Method::POST,
         303 => load_data.method != Method::GET && load_data.method != Method::HEAD,
@@ -72,37 +175,30 @@ pub(crate) fn follow(
             load_data.headers.remove(name);
         }
     }
-    if let Some(body) = &mut load_data.data {
-        if body.source_is_null() {
-            return Err(NetworkError::ConnectionFailure);
-        }
-        body.extract_source();
-    }
     load_data.headers.remove(AUTHORIZATION);
 
+    // The server can only choose what the next one sees of what it was shown itself.
+    shorten_referrer(load_data);
     let policy: ReferrerPolicy = answer.headers.typed_get::<headers::ReferrerPolicy>().into();
     if policy != ReferrerPolicy::EmptyString {
         load_data.referrer_policy = policy;
     }
 
-    // From here on the request isn't only up to the page that started it, so it's no longer in
-    // that page's name. If the page's own server sent it on, it still is.
-    if let LoadOrigin::Script(origin) = &load_data.load_origin
-        && *origin.immutable() != load_data.url.origin()
-    {
-        load_data.load_origin =
-            LoadOrigin::Script(MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot());
-    }
-
     load_data.url = location;
     load_data.container_document_encoding = None;
-    Ok(())
+    // These are for pages that don't come from a server.
+    load_data.about_base_url = None;
+    load_data.creator_pipeline_id = None;
+    load_data.js_eval_result = None;
+    load_data.srcdoc.clear();
+    load_data.crash = None;
 }
 
 #[cfg(test)]
 mod tests {
     use http::{HeaderMap, HeaderValue};
     use servo_base::id::TEST_PIPELINE_ID;
+    use servo_url::{ImmutableOrigin, MutableOrigin};
 
     use super::*;
 
@@ -150,6 +246,10 @@ mod tests {
         other_page.creator_pipeline_id = Some(TEST_PIPELINE_ID);
         assert!(check(&other_page).is_err());
 
+        let mut crash = load("https://a.example", "https://b.example");
+        crash.crash = Some("text".to_owned());
+        assert!(check(&crash).is_err());
+
         let mut script = load("https://a.example", "https://b.example");
         script.js_eval_result = Some("changed".to_owned());
         assert!(check(&script).is_err());
@@ -171,8 +271,7 @@ mod tests {
             &mut same_method,
             &redirect(307, HeaderMap::new()),
             url("https://b.example"),
-        )
-        .unwrap();
+        );
         assert_eq!(same_method.url, url("https://b.example"));
         assert_eq!(same_method.method, Method::POST);
         assert!(same_method.headers.contains_key(CONTENT_TYPE));
@@ -182,40 +281,136 @@ mod tests {
             &mut load_data,
             &redirect(302, HeaderMap::new()),
             url("https://b.example"),
-        )
-        .unwrap();
+        );
         assert_eq!(load_data.method, Method::GET);
         assert!(load_data.headers.is_empty());
     }
 
     #[test]
-    fn only_the_first_server_speaks_for_the_page() {
-        let is_named = |load_data: &LoadData| match &load_data.load_origin {
-            LoadOrigin::Script(origin) => origin.immutable().is_tuple(),
-            _ => panic!("the page started this load"),
+    fn a_page_only_sends_what_a_form_can_send() {
+        let site = Site::for_load(&load("https://a.example", "https://a.example"));
+        let check = |load_data: &LoadData| check_load(load_data, &site, &|_| false);
+        let with_type = |content_type| {
+            let mut form = load("https://a.example", "https://b.example");
+            form.method = Method::POST;
+            form.headers
+                .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+            form
         };
-        let policy = HeaderMap::from_iter([(
+        for form in [
+            "application/x-www-form-urlencoded",
+            "multipart/form-data; boundary=x",
+            "text/plain",
+        ] {
+            assert_eq!(check(&with_type(form)), Ok(()));
+        }
+        assert!(check(&with_type("application/json")).is_err());
+
+        let mut other_method = with_type("text/plain");
+        other_method.method = Method::DELETE;
+        assert!(check(&other_method).is_err());
+        let mut other_header = with_type("text/plain");
+        other_header
+            .headers
+            .insert(AUTHORIZATION, HeaderValue::from_static("made up"));
+        assert!(check(&other_header).is_err());
+
+        let mut two_types = with_type("text/plain");
+        two_types
+            .headers
+            .append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        assert!(check(&two_types).is_err());
+    }
+
+    #[test]
+    fn a_page_cannot_ask_the_browser_to_break_its_rules() {
+        let site = Site::for_load(&load("https://a.example", "https://a.example"));
+        let check = |load_data: &LoadData| check_load(load_data, &site, &|_| false);
+        let mut first = load("https://a.example", "https://b.example");
+        first.is_initial_about_blank = true;
+        assert!(check(&first).is_err());
+        first.url = url("about:blank");
+        assert_eq!(check(&first), Ok(()));
+        assert!(check(&load("https://a.example", "javascript:1")).is_err());
+    }
+
+    #[test]
+    fn a_script_result_only_replaces_pages_of_the_process() {
+        let mut sandboxed = load("https://a.example", "https://a.example");
+        sandboxed.creation_sandboxing_flag_set = SandboxingFlagSet::all();
+        let site = Site::for_load(&sandboxed);
+        let mut script = load("https://a.example", "https://a.example");
+        script.load_origin =
+            LoadOrigin::Script(MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot());
+        script.js_eval_result = Some("changed".to_owned());
+
+        // It has the address of the site, but not the right to its data.
+        assert!(check_load(&script, &site, &|_| false).is_err());
+        script.creation_sandboxing_flag_set = SandboxingFlagSet::all();
+        assert_eq!(check_load(&script, &site, &|_| false), Ok(()));
+        script.url = url("https://b.example");
+        assert!(check_load(&script, &site, &|_| false).is_err());
+        script.url = url("blob:https://b.example/1");
+        assert!(check_load(&script, &site, &|_| false).is_err());
+    }
+
+    #[test]
+    fn a_redirect_takes_nothing_of_the_first_page_along() {
+        let mut load_data = load("https://a.example", "https://b.example/go");
+        load_data.js_eval_result = Some("text".to_owned());
+        load_data.srcdoc = "text".to_owned();
+        load_data.crash = Some("text".to_owned());
+        load_data.creator_pipeline_id = Some(TEST_PIPELINE_ID);
+        load_data.referrer = Referrer::ReferrerUrl(url("https://a.example/private?1"));
+        let any_address = HeaderMap::from_iter([(
             http::header::REFERRER_POLICY,
-            HeaderValue::from_static("no-referrer"),
+            HeaderValue::from_static("unsafe-url"),
         )]);
-
-        let mut own = load("https://a.example", "https://a.example/go");
         follow(
-            &mut own,
-            &redirect(302, policy),
-            url("https://b.example/go"),
-        )
-        .unwrap();
-        assert!(is_named(&own));
-        assert_eq!(own.referrer_policy, ReferrerPolicy::NoReferrer);
-
-        follow(
-            &mut own,
-            &redirect(302, HeaderMap::new()),
+            &mut load_data,
+            &redirect(302, any_address),
             url("https://c.example"),
-        )
-        .unwrap();
-        assert!(!is_named(&own));
-        assert_eq!(own.referrer_policy, ReferrerPolicy::NoReferrer);
+        );
+        assert_eq!(load_data.js_eval_result, None);
+        assert_eq!(load_data.srcdoc, "");
+        assert_eq!(load_data.crash, None);
+        assert_eq!(load_data.creator_pipeline_id, None);
+        let Referrer::ReferrerUrl(referrer) = load_data.referrer else {
+            panic!("expected an address");
+        };
+        assert_eq!(referrer, url("https://a.example"));
+    }
+
+    #[test]
+    fn a_load_only_names_the_site_of_its_page() {
+        let site = Site::for_load(&load("https://a.example", "https://a.example"));
+        let referrer_after = |referrer: &str| {
+            let mut load_data = load("https://a.example", "https://b.example");
+            load_data.referrer = Referrer::Client(url(referrer));
+            load_data.creator_pipeline_id = Some(TEST_PIPELINE_ID);
+            clean_load(&mut load_data, &site, |_| false);
+            // The page that made it has closed.
+            assert_eq!(load_data.creator_pipeline_id, None);
+            shorten_referrer(&mut load_data);
+            load_data.referrer
+        };
+        assert_eq!(
+            referrer_after("https://www.a.example/private"),
+            Referrer::ReferrerUrl(url("https://www.a.example"))
+        );
+        for other in ["https://b.example/page", "foo://b.example/page"] {
+            assert_eq!(referrer_after(other), Referrer::NoReferrer);
+        }
+    }
+
+    #[test]
+    fn a_script_result_stays_at_its_address() {
+        let mut script = load("https://a.example", "https://a.example/page");
+        script.js_eval_result = Some("text".to_owned());
+        change_address(&mut script, url("https://a.example/page#part"));
+        assert!(script.js_eval_result.is_some());
+        change_address(&mut script, url("https://a.example/other"));
+        assert_eq!(script.js_eval_result, None);
+        assert_eq!(script.url, url("https://a.example/other"));
     }
 }

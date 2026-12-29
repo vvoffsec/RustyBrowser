@@ -4,10 +4,14 @@
 
 //! Tokens that keep files and blobs alive while something still loads them.
 //!
-//! A token travels between processes together with a channel for renewing and ending it. This is
-//! that channel, instead of a direct one to the network code. The network code relies on nobody
-//! renewing a token of a file that is gone, so it's never asked to. Instead, the token that is
-//! already there is shared, and ends when everyone who has it is done.
+//! A token travels between processes together with a channel for renewing and ending it. For a
+//! page process that's a channel to its checkpoint, which asks here. All checkpoints share this
+//! thread, so it never sends to a page itself.
+//!
+//! The network code relies on nobody renewing a token of a file that is gone, so it's never asked
+//! to. It's asked for a new token instead, because it ends the token of a load by itself when the
+//! load is done. It only gives out new ones while the file has an address. After that, the newest
+//! token that is still there is shared, and ends when everyone who has it is done.
 
 use std::collections::HashMap;
 use std::thread;
@@ -44,8 +48,8 @@ pub(crate) fn start(network: CoreResourceThread) -> Result<CoreResourceThread, S
 struct BlobTokens {
     network: CoreResourceThread,
     own_channel: CoreResourceThread,
-    /// For each file, its tokens and how many holders each one has.
-    holders: HashMap<Uuid, HashMap<Uuid, usize>>,
+    /// For each file, its tokens and how many holders each one has, the newest last.
+    holders: HashMap<Uuid, Vec<(Uuid, usize)>>,
 }
 
 impl BlobTokens {
@@ -60,7 +64,10 @@ impl BlobTokens {
                 });
             }
             CoreResourceMsg::RefreshTokenForFile(request) => {
-                let token = self.share_token(request.blob_id);
+                let file = request.blob_id;
+                let token = self
+                    .new_token(file)
+                    .unwrap_or_else(|| self.share_token(file));
                 let _ = request.new_token_sender.send(token);
             }
             CoreResourceMsg::RevokeTokenForFile(request) => {
@@ -77,12 +84,7 @@ impl BlobTokens {
             .send(CoreResourceMsg::ToFileManager(question))
             .ok()?;
         let token = receiver.recv().ok()?.token?;
-        *self
-            .holders
-            .entry(file)
-            .or_default()
-            .entry(token)
-            .or_default() += 1;
+        self.holders.entry(file).or_default().push((token, 1));
         Some(token)
     }
 
@@ -90,7 +92,7 @@ impl BlobTokens {
         match self
             .holders
             .get_mut(&file)
-            .and_then(|tokens| tokens.iter_mut().next())
+            .and_then(|tokens| tokens.last_mut())
         {
             Some((token, holders)) => {
                 *holders += 1;
@@ -105,14 +107,14 @@ impl BlobTokens {
         let Some(tokens) = self.holders.get_mut(&file) else {
             return;
         };
-        let Some(holders) = tokens.get_mut(&token) else {
+        let Some(index) = tokens.iter().position(|(other, _)| *other == token) else {
             return;
         };
-        *holders -= 1;
-        if *holders > 0 {
+        tokens[index].1 -= 1;
+        if tokens[index].1 > 0 {
             return;
         }
-        tokens.remove(&token);
+        tokens.remove(index);
         if tokens.is_empty() {
             self.holders.remove(&file);
         }
@@ -123,8 +125,11 @@ impl BlobTokens {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::{self, Receiver};
+
     use net_traits::{BlobTokenRefreshRequest, BlobTokenRevocationRequest};
-    use servo_base::generic_channel::GenericReceiver;
 
     use super::*;
 
@@ -147,34 +152,68 @@ mod tests {
             .unwrap();
     }
 
-    fn next(network: &GenericReceiver<CoreResourceMsg>) -> FileManagerThreadMsg {
-        match network.recv().unwrap() {
-            CoreResourceMsg::ToFileManager(message) => message,
-            _ => panic!("the network code can't deal with this message"),
-        }
+    /// Network code that gives out tokens for a file as long as its address is valid. Returns what
+    /// else it gets.
+    fn network(is_valid: Arc<AtomicBool>) -> (CoreResourceThread, Receiver<FileManagerThreadMsg>) {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let channel: CoreResourceThread = sender.clone();
+        let (others, other_messages) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(message) = receiver.recv() {
+                match message {
+                    CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(
+                        _,
+                        answer,
+                    )) => {
+                        let _ = answer.send(GetTokenForFileReply {
+                            token: is_valid.load(Ordering::SeqCst).then(Uuid::new_v4),
+                            revoke_sender: channel.clone(),
+                            refresh_sender: channel.clone(),
+                        });
+                    }
+                    CoreResourceMsg::ToFileManager(message) => {
+                        let _ = others.send(message);
+                    }
+                    _ => panic!("the network code can't deal with this message"),
+                }
+            }
+        });
+        (sender, other_messages)
     }
 
-    #[test]
-    fn a_token_ends_with_its_last_holder() {
-        let (network_sender, network) = generic_channel::channel().unwrap();
-        let channel = start(network_sender.clone()).unwrap();
-        let (file, token) = (Uuid::new_v4(), Uuid::new_v4());
-
+    fn get(channel: &CoreResourceThread, file: Uuid) -> Option<Uuid> {
         let (sender, answer) = generic_channel::channel().unwrap();
         let question = FileManagerThreadMsg::GetTokenForFile(file, sender);
         channel
             .send(CoreResourceMsg::ToFileManager(question))
             .unwrap();
-        let FileManagerThreadMsg::GetTokenForFile(asked, reply) = next(&network) else {
-            panic!("expected a question about the file");
-        };
-        assert_eq!(asked, file);
-        let _ = reply.send(GetTokenForFileReply {
-            token: Some(token),
-            revoke_sender: network_sender.clone(),
-            refresh_sender: network_sender,
-        });
-        assert_eq!(answer.recv().unwrap().token, Some(token));
+        answer.recv().unwrap().token
+    }
+
+    #[test]
+    fn each_load_has_a_token_of_its_own() {
+        let is_valid = Arc::new(AtomicBool::new(true));
+        let (network, _messages) = network(is_valid.clone());
+        let channel = start(network).unwrap();
+        let file = Uuid::new_v4();
+        let first = get(&channel, file).unwrap();
+        // The network code ends the token of a load by itself, so nobody else may have it.
+        let second = refresh(&channel, file);
+        assert_ne!(first, second);
+        // There are no new ones after the address has ended. The newest is the least likely to
+        // have been used.
+        is_valid.store(false, Ordering::SeqCst);
+        assert_eq!(refresh(&channel, file), second);
+    }
+
+    #[test]
+    fn a_token_ends_with_its_last_holder() {
+        let is_valid = Arc::new(AtomicBool::new(true));
+        let (network, messages) = network(is_valid.clone());
+        let channel = start(network).unwrap();
+        let file = Uuid::new_v4();
+        let token = get(&channel, file).unwrap();
+        is_valid.store(false, Ordering::SeqCst);
 
         assert_eq!(refresh(&channel, file), token);
         end(&channel, file, Uuid::new_v4());
@@ -183,16 +222,16 @@ mod tests {
         end(&channel, file, token);
         end(&channel, file, token);
         assert!(matches!(
-            next(&network),
+            messages.recv().unwrap(),
             FileManagerThreadMsg::RevokeTokenForFile(ended, id) if ended == token && id == file
         ));
 
-        // The network code never hears of tokens for files that it doesn't have.
+        // Nobody has a token now, so there's none to share.
         assert_ne!(refresh(&channel, file), token);
         end(&channel, file, token);
         let (sender, _receiver) = generic_channel::oneshot().unwrap();
         channel.send(CoreResourceMsg::Exit(sender)).unwrap();
         refresh(&channel, file);
-        assert!(network.try_recv().is_err());
+        assert!(messages.try_recv().is_err());
     }
 }

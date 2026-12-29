@@ -1,14 +1,15 @@
 //! The browser window and the web page inside it.
 
 use std::cell::{Cell, RefCell};
+use std::io::Write;
 use std::rc::Rc;
 use std::time::Duration;
 
 use euclid::Scale;
 use servo::{
-    Cursor, DevicePoint, EventLoopWaker, InputEvent, LoadStatus, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, NavigationRequest, Opts, PermissionRequest, Preferences,
-    RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent,
+    Cursor, DevicePoint, EventLoopWaker, InputEvent, MouseButtonAction, MouseButtonEvent,
+    MouseMoveEvent, NavigationRequest, Opts, PermissionRequest, Preferences, RenderingContext,
+    Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent,
     WindowRenderingContext,
 };
 use url::Url;
@@ -19,7 +20,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
-use crate::{input, lifetime, policy};
+use crate::{input, lifetime, policy, shown_text};
 
 /// Sent to the window's event loop when Servo has work to do there.
 #[derive(Debug)]
@@ -53,6 +54,8 @@ struct Browser {
     start_url: Url,
     pointer: Cell<DevicePoint>,
     modifiers: Cell<ModifiersState>,
+    /// Whether the page's address or title changed since the window's title was set.
+    title_changed: Cell<bool>,
 }
 
 impl App {
@@ -84,6 +87,8 @@ impl Browser {
             .opts(Opts {
                 // Run web content outside the process that owns the window and the network.
                 multiprocess: true,
+                // Otherwise a page that panics takes the whole browser down.
+                hard_fail: false,
                 // Keep cookies and site data only until the browser closes.
                 temporary_storage: true,
                 ..Opts::default()
@@ -97,7 +102,6 @@ impl Browser {
             })
             .event_loop_waker(Box::new(waker))
             .build();
-        servo.setup_logging();
 
         let browser = Rc::new(Self {
             window,
@@ -107,6 +111,7 @@ impl Browser {
             start_url: start_url.clone(),
             pointer: Cell::new(DevicePoint::zero()),
             modifiers: Cell::new(ModifiersState::empty()),
+            title_changed: Cell::new(false),
         });
         let webview = WebViewBuilder::new(&browser.servo, browser.rendering_context.clone())
             .url(start_url)
@@ -153,16 +158,18 @@ impl Browser {
         true
     }
 
-    /// The title always includes the site, since there is no address bar yet.
-    fn update_title(&self, webview: &WebView) {
-        let site = match webview.url() {
-            Some(url) if url.has_host() => url.origin().ascii_serialization(),
-            Some(url) => url.scheme().to_owned(),
-            None => String::new(),
-        };
-        let title = webview.page_title().unwrap_or_default();
-        self.window
-            .set_title(&format!("[{site}] {title} - RustyBrowser"));
+    /// Lets Servo handle everything that waits, and shows the result.
+    fn spin_event_loop(&self) {
+        self.servo.spin_event_loop();
+        // The title and the address come in separate messages. Only after all of them do they
+        // surely belong to the same page.
+        if self.title_changed.take()
+            && let Some(webview) = self.webview()
+        {
+            let title = webview.page_title();
+            let title = shown_text::window_title(webview.url().as_ref(), title.as_deref());
+            self.window.set_title(&title);
+        }
     }
 }
 
@@ -171,16 +178,12 @@ impl WebViewDelegate for Browser {
         self.window.request_redraw();
     }
 
-    fn notify_url_changed(&self, webview: WebView, _: Url) {
-        self.update_title(&webview);
+    fn notify_url_changed(&self, _: WebView, _: Url) {
+        self.title_changed.set(true);
     }
 
-    fn notify_page_title_changed(&self, webview: WebView, _: Option<String>) {
-        self.update_title(&webview);
-    }
-
-    fn notify_load_status_changed(&self, webview: WebView, _: LoadStatus) {
-        self.update_title(&webview);
+    fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
+        self.title_changed.set(true);
     }
 
     fn notify_cursor_changed(&self, _: WebView, cursor: Cursor) {
@@ -188,16 +191,21 @@ impl WebViewDelegate for Browser {
         self.window.set_cursor(input::cursor_icon(cursor));
     }
 
+    /// Servo shows a crash page in the place of the page, or of the frame if only that crashed.
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
-        eprintln!("The page crashed: {reason}");
-        self.window.set_title("Page crashed - RustyBrowser");
+        // The reason can come from the page.
+        log(&format!(
+            "A page crashed: {}",
+            shown_text::clean(&reason, 1000)
+        ));
     }
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
         if policy::page_may_navigate_to(&request.url, &self.start_url) {
             request.allow();
         } else {
-            eprintln!("Blocked navigation to {}", request.url);
+            let address = shown_text::clean(request.url.as_str(), 1000);
+            log(&format!("Blocked navigation to {address}"));
             request.deny();
         }
     }
@@ -206,6 +214,11 @@ impl WebViewDelegate for Browser {
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
         request.deny();
     }
+}
+
+/// `eprintln!` would end the browser if nobody reads its log any more.
+fn log(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 impl ApplicationHandler<Wake> for App {
@@ -221,7 +234,7 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
         if let Some(browser) = &self.browser {
-            browser.servo.spin_event_loop();
+            browser.spin_event_loop();
         }
     }
 
@@ -280,6 +293,6 @@ impl ApplicationHandler<Wake> for App {
             }
             _ => {}
         }
-        browser.servo.spin_event_loop();
+        browser.spin_event_loop();
     }
 }

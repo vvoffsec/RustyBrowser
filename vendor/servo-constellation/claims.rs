@@ -1,0 +1,316 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+//! Who may use what the browser keeps under a number or an id. The network and storage code
+//! gives it to anyone who names the right one, so the checkpoints look here first. There is one
+//! list for all checkpoints, because a site can move between processes.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
+use uuid::Uuid;
+
+use crate::site::Site;
+
+/// How many states of `history.pushState` are kept for a site, and how many bytes in all. After
+/// that the oldest ones are given up.
+const MOST_STATES: usize = 1000;
+const MOST_STATE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How often a part of a file can be made from a part of a file. Reading one takes a step for
+/// each of them.
+const MOST_NESTED_SLICES: usize = 16;
+
+/// Who a history state belongs to. A page that someone goes back to can be in a new process, so
+/// it belongs to the site, unless there is none.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum StateOwner {
+    Site { site: Site, is_private: bool },
+    Process(ScriptEventLoopId),
+}
+
+impl StateOwner {
+    pub(crate) fn new(process: ScriptEventLoopId, site: &Site, is_private: bool) -> Self {
+        if site.is_nobody() {
+            Self::Process(process)
+        } else {
+            Self::Site {
+                site: site.clone(),
+                is_private,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Claims(Arc<Mutex<Lists>>);
+
+#[derive(Default)]
+struct Lists {
+    /// The process that makes its own ids with each namespace.
+    namespaces: HashMap<PipelineNamespaceId, ScriptEventLoopId>,
+    /// The states of each owner with their sizes, the oldest first.
+    states: HashMap<StateOwner, VecDeque<(HistoryStateId, usize)>>,
+    /// Which files are parts of other files, and how many steps it is to a whole one.
+    slices: HashMap<Uuid, usize>,
+    /// Tabs that a process has just opened from another tab.
+    new_tabs: HashSet<(ScriptEventLoopId, WebViewId, WebViewId)>,
+}
+
+impl Claims {
+    fn lists(&self) -> MutexGuard<'_, Lists> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn add_namespace(&self, id: PipelineNamespaceId, process: ScriptEventLoopId) {
+        self.lists().namespaces.insert(id, process);
+    }
+
+    /// Whether `process` makes the ids in this namespace.
+    pub(crate) fn has_namespace(
+        &self,
+        process: ScriptEventLoopId,
+        id: PipelineNamespaceId,
+    ) -> bool {
+        self.lists().namespaces.get(&id) == Some(&process)
+    }
+
+    /// Forgets the processes that have ended.
+    pub(crate) fn keep_only(&self, running: &HashSet<ScriptEventLoopId>) {
+        let mut lists = self.lists();
+        lists
+            .namespaces
+            .retain(|_, process| running.contains(process));
+        lists
+            .new_tabs
+            .retain(|(process, ..)| running.contains(process));
+    }
+
+    /// Notes that `owner` keeps a state under this id. Returns the states that have to go to
+    /// make room for it, or None if the id isn't one that `process` may use.
+    pub(crate) fn set_state(
+        &self,
+        owner: &StateOwner,
+        process: ScriptEventLoopId,
+        id: HistoryStateId,
+        size: usize,
+    ) -> Option<Vec<HistoryStateId>> {
+        let mut lists = self.lists();
+        let is_new = !lists.has_state(owner, id);
+        if size > MOST_STATE_BYTES
+            || (is_new && lists.namespaces.get(&id.namespace_id) != Some(&process))
+        {
+            return None;
+        }
+
+        let states = lists.states.entry(owner.clone()).or_default();
+        states.retain(|(other, _)| *other != id);
+        states.push_back((id, size));
+        let mut bytes: usize = states.iter().map(|(_, size)| size).sum();
+        let mut given_up = vec![];
+        while (states.len() > MOST_STATES || bytes > MOST_STATE_BYTES)
+            && let Some((oldest, size)) = states.pop_front()
+        {
+            bytes -= size;
+            given_up.push(oldest);
+        }
+        Some(given_up)
+    }
+
+    pub(crate) fn has_state(&self, owner: &StateOwner, id: HistoryStateId) -> bool {
+        self.lists().has_state(owner, id)
+    }
+
+    /// Forgets those of the states that `owner` has, and returns them.
+    pub(crate) fn remove_states(
+        &self,
+        owner: &StateOwner,
+        ids: &[HistoryStateId],
+    ) -> Vec<HistoryStateId> {
+        let mut lists = self.lists();
+        let Some(states) = lists.states.get_mut(owner) else {
+            return vec![];
+        };
+        let ids: HashSet<_> = ids.iter().collect();
+        let mut removed = vec![];
+        states.retain(|(id, _)| {
+            let remove = ids.contains(id);
+            if remove {
+                removed.push(*id);
+            }
+            !remove
+        });
+        if states.is_empty() {
+            lists.states.remove(owner);
+        }
+        removed
+    }
+
+    /// Returns the states that nobody can use after the process has ended.
+    pub(crate) fn end_process(&self, process: ScriptEventLoopId) -> Vec<HistoryStateId> {
+        self.lists()
+            .states
+            .remove(&StateOwner::Process(process))
+            .into_iter()
+            .flatten()
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    pub(crate) fn may_slice(&self, file: &Uuid) -> bool {
+        self.lists().steps_to_whole(file) < MOST_NESTED_SLICES
+    }
+
+    /// Notes that `slice` is a part of `file`.
+    pub(crate) fn add_slice(&self, file: &Uuid, slice: Uuid) {
+        let mut lists = self.lists();
+        let steps = lists.steps_to_whole(file) + 1;
+        lists.slices.insert(slice, steps);
+    }
+
+    /// Notes that a page of `process` in the tab `opener` has opened the tab `new`.
+    pub(crate) fn add_new_tab(
+        &self,
+        process: ScriptEventLoopId,
+        opener: WebViewId,
+        new: WebViewId,
+    ) {
+        self.lists().new_tabs.insert((process, opener, new));
+    }
+
+    /// Whether `process` has opened the tab `new` from `opener`. It's only true once.
+    pub(crate) fn take_new_tab(
+        &self,
+        process: ScriptEventLoopId,
+        opener: WebViewId,
+        new: WebViewId,
+    ) -> bool {
+        self.lists().new_tabs.remove(&(process, opener, new))
+    }
+}
+
+impl Lists {
+    fn has_state(&self, owner: &StateOwner, id: HistoryStateId) -> bool {
+        self.states
+            .get(owner)
+            .is_some_and(|states| states.iter().any(|(other, _)| *other == id))
+    }
+
+    fn steps_to_whole(&self, file: &Uuid) -> usize {
+        self.slices.get(file).copied().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::id::{Index, TEST_WEBVIEW_ID};
+    use servo_url::ServoUrl;
+
+    use super::*;
+
+    fn site(address: &str) -> Site {
+        Site::for_origin(&ServoUrl::parse(address).unwrap().origin())
+    }
+
+    fn state(namespace: u32, number: u32) -> HistoryStateId {
+        HistoryStateId {
+            namespace_id: PipelineNamespaceId(namespace),
+            index: Index::new(number).unwrap(),
+        }
+    }
+
+    #[test]
+    fn history_states_belong_to_a_site() {
+        let claims = Claims::default();
+        let (first, second) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
+        claims.add_namespace(PipelineNamespaceId(5), first);
+        claims.add_namespace(PipelineNamespaceId(6), second);
+        let own = StateOwner::new(first, &site("https://a.example"), false);
+        let other = StateOwner::new(second, &site("https://b.example"), false);
+
+        assert_eq!(claims.set_state(&own, first, state(5, 1), 9), Some(vec![]));
+        assert!(claims.has_state(&own, state(5, 1)));
+        assert!(!claims.has_state(&other, state(5, 1)));
+        // Neither a state that is there nor one that is still to come can be taken.
+        assert_eq!(claims.set_state(&other, second, state(5, 1), 9), None);
+        assert_eq!(claims.set_state(&other, second, state(5, 2), 9), None);
+        assert!(claims.remove_states(&other, &[state(5, 1)]).is_empty());
+
+        // The site can still use and replace it from a later process.
+        claims.keep_only(&HashSet::from([second]));
+        let later = ScriptEventLoopId::new();
+        let again = StateOwner::new(later, &site("https://www.a.example"), false);
+        assert!(claims.has_state(&again, state(5, 1)));
+        assert_eq!(
+            claims.set_state(&again, later, state(5, 1), 9),
+            Some(vec![])
+        );
+        let private = StateOwner::new(later, &site("https://a.example"), true);
+        assert!(!claims.has_state(&private, state(5, 1)));
+        assert_eq!(
+            claims.remove_states(&again, &[state(5, 1), state(6, 1)]),
+            [state(5, 1)]
+        );
+        assert!(claims.lists().states.is_empty());
+    }
+
+    #[test]
+    fn pages_without_a_site_keep_states_to_themselves() {
+        let claims = Claims::default();
+        let (first, second) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
+        claims.add_namespace(PipelineNamespaceId(5), first);
+        let own = StateOwner::new(first, &Site::default(), false);
+        let other = StateOwner::new(second, &Site::default(), false);
+        claims.set_state(&own, first, state(5, 1), 9).unwrap();
+        assert!(!claims.has_state(&other, state(5, 1)));
+        assert_eq!(claims.end_process(first), [state(5, 1)]);
+        assert!(claims.lists().states.is_empty());
+    }
+
+    #[test]
+    fn a_site_can_only_keep_so_many_history_states() {
+        let claims = Claims::default();
+        let process = ScriptEventLoopId::new();
+        claims.add_namespace(PipelineNamespaceId(5), process);
+        let own = StateOwner::new(process, &site("https://a.example"), false);
+        let set = |number, size| claims.set_state(&own, process, state(5, number), size);
+
+        for number in 1..=MOST_STATES as u32 {
+            assert_eq!(set(number, 1), Some(vec![]));
+        }
+        // Replacing one makes it the newest.
+        assert_eq!(set(1, 1), Some(vec![]));
+        assert_eq!(set(MOST_STATES as u32 + 1, 1), Some(vec![state(5, 2)]));
+        assert_eq!(set(3, MOST_STATE_BYTES + 1), None);
+        assert_eq!(
+            set(3, MOST_STATE_BYTES).map(|given_up| given_up.len()),
+            Some(MOST_STATES - 1)
+        );
+    }
+
+    #[test]
+    fn parts_of_files_have_a_limit() {
+        let claims = Claims::default();
+        let mut file = Uuid::new_v4();
+        for _ in 0..MOST_NESTED_SLICES {
+            assert!(claims.may_slice(&file));
+            let slice = Uuid::new_v4();
+            claims.add_slice(&file, slice);
+            file = slice;
+        }
+        assert!(!claims.may_slice(&file));
+    }
+
+    #[test]
+    fn a_new_tab_is_only_new_once() {
+        let claims = Claims::default();
+        let (process, other) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
+        let tab = TEST_WEBVIEW_ID;
+        claims.add_new_tab(process, tab, tab);
+        assert!(!claims.take_new_tab(other, tab, tab));
+        assert!(claims.take_new_tab(process, tab, tab));
+        assert!(!claims.take_new_tab(process, tab, tab));
+    }
+}

@@ -46,13 +46,15 @@ const READABLE_PATHS: &[&str] = &[
     "/usr/share/zoneinfo",
     // The number and speed of processors, to decide how many threads to start.
     "/sys/devices/system/cpu",
-    // This process's own details. Those of other processes stay out of reach.
-    "/proc/self",
+    // Nothing else in `/proc`. Even a process's own folder there says a lot about the computer,
+    // such as its network connections and disks. Servo needs none of it after this point.
     "/proc/sys/vm/overcommit_memory",
 ];
 
-/// Called in the browser process at startup. Fails if the kernel can't restrict file access.
+/// Called in the browser process at startup, before it starts any thread. Fails if the kernel
+/// can't restrict file access.
 pub fn check() -> Result<(), Box<dyn Error>> {
+    environment::forget_marker();
     const GET_VERSION: libc::c_uint = 1;
     // SAFETY: with this flag, the call only returns a version number and takes no other input.
     let version = unsafe {
@@ -251,10 +253,13 @@ fn final_filter() -> Result<BpfProgram, seccompiler::BackendError> {
                 })
                 .collect::<Result<_, _>>()?,
         ),
-        // Signals to this process only.
+        // Only for ending this process after a crash.
         (
             libc::SYS_tgkill,
-            vec![SeccompRule::new(vec![equals(0, own_process)?])?],
+            vec![SeccompRule::new(vec![
+                equals(0, own_process)?,
+                equals(2, libc::SIGABRT as u64)?,
+            ])?],
         ),
         // Reading this process's limits, not changing them.
         (
@@ -420,7 +425,6 @@ const ALLOWED_SYSTEM_CALLS: &[i64] = &[
     libc::SYS_recvmsg,
     libc::SYS_sendmsg,
     libc::SYS_sendto,
-    libc::SYS_shutdown,
     libc::SYS_timerfd_create,
     libc::SYS_timerfd_settime,
     // Details about this process and the system.

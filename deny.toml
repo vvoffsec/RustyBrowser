@@ -1,0 +1,26 @@
+# For cargo-deny, which .github/workflows/audit.yml runs.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+]
+
+[advisories]
+# Servo picks most of the crates, so only our own choices have to be maintained.
+unmaintained = "workspace"
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "It takes a prepared database file, and SQLite only opens files that the browser has just made in a private temporary folder. Servo 0.9.0 can't use the fixed version." },
+    { id = "RUSTSEC-2026-0594", reason = "About private cookies, which nothing here uses. The crate only comes along with webdriver." },
+]
+
+[bans]
+multiple-versions = "allow"
+# The browser process opens fonts with FreeType, and the copy in this crate is old.
+features = [{ crate = "freetype-sys", deny = ["bundled"] }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

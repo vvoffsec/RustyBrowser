@@ -19,10 +19,14 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Read, Write},
     mem::{size_of, size_of_val},
-    os::windows::io::{AsRawHandle, FromRawHandle, RawHandle},
+    os::windows::{
+        fs::OpenOptionsExt,
+        io::{AsRawHandle, FromRawHandle, RawHandle},
+    },
     ptr,
     sync::{Mutex, OnceLock},
     thread,
+    time::Duration,
 };
 
 use uuid::Uuid;
@@ -34,14 +38,15 @@ use windows::{
             ERROR_PIPE_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS, UNICODE_STRING,
         },
         Storage::FileSystem::{
-            FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ,
-            FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-            PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
+            FILE_FLAGS_AND_ATTRIBUTES, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+            FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, PIPE_ACCESS_DUPLEX, SYNCHRONIZE,
         },
         System::{
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, WaitNamedPipeW, PIPE_READMODE_BYTE,
-                PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeInfo, WaitNamedPipeW,
+                NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
             },
             Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE},
         },
@@ -67,6 +72,9 @@ enum Role {
 const INTRODUCE: u8 = 1;
 const DEPOSIT: u8 = 2;
 const COLLECT: u8 = 3;
+
+/// How many handles of one sandboxed process may wait for their receiver.
+const MAX_WAITING_HANDLES: usize = 10_000;
 
 fn denied() -> WinError {
     WinError::from_hresult(ERROR_ACCESS_DENIED.to_hresult())
@@ -161,6 +169,8 @@ pub(super) fn create_unnamed_pair() -> Result<(WinHandle, WinHandle), WinError> 
     const FILE_CREATE: u32 = 2;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x20;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x40;
+    const FILE_PIPE_MESSAGE_TYPE: u32 = 1;
+    const FILE_PIPE_MESSAGE_MODE: u32 = 1;
     const ACCESS: u32 = FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0;
     // In units of 100 nanoseconds. Nothing waits for these pipes, but a value is required.
     const TIMEOUT: i64 = -500_000;
@@ -207,8 +217,8 @@ pub(super) fn create_unnamed_pair() -> Result<(WinHandle, WinHandle), WinError> 
             share,
             FILE_CREATE,
             0,
-            0,
-            0,
+            FILE_PIPE_MESSAGE_TYPE,
+            FILE_PIPE_MESSAGE_MODE,
             0,
             1,
             PIPE_BUFFER_SIZE as u32,
@@ -225,7 +235,7 @@ pub(super) fn create_unnamed_pair() -> Result<(WinHandle, WinHandle), WinError> 
             &attributes(receiver.as_raw(), &no_name),
             &mut status,
             0,
-            FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE,
+            FILE_NON_DIRECTORY_FILE,
         )
         .ok()?;
         Ok((WinHandle::new(sender), receiver))
@@ -237,6 +247,10 @@ fn keep(waiting: &Mutex<HashMap<u128, WinHandle>>, handle: WinHandle) -> u128 {
     let ticket = Uuid::new_v4().as_u128();
     waiting.lock().unwrap().insert(ticket, handle);
     ticket
+}
+
+fn is_waiting(ticket: &u128) -> bool {
+    matches!(ROLE.get(), Some(Role::Broker(waiting)) if waiting.lock().unwrap().contains_key(ticket))
 }
 
 fn request(broker: &Mutex<File>, kind: u8, value: u128) -> Result<u128, WinError> {
@@ -281,6 +295,11 @@ pub fn start() -> io::Result<String> {
                     };
                 // Create the next one first, so that there always is one to connect to.
                 next = create_instance(&pipe_name, Default::default());
+                while next.is_err() {
+                    // The system may be short of memory for a moment.
+                    thread::sleep(Duration::from_millis(100));
+                    next = create_instance(&pipe_name, Default::default());
+                }
                 if connected {
                     let _ = thread::Builder::new()
                         .name("IpcBrokerClient".into())
@@ -317,6 +336,7 @@ fn create_instance(name: &str, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<F
 /// Answers one sandboxed process, until it ends.
 fn serve(mut pipe: &File) {
     let mut process = None;
+    let mut deposited = Vec::new();
     let mut message = [0; 17];
     while pipe.read_exact(&mut message).is_ok() {
         let value = u128::from_le_bytes(message[1..].try_into().unwrap());
@@ -327,10 +347,17 @@ fn serve(mut pipe: &File) {
                 process = Some(opened);
                 1
             }),
-            (DEPOSIT, Some(process)) => take_from(process, value),
-            (COLLECT, Some(process)) => {
-                collect(value).and_then(|handle| put_into(process, handle))
+            (DEPOSIT, Some(process)) => {
+                if deposited.len() >= MAX_WAITING_HANDLES {
+                    deposited.retain(is_waiting);
+                }
+                if deposited.len() < MAX_WAITING_HANDLES {
+                    take_from(process, value).inspect(|ticket| deposited.push(*ticket))
+                } else {
+                    Err(denied())
+                }
             },
+            (COLLECT, Some(process)) => collect(value).and_then(|handle| put_into(process, handle)),
             _ => Err(denied()),
         };
         if pipe.write_all(&answer.unwrap_or(0).to_le_bytes()).is_err() {
@@ -361,9 +388,12 @@ fn take_from(process: &WinHandle, raw: u128) -> Result<u128, WinError> {
         )?;
         WinHandle::new(handle)
     };
-    // Channels and shared memory are all that messages carry.
-    if !matches!(type_name(&handle).as_deref(), Some("File" | "Section")) {
-        return Err(denied());
+    // Channels and shared memory are all that messages carry. With a synchronous pipe, everyone
+    // who uses it would have to wait for the other side.
+    match type_name(&handle).as_deref() {
+        Some("Section") => {},
+        Some("File") if !is_synchronous(&handle) && keeps_messages_apart(&handle) => {},
+        _ => return Err(denied()),
     }
     deposit(handle)
 }
@@ -387,18 +417,38 @@ fn put_into(process: &WinHandle, mut handle: WinHandle) -> Result<u128, WinError
     Ok(remote.0 as usize as u128)
 }
 
+#[link(name = "ntdll", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn NtQueryObject(
+        handle: HANDLE,
+        class: i32,
+        information: *mut c_void,
+        length: u32,
+        returned: *mut u32,
+    ) -> i32;
+}
+
+/// Whether no process has another handle to the same object. Also `false` if that isn't known.
+pub(super) fn is_only_handle(handle: &WinHandle) -> bool {
+    const OBJECT_BASIC_INFORMATION: i32 = 0;
+    const HANDLE_COUNT: usize = 2;
+
+    let mut information = [0u32; 14];
+    // SAFETY: the information has the size that the call gets.
+    let status = unsafe {
+        NtQueryObject(
+            handle.as_raw(),
+            OBJECT_BASIC_INFORMATION,
+            information.as_mut_ptr().cast(),
+            size_of_val(&information) as u32,
+            ptr::null_mut(),
+        )
+    };
+    status == 0 && information[HANDLE_COUNT] == 1
+}
+
 /// The kind of object a handle refers to.
 fn type_name(handle: &WinHandle) -> Option<String> {
-    #[link(name = "ntdll", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn NtQueryObject(
-            handle: HANDLE,
-            class: i32,
-            information: *mut c_void,
-            length: u32,
-            returned: *mut u32,
-        ) -> i32;
-    }
     const OBJECT_TYPE_INFORMATION: i32 = 2;
 
     // The information starts with the name, whose characters come later in the same buffer.
@@ -421,6 +471,44 @@ fn type_name(handle: &WinHandle) -> Option<String> {
     }
 }
 
+/// Whether this is a pipe like those of our channels, and not a file.
+fn keeps_messages_apart(handle: &WinHandle) -> bool {
+    let mut kind = NAMED_PIPE_MODE::default();
+    // SAFETY: `kind` is valid for the call.
+    let result = unsafe { GetNamedPipeInfo(handle.as_raw(), Some(&mut kind), None, None, None) };
+    result.is_ok() && kind.contains(PIPE_TYPE_MESSAGE)
+}
+
+/// Whether every use of a file or pipe makes the caller wait. Also `true` if that isn't known.
+fn is_synchronous(handle: &WinHandle) -> bool {
+    #[link(name = "ntdll", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn NtQueryInformationFile(
+            handle: HANDLE,
+            status: *mut [usize; 2],
+            information: *mut c_void,
+            length: u32,
+            class: i32,
+        ) -> i32;
+    }
+    const FILE_MODE_INFORMATION: i32 = 16;
+    const FILE_SYNCHRONOUS_IO: u32 = 0x10 | 0x20;
+
+    let mut mode = 0u32;
+    // SAFETY: the information is a single number, and the pointers are to values that outlive the
+    // call.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle.as_raw(),
+            &mut [0; 2],
+            ptr::from_mut(&mut mode).cast(),
+            size_of_val(&mode) as u32,
+            FILE_MODE_INFORMATION,
+        )
+    };
+    status != 0 || mode & FILE_SYNCHRONOUS_IO != 0
+}
+
 /// The two handles that a sandboxed process needs, opened by its launcher.
 pub struct Connection {
     broker: File,
@@ -433,8 +521,11 @@ impl Connection {
         let first_channel = Uuid::parse_str(first_channel)
             .map_err(|_| io::Error::other("the channel name is not valid"))?;
         Ok(Self {
-            broker: open_pipe(broker_name)?,
-            first_channel: open_pipe(make_pipe_name(&first_channel).to_str().unwrap())?,
+            broker: open_pipe(broker_name, Default::default())?,
+            first_channel: open_pipe(
+                make_pipe_name(&first_channel).to_str().unwrap(),
+                FILE_FLAG_OVERLAPPED,
+            )?,
         })
     }
 
@@ -456,10 +547,15 @@ impl Connection {
     }
 }
 
-fn open_pipe(name: &str) -> io::Result<File> {
+fn open_pipe(name: &str, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<File> {
     const ERROR_PIPE_BUSY: i32 = 231;
     loop {
-        match OpenOptions::new().read(true).write(true).open(name) {
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(flags.0)
+            .open(name)
+        {
             // Another process connected just before. A new instance follows right away.
             Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                 // SAFETY: the name is a valid string that outlives the call.

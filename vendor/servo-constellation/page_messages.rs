@@ -5,38 +5,150 @@
 //! Checks on what page processes tell the constellation, and page loads that move to another
 //! process. This is a part of the constellation module, so that it can use its private fields.
 
+use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::rc::Rc;
+use std::time::Instant;
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+use crossbeam_channel::Sender;
+use embedder_traits::{EmbedderMsg, JavaScriptEvaluationError};
+use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use layout_api::ScriptThreadFactory;
 use log::{error, warn};
 use net_traits::request::Referrer;
 use net_traits::{CoreResourceThread, NetworkError, ResourceThreads};
+use paint_api::CrossProcessPaintApi;
 use script_traits::{DiscardBrowsingContext, ScriptThreadMessage};
 use servo_base::generic_channel::SendError;
-use servo_base::id::{BrowsingContextId, PipelineId, ScriptEventLoopId};
+use servo_base::id::{
+    BrowsingContextId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
+    ScriptEventLoopId, WebViewId,
+};
+use servo_config::pref;
 use servo_constellation_traits::{
-    LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
+    HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, NavigationHistoryBehavior,
+    ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
-use servo_url::{ImmutableOrigin, ServoUrl};
+use servo_url::ImmutableOrigin;
 
 use super::{Constellation, NeedsToReload, SessionHistoryChange};
 use crate::blob_tokens;
+use crate::embedder_messages::{self, Decision, MainPage, Pages};
 use crate::event_loop::EventLoop;
-use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels};
-use crate::page_loads::{check_load, follow};
+use crate::font_messages;
+use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
+use crate::given_loads::GivenLoads;
+use crate::page_loads::{check_load, clean_load};
+use crate::ports::Process;
 use crate::site::Site;
 
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
 
+/// How many messages to the window can wait for the same page to be shown.
+const MOST_EARLY_MESSAGES: usize = 100;
+
+/// How much of a page's title is kept, in characters.
+const LONGEST_TITLE: usize = 1000;
+
 /// The load of a frame that is on its way through the page around the frame.
 pub(super) struct RelayedFrameLoad {
-    /// What the page around the frame was told to load.
-    shown_url: ServoUrl,
-    load_data: LoadData,
-    cross_site_redirects: u32,
+    /// Goes to the page around the frame with the load, and comes back with its answer.
+    ticket: PipelineId,
+    /// None if another load has taken its place.
+    load: Option<FrameLoad>,
+}
+
+/// What the page around a frame doesn't get to see or change.
+#[derive(Clone)]
+pub(super) struct FrameLoad {
+    pub(super) load_data: LoadData,
+    pub(super) target_snapshot_params: TargetSnapshotParams,
+    pub(super) cross_site_redirects: u32,
+    /// The entry of the history that the load brings back, if it does.
+    pub(super) history_entry: Option<NeedsToReload>,
+}
+
+impl FrameLoad {
+    pub(super) fn new(
+        load_data: LoadData,
+        target_snapshot_params: TargetSnapshotParams,
+    ) -> Self {
+        Self {
+            load_data,
+            target_snapshot_params,
+            cross_site_redirects: 0,
+            history_entry: None,
+        }
+    }
+}
+
+pub(super) type ServiceWorkerChannels = (
+    ResourceThreads,
+    CrossProcessPaintApi,
+    SystemFontServiceProxySender,
+);
+
+/// A message to the window from a page that isn't shown yet.
+pub(super) struct EarlyMessage {
+    page: PipelineId,
+    process: ScriptEventLoopId,
+    message: EmbedderMsg,
+    later: Sender<SendAnswer>,
+}
+
+/// The pages of one process.
+struct PagesOf<'a, STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> {
+    constellation: &'a Constellation<STF, SWF>,
+    process: ScriptEventLoopId,
+}
+
+impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Pages for PagesOf<'_, STF, SWF> {
+    fn tab_of(&self, page: PipelineId) -> Option<WebViewId> {
+        self.constellation
+            .pipelines
+            .get(&page)
+            .filter(|pipeline| pipeline.event_loop.id() == self.process)
+            .map(|pipeline| pipeline.webview_id)
+    }
+
+    fn has_page_in(&self, tab: WebViewId) -> bool {
+        self.constellation.pipelines.values().any(|pipeline| {
+            pipeline.webview_id == tab && pipeline.event_loop.id() == self.process
+        })
+    }
+
+    fn main_page(&self, tab: WebViewId) -> Option<MainPage> {
+        let browsing_context_id = BrowsingContextId::from(tab);
+        let shown = self
+            .constellation
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .map(|context| context.pipeline_id);
+        if shown.is_some_and(|page| self.tab_of(page).is_some()) {
+            return Some(MainPage::Shown);
+        }
+        self.constellation
+            .webviews
+            .get(&tab)?
+            .pending_changes
+            .iter()
+            .filter(|change| change.browsing_context_id == browsing_context_id)
+            .map(|change| change.new_pipeline_id)
+            .find(|page| self.tab_of(*page).is_some())
+            .map(MainPage::Loading)
+    }
+
+    fn was_opened_by_page(&self, tab: WebViewId) -> bool {
+        self.constellation
+            .browsing_contexts
+            .get(&BrowsingContextId::from(tab))
+            .and_then(|context| self.constellation.pipelines.get(&context.pipeline_id))
+            .is_some_and(|pipeline| pipeline.opener.is_some())
+    }
 }
 
 impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<STF, SWF> {
@@ -62,33 +174,272 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     pub(super) fn service_worker_channels(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<ResourceThreads, SendError> {
+    ) -> Result<ServiceWorkerChannels, SendError> {
         let real = RealChannels {
             blob_tokens: self.blob_token_channel(false)?,
+            claims: self.claims.clone(),
+            pages: self.paint_rules.clone(),
+            is_private: false,
             resources: self.public_resource_threads.clone(),
             storage: self.public_storage_threads.clone(),
             constellation: self.gate_sender.clone(),
+            canvases: None,
         };
-        let gated = gate::start(ScriptEventLoopId::new(), Site::for_origin(origin), real)?;
-        Ok(gated.resources)
+        let id = ScriptEventLoopId::new();
+        // Service workers have no pages, so there's nothing that they may load or draw.
+        let gated = gate::start(id, Site::for_origin(origin), GivenLoads::default(), real)?;
+        let paint = self.paint_rules.start(id)?;
+        let fonts = self.system_font_service.to_sender();
+        let fonts = font_messages::start(id, self.paint_rules.clone(), fonts)?;
+        Ok((gated.resources, paint, fonts))
     }
 
     pub(super) fn handle_gate_message(&mut self, message: GateMessage) {
         match message {
-            GateMessage::Script(event_loop_id, webview_id, pipeline_id, message) => {
-                if let Err(reason) = self.check_page_message(event_loop_id, pipeline_id, &message) {
-                    return error!("Refused {message:?} from a page process: {reason}");
+            GateMessage::Script(event_loop_id, pipeline_id, mut message) => {
+                self.complete_load(event_loop_id, pipeline_id, &mut message);
+                let checked = self
+                    .check_page_message(event_loop_id, pipeline_id, &message)
+                    .and_then(|()| self.check_ports(event_loop_id, &mut message));
+                if let Err(reason) = checked {
+                    let name: &'static str = (&message).into();
+                    error!("Refused {name} from a page process: {reason}");
+                    return refuse(message);
                 }
-                // A page can only speak for the tab that it's in.
+                // A page can only speak for the tab that it's in, and one that has closed for none.
                 let webview_id = self
                     .pipelines
                     .get(&pipeline_id)
-                    .map_or(webview_id, |pipeline| pipeline.webview_id);
+                    .map_or(self.closed_tab, |pipeline| pipeline.webview_id);
+                let shows_page =
+                    matches!(message, ScriptToConstellationMessage::ActivateDocument);
                 self.handle_request_from_script((webview_id, pipeline_id, message));
+                if shows_page {
+                    self.pass_on_early_messages();
+                }
             },
             GateMessage::Redirect(event_loop_id, redirect) => {
                 self.handle_cross_site_redirect(event_loop_id, *redirect);
             },
+            GateMessage::Moved(event_loop_id, pipeline_id, load_data) => {
+                if let Some(pipeline) = self
+                    .pipelines
+                    .get_mut(&pipeline_id)
+                    .filter(|pipeline| pipeline.event_loop.id() == event_loop_id)
+                {
+                    pipeline.url = load_data.url.clone();
+                    pipeline.load_data = *load_data;
+                }
+            },
+            GateMessage::Namespace(event_loop_id, PipelineNamespaceRequest(sender), later) => {
+                let id = self.new_namespace_for(event_loop_id);
+                let _ = later.send(Box::new(move || {
+                    let _ = sender.send(id);
+                }));
+            },
+            GateMessage::Embedder(event_loop_id, message, later) => {
+                self.handle_embedder_message(event_loop_id, message, later);
+            },
+        }
+    }
+
+    /// Generates a new namespace for ids that a page process makes.
+    pub(crate) fn new_namespace_for(&mut self, process: ScriptEventLoopId) -> PipelineNamespaceId {
+        let id = self.next_pipeline_namespace_id();
+        self.port_rules.add_namespace(id, process);
+        self.paint_rules.add_namespace(id, process);
+        self.claims.add_namespace(id, process);
+        id
+    }
+
+    fn handle_embedder_message(
+        &mut self,
+        process: ScriptEventLoopId,
+        mut message: EmbedderMsg,
+        later: Sender<SendAnswer>,
+    ) {
+        // Taken out because the check also needs the rest of the constellation.
+        let mut input = std::mem::take(&mut self.person_input);
+        let pages = PagesOf {
+            constellation: self,
+            process,
+        };
+        let now = Instant::now();
+        let decision = embedder_messages::check(process, &mut message, &pages, &mut input, now);
+        self.person_input = input;
+
+        let reason = match decision {
+            Ok(Decision::Pass) => return self.embedder_proxy.send(message),
+            Ok(Decision::WaitFor(page)) => {
+                let waiting = self.early_messages.iter().filter(|early| early.page == page);
+                if waiting.count() < MOST_EARLY_MESSAGES {
+                    return self.early_messages.push(EarlyMessage {
+                        page,
+                        process,
+                        message,
+                        later,
+                    });
+                }
+                "too many messages wait for the page to be shown"
+            },
+            Err(reason) => reason,
+        };
+        let name: &'static str = (&message).into();
+        warn!("Refused {name} from a page process: {reason}");
+        let _ = later.send(Box::new(|| embedder_messages::refuse(message)));
+    }
+
+    /// Checks the messages to the window again that were waiting for a page to be shown.
+    fn pass_on_early_messages(&mut self) {
+        for early in std::mem::take(&mut self.early_messages) {
+            self.handle_embedder_message(early.process, early.message, early.later);
+        }
+    }
+
+    pub(super) fn forget_ended_processes(&mut self) {
+        let running: HashSet<_> = self
+            .event_loops
+            .iter()
+            .filter_map(|event_loop| event_loop.upgrade())
+            .map(|event_loop| event_loop.id())
+            .collect();
+        self.port_rules.keep_only(&running);
+        self.paint_rules.keep_only(&running);
+        self.claims.keep_only(&running);
+        self.person_input.keep_only(&running);
+        self.early_messages
+            .retain(|early| running.contains(&early.process));
+        let unanswered: Vec<_> = self
+            .evaluations
+            .iter()
+            .filter(|(_, process)| !running.contains(process))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unanswered {
+            self.handle_finish_javascript_evaluation(
+                id,
+                Err(JavaScriptEvaluationError::InternalError),
+            );
+        }
+    }
+
+    fn event_loop(&self, id: ScriptEventLoopId) -> Option<Rc<EventLoop>> {
+        self.event_loops
+            .iter()
+            .filter_map(|event_loop| event_loop.upgrade())
+            .find(|event_loop| event_loop.id() == id)
+    }
+
+    /// The process that gets a message to the page in `target`, if that page can be from the
+    /// origin that the message is for.
+    pub(super) fn process_for_message(
+        &self,
+        target: BrowsingContextId,
+        target_origin: Option<&ImmutableOrigin>,
+    ) -> Option<Process> {
+        let page = self.browsing_contexts.get(&target)?.pipeline_id;
+        let event_loop = &self.pipelines.get(&page)?.event_loop;
+        target_origin
+            .is_none_or(|origin| event_loop.site().may_act_as(origin))
+            .then(|| process(event_loop))
+    }
+
+    fn check_ports(
+        &mut self,
+        from: ScriptEventLoopId,
+        message: &mut ScriptToConstellationMessage,
+    ) -> Result<(), &'static str> {
+        // A process without pages is about to end, and has no ports any more.
+        let from = self
+            .event_loop(from)
+            .as_deref()
+            .map(process)
+            .unwrap_or_else(|| Process {
+                id: from,
+                site: Site::default(),
+            });
+        let to = match message {
+            ScriptToConstellationMessage::PostMessage {
+                target,
+                target_origin,
+                ..
+            } => self.process_for_message(*target, target_origin.as_ref()),
+            _ => None,
+        };
+        self.port_rules.check(&from, to.as_ref(), message)
+    }
+
+    /// The sandbox flags of a page, as far as the browser knows. The rules of the page itself can
+    /// add more, and an honest process says so.
+    pub(super) fn sandboxing_flags(&self, page: PipelineId) -> SandboxingFlagSet {
+        self.pipelines
+            .get(&page)
+            .map(|pipeline| pipeline.load_data.creation_sandboxing_flag_set)
+            .unwrap_or_default()
+    }
+
+    /// Corrects a load that a page starts with what the browser knows, before it's checked.
+    fn complete_load(
+        &self,
+        process: ScriptEventLoopId,
+        source: PipelineId,
+        message: &mut ScriptToConstellationMessage,
+    ) {
+        let (load_data, flags) = match message {
+            // The source is the page that is replaced.
+            ScriptToConstellationMessage::LoadUrl(load_data, _, params) => {
+                params.sandboxing_flags |= self.flags_for_next_page(source);
+                (load_data, params.sandboxing_flags)
+            },
+            ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load) |
+            ScriptToConstellationMessage::ScriptNewIFrame(load) => {
+                if self.find_relayed_frame_load(load).is_some() {
+                    // This is about to be replaced with the real load.
+                    return;
+                }
+                let flags = &mut load.info.target_snapshot_params.sandboxing_flags;
+                *flags |= self.sandboxing_flags(load.info.parent_pipeline_id);
+                (&mut load.load_data, *flags)
+            },
+            // <https://html.spec.whatwg.org/multipage/#the-rules-for-choosing-a-navigable>
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
+                let mut flags = request.load_data.creation_sandboxing_flag_set;
+                let opener = self.sandboxing_flags(request.opener_pipeline_id);
+                if opener.contains(
+                    SandboxingFlagSet::SANDBOX_PROPOGATES_TO_AUXILIARY_BROWSING_CONTEXTS_FLAG,
+                ) {
+                    flags |= opener;
+                }
+                (&mut request.load_data, flags)
+            },
+            _ => return,
+        };
+        load_data.creation_sandboxing_flag_set = flags;
+
+        let event_loop = self.event_loop(process);
+        let no_site = Site::default();
+        let site = event_loop.as_deref().map_or(&no_site, EventLoop::site);
+        clean_load(load_data, site, |page| self.pipelines.contains_key(&page));
+    }
+
+    /// The sandbox flags that the page which comes after `page` in the same place has at least.
+    fn flags_for_next_page(&self, page: PipelineId) -> SandboxingFlagSet {
+        let Some(pipeline) = self.pipelines.get(&page) else {
+            return SandboxingFlagSet::empty();
+        };
+        let parent = self
+            .browsing_contexts
+            .get(&pipeline.browsing_context_id)
+            .and_then(|context| context.parent_pipeline_id)
+            .and_then(|parent| self.pipelines.get(&parent));
+        match parent {
+            // This process has the element of the frame, and can have changed its flags.
+            Some(parent) if parent.event_loop.id() == pipeline.event_loop.id() => {
+                self.sandboxing_flags(parent.id)
+            },
+            Some(parent) => self.sandboxing_flags(parent.id) | self.sandboxing_flags(page),
+            // A window keeps the flags that it was opened with.
+            None => self.sandboxing_flags(page),
         }
     }
 
@@ -107,24 +458,43 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let ensure = |allowed: bool, reason| allowed.then_some(()).ok_or(reason);
         const OTHER_PAGE: &str = "it's about a page in another process";
         const OTHER_SITE: &str = "it's about another site";
+        const OTHER_TAB: &str = "it's about a page in a tab that it has nothing to do with";
+        const NOT_USED: &str = "this is turned off";
+        const NOT_EMPTY: &str = "new frames and windows start with an empty page";
+
+        let can_see_page = |page: &PipelineId| {
+            self.pipelines
+                .get(page)
+                .is_none_or(|page| self.can_see_tab(event_loop_id, page.webview_id))
+        };
+        let can_see_frame = |frame: &BrowsingContextId| {
+            self.browsing_contexts
+                .get(frame)
+                .is_none_or(|frame| self.can_see_tab(event_loop_id, frame.webview_id))
+        };
 
         // A page finds out which frames are around it by asking in the name of each of them.
-        if matches!(
-            message,
-            ScriptToConstellationMessage::GetBrowsingContextInfo(..)
-        ) {
-            return Ok(());
+        if let ScriptToConstellationMessage::GetBrowsingContextInfo(page, _) = message {
+            return ensure(can_see_page(page), OTHER_TAB);
         }
         ensure(owns(source), OTHER_PAGE)?;
+        // None if the page has closed.
+        let page = self.pipelines.get(&source);
+        let page_around = page
+            .and_then(|page| self.browsing_contexts.get(&page.browsing_context_id))
+            .and_then(|frame| frame.parent_pipeline_id);
+        let is_tab_of = |page: PipelineId, tab: WebViewId| {
+            self.pipelines
+                .get(&page)
+                .is_none_or(|page| page.webview_id == tab)
+        };
 
-        let event_loop = self
-            .event_loops
-            .iter()
-            .filter_map(|event_loop| event_loop.upgrade())
-            .find(|event_loop| event_loop.id() == event_loop_id);
+        let event_loop = self.event_loop(event_loop_id);
         let no_site = Site::default();
         let site = event_loop.as_deref().map_or(&no_site, EventLoop::site);
-        let check_load = |load_data: &LoadData| check_load(load_data, site, &owns);
+        // The new page can end up in the process of the one that made it, so that one has to exist.
+        let is_in_process = |page: PipelineId| self.pipelines.contains_key(&page) && owns(page);
+        let check_load = |load_data: &LoadData| check_load(load_data, site, &is_in_process);
 
         match message {
             ScriptToConstellationMessage::LoadUrl(load_data, ..) => {
@@ -142,14 +512,14 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     OTHER_PAGE,
                 )?;
                 ensure(
+                    is_tab_of(frame.parent_pipeline_id, frame.webview_id),
+                    OTHER_TAB,
+                )?;
+                ensure(
                     !self.pipelines.contains_key(&frame.new_pipeline_id),
                     "the id for the new page is taken",
                 )?;
-                if self
-                    .relayed_frame_loads
-                    .get(&frame.browsing_context_id)
-                    .is_some_and(|relayed| relayed.shown_url == load.load_data.url)
-                {
+                if self.find_relayed_frame_load(load).is_some() {
                     // This is about to be replaced with the real load.
                     return Ok(());
                 }
@@ -158,6 +528,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::ScriptNewIFrame(load) => {
                 let frame = &load.info;
                 ensure(owns(frame.parent_pipeline_id), OTHER_PAGE)?;
+                ensure(
+                    is_tab_of(frame.parent_pipeline_id, frame.webview_id),
+                    OTHER_TAB,
+                )?;
+                ensure(starts_empty(&load.load_data), NOT_EMPTY)?;
                 ensure(
                     !self.pipelines.contains_key(&frame.new_pipeline_id)
                         && !self
@@ -169,13 +544,19 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             },
             ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
                 ensure(owns(request.opener_pipeline_id), OTHER_PAGE)?;
+                ensure(
+                    is_tab_of(request.opener_pipeline_id, request.opener_webview_id),
+                    OTHER_TAB,
+                )?;
+                ensure(starts_empty(&request.load_data), NOT_EMPTY)?;
                 check_load(&request.load_data)
             },
             ScriptToConstellationMessage::RemoveIFrame(frame, _) => ensure(
                 self.browsing_contexts.get(frame).is_none_or(|frame| {
-                    frame
-                        .parent_pipeline_id
-                        .is_some_and(|parent| self.pipelines.contains_key(&parent) && owns(parent))
+                    page.is_some_and(|page| page.webview_id == frame.webview_id)
+                        && frame.parent_pipeline_id.is_some_and(|parent| {
+                            self.pipelines.contains_key(&parent) && owns(parent)
+                        })
                 }),
                 OTHER_PAGE,
             ),
@@ -191,9 +572,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::PostMessage {
                 source: sender,
                 source_origin,
+                target,
                 ..
             } => {
                 ensure(owns(*sender), OTHER_PAGE)?;
+                ensure(can_see_frame(target), OTHER_TAB)?;
                 ensure(site.may_act_as(source_origin), OTHER_SITE)
             },
             ScriptToConstellationMessage::NewBroadcastChannelRouter(_, _, origin)
@@ -205,17 +588,40 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::ScheduleBroadcast(_, message) => {
                 ensure(site.may_act_as(&message.origin), OTHER_SITE)
             },
-            ScriptToConstellationMessage::BroadcastStorageEvent(_, url, ..)
-            | ScriptToConstellationMessage::ForwardDOMMessage(_, url) => {
+            ScriptToConstellationMessage::BroadcastStorageEvent(_, url, ..) => {
                 ensure(site.may_use_data_of(url), OTHER_SITE)
             },
 
             ScriptToConstellationMessage::TraverseHistory(request) => ensure(
-                self.pipelines
-                    .get(&source)
-                    .is_none_or(|pipeline| pipeline.webview_id == request.webview_id),
-                OTHER_PAGE,
+                page.is_some_and(|page| page.webview_id == request.webview_id)
+                    && matches!(request.source, HistoryTraversalSource::Script),
+                OTHER_TAB,
             ),
+            ScriptToConstellationMessage::DiscardTopLevelBrowsingContext => ensure(
+                page.and_then(|page| self.browsing_contexts.get(&page.webview_id.into()))
+                    .is_some_and(|shown| shown.pipeline_id == source),
+                "only the main page of a tab can close it",
+            ),
+
+            ScriptToConstellationMessage::GetTopForBrowsingContext(frame, _)
+            | ScriptToConstellationMessage::GetChildBrowsingContextCount(frame, _)
+            | ScriptToConstellationMessage::GetChildBrowsingContextId(frame, ..)
+            | ScriptToConstellationMessage::FocusRemoteBrowsingContext(frame, _) => {
+                ensure(can_see_frame(frame), OTHER_TAB)
+            },
+            ScriptToConstellationMessage::GetDocumentOriginDetails(page, _)
+            | ScriptToConstellationMessage::IsCurrentlyFullyActive(page, _) => {
+                ensure(can_see_page(page), OTHER_TAB)
+            },
+            ScriptToConstellationMessage::FocusAncestorBrowsingContextsForFocusingSteps(
+                Some(frame),
+                _,
+            ) => ensure(self.is_frame_of(*frame, source), OTHER_PAGE),
+            ScriptToConstellationMessage::ForwardKeyboardScroll(target, _) => {
+                ensure(page_around == Some(*target), OTHER_PAGE)
+            },
+            // Nothing in Servo sends it.
+            ScriptToConstellationMessage::GetDocumentOrigin(..) => Err(NOT_USED),
 
             // The address bar shows these.
             ScriptToConstellationMessage::SetFinalUrl(url)
@@ -224,10 +630,33 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::NavigatedToFragment(url, _) => {
                 ensure(site.may_show(url), OTHER_SITE)
             },
-            ScriptToConstellationMessage::TitleChanged(pipeline_id, _)
-            | ScriptToConstellationMessage::MediaSessionEvent(pipeline_id, _) => {
+            ScriptToConstellationMessage::TitleChanged(pipeline_id, _) => {
                 ensure(owns(*pipeline_id), OTHER_PAGE)
             },
+            ScriptToConstellationMessage::MediaSessionEvent(pipeline_id, _) => {
+                ensure(page.is_some() && *pipeline_id == source, OTHER_PAGE)
+            },
+            ScriptToConstellationMessage::FinishJavaScriptEvaluation(id, _) => ensure(
+                self.evaluations.get(id) == Some(&event_loop_id),
+                "nobody asked the process to run this script",
+            ),
+
+            // A worker would run with the channels that the page sends along, and in the name of
+            // the site that the page gives. Both have to come from the browser before service
+            // workers can be used, so for now this doesn't look at `dom_serviceworker_enabled`.
+            ScriptToConstellationMessage::ServiceWorkerAlgorithm(_)
+            | ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(..)
+            | ScriptToConstellationMessage::ForwardDOMMessage(..) => Err(NOT_USED),
+            ScriptToConstellationMessage::AcquireWakeLock(_)
+            | ScriptToConstellationMessage::ReleaseWakeLock(_) => {
+                ensure(pref!(dom_wakelock_enabled), NOT_USED)
+            },
+            #[cfg(feature = "webgpu")]
+            ScriptToConstellationMessage::RequestAdapter(..)
+            | ScriptToConstellationMessage::GetWebGPUChan(_) => {
+                ensure(pref!(dom_webgpu_enabled), NOT_USED)
+            },
+
             ScriptToConstellationMessage::LogEntry(Some(reporter), ..) => {
                 ensure(*reporter == event_loop_id, OTHER_PAGE)
             },
@@ -239,6 +668,45 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 Err("only the browser itself may send it")
             },
             _ => Ok(()),
+        }
+    }
+
+    /// Whether the process has a page in the tab, or in one of its group. Tabs are in the same group
+    /// if a page in one of them opened the other, and then their pages can reach each other.
+    fn can_see_tab(&self, process: ScriptEventLoopId, tab: WebViewId) -> bool {
+        let group = self.browsing_context_group_for_webview_id(&tab);
+        self.pipelines
+            .values()
+            .filter(|page| page.event_loop.id() == process)
+            .any(|page| {
+                page.webview_id == tab
+                    || group.as_ref().is_some_and(|group| {
+                        self.browsing_context_group_for_webview_id(&page.webview_id)
+                            .is_some_and(|other| Rc::ptr_eq(group, &other))
+                    })
+            })
+    }
+
+    pub(super) fn handle_title_changed(&mut self, page: PipelineId, title: &str) {
+        let Some(pipeline) = self.pipelines.get_mut(&page) else {
+            return;
+        };
+        pipeline.title = title.chars().take(LONGEST_TITLE).collect();
+        let webview_id = pipeline.webview_id;
+        self.notify_title(webview_id);
+    }
+
+    /// Sends the title of the page that the tab shows now to the window. The window doesn't get
+    /// titles from the pages themselves, because only the constellation knows which page is shown.
+    pub(super) fn notify_title(&self, webview_id: WebViewId) {
+        let shown = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+            .and_then(|tab| self.pipelines.get(&tab.pipeline_id));
+        if let Some(page) = shown {
+            let title = Some(page.title.clone()).filter(|title| !title.is_empty());
+            self.embedder_proxy
+                .send(EmbedderMsg::ChangePageTitle(webview_id, title));
         }
     }
 
@@ -254,16 +722,17 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         &mut self,
         parent_pipeline_id: PipelineId,
         browsing_context_id: BrowsingContextId,
-        load_data: LoadData,
         history_handling: NavigationHistoryBehavior,
-        target_snapshot_params: TargetSnapshotParams,
-        cross_site_redirects: u32,
+        load: FrameLoad,
     ) {
         let Some(parent) = self.pipelines.get(&parent_pipeline_id) else {
             return warn!("{parent_pipeline_id}: Child loaded after closure");
         };
 
-        let mut shown = load_data.clone();
+        let ticket = PipelineId::new();
+        let target_snapshot_params = load.target_snapshot_params;
+        let mut shown = load.load_data.clone();
+        shown.creator_pipeline_id = Some(ticket);
         if matches!(shown.url.scheme(), "http" | "https") {
             let url = shown.url.as_mut_url();
             url.set_path("");
@@ -277,16 +746,22 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         shown.headers = HeaderMap::new();
         shown.referrer = Referrer::NoReferrer;
         shown.js_eval_result = None;
+        shown.crash = None;
         shown.srcdoc = String::new();
+        shown.about_base_url = None;
+        shown.policy_container = None;
 
-        self.relayed_frame_loads.insert(
-            browsing_context_id,
-            RelayedFrameLoad {
-                shown_url: shown.url.clone(),
-                load_data,
-                cross_site_redirects,
-            },
-        );
+        let relayed = self
+            .relayed_frame_loads
+            .entry(browsing_context_id)
+            .or_default();
+        for earlier in relayed.iter_mut() {
+            earlier.load = None;
+        }
+        relayed.push(RelayedFrameLoad {
+            ticket,
+            load: Some(load),
+        });
         let result = parent.event_loop.send(ScriptThreadMessage::NavigateIframe(
             parent_pipeline_id,
             browsing_context_id,
@@ -299,21 +774,45 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         }
     }
 
-    /// The other half of [`Self::relay_frame_load`]: puts the real load back. Returns how many
-    /// redirects to another site it has had.
+    /// Which relayed load of the frame a page has started, if it isn't one of its own.
+    fn find_relayed_frame_load(&self, load: &IFrameLoadInfoWithData) -> Option<usize> {
+        let ticket = load.load_data.creator_pipeline_id?;
+        self.relayed_frame_loads
+            .get(&load.info.browsing_context_id)?
+            .iter()
+            .position(|relayed| relayed.ticket == ticket)
+    }
+
+    /// The other half of [`Self::relay_frame_load`]: returns the real load, or the one of the page
+    /// around the frame itself. None if a newer relayed load is still on its way.
     pub(super) fn take_relayed_frame_load(
         &mut self,
-        browsing_context_id: BrowsingContextId,
-        load_data: &mut LoadData,
-    ) -> u32 {
-        match self.relayed_frame_loads.entry(browsing_context_id) {
-            Entry::Occupied(relayed) if relayed.get().shown_url == load_data.url => {
-                let relayed = relayed.remove();
-                *load_data = relayed.load_data;
-                relayed.cross_site_redirects
-            },
-            _ => 0,
+        load: &IFrameLoadInfoWithData,
+    ) -> Option<FrameLoad> {
+        let frame = load.info.browsing_context_id;
+        if let Some(position) = self.find_relayed_frame_load(load) {
+            let Entry::Occupied(mut relayed) = self.relayed_frame_loads.entry(frame) else {
+                return None;
+            };
+            // The answers come in the same order as the loads.
+            let answered = relayed.get_mut().drain(..=position).next_back();
+            if relayed.get().is_empty() {
+                relayed.remove();
+            }
+            return answered?.load;
         }
+
+        let own = FrameLoad::new(load.load_data.clone(), load.info.target_snapshot_params);
+        // The page around the frame started this before it saw the relayed load. It will wait for
+        // its answer to that one, so that has to bring the same page.
+        if let Some(relayed) = self
+            .relayed_frame_loads
+            .get_mut(&frame)
+            .and_then(|relayed| relayed.last_mut())
+        {
+            relayed.load = Some(own.clone());
+        }
+        Some(own)
     }
 
     /// A page load was sent to another site. The process that started it may not have that site's
@@ -335,7 +834,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let opener = pipeline.opener;
         let target_snapshot_params = pipeline.target_snapshot_params;
         let cross_site_redirects = pipeline.cross_site_redirects + 1;
-        let mut load_data = pipeline.load_data.clone();
+        let load_data = redirect.load_data.clone();
 
         let Some(change) = self.webviews.get(&webview_id).and_then(|webview| {
             webview
@@ -346,15 +845,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             return warn!("{pipeline_id}: Redirected, but isn't loading");
         };
         let browsing_context_id = change.browsing_context_id;
-        let viewport_details = change.viewport_details;
+        // The window can have another size by now.
+        let viewport_details = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .map_or(change.viewport_details, |context| context.viewport_details);
         let replace = change.replace.clone();
         let new_browsing_context_info = change.new_browsing_context_info.clone();
 
         if cross_site_redirects > MOST_REDIRECTS {
             return redirect.finish(NetworkError::TooManyRedirects);
-        }
-        if let Err(error) = follow(&mut load_data, &redirect.answer, redirect.location.clone()) {
-            return redirect.finish(error);
         }
 
         let browsing_context = self.browsing_contexts.get(&browsing_context_id);
@@ -387,10 +887,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             return self.relay_frame_load(
                 parent_pipeline_id,
                 browsing_context_id,
-                load_data,
                 history_handling,
-                target_snapshot_params,
-                cross_site_redirects,
+                FrameLoad {
+                    cross_site_redirects,
+                    history_entry: replace.filter(|entry| entry.alive_pipeline_id().is_none()),
+                    ..FrameLoad::new(load_data, target_snapshot_params)
+                },
             );
         }
 
@@ -422,4 +924,34 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             });
         }
     }
+}
+
+fn process(event_loop: &EventLoop) -> Process {
+    Process {
+        id: event_loop.id(),
+        site: event_loop.site().clone(),
+    }
+}
+
+/// Whether a load is the empty page that every frame and window starts with.
+fn starts_empty(load_data: &LoadData) -> bool {
+    load_data.url.as_str() == "about:blank" && load_data.js_eval_result.is_none()
+}
+
+/// Tells the page that there is nothing, because some of Servo's code can't go on without an
+/// answer. The others notice that the channel for the answer closes.
+fn refuse(message: ScriptToConstellationMessage) {
+    let _ = match message {
+        ScriptToConstellationMessage::GetTopForBrowsingContext(_, answer) => answer.send(None),
+        ScriptToConstellationMessage::GetBrowsingContextInfo(_, answer) => answer.send(None),
+        ScriptToConstellationMessage::GetChildBrowsingContextCount(_, answer) => answer.send(0),
+        ScriptToConstellationMessage::GetChildBrowsingContextId(_, _, answer) => answer.send(None),
+        ScriptToConstellationMessage::GetDocumentOriginDetails(_, answer) => answer.send(None),
+        ScriptToConstellationMessage::IsCurrentlyFullyActive(_, answer) => answer.send(false),
+        ScriptToConstellationMessage::RemoveIFrame(_, answer) => answer.send(vec![]),
+        ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
+            request.response_sender.send(None)
+        },
+        _ => Ok(()),
+    };
 }

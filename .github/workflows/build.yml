@@ -10,6 +10,11 @@ on:
 permissions:
   contents: read
 
+# The build downloads the JavaScript engine already compiled. This stops the build if GitHub can't
+# confirm that the file comes from the engine's own repository. The check needs GH_TOKEN.
+env:
+  MOZJS_ATTESTATION: strict
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -24,7 +29,7 @@ jobs:
       matrix:
         runner: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -35,7 +40,14 @@ jobs:
           sudo apt-get install -y clang cmake libclang-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libharfbuzz-dev libudev-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-0 llvm-dev nasm pkg-config xvfb
 
       - name: Test
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: cargo test --locked
+
+      # Only its macOS code reads messages that no other test sends.
+      - name: Test the channels on macOS
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: cargo test --locked -p ipc-channel --lib
 
       - name: Open a page on Linux
         if: ${{ !cancelled() && runner.os == 'Linux' }}
@@ -50,4 +62,6 @@ jobs:
         run: sudo log show --last 15m --style compact --predicate 'eventMessage CONTAINS "Sandbox" AND eventMessage CONTAINS "rustybrowser"' | sort -u -k 6 | tail -n 150
 
       - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: cargo build --locked

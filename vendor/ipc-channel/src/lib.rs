@@ -32,6 +32,7 @@ pub mod asynch;
 #[cfg(all(not(feature = "force-inprocess"), target_os = "windows"))]
 extern crate windows;
 
+mod decode;
 mod error;
 pub mod ipc;
 pub mod platform;

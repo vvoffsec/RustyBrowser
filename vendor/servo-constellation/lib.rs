@@ -9,17 +9,30 @@
 #[macro_use]
 mod tracing;
 
+mod answers;
 mod blob_tokens;
 mod broadcastchannel;
 mod browsingcontext;
+mod canvases;
+mod claims;
 mod constellation;
 mod constellation_webview;
+mod display_lists;
 mod embedder;
+mod embedder_messages;
 mod event_loop;
+mod font_messages;
 mod gate;
+mod given_loads;
 mod logging;
+mod page_answers;
 mod page_loads;
+#[cfg(feature = "multiprocess")]
+mod page_log;
+mod paint_messages;
 mod pipeline;
+mod ports;
+mod posted_data;
 mod private_answers;
 #[cfg(feature = "multiprocess")]
 mod process_manager;

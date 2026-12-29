@@ -29,6 +29,18 @@ const ESCAPES: &[Attempt] = &[
     ("read a file through /proc", |_| {
         fs::read("/proc/self/root/etc/passwd").is_ok()
     }),
+    #[cfg(target_os = "linux")]
+    ("see the connections of other programs", |_| {
+        fs::read("/proc/self/net/tcp").is_ok()
+    }),
+    #[cfg(target_os = "linux")]
+    ("see the connections in another way", |_| {
+        fs::read(format!("/proc/self/task/{}/net/tcp", std::process::id())).is_ok()
+    }),
+    #[cfg(target_os = "linux")]
+    ("see the disks", |_| {
+        fs::read("/proc/self/mountinfo").is_ok()
+    }),
     ("list a folder", |probe| fs::read_dir(&probe.folder).is_ok()),
     ("create a file", |probe| {
         fs::write(probe.path("new"), "x").is_ok()
@@ -122,6 +134,16 @@ const ESCAPES: &[Attempt] = &[
         unsafe { libc::syscall(libc::SYS_tgkill, browser, browser, 0) == 0 }
     }),
     #[cfg(target_os = "linux")]
+    ("stop its own threads", |_| {
+        // SAFETY: signal 0 only checks whether sending is allowed.
+        unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), libc::gettid(), 0) == 0 }
+    }),
+    #[cfg(target_os = "linux")]
+    ("stay when the browser ends", |_| {
+        // SAFETY: the call takes no pointers. The browser is the test here, which waits.
+        unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, 0) == 0 }
+    }),
+    #[cfg(target_os = "linux")]
     ("raise its own limits", |_| {
         // SAFETY: the structure is valid for both calls.
         unsafe {
@@ -144,10 +166,6 @@ const NEEDS: &[Attempt] = &[
     #[cfg(target_os = "macos")]
     ("reach the browser", |probe| {
         IpcSender::<u8>::connect(probe.token.clone()).is_ok()
-    }),
-    #[cfg(target_os = "linux")]
-    ("read its own details", |_| {
-        fs::read("/proc/self/stat").is_ok()
     }),
     ("start a thread", |_| {
         std::thread::Builder::new()

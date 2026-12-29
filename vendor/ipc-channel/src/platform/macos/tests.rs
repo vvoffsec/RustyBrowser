@@ -494,7 +494,8 @@ fn parse_finds_ports_regions_and_an_inline_payload() {
 
     let parsed = parse_message(&bytes).unwrap();
 
-    assert_eq!(parsed.port_names, [7, 8]);
+    let port_names: Vec<_> = parsed.ports.iter().map(|port| port.0).collect();
+    assert_eq!(port_names, [7, 8]);
     assert_eq!(parsed.shared_memory_regions, [(0x1000 as *mut u8, 16)]);
     match parsed.payload {
         ReceivedPayload::Inline(range) => assert_eq!(&bytes[range], b"hi"),

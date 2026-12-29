@@ -177,7 +177,7 @@ impl ConstellationWebView {
         old_has_system_focus != self.has_system_focus
     }
 
-    fn target_pipeline_id_for_input_event(
+    pub(crate) fn target_pipeline_id_for_input_event(
         &self,
         event: &ConstellationInputEvent,
         browsing_contexts: &FxHashMap<BrowsingContextId, BrowsingContext>,

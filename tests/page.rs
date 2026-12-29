@@ -1,14 +1,23 @@
 //! Opens a real page in the browser and lets the page report what works.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-/// Uses fonts, compiled JavaScript, time zones, cookies, storage and an image from another site,
-/// then reports to the server it came from.
+#[cfg(target_os = "linux")]
+use x11rb::connection::Connection;
+#[cfg(target_os = "linux")]
+use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+/// Uses fonts, compiled JavaScript, time zones, cookies, storage, an image from another site and
+/// messages, then reports to the server it came from.
+///
+/// The page sends a port to its frame, which is from another site and so in another process. The
+/// frame sends another port back through that one, and both sides use it.
 const PAGE: &str = r#"<!DOCTYPE html>
 <span id="narrow">iiiiiiiiii</span><br><span id="wide">WWWWWWWWWW</span>
 <script>
@@ -20,7 +29,28 @@ localStorage.setItem("name", "value");
 const image = new Image();
 const loaded = new Promise(done => image.onload = image.onerror = done);
 image.src = "http://OTHER_SITE/image.svg";
-loaded.then(() => fetch("/report/" + location.hostname + "?" + new URLSearchParams({
+const ports = new Promise(done => onmessage = ({ data, origin, source, ports: [port] }) => {
+    const channel = new MessageChannel();
+    if (data === "ready") {
+        source.postMessage("port", origin, [channel.port2]);
+        channel.port1.onmessage = ({ ports: [inner] }) => {
+            inner.onmessage = ({ data }) => done(origin === "http://OTHER_SITE" && data === "back");
+            inner.postMessage("there");
+        };
+    } else {
+        channel.port1.onmessage = ({ data }) => {
+            channel.port1.postMessage("back");
+            done(origin === "http://OTHER_SITE" && data === "there");
+        };
+        port.postMessage("inner", [channel.port2]);
+    }
+});
+if (parent !== window) parent.postMessage("ready", "http://OTHER_SITE");
+const broadcast = new Promise(done =>
+    new BroadcastChannel("name").onmessage = ({ data }) => done(data === "worker"));
+const worker = new Worker(URL.createObjectURL(new Blob([
+    "new BroadcastChannel('name').postMessage('worker')"])));
+Promise.all([ports, broadcast, loaded]).then(([ports, broadcast]) => fetch("/report/" + location.hostname + "?" + new URLSearchParams({
     fonts: width("narrow") > 0 && width("wide") > 2 * width("narrow"),
     script: sum === EXPECTED_SUM,
     time_zone: new Date().toLocaleString("en", { timeZone: "Asia/Tokyo" }) !==
@@ -28,11 +58,337 @@ loaded.then(() => fetch("/report/" + location.hostname + "?" + new URLSearchPara
     cookies: document.cookie === "name=value",
     storage: localStorage.getItem("name") === "value",
     image: image.naturalWidth === 7,
+    ports,
+    broadcast,
 })));
 </script>
 "#;
 
+/// Laying out this many boxes inside each other takes more stack than there is. That ends the
+/// process at once on every system, and Rust can't catch it like a panic.
+const CRASH: &str = r#"document.body.innerHTML = "<div>".repeat(10000);"#;
+
+/// Lets a frame from another site crash, then opens a normal page in it.
+const PAGE_AROUND_CRASH: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/crash_when_told"></iframe>
+<script>
+const frame = document.querySelector("iframe");
+frame.onload = () => {
+    // The next page in the frame is the crash page.
+    frame.onload = () => {
+        frame.onload = null;
+        fetch("/report/" + location.hostname + "?still works");
+        frame.src = "http://OTHER_SITE/opened";
+    };
+    frame.contentWindow.postMessage("crash", "*");
+};
+</script>
+"#;
+
+/// Sends a frame from another site far more than may wait for it. The test stops the process of the
+/// frame before that.
+#[cfg(target_os = "linux")]
+const PAGE_AROUND_STOPPED: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/opened"></iframe>
+<script>
+const frame = document.querySelector("iframe");
+frame.onload = () => {
+    // The next page in the frame is the crash page.
+    frame.onload = () => fetch("/report/" + location.hostname + "?replaced");
+    fetch("/report/" + location.hostname + "?loaded");
+    let left = 300;
+    const send = () => {
+        frame.contentWindow.postMessage("x".repeat(1e6), "*");
+        if (--left) setTimeout(send, 10);
+    };
+    setTimeout(send, 3000);
+};
+</script>
+"#;
+
+/// Is too busy to answer while the page in its frame, from another site, goes to two addresses.
+/// Then it can open a page there itself.
+const PAGE_AROUND_QUICK_LOADS: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/quick"></iframe>
+<script>
+const frame = document.querySelector("iframe");
+frame.onload = () => {
+    frame.onload = () => fetch("/report/" + location.hostname + "?loaded");
+    frame.contentWindow.postMessage("go", "*");
+    const start = Date.now();
+    while (Date.now() < start + 1500);
+    THEN
+};
+</script>
+"#;
+
+/// A long title with characters that the system can't show or that change the order of the text.
+const PAGE_WITH_ODD_TITLE: &str = r#"<!DOCTYPE html>
+<script>
+document.title = "[127.0.0.1] a\0b\x1b[31m\u202ec " + "x".repeat(4e7);
+fetch("/report/" + location.hostname + "?opened");
+</script>
+"#;
+
+/// Opens a page of another site, and keeps changing its own title meanwhile.
+const PAGE_WITH_LATE_TITLES: &str = r#"<!DOCTYPE html>
+<title>old words</title>
+<script>
+const wait = time => { for (const end = Date.now() + time; Date.now() < end;); };
+setTimeout(() => {
+    location = "http://OTHER_SITE/slow";
+    setTimeout(() => {
+        for (let i = 0; i < 20; i++) {
+            wait(300);
+            document.title = "old words " + i;
+        }
+    }, 30);
+}, 1000);
+</script>
+"#;
+
+/// Opens a page of another site that goes back, and is too busy to say its own title again then.
+const PAGE_TO_GO_BACK_TO: &str = r#"<!DOCTYPE html>
+<title>first words</title>
+<script>
+const wait = time => { for (const end = Date.now() + time; Date.now() < end;); };
+let opened = false;
+onpageshow = () => {
+    if (opened) return document.title = "last words";
+    opened = true;
+    setTimeout(() => {
+        location = "http://OTHER_SITE/goes_back";
+        setTimeout(() => wait(5000), 30);
+    }, 1000);
+};
+</script>
+"#;
+
+/// Uses the history, its frames, focus, messages and canvases. The frame is from another site, and
+/// sends back what it gets.
+const PAGE_WITH_FRAMES: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/in_frame"></iframe>
+<canvas width="600" height="600"></canvas>
+<script>
+const next = (target, name) =>
+    new Promise(done => target.addEventListener(name, done, { once: true }));
+const report = results =>
+    fetch("/report/" + location.hostname + "?" + new URLSearchParams(results));
+const newContext = (width, height) =>
+    Object.assign(document.createElement("canvas"), { width, height }).getContext("2d");
+const colour = (context, x, y) => context.getImageData(x, y, 1, 1).data.join();
+const GREEN = "0,128,0,255";
+const describe = async value => {
+    if (value instanceof Error) return value.name + value.message + value.stack;
+    if (value instanceof File) return value.name + value.type + await value.text();
+    if (value instanceof ImageData) return "" + value.data;
+    if (value instanceof DataView) return "" + new Uint8Array(value.buffer);
+    if (value instanceof DOMPoint) return JSON.stringify(value);
+    if (value instanceof Map || value instanceof Set) value = [...value];
+    if (value === null || typeof value !== "object" || value instanceof RegExp) return "" + value;
+    return Promise.all(Object.keys(value).map(async key => key + ":" + await describe(value[key])));
+};
+(async () => {
+    const other = document.querySelector("iframe");
+    const { data: frame } = await next(window, "message");
+
+    const bytes = Uint8Array.of(1, 2, 3);
+    const file = new File(["text"], "name €", { type: "a/b" });
+    const point = new DOMPoint(1, 2);
+    const value = {
+        texts: ["", "ascii", "ü", "€"],
+        numbers: [1, 1.5, null, true, -(1n << 70n), new Date(5)],
+        lists: new Map([[/a/g, new Set([point, point])]]),
+        error: new RangeError("message"),
+        views: [new DataView(new ArrayBuffer(9), 1), new Float64Array(2), new ImageData(2, 1)],
+        file,
+        bytes,
+    };
+    const before = JSON.stringify(await describe(value));
+    other.contentWindow.postMessage(value, "*", [bytes.buffer]);
+    const { data: back } = await next(window, "message");
+    const same = JSON.stringify(await describe(back)) === before && bytes.length === 0;
+
+    const added = document.createElement("iframe");
+    added.srcdoc = "text";
+    const loaded = next(added, "load");
+    document.body.append(added);
+    await loaded;
+    const both = frames.length === 2 && added.contentDocument.body.textContent === "text";
+    added.remove();
+
+    for (let i = 0; i < 60; i++) history.pushState(i, "", "?" + i);
+    const { length } = history;
+    history.back();
+    const { state } = await next(window, "popstate");
+
+    const canvas = document.querySelector("canvas");
+    const context = canvas.getContext("2d");
+    context.fillStyle = "green";
+    context.fillRect(0, 0, 600, 600);
+    const small = newContext(20, 20);
+    small.drawImage(canvas, 0, 0);
+    const copied = colour(small, 10, 10);
+    context.clearRect(0, 0, 600, 600);
+    context.font = "100px sans-serif";
+    context.fillText("W", 0, 100);
+    const text = context.getImageData(0, 0, 100, 100).data.some(value => value > 0);
+    canvas.width = 5;
+    const cleared = colour(context, 0, 0);
+    const huge = newContext(1e6, 1e6);
+    huge.fillRect(0, 0, 10, 10);
+    const picture = new Image();
+    picture.src = canvas.toDataURL();
+    await picture.decode();
+
+    other.contentWindow.focus();
+    report({
+        frame,
+        same,
+        added: both && frames.length === 1,
+        history: length + "," + state,
+        canvas: colour(context, 0, 0) === cleared && copied === GREEN && text,
+        picture: picture.naturalWidth === 5,
+    });
+})();
+</script>
+"#;
+
+/// Looks at the page around it, which is from another site.
+const PAGE_IN_FRAME: &str = r#"<!DOCTYPE html>
+<script>
+onload = () => parent.postMessage(
+    top === parent && parent.length === 1 && parent[0] === window
+        && location.ancestorOrigins[0] === "http://OTHER_SITE", "*");
+onmessage = ({ data }) => parent.postMessage(data, "*");
+onfocus = () => fetch("/report/" + location.hostname + "?focused");
+</script>
+"#;
+
+/// Uses what the browser process keeps for a page under a number or an id.
+const KEPT_BY_THE_BROWSER: &str = r#"
+const read = address => fetch(address).then(answer => answer.text()).catch(String);
+(async () => {
+    const address = URL.createObjectURL(new Blob(["contents"]));
+    const file = await read(address) === "contents" && await read(address) === "contents";
+    URL.revokeObjectURL(address);
+    const ended = await read(address) !== "contents";
+    sessionStorage.setItem("name", "value");
+    history.pushState("first", "");
+    history.pushState("second", "");
+    const back = new Promise(done => onpopstate = ({ state }) => done(state === "first"));
+    history.back();
+    fetch("/report/" + location.hostname + "?" + new URLSearchParams({
+        file,
+        ended,
+        session: sessionStorage.getItem("name") === "value",
+        back: await back,
+    }));
+})();
+"#;
+
+const QUICK_LOADS: &str = r#"<body><script>
+onmessage = () => {
+    location = "/first";
+    setTimeout(() => location = "/opened", 300);
+};
+</script>"#;
+
+/// Every frame says what it may do. The first one has frames of its own, which inherit its limits.
+const PAGE_AROUND_SANDBOX: &str = r#"<!DOCTYPE html>
+<iframe sandbox="allow-scripts" src="http://OTHER_SITE/sandboxed"></iframe>
+<iframe sandbox="allow-scripts allow-same-origin" src="http://OTHER_SITE/says?own"></iframe>
+<iframe sandbox="allow-scripts" src="http://OTHER_SITE/script"></iframe>
+<iframe src="http://OTHER_SITE/script"></iframe>
+<script>
+const said = [];
+onmessage = ({ data }) => {
+    said.push(data);
+    if (said.length === 6) fetch("/report/said?" + said.sort().join());
+};
+</script>
+"#;
+
+const SANDBOXED: &str = r#"<!DOCTYPE html>
+<script>onmessage = ({ data }) => parent.postMessage(data, "*");</script>
+<iframe src="/says?nested"></iframe>
+<iframe srcdoc="<script>parent.postMessage('srcdoc-' + origin, '*')</script>"></iframe>
+<iframe sandbox="allow-scripts allow-same-origin" src="/says?inner"></iframe>
+"#;
+
+const SAYS: &str = r#"<body><script>
+let cookies = "none";
+try { document.cookie = "a=b"; cookies = document.cookie.includes("a=b"); } catch {}
+parent.postMessage(location.search.slice(1) + "-" + cookies, "*");
+</script>"#;
+
+/// Replaces itself with the result of a script.
+const SCRIPT: &str = r#"<body><script>
+onload = () => location = "javascript:'<body onload=parent.postMessage(\"script\",\"*\")>'";
+</script>"#;
+
+const PAGE_THAT_GOES_BACK: &str = r#"<!DOCTYPE html>
+<title>second words</title>
+<script>setTimeout(() => history.back(), 1000)</script>
+"#;
+
+/// Has no title for a while.
+const SLOW_PAGE: &str = r#"<!DOCTYPE html>
+<script>
+for (const end = Date.now() + 3000; Date.now() < end;);
+document.title = "new words";
+</script>
+"#;
+
+/// The files in the frames report something if they run as pages.
+const PAGE_AROUND_FILES: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/file?saved"></iframe>
+<iframe src="http://OTHER_SITE/file?unknown"></iframe>
+<iframe src="/file?saved"></iframe>
+<script>
+onload = () => setTimeout(() => fetch("/report/" + location.hostname + "?waited"), 3000);
+</script>
+"#;
+
+/// What [`PAGE`] reports when everything works.
+const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=true&image=true\
+     &ports=true&broadcast=true";
+
 struct Browser(Child);
+
+impl Browser {
+    fn open(address: &str, temporary: &Path) -> Self {
+        Self::start(&mut Self::command(address, temporary))
+    }
+
+    fn command(address: &str, temporary: &Path) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rustybrowser"));
+        command
+            .arg(address)
+            .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, temporary)))
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn start(command: &mut Command) -> Self {
+        Self(command.spawn().unwrap())
+    }
+
+    /// Passes on what the browser prints, and sends the lines about crashes.
+    fn crashes(&mut self) -> Receiver<String> {
+        let (sender, crashes) = channel();
+        let lines = BufReader::new(self.0.stderr.take().unwrap()).lines();
+        std::thread::spawn(move || {
+            for line in lines.map_while(Result::ok) {
+                eprintln!("{line}");
+                if line.starts_with("A page crashed") {
+                    let _ = sender.send(line);
+                }
+            }
+        });
+        crashes
+    }
+}
 
 impl Drop for Browser {
     fn drop(&mut self) {
@@ -45,6 +401,392 @@ impl Drop for Browser {
 #[test]
 #[ignore = "opens a browser window"]
 fn pages_and_frames_from_other_sites_work() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("sites");
+    // Sends the browser on to 127.0.0.1, which needs a process of its own.
+    let browser = Browser::open(&format!("http://localhost:{port}/moved"), &temporary);
+    let results = wait_for_reports(&reports, 2);
+    let cache_on_disk = temporary.join("cache.sqlite3").exists();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    // The frame is sent on to another site too. Each process can only use the cookies of the site
+    // that it was started for, so these only work if both moved to a new one.
+    let expected = ["127.0.0.1", "localhost"].map(|site| (site.to_owned(), GOOD.to_owned()));
+    assert_eq!(results, BTreeMap::from(expected));
+    assert!(!cache_on_disk, "the web cache was written to disk");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_history_and_canvases_work() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("frames");
+    let mut browser = Browser::open(&format!("http://localhost:{port}/with_frames"), &temporary);
+    let _ = browser.crashes();
+    let results = wait_for_reports(&reports, 2);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    // The history of a tab has room for 50 pages.
+    let good = "frame=true&same=true&added=true&history=50%2C58&canvas=true&picture=true";
+    let expected = [("localhost", good), ("127.0.0.1", "focused")]
+        .map(|(site, report)| (site.to_owned(), report.to_owned()));
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn pages_get_back_what_the_browser_keeps_for_them() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("kept");
+    let browser = Browser::open(&format!("http://localhost:{port}/kept"), &temporary);
+    let report = reports.recv_timeout(Duration::from_secs(120));
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    let (_, report) = report.expect("the page didn't report");
+    assert_eq!(report, "file=true&ended=true&session=true&back=true");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_crashed_frame_leaves_the_page_around_it_alone() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("frame");
+    let mut browser = Browser::open(&format!("http://localhost:{port}/around_crash"), &temporary);
+    let crashes = browser.crashes();
+    let results = wait_for_reports(&reports, 2);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    let expected = [("localhost", "still%20works"), ("127.0.0.1", "opened")]
+        .map(|(site, report)| (site.to_owned(), report.to_owned()));
+    assert_eq!(results, BTreeMap::from(expected));
+    assert_eq!(crashes.iter().count(), 1);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_crashed_page_does_not_load_again_by_itself() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("page");
+    let mut browser = Browser::open(&format!("http://localhost:{port}/crash"), &temporary);
+    let crashes = browser.crashes();
+    let opened = reports.recv_timeout(Duration::from_secs(120));
+    let crashed = crashes.recv_timeout(Duration::from_secs(60));
+    // Long enough to load the page again and crash again.
+    let opened_again = reports.recv_timeout(Duration::from_secs(10));
+    let ended = browser.0.try_wait().unwrap();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert!(opened.is_ok(), "the page didn't open");
+    assert!(crashed.is_ok(), "the browser didn't notice the crash");
+    assert!(opened_again.is_err(), "the page opened again");
+    assert_eq!(crashes.iter().count(), 0, "it crashed again");
+    assert_eq!(ended, None, "the browser ended together with the page");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_stops_reading_is_replaced() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("stopped");
+    let mut browser = Browser::open(
+        &format!("http://localhost:{port}/around_stopped"),
+        &temporary,
+    );
+    let crashes = browser.crashes();
+    let loaded = wait_for_reports(&reports, 2);
+    // The process of the frame started last.
+    let browser_id = browser.0.id().to_string();
+    let children = Command::new("pgrep")
+        .args(["-n", "-P", &browser_id])
+        .output()
+        .unwrap();
+    let frame = String::from_utf8(children.stdout).unwrap();
+    let stopped = Command::new("kill")
+        .args(["-STOP", frame.trim()])
+        .status()
+        .unwrap();
+    let replaced = reports.recv_timeout(Duration::from_secs(120));
+    drop(browser);
+    // It can't notice by itself that the browser is gone.
+    let still_there = Command::new("kill")
+        .args(["-KILL", frame.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&temporary);
+    let expected = [("127.0.0.1", "opened"), ("localhost", "loaded")]
+        .map(|(site, report)| (site.to_owned(), report.to_owned()));
+    assert_eq!(loaded, BTreeMap::from(expected));
+    assert!(stopped.success());
+    assert_eq!(
+        replaced,
+        Ok(("localhost".to_owned(), "replaced".to_owned()))
+    );
+    assert_eq!(crashes.iter().count(), 1);
+    assert!(!still_there.success(), "the process was still there");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn the_last_of_two_quick_loads_in_a_frame_wins() {
+    for (path, last) in [("/around_quick", "opened"), ("/around_quick_own", "own")] {
+        let results = open_and_report(path, "quick", 2);
+        let expected = [("localhost", "loaded"), ("127.0.0.1", last)]
+            .map(|(site, report)| (site.to_owned(), report.to_owned()));
+        assert_eq!(results, BTreeMap::from(expected), "{path}");
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn sandboxed_frames_and_their_frames_still_work() {
+    let results = open_and_report("/around_sandbox", "sandbox", 1);
+    let said = "inner-none,nested-none,own-true,script,script,srcdoc-null";
+    assert_eq!(results["said"], said);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_form_is_only_sent_as_far_as_the_servers_want() {
+    let results = open_and_report("/form", "form", 4);
+    let site = "http://localhost:PORT/";
+    let expected = [
+        ("sent", format!("POST {site} name=value")),
+        ("again", format!("POST {site} name=value")),
+        ("done", format!("GET {site} ")),
+        ("elsewhere", format!("GET {site} ")),
+    ]
+    .map(|(path, request)| (path.to_owned(), request));
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn files_to_save_do_not_run_as_pages() {
+    let results = open_and_report("/around_files", "files", 1);
+    let expected = [("localhost".to_owned(), "waited".to_owned())];
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_that_only_leads_to_itself_does_not_block_the_tab() {
+    let results = open_and_report("/around_loop", "loop", 1);
+    let expected = [("localhost".to_owned(), "loaded".to_owned())];
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+/// Opens a page, and returns the given number of reports.
+fn open_and_report(path: &str, name: &str, count: usize) -> BTreeMap<String, String> {
+    let (port, reports) = serve();
+    let temporary = temporary_folder(name);
+    let browser = Browser::open(&format!("http://localhost:{port}{path}"), &temporary);
+    let results = wait_for_reports(&reports, count);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    results
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_title_is_cleaned_before_it_reaches_the_system() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("title");
+    let address = format!("http://localhost:{port}/odd_title");
+    let mut browser =
+        Browser::start(Browser::command(&address, &temporary).env_remove("WAYLAND_DISPLAY"));
+    let titles = Titles::new(browser.0.id());
+    let opened = reports.recv_timeout(Duration::from_secs(120));
+    let title = titles.wait_for(|title| title.contains("xxx"));
+    let ended = browser.0.try_wait().unwrap();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert_eq!(ended, None, "the title ended the browser");
+    assert!(opened.is_ok(), "the page didn't open");
+    let title = title.last().unwrap();
+    let start = format!("[localhost:{port}, not secure] (127.0.0.1) a b (31mc xxx");
+    assert!(title.starts_with(&start), "{title}");
+    assert!(title.chars().count() < 200, "{title}");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_was_left_cannot_change_the_title() {
+    let (port, titles) = titles_of("/late_titles", "new words");
+    let expected = format!("[127.0.0.1:{port}, not secure] new words - RustyBrowser");
+    assert_eq!(titles.last(), Some(&expected), "{titles:?}");
+    assert!(has(&titles, "localhost", "old words"), "{titles:?}");
+    assert!(!has(&titles, "127.0.0.1", "old words"), "{titles:?}");
+    assert!(!has(&titles, "localhost", "new words"), "{titles:?}");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn going_back_does_not_keep_the_title_of_the_other_page() {
+    let (_, titles) = titles_of("/go_back_to", "last words");
+    assert!(has(&titles, "localhost", "last words"), "{titles:?}");
+    assert!(has(&titles, "127.0.0.1", "second words"), "{titles:?}");
+    assert!(!has(&titles, "localhost", "second words"), "{titles:?}");
+    assert!(!has(&titles, "127.0.0.1", "first words"), "{titles:?}");
+}
+
+/// Opens a page, and collects the window's titles until one has the last words. Also returns the
+/// port of the server.
+#[cfg(target_os = "linux")]
+fn titles_of(path: &str, last_words: &str) -> (u16, Vec<String>) {
+    let (port, _reports) = serve();
+    let temporary = temporary_folder(&path[1..]);
+    let address = format!("http://localhost:{port}{path}");
+    let browser =
+        Browser::start(Browser::command(&address, &temporary).env_remove("WAYLAND_DISPLAY"));
+    let titles = Titles::new(browser.0.id()).wait_for(|title| title.contains(last_words));
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    (port, titles)
+}
+
+#[cfg(target_os = "linux")]
+fn has(titles: &[String], site: &str, words: &str) -> bool {
+    titles
+        .iter()
+        .any(|title| title.contains(site) && title.contains(words))
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn page_processes_get_little_from_the_browser_and_end_with_it() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("processes");
+    let address = format!("http://localhost:{port}/opened");
+    let mut browser = Browser::start(
+        Browser::command(&address, &temporary)
+            .env("PROBE_SECRET", "x")
+            // What a page process has after it removed the other variables.
+            .env("RUSTYBROWSER_CLEAN_ENVIRONMENT", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped()),
+    );
+    let opened = reports.recv_timeout(Duration::from_secs(120));
+    let children = Command::new("pgrep")
+        .args(["-P", &browser.0.id().to_string()])
+        .output()
+        .unwrap();
+    let children = String::from_utf8(children.stdout).unwrap();
+    let details: Vec<_> = children
+        .lines()
+        .map(|id| {
+            let link = |name: &str| std::fs::read_link(format!("/proc/{id}/{name}")).unwrap();
+            let log = std::fs::read_link(format!("/proc/{}/fd/2", browser.0.id())).unwrap();
+            let environment = std::fs::read(format!("/proc/{id}/environ")).unwrap();
+            (
+                [link("fd/0"), link("fd/1")],
+                link("fd/2") == log,
+                String::from_utf8_lossy(&environment).contains("PROBE_SECRET"),
+            )
+        })
+        .collect();
+    // A stopped process can't do anything itself to end.
+    for id in children.lines() {
+        assert!(send("-STOP", id));
+    }
+    browser.0.kill().unwrap();
+    browser.0.wait().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let still_there: Vec<_> = children.lines().filter(|id| send("-KILL", id)).collect();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+
+    assert!(opened.is_ok(), "the page didn't open");
+    assert!(!details.is_empty(), "there was no page process");
+    for (input_and_output, has_log, has_secret) in details {
+        assert_eq!(
+            input_and_output,
+            ["/dev/null", "/dev/null"].map(PathBuf::from)
+        );
+        assert!(!has_log, "it can change the log of the browser");
+        assert!(!has_secret, "it can see the environment of the browser");
+    }
+    assert!(still_there.is_empty(), "{still_there:?} didn't end");
+}
+
+/// Whether the signal reached the process.
+#[cfg(target_os = "linux")]
+fn send(signal: &str, process: &str) -> bool {
+    Command::new("kill")
+        .args([signal, process])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// Collects the titles that a program's window has, one after the other.
+#[cfg(target_os = "linux")]
+struct Titles(Receiver<String>);
+
+#[cfg(target_os = "linux")]
+impl Titles {
+    fn new(process: u32) -> Self {
+        let (sender, titles) = channel();
+        std::thread::spawn(move || {
+            let (display, screen) = x11rb::connect(None).unwrap();
+            let root = display.setup().roots[screen].root;
+            let mut last = String::new();
+            loop {
+                std::thread::sleep(Duration::from_millis(2));
+                let Some(title) = title_of_window(&display, root, process) else {
+                    continue;
+                };
+                if title != last {
+                    last.clone_from(&title);
+                    if sender.send(title).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        Self(titles)
+    }
+
+    /// All titles until the one that is waited for, or until it takes too long.
+    fn wait_for(&self, is_last: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut seen = Vec::new();
+        while let Ok(title) = self.0.recv_timeout(Duration::from_secs(60)) {
+            let done = is_last(&title);
+            seen.push(title);
+            if done {
+                break;
+            }
+        }
+        seen
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn title_of_window(display: &impl Connection, root: u32, process: u32) -> Option<String> {
+    let atom = |name: &[u8]| {
+        let reply = display.intern_atom(false, name).ok()?.reply().ok()?;
+        Some(reply.atom)
+    };
+    let (process_id, name) = (atom(b"_NET_WM_PID")?, atom(b"_NET_WM_NAME")?);
+    let property = |window, name| {
+        let request = display.get_property(false, window, name, AtomEnum::ANY, 0, 10_000);
+        request.ok()?.reply().ok()
+    };
+    let windows = display.query_tree(root).ok()?.reply().ok()?.children;
+    let window = windows.into_iter().find(|window| {
+        property(*window, process_id).and_then(|id| id.value32()?.next()) == Some(process)
+    })?;
+    String::from_utf8(property(window, name)?.value).ok()
+}
+
+/// Starts a web server. Returns its port and what pages report to it.
+fn serve() -> (u16, Receiver<(String, String)>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let (sender, reports) = channel();
@@ -54,32 +796,21 @@ fn pages_and_frames_from_other_sites_work() {
             std::thread::spawn(move || answer(connection.unwrap(), port, &sender));
         }
     });
-
-    let temporary = std::env::temp_dir().join(format!("rustybrowser-{}", std::process::id()));
-    std::fs::create_dir(&temporary).unwrap();
-    let browser = Browser(
-        Command::new(env!("CARGO_BIN_EXE_rustybrowser"))
-            // Sends the browser on to 127.0.0.1, which needs a process of its own.
-            .arg(format!("http://localhost:{port}/moved"))
-            .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, &temporary)))
-            .spawn()
-            .unwrap(),
-    );
-    let results = wait_for_reports(&reports);
-    let cache_on_disk = temporary.join("cache.sqlite3").exists();
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&temporary);
-    let good = "fonts=true&script=true&time_zone=true&cookies=true&storage=true&image=true";
-    // The frame is sent on to another site too. Each process can only use the cookies of the site
-    // that it was started for, so these only work if both moved to a new one.
-    let expected = ["127.0.0.1", "localhost"].map(|site| (site.to_owned(), good.to_owned()));
-    assert_eq!(results, BTreeMap::from(expected));
-    assert!(!cache_on_disk, "the web cache was written to disk");
+    (port, reports)
 }
 
-fn wait_for_reports(reports: &Receiver<(String, String)>) -> BTreeMap<String, String> {
+fn temporary_folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("rustybrowser-{}-{name}", std::process::id()));
+    std::fs::create_dir(&folder).unwrap();
+    folder
+}
+
+fn wait_for_reports(
+    reports: &Receiver<(String, String)>,
+    count: usize,
+) -> BTreeMap<String, String> {
     let mut results = BTreeMap::new();
-    while results.len() < 2 {
+    while results.len() < count {
         match reports.recv_timeout(Duration::from_secs(120)) {
             Ok((site, report)) => results.insert(site, report),
             Err(_) => break,
@@ -89,7 +820,8 @@ fn wait_for_reports(reports: &Receiver<(String, String)>) -> BTreeMap<String, St
 }
 
 fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String)>) {
-    let mut lines = BufReader::new(connection.try_clone().unwrap()).lines();
+    let mut reader = BufReader::new(connection.try_clone().unwrap());
+    let mut lines = reader.by_ref().lines();
     // Browsers may open a connection and not use it.
     let Some(Ok(request)) = lines.next() else {
         return;
@@ -107,10 +839,45 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     } else {
         format!("localhost:{port}")
     };
+    if path == "/loop" {
+        let _ = write!(
+            connection,
+            "HTTP/1.1 302 Found\r\nLocation: /loop\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
     if let Some(name) = path.strip_prefix("/moved") {
         let _ = write!(
             connection,
             "HTTP/1.1 302 Found\r\nLocation: http://{other_site}/{name}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+
+    // What a form sends goes to `/sent`, to another address of that site, and on to the next site.
+    let next = match path {
+        "/sent" => Some((307, "/again".to_owned())),
+        "/again" => Some((303, "/done".to_owned())),
+        "/done" => Some((307, format!("http://{other_site}/elsewhere"))),
+        "/elsewhere" => Some((204, String::new())),
+        _ => None,
+    };
+    if let Some((status, location)) = next {
+        let header = |name: &str| {
+            headers
+                .lines()
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(": "))
+                .unwrap_or_default()
+        };
+        let mut sent = vec![0; header("content-length").parse().unwrap_or(0)];
+        reader.read_exact(&mut sent).unwrap();
+        let method = request.split(' ').next().unwrap_or_default();
+        let referrer = header("referer").replace(&port.to_string(), "PORT");
+        let sent = String::from_utf8_lossy(&sent);
+        let _ = reports.send((path[1..].to_owned(), format!("{method} {referrer} {sent}")));
+        let _ = write!(
+            connection,
+            "HTTP/1.1 {status} Next\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         return;
     }
@@ -130,6 +897,99 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/" {
         body += "<iframe src=\"/movedframe\"></iframe>";
     }
+    if path == "/with_frames" {
+        body = PAGE_WITH_FRAMES.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/in_frame" {
+        body = PAGE_IN_FRAME.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/around_crash" {
+        body = PAGE_AROUND_CRASH.replace("OTHER_SITE", &other_site);
+    }
+    #[cfg(target_os = "linux")]
+    if path == "/around_stopped" {
+        body = PAGE_AROUND_STOPPED.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/around_quick" || path == "/around_quick_own" {
+        let own_load = "frame.src = 'http://OTHER_SITE/opened_by_page'";
+        let then = if path.ends_with("own") { own_load } else { "" };
+        body = PAGE_AROUND_QUICK_LOADS
+            .replace("THEN", then)
+            .replace("OTHER_SITE", &other_site);
+    }
+    if path == "/quick" {
+        body = QUICK_LOADS.to_owned();
+    }
+    if path == "/around_sandbox" {
+        body = PAGE_AROUND_SANDBOX.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/sandboxed" {
+        body = SANDBOXED.to_owned();
+    }
+    if path.starts_with("/says") {
+        body = SAYS.to_owned();
+    }
+    if path == "/script" {
+        body = SCRIPT.to_owned();
+    }
+    if path == "/form" {
+        body = format!(
+            "<form method=post action=\"http://{other_site}/sent\"><input name=name value=value></form>\
+             <script>document.forms[0].submit()</script>"
+        );
+    }
+    if path == "/crash_when_told" {
+        body = format!("<body><script>onmessage = () => {{ {CRASH} }}</script>");
+    }
+    if path == "/around_files" {
+        body = PAGE_AROUND_FILES.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/around_loop" {
+        body = r#"<iframe src="/loop"></iframe><script>
+            onload = () => fetch("/report/" + location.hostname + "?loaded");
+            </script>"#
+            .to_owned();
+    }
+    let mut more_headers = "";
+    if path.starts_with("/file") {
+        body = r#"<body><script>fetch("/report/file?" + location.search.slice(1))</script>"#
+            .to_owned();
+        if path == "/file?saved" {
+            more_headers = "Content-Disposition: attachment; filename=a.html\r\n";
+        } else {
+            content_type = "unknown/unknown";
+            more_headers = "X-Content-Type-Options: nosniff\r\n";
+        }
+    }
+    let report = r#"fetch("/report/" + location.hostname + "?opened")"#;
+    if path == "/opened_by_page" {
+        body = format!("<body><script>{}</script>", report.replace("opened", "own"));
+    }
+    if path == "/opened" {
+        body = format!("<body><script>{report}</script>");
+    }
+    if path == "/kept" {
+        body = format!("<body><script>{KEPT_BY_THE_BROWSER}</script>");
+    }
+    if path == "/crash" {
+        body = format!("<body><script>{report}.then(() => {{ {CRASH} }})</script>");
+    }
+    if path == "/odd_title" {
+        body = PAGE_WITH_ODD_TITLE.to_owned();
+    }
+    if path == "/late_titles" {
+        body = PAGE_WITH_LATE_TITLES.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/go_back_to" {
+        body = PAGE_TO_GO_BACK_TO.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/goes_back" {
+        body = PAGE_THAT_GOES_BACK.to_owned();
+    }
+    if path == "/slow" {
+        std::thread::sleep(Duration::from_millis(700));
+        body = SLOW_PAGE.to_owned();
+    }
     if let Some((site, report)) = path
         .strip_prefix("/report/")
         .and_then(|p| p.split_once('?'))
@@ -138,7 +998,7 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     }
     let _ = write!(
         connection,
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 200 OK\r\n{more_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }

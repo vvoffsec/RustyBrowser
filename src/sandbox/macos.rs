@@ -109,9 +109,10 @@ unsafe extern "C" {
     fn sandbox_free_error(error: *mut c_char);
 }
 
-/// Called in the browser process at startup. Every supported macOS version has Seatbelt, and a
-/// content process that can't enter the sandbox doesn't start.
+/// Called in the browser process at startup, before it starts any thread. Every supported macOS
+/// version has Seatbelt, and a content process that can't enter the sandbox doesn't start.
 pub fn check() -> Result<(), Box<dyn Error>> {
+    environment::forget_marker();
     Ok(())
 }
 

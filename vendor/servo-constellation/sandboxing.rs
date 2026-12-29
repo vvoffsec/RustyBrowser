@@ -43,7 +43,13 @@ impl UnprivilegedContent {
 
     pub fn prefs(&self) -> &Preferences {
         match self {
-            UnprivilegedContent::ScriptEventLoop(content) => &content.prefs,
+            UnprivilegedContent::ScriptEventLoop(content) => {
+                // Servo only calls this when a page process starts, and none of our other code
+                // runs there before the page's.
+                let paint_api = &content.initial_script_state.cross_process_paint_api;
+                content.canvases.start(paint_api.clone());
+                &content.prefs
+            },
             UnprivilegedContent::ServiceWorker(content) => &content.prefs,
         }
     }
@@ -156,22 +162,17 @@ pub fn spawn_multiprocess(
     content: UnprivilegedContent,
 ) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
-    // Note that this function can panic, due to process creation,
-    // avoiding this panic would require a mechanism for dealing
-    // with low-resource scenarios.
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
-        .expect("Failed to create IPC one-shot server.");
+    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()?;
 
-    let path_to_self = env::current_exe().expect("Failed to get current executor.");
+    let path_to_self = env::current_exe()?;
     let mut child_process = process::Command::new(path_to_self);
     setup_common(&mut child_process, token);
 
     #[allow(clippy::zombie_processes)]
-    let child = child_process
-        .spawn()
-        .expect("Failed to start unsandboxed child process!");
+    let child =
+        spawn_with_log(child_process)?;
 
-    let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+    let (_receiver, sender) = server.accept_from(child.id())?;
     sender.send(content)?;
 
     Ok(crate::process_manager::Process::Unsandboxed(child))
@@ -213,11 +214,7 @@ pub fn spawn_multiprocess(
         }
     }
 
-    // Note that this function can panic, due to process creation,
-    // avoiding this panic would require a mechanism for dealing
-    // with low-resource scenarios.
-    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()
-        .expect("Failed to create IPC one-shot server.");
+    let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()?;
 
     // If there is a sandbox, use the `gaol` API to create the child process.
     let process = if content.opts().sandbox {
@@ -232,18 +229,16 @@ pub fn spawn_multiprocess(
                 .pid as u32,
         )
     } else {
-        let path_to_self = env::current_exe().expect("Failed to get current executor.");
+        let path_to_self = env::current_exe()?;
         let mut child_process = process::Command::new(path_to_self);
         setup_common(&mut child_process, token);
 
         crate::process_manager::Process::Unsandboxed(
-            child_process
-                .spawn()
-                .expect("Failed to start unsandboxed child process!"),
+            spawn_with_log(child_process)?,
         )
     };
 
-    let (_receiver, sender) = server.accept().expect("Server failed to accept.");
+    let (_receiver, sender) = server.accept_from(process.pid())?;
     sender.send(content)?;
 
     Ok(process)
@@ -253,6 +248,19 @@ pub fn spawn_multiprocess(
 pub fn spawn_multiprocess(_content: UnprivilegedContent) -> Result<Process, Error> {
     log::error!("Multiprocess is not supported on iOS.");
     process::exit(1);
+}
+
+/// Starts a page process that can't use the terminal or the files that the browser was started with.
+fn spawn_with_log(mut command: process::Command) -> std::io::Result<process::Child> {
+    let mut child = command
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::piped())
+        .spawn()?;
+    if let Some(log) = child.stderr.take() {
+        crate::page_log::pass_on(log, child.id())?;
+    }
+    Ok(child)
 }
 
 fn setup_common<C: CommandMethods>(command: &mut C, token: String) {

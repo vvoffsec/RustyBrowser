@@ -44,6 +44,12 @@ impl JointSessionHistory {
         std::mem::take(&mut self.future)
     }
 
+    /// Drops the oldest entries if there are more than `most`.
+    pub fn forget_oldest(&mut self, most: usize) {
+        let too_many = self.history_length().saturating_sub(most);
+        self.past.drain(..too_many.min(self.past.len()));
+    }
+
     pub fn replace_reloader(&mut self, old_reloader: NeedsToReload, new_reloader: NeedsToReload) {
         for diff in self.past.iter_mut().chain(self.future.iter_mut()) {
             diff.replace_reloader(&old_reloader, &new_reloader);

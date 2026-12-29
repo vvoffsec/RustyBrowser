@@ -14,6 +14,7 @@
 //! access the `RouterProxy` methods (via `ROUTER`'s `Deref` for `RouterProxy`.
 
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{LazyLock, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -27,6 +28,10 @@ use serde_core::{Deserialize, Serialize};
 /// Add routes ([add_typed_route](RouterProxy::add_typed_route)), or convert `IpcReceiver<T>`
 /// to crossbeam channels (e.g. [route_ipc_receiver_to_new_crossbeam_receiver](RouterProxy::route_ipc_receiver_to_new_crossbeam_receiver))
 pub static ROUTER: LazyLock<RouterProxy> = LazyLock::new(RouterProxy::new);
+
+/// Channels with messages above this size get a router of their own, all of them together. Copying
+/// and decoding such a message can take seconds, and other processes must not have to wait.
+const LARGE_MESSAGE: usize = 256 * 1024;
 
 /// A `RouterProxy` provides methods for talking to the router. Calling
 /// [new](RouterProxy::new) automatically spins up a router thread which
@@ -46,6 +51,12 @@ impl Drop for RouterProxy {
 #[allow(clippy::new_without_default)]
 impl RouterProxy {
     pub fn new() -> RouterProxy {
+        // Starting the second one later could fail, and end the first.
+        let large_messages = Self::start(None);
+        Self::start(Some(large_messages))
+    }
+
+    fn start(large_messages: Option<RouterProxy>) -> RouterProxy {
         // Router acts like a receiver, running in its own thread with both
         // receiver ends.
         // Router proxy takes both sending ends.
@@ -53,7 +64,7 @@ impl RouterProxy {
         let (wakeup_sender, wakeup_receiver) = ipc::channel().unwrap();
         let handle = thread::Builder::new()
             .name("router-proxy".to_string())
-            .spawn(move || Router::new(msg_receiver, wakeup_receiver).run())
+            .spawn(move || Router::new(msg_receiver, wakeup_receiver, large_messages).run())
             .expect("Failed to spawn router proxy thread");
         RouterProxy {
             comm: Mutex::new(RouterProxyComm {
@@ -70,6 +81,16 @@ impl RouterProxy {
     ///
     /// The `callback` is dropped when `receiver`'s channel disconnects.
     fn add_route(&self, receiver: OpaqueIpcReceiver, callback: RouterHandler) {
+        self.add_route_with_messages(receiver, callback, vec![]);
+    }
+
+    /// The messages are those that were already received from this channel.
+    fn add_route_with_messages(
+        &self,
+        receiver: OpaqueIpcReceiver,
+        callback: RouterHandler,
+        messages: Vec<IpcMessage>,
+    ) {
         let comm = self.comm.lock().unwrap();
 
         if comm.shutdown {
@@ -77,7 +98,7 @@ impl RouterProxy {
         }
 
         comm.msg_sender
-            .send(RouterMsg::AddRoute(receiver, callback))
+            .send(RouterMsg::AddRoute(receiver, callback, messages))
             .unwrap();
         comm.wakeup_sender.send(()).unwrap();
     }
@@ -202,10 +223,16 @@ struct Router {
     ipc_receiver_set: IpcReceiverSet,
     /// Maps ids to their handler functions.
     handlers: HashMap<u64, RouterHandler>,
+    /// The other router, for channels with large messages. That one has no other.
+    large_messages: Option<RouterProxy>,
 }
 
 impl Router {
-    fn new(msg_receiver: Receiver<RouterMsg>, wakeup_receiver: IpcReceiver<()>) -> Router {
+    fn new(
+        msg_receiver: Receiver<RouterMsg>,
+        wakeup_receiver: IpcReceiver<()>,
+        large_messages: Option<RouterProxy>,
+    ) -> Router {
         let mut ipc_receiver_set = IpcReceiverSet::new().unwrap();
         let msg_wakeup_id = ipc_receiver_set.add(wakeup_receiver).unwrap();
         Router {
@@ -213,6 +240,7 @@ impl Router {
             msg_wakeup_id,
             ipc_receiver_set,
             handlers: HashMap::new(),
+            large_messages,
         }
     }
 
@@ -233,16 +261,24 @@ impl Router {
             };
 
             // Iterate over numerous events that were ready at this time.
-            for result in results.into_iter() {
+            let mut results = results.into_iter();
+            while let Some(result) = results.next() {
                 match result {
                     // Message came from the RouterProxy. Listen on our `msg_receiver`
                     // channel.
                     IpcSelectionResult::MessageReceived(id, _) if id == self.msg_wakeup_id => {
                         match self.msg_receiver.recv().unwrap() {
-                            RouterMsg::AddRoute(receiver, handler) => {
-                                let new_receiver_id =
-                                    self.ipc_receiver_set.add_opaque(receiver).unwrap();
-                                self.handlers.insert(new_receiver_id, handler);
+                            RouterMsg::AddRoute(receiver, handler, messages) => {
+                                // The receiver can come from another process, and not work.
+                                match self.ipc_receiver_set.add_opaque(receiver) {
+                                    Ok(new_receiver_id) => {
+                                        self.handlers.insert(new_receiver_id, handler);
+                                        for message in messages {
+                                            self.handle(new_receiver_id, message);
+                                        }
+                                    },
+                                    Err(_) => drop_handler(Some(handler)),
+                                }
                             },
                             RouterMsg::Shutdown(sender) => {
                                 sender
@@ -254,30 +290,64 @@ impl Router {
                     },
                     // Event from one of our registered receivers, call callback.
                     IpcSelectionResult::MessageReceived(id, message) => {
-                        match self.handlers.get_mut(&id).unwrap() {
-                            RouterHandler::Once(handler) => {
-                                if let Some(handler) = handler.take() {
-                                    (handler)(message);
+                        let is_large = message.data.len() > LARGE_MESSAGE;
+                        if let Some(other) = self.large_messages.as_ref().filter(|_| is_large) {
+                            // Not all systems can do this.
+                            if let Some(receiver) = self.ipc_receiver_set.remove(id) {
+                                let (same_channel, others): (Vec<_>, Vec<_>) =
+                                    results.partition(|result| result.is_from(id));
+                                results = others.into_iter();
+                                let messages = std::iter::once(message)
+                                    .chain(same_channel.into_iter().map(|result| result.unwrap().1))
+                                    .collect();
+                                if let Some(handler) = self.handlers.remove(&id) {
+                                    other.add_route_with_messages(receiver, handler, messages);
                                 }
-                            },
-                            RouterHandler::Multi(ref mut handler) => {
-                                (handler)(message);
-                            },
+                                continue;
+                            }
                         }
+                        self.handle(id, message);
                     },
                     IpcSelectionResult::ChannelClosed(id) => {
-                        let _ = self.handlers.remove(&id).unwrap();
+                        drop_handler(self.handlers.remove(&id));
                     },
                 }
             }
         }
     }
+
+    fn handle(&mut self, id: u64, message: IpcMessage) {
+        // Without a handler, the message is only dropped.
+        let Some(handler) = self.handlers.get_mut(&id) else {
+            return;
+        };
+        // Handlers often panic if a message is malformed. All others depend on this thread too,
+        // so only that handler has to go.
+        let result = catch_unwind(AssertUnwindSafe(|| match handler {
+            RouterHandler::Once(handler) => {
+                if let Some(handler) = handler.take() {
+                    (handler)(message);
+                }
+            },
+            RouterHandler::Multi(handler) => {
+                (handler)(message);
+            },
+        }));
+        if result.is_err() {
+            drop_handler(self.handlers.remove(&id));
+        }
+    }
+}
+
+/// Drops a handler with everything it holds, and stops a panic from that.
+fn drop_handler(handler: Option<RouterHandler>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(handler)));
 }
 
 enum RouterMsg {
     /// Register the receiver OpaqueIpcReceiver for listening for events on.
-    /// When a message comes from this receiver, call RouterHandler.
-    AddRoute(OpaqueIpcReceiver, RouterHandler),
+    /// When a message comes from this receiver, call RouterHandler, first with the given messages.
+    AddRoute(OpaqueIpcReceiver, RouterHandler, Vec<IpcMessage>),
     /// Shutdown the router, providing a sender to send an acknowledgement.
     Shutdown(Sender<()>),
 }

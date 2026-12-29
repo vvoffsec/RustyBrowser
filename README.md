@@ -9,6 +9,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - One window showing one page, with mouse, scrolling and keyboard input
 - Reload (F5 or Ctrl+R, Cmd+R on macOS), back and forward (Alt+Left, Alt+Right)
 - The window title always shows which site you are on
+- When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
 
 There is no address bar, tabs, downloads or settings yet.
 
@@ -36,6 +37,10 @@ Install Rust 1.89 or later with [rustup](https://rustup.rs/), then the tools for
 ```
 cargo run -- https://example.com
 ```
+
+The build downloads the JavaScript engine already compiled from [servo/mozjs](https://github.com/servo/mozjs). To have it checked first, sign in to the [GitHub command line tool](https://cli.github.com/) and set `MOZJS_ATTESTATION=strict`. To compile it yourself instead, set `MOZJS_FROM_SOURCE=1`.
+
+On Linux, the browser opens fonts with the FreeType library of your system, so keep your system up to date.
 
 The first build compiles the whole engine, so expect it to take a while and use several gigabytes of disk space. Keep the output out of synced folders such as OneDrive by setting `CARGO_TARGET_DIR` to a folder elsewhere.
 

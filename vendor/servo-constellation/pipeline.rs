@@ -101,6 +101,10 @@ impl Pipeline {
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
     ) -> Result<Self, SendError> {
+        event_loop.given_loads().give(
+            new_pipeline_info.new_pipeline_id,
+            &new_pipeline_info.load_data,
+        );
         if let Err(error) = event_loop.send(ScriptThreadMessage::SpawnPipeline(
             new_pipeline_info.clone(),
         )) {

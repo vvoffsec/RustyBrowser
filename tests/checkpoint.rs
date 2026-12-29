@@ -6,12 +6,34 @@
 // Brings the list of domains that are shared by several people, such as `github.io`.
 use servo as _;
 
+#[path = "../vendor/servo-constellation/answers.rs"]
+mod answers;
 #[path = "../vendor/servo-constellation/blob_tokens.rs"]
 mod blob_tokens;
+#[path = "../vendor/servo-constellation/claims.rs"]
+mod claims;
+#[path = "../vendor/servo-constellation/display_lists.rs"]
+mod display_lists;
+#[path = "../vendor/servo-constellation/embedder_messages.rs"]
+mod embedder_messages;
+#[path = "../vendor/servo-constellation/font_messages.rs"]
+mod font_messages;
 #[path = "../vendor/servo-constellation/gate.rs"]
 mod gate;
+#[path = "../vendor/servo-constellation/given_loads.rs"]
+mod given_loads;
+#[path = "../vendor/servo-constellation/page_answers.rs"]
+mod page_answers;
 #[path = "../vendor/servo-constellation/page_loads.rs"]
 mod page_loads;
+#[path = "../vendor/servo-constellation/page_log.rs"]
+mod page_log;
+#[path = "../vendor/servo-constellation/paint_messages.rs"]
+mod paint_messages;
+#[path = "../vendor/servo-constellation/ports.rs"]
+mod ports;
+#[path = "../vendor/servo-constellation/posted_data.rs"]
+mod posted_data;
 #[path = "../vendor/servo-constellation/private_answers.rs"]
 mod private_answers;
 #[path = "../vendor/servo-constellation/site.rs"]

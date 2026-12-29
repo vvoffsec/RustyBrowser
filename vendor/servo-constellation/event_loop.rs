@@ -27,8 +27,10 @@ use servo_config::prefs::{self, Preferences};
 use servo_constellation_traits::ServiceWorkerManagerFactory;
 
 use crate::Constellation;
-use crate::gate;
+use crate::canvases::Canvases;
+use crate::given_loads::GivenLoads;
 use crate::site::Site;
+use crate::{font_messages, gate};
 
 /// <https://html.spec.whatwg.org/multipage/#event-loop>
 pub struct EventLoop {
@@ -40,6 +42,7 @@ pub struct EventLoop {
     background_hang_monitor_sender: Option<GenericSender<BackgroundHangMonitorControlMsg>>,
     /// The site that this event loop was started for.
     site: Site,
+    given_loads: GivenLoads,
     dont_send_or_sync: PhantomData<Rc<()>>,
 }
 
@@ -62,10 +65,6 @@ impl EventLoop {
         let (script_chan, script_port) =
             servo_base::generic_channel::channel().expect("Pipeline script chan");
 
-        let embedder_chan = constellation.embedder_proxy.sender.clone();
-        let eventloop_waker = constellation.embedder_proxy.event_loop_waker.clone();
-        let script_to_embedder_sender = ScriptToEmbedderChan::new(embedder_chan, eventloop_waker);
-
         let resource_threads = if is_private {
             constellation.private_resource_threads.clone()
         } else {
@@ -78,44 +77,77 @@ impl EventLoop {
         };
 
         let event_loop_id = ScriptEventLoopId::new();
-        let script_to_constellation_sender = constellation.script_sender.clone();
+        let pipeline_namespace_id = constellation.new_namespace_for(event_loop_id);
+        let (canvas_sender, canvases) = Canvases::new().ok_or(SendError::Disconnected)?;
+        let given_loads = GivenLoads::default();
         // A page process doesn't get the real channels, but ones that check what it sends.
-        let (script_to_constellation_sender, resource_threads, storage_threads) =
-            if opts::get().multiprocess {
-                let real = gate::RealChannels {
-                    blob_tokens: constellation.blob_token_channel(is_private)?,
-                    resources: resource_threads,
-                    storage: storage_threads,
-                    constellation: constellation.gate_sender.clone(),
-                };
-                let gated = gate::start(event_loop_id, site.clone(), real)?;
-                (gated.script, gated.resources, gated.storage)
-            } else {
-                (
-                    script_to_constellation_sender,
-                    resource_threads,
-                    storage_threads,
-                )
+        let (
+            script_to_constellation_sender,
+            script_to_embedder_sender,
+            namespace_request_sender,
+            resource_threads,
+            storage_threads,
+            cross_process_paint_api,
+            system_font_service,
+        ) = if opts::get().multiprocess {
+            let real = gate::RealChannels {
+                blob_tokens: constellation.blob_token_channel(is_private)?,
+                claims: constellation.claims.clone(),
+                pages: constellation.paint_rules.clone(),
+                is_private,
+                resources: resource_threads,
+                storage: storage_threads,
+                constellation: constellation.gate_sender.clone(),
+                canvases: Some(canvas_sender),
             };
+            let gated = gate::start(event_loop_id, site.clone(), given_loads.clone(), real)?;
+            (
+                gated.script,
+                gated.embedder,
+                gated.namespaces,
+                gated.resources,
+                gated.storage,
+                constellation.paint_rules.start(event_loop_id)?,
+                font_messages::start(
+                    event_loop_id,
+                    constellation.paint_rules.clone(),
+                    constellation.system_font_service.to_sender(),
+                )?,
+            )
+        } else {
+            let embedder = &constellation.embedder_proxy;
+            (
+                constellation.script_sender.clone(),
+                ScriptToEmbedderChan::new(
+                    embedder.sender.clone(),
+                    embedder.event_loop_waker.clone(),
+                ),
+                constellation.namespace_ipc_sender.clone(),
+                resource_threads,
+                storage_threads,
+                constellation.paint_proxy.cross_process_paint_api.clone(),
+                constellation.system_font_service.to_sender(),
+            )
+        };
 
         let initial_script_state = InitialScriptState {
             id: event_loop_id,
             script_to_constellation_sender,
             script_to_embedder_sender,
-            namespace_request_sender: constellation.namespace_ipc_sender.clone(),
+            namespace_request_sender,
             #[cfg(feature = "devtools")]
             devtools_server_sender: constellation.script_to_devtools_callback(),
             #[cfg(feature = "bluetooth")]
             bluetooth_sender: constellation.bluetooth_ipc_sender.clone(),
-            system_font_service: constellation.system_font_service.to_sender(),
+            system_font_service,
             resource_threads,
             storage_threads,
             time_profiler_sender: constellation.time_profiler_chan.clone(),
             memory_profiler_sender: constellation.mem_profiler_chan.clone(),
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
-            pipeline_namespace_id: constellation.next_pipeline_namespace_id(),
-            cross_process_paint_api: constellation.paint_proxy.cross_process_paint_api.clone(),
+            pipeline_namespace_id,
+            cross_process_paint_api,
             #[cfg(feature = "webgl")]
             webgl_chan: constellation
                 .webgl_threads
@@ -130,12 +162,18 @@ impl EventLoop {
 
         #[cfg(feature = "multiprocess")]
         let event_loop = if opts::get().multiprocess {
-            Self::spawn_in_process(constellation, initial_script_state, site)?
+            Self::spawn_in_process(
+                constellation,
+                initial_script_state,
+                site,
+                given_loads,
+                canvases,
+            )?
         } else {
-            Self::spawn_in_thread(constellation, initial_script_state, site)
+            Self::spawn_in_thread(constellation, initial_script_state, site, given_loads)
         };
         #[cfg(not(feature = "multiprocess"))]
-        let event_loop = Self::spawn_in_thread(constellation, initial_script_state, site);
+        let event_loop = Self::spawn_in_thread(constellation, initial_script_state, site, given_loads);
 
         let event_loop = Rc::new(event_loop);
         constellation.add_event_loop(&event_loop);
@@ -146,6 +184,7 @@ impl EventLoop {
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
         site: Site,
+        given_loads: GivenLoads,
     ) -> Self {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -166,6 +205,7 @@ impl EventLoop {
             id,
             background_hang_monitor_sender: None,
             site,
+            given_loads,
             dont_send_or_sync: PhantomData,
         }
     }
@@ -175,6 +215,8 @@ impl EventLoop {
         constellation: &mut Constellation<STF, SWF>,
         initial_script_state: InitialScriptState,
         site: Site,
+        given_loads: GivenLoads,
+        canvases: Canvases,
     ) -> Result<Self, SendError> {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -193,19 +235,21 @@ impl EventLoop {
                 opts: (*opts::get()).clone(),
                 prefs: Box::new(prefs::get().clone()),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
+                canvases,
             }),
         )?;
 
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation
             .process_manager
-            .add(crossbeam_receiver, process);
+            .add(crossbeam_receiver, process, Some(id));
 
         Ok(Self {
             script_chan,
             id,
             background_hang_monitor_sender: Some(background_hand_monitor_sender),
             site,
+            given_loads,
             dont_send_or_sync: PhantomData,
         })
     }
@@ -216,6 +260,10 @@ impl EventLoop {
 
     pub(crate) fn site(&self) -> &Site {
         &self.site
+    }
+
+    pub(crate) fn given_loads(&self) -> &GivenLoads {
+        &self.given_loads
     }
 
     /// Send a message to the event loop.
@@ -249,4 +297,5 @@ pub struct NewScriptEventLoopProcessInfo {
     pub prefs: Box<Preferences>,
     /// The broken image icon data that is used to create an image to show in place of broken images.
     pub broken_image_icon_data: ResourceBytes,
+    pub canvases: Canvases,
 }

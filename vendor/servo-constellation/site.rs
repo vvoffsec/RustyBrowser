@@ -11,7 +11,7 @@ use servo_url::{Host, ImmutableOrigin, ServoUrl};
 
 /// Decided by the browser when it starts the process, and never changed. Nothing in it comes from
 /// the process itself.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
 pub(crate) struct Site {
     /// The site that the process may load pages from.
     address: Option<Host>,
@@ -71,6 +71,18 @@ impl Site {
         registered_domain_name(url).is_none_or(|host| Some(host) == self.data)
     }
 
+    /// Whether the process may use the cookies for `url`.
+    /// Cookies are kept by host alone, so an address of any other kind would lead to them too.
+    pub(crate) fn may_use_cookies_of(&self, url: &ServoUrl) -> bool {
+        matches!(url.scheme(), "http" | "https" | "ws" | "wss") && self.may_use_data_of(url)
+    }
+
+    /// Whether the process may say that a request comes from the page at `url`.
+    pub(crate) fn may_be_referrer(&self, url: &ServoUrl) -> bool {
+        matches!(url.scheme(), "http" | "https")
+            && (self.may_use_data_of(url) || self.may_show(url))
+    }
+
     /// Whether the process may load `url` as a page, or say that its page has that address.
     pub(crate) fn may_show(&self, url: &ServoUrl) -> bool {
         if url.scheme() == "file" {
@@ -81,6 +93,11 @@ impl Site {
 
     pub(crate) fn is_file(&self) -> bool {
         self.is_file
+    }
+
+    /// Whether this is no site at all, such as that of a page made from a `data:` address.
+    pub(crate) fn is_nobody(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -134,6 +151,22 @@ mod tests {
     }
 
     #[test]
+    fn cookies_are_only_for_web_addresses() {
+        let site = Site::for_load(&load("https://www.a.example/page"));
+        for own in ["https://a.example", "http://a.example", "wss://a.example"] {
+            assert!(site.may_use_cookies_of(&url(own)), "{own}");
+        }
+        for other in [
+            "https://b.example",
+            "other://b.example",
+            "other://a.example",
+            "about:blank",
+        ] {
+            assert!(!site.may_use_cookies_of(&url(other)), "{other}");
+        }
+    }
+
+    #[test]
     fn people_who_share_a_domain_are_apart() {
         let site = Site::for_load(&load("https://someone.github.io"));
         assert!(!site.may_show(&url("https://someone-else.github.io")));
@@ -149,6 +182,8 @@ mod tests {
         assert!(!site.may_use_data_of(&url("https://a.example")));
         assert!(!site.may_act_as(&url("https://a.example").origin()));
         assert!(site.may_act_as(&ImmutableOrigin::new_opaque()));
+        assert!(site.may_be_referrer(&url("https://a.example/page")));
+        assert!(!site.may_be_referrer(&url("https://b.example/page")));
     }
 
     #[test]

@@ -7,6 +7,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 
+use crate::decode;
 use crate::error::SerDeError;
 use crate::platform::{self, OsIpcChannel, OsIpcReceiver, OsIpcReceiverSet, OsIpcSender};
 use crate::platform::{
@@ -81,6 +82,25 @@ where
         phantom: PhantomData,
     };
     Ok((ipc_sender, ipc_receiver))
+}
+
+/// Makes sure that sending never waits for another process that has stopped reading. Messages that
+/// a channel has no space for are sent later, in the same order. If too much is waiting, sending
+/// on that channel fails from then on.
+///
+/// This is for a process that others must not be able to block, and holds until it ends. Channels
+/// within the process still make the sender wait.
+pub fn never_wait_for_other_processes() {
+    platform::never_wait_for_other_processes();
+}
+
+pub use platform::Waiting;
+
+/// What waits on the channel on which this thread sent its last message, since
+/// [`never_wait_for_other_processes`] was called. With this, a sender that can also stop in a
+/// better way doesn't have to go on until sending fails.
+pub fn waiting_after_last_send() -> Waiting {
+    platform::waiting_after_last_send()
 }
 
 /// Create a connected [IpcBytesSender] and [IpcBytesReceiver].
@@ -320,10 +340,12 @@ where
         OS_IPC_CHANNELS_FOR_SERIALIZATION.with(|os_ipc_channels_for_serialization| {
             OS_IPC_SHARED_MEMORY_REGIONS_FOR_SERIALIZATION.with(
                 |os_ipc_shared_memory_regions_for_serialization| {
-                    let bytes = postcard::to_stdvec(&data).map_err(SerDeError)?;
+                    let bytes = postcard::to_stdvec(&data).map_err(SerDeError);
+                    // Also after an error, or the next message would take these along.
                     let os_ipc_channels = os_ipc_channels_for_serialization.take();
                     let os_ipc_shared_memory_regions =
                         os_ipc_shared_memory_regions_for_serialization.take();
+                    let bytes = bytes?;
                     Ok(self.os_sender.send(
                         &bytes[..],
                         os_ipc_channels,
@@ -428,6 +450,13 @@ impl IpcReceiverSet {
     /// [OpaqueIpcReceiver]: struct.OpaqueIpcReceiver.html
     pub fn add_opaque(&mut self, receiver: OpaqueIpcReceiver) -> Result<u64, io::Error> {
         Ok(self.os_receiver_set.add(receiver.os_receiver)?)
+    }
+
+    /// Takes a receiver out of the set. `None` if it isn't there anymore, and on systems that can't
+    /// do this, where it stays.
+    pub(crate) fn remove(&mut self, id: u64) -> Option<OpaqueIpcReceiver> {
+        let os_receiver = self.os_receiver_set.remove(id)?;
+        Some(OpaqueIpcReceiver { os_receiver })
     }
 
     /// Wait for IPC messages received on any of the receivers in the set. The
@@ -683,6 +712,11 @@ pub enum IpcSelectionResult {
 }
 
 impl IpcSelectionResult {
+    /// Whether this is a message from the receiver with this number.
+    pub(crate) fn is_from(&self, receiver: u64) -> bool {
+        matches!(self, Self::MessageReceived(id, _) if *id == receiver)
+    }
+
     /// Helper method to move the value out of the [IpcSelectionResult] if it
     /// is [MessageReceived].
     ///
@@ -764,7 +798,7 @@ impl IpcMessage {
                         .map(Some)
                         .collect();
 
-                    let result = postcard::from_bytes(&self.data).map_err(|e| e.into());
+                    let result = decode::from_bytes(&self.data).map_err(|e| e.into());
 
                     // Clear the shared memory
                     let _ = os_ipc_shared_memory_regions_for_deserialization.take();
@@ -906,7 +940,18 @@ where
     }
 
     pub fn accept(self) -> Result<(IpcReceiver<T>, T), IpcError> {
-        let (os_receiver, ipc_message) = self.os_server.accept()?;
+        Self::accepted(self.os_server.accept()?)
+    }
+
+    /// Like [`Self::accept`], but only for the process with this id. Others that know the name and
+    /// connect are turned away.
+    pub fn accept_from(self, process_id: u32) -> Result<(IpcReceiver<T>, T), IpcError> {
+        Self::accepted(self.os_server.accept_from(process_id)?)
+    }
+
+    fn accepted(
+        (os_receiver, ipc_message): (OsIpcReceiver, IpcMessage),
+    ) -> Result<(IpcReceiver<T>, T), IpcError> {
         Ok((
             IpcReceiver {
                 os_receiver,
@@ -1022,9 +1067,11 @@ where
 {
     let index: usize = Deserialize::deserialize(deserializer)?;
     OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out of
-        // bounds. We should return an `Err` result instead.
-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_sender())
+        os_ipc_channels_for_deserialization
+            .borrow_mut()
+            .get_mut(index)
+            .and_then(OsOpaqueIpcChannel::to_sender)
+            .ok_or_else(|| D::Error::custom(format!("There is no sender at index {index}")))
     })
 }
 
@@ -1051,8 +1098,10 @@ where
     let index: usize = Deserialize::deserialize(deserializer)?;
 
     OS_IPC_CHANNELS_FOR_DESERIALIZATION.with(|os_ipc_channels_for_deserialization| {
-        // FIXME(pcwalton): This could panic if the data was corrupt and the index was out
-        // of bounds. We should return an `Err` result instead.
-        Ok(os_ipc_channels_for_deserialization.borrow_mut()[index].to_receiver())
+        os_ipc_channels_for_deserialization
+            .borrow_mut()
+            .get_mut(index)
+            .and_then(OsOpaqueIpcChannel::to_receiver)
+            .ok_or_else(|| D::Error::custom(format!("There is no receiver at index {index}")))
     })
 }

@@ -60,6 +60,22 @@ static ONE_SHOT_SERVERS: LazyLock<Mutex<HashMap<String, ServerRecord>>> =
 
 struct ChannelMessage(IpcMessage);
 
+/// There are no other processes here.
+pub fn never_wait_for_other_processes() {}
+
+#[derive(Clone, Default)]
+pub struct Waiting;
+
+impl Waiting {
+    pub fn bytes(&self) -> usize {
+        0
+    }
+}
+
+pub fn waiting_after_last_send() -> Waiting {
+    Waiting
+}
+
 pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), ChannelError> {
     let (base_sender, base_receiver) = crossbeam_channel::unbounded::<ChannelMessage>();
     Ok((
@@ -174,6 +190,12 @@ impl OsIpcReceiverSet {
         self.receiver_ids.push(last_index);
         self.receivers.push(receiver.consume());
         Ok(last_index)
+    }
+
+    pub fn remove(&mut self, id: u64) -> Option<OsIpcReceiver> {
+        let index = self.receiver_ids.iter().position(|&other| other == id)?;
+        self.receiver_ids.remove(index);
+        Some(self.receivers.remove(index))
     }
 
     pub fn select(&mut self) -> Result<Vec<OsIpcSelectionResult>, ChannelError> {
@@ -351,6 +373,11 @@ impl OsIpcOneShotServer {
         let ipc_message = self.receiver.recv()?;
         Ok((self.receiver, ipc_message))
     }
+
+    /// Other processes can't connect here.
+    pub fn accept_from(self, _process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), ChannelError> {
+        self.accept()
+    }
 }
 
 #[derive(Debug)]
@@ -371,17 +398,17 @@ impl OsOpaqueIpcChannel {
         }
     }
 
-    pub fn to_receiver(&self) -> OsIpcReceiver {
-        match self.channel.borrow_mut().take().unwrap() {
-            OsIpcChannel::Sender(_) => panic!("Opaque channel is not a receiver!"),
-            OsIpcChannel::Receiver(r) => r,
+    pub fn to_receiver(&mut self) -> Option<OsIpcReceiver> {
+        match self.channel.borrow_mut().take() {
+            Some(OsIpcChannel::Receiver(r)) => Some(r),
+            _ => None,
         }
     }
 
-    pub fn to_sender(&mut self) -> OsIpcSender {
-        match self.channel.borrow_mut().take().unwrap() {
-            OsIpcChannel::Sender(s) => s,
-            OsIpcChannel::Receiver(_) => panic!("Opaque channel is not a sender!"),
+    pub fn to_sender(&mut self) -> Option<OsIpcSender> {
+        match self.channel.borrow_mut().take() {
+            Some(OsIpcChannel::Sender(s)) => Some(s),
+            _ => None,
         }
     }
 }
