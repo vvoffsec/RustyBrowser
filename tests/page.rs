@@ -1474,7 +1474,7 @@ fn frames_take_their_history_along_when_their_page_is_replaced() {
         "1,FIRST/page/first,2,null",
     ];
     assert_eq!(
-        follow_steps("frames", "127.0.0.1", false, &steps, expected.len()),
+        follow_steps("moving-frames", "127.0.0.1", false, &steps, expected.len()),
         expected
     );
 }
