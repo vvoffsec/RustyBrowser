@@ -886,21 +886,24 @@ mod tests {
                 origin(address),
             )
         };
-        let broadcast = |router, address| {
+        let broadcast_data = |router, address, serialized| {
             let message = BroadcastChannelMsg {
                 origin: origin(address),
                 channel_name: "name".to_owned(),
                 data: StructuredSerializedData {
-                    serialized: posted_data::tests::transferring(&[]),
+                    serialized,
                     ..Default::default()
                 },
             };
             ScriptToConstellationMessage::ScheduleBroadcast(router, message)
         };
+        let whole = || posted_data::tests::transferring(&[]);
+        let broadcast = |router, address| broadcast_data(router, address, whole());
         let router = id(&a, 5);
         assert!(ports.send(&b, new(router, B)).is_err());
         ports.send(&a, new(router, A)).unwrap();
         ports.send(&a, broadcast(router, A)).unwrap();
+        assert!(ports.send(&a, broadcast_data(router, A, vec![])).is_err());
         assert!(ports.send(&b, broadcast(router, A)).is_err());
         assert!(ports.send(&b, broadcast(router, B)).is_err());
         assert!(

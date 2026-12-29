@@ -16,6 +16,7 @@ use embedder_traits::resources::ResourceBytes;
 use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
+use profile_traits::{mem, time};
 use script_traits::{InitialScriptState, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
@@ -31,6 +32,17 @@ use crate::canvases::Canvases;
 use crate::given_loads::GivenLoads;
 use crate::site::Site;
 use crate::{font_messages, gate};
+
+/// Page processes get this instead of a channel that the browser has no use for. What comes in is
+/// thrown away, because those channels can also ask for reports about all pages.
+fn channel_to_nobody<T>() -> Result<GenericSender<T>, SendError>
+where
+    T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
+{
+    let (sender, receiver) = servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
+    drop(receiver.route_preserving_errors());
+    Ok(sender)
+}
 
 /// <https://html.spec.whatwg.org/multipage/#event-loop>
 pub struct EventLoop {
@@ -89,6 +101,8 @@ impl EventLoop {
             storage_threads,
             cross_process_paint_api,
             system_font_service,
+            time_profiler_sender,
+            memory_profiler_sender,
         ) = if opts::get().multiprocess {
             let real = gate::RealChannels {
                 blob_tokens: constellation.blob_token_channel(is_private)?,
@@ -113,6 +127,8 @@ impl EventLoop {
                     constellation.paint_rules.clone(),
                     constellation.system_font_service.to_sender(),
                 )?,
+                time::ProfilerChan(None),
+                mem::ProfilerChan(channel_to_nobody()?),
             )
         } else {
             let embedder = &constellation.embedder_proxy;
@@ -127,6 +143,8 @@ impl EventLoop {
                 storage_threads,
                 constellation.paint_proxy.cross_process_paint_api.clone(),
                 constellation.system_font_service.to_sender(),
+                constellation.time_profiler_chan.clone(),
+                constellation.mem_profiler_chan.clone(),
             )
         };
 
@@ -142,8 +160,8 @@ impl EventLoop {
             system_font_service,
             resource_threads,
             storage_threads,
-            time_profiler_sender: constellation.time_profiler_chan.clone(),
-            memory_profiler_sender: constellation.mem_profiler_chan.clone(),
+            time_profiler_sender,
+            memory_profiler_sender,
             constellation_to_script_sender: script_chan,
             constellation_to_script_receiver: script_port,
             pipeline_namespace_id,
@@ -230,7 +248,7 @@ impl EventLoop {
             crate::UnprivilegedContent::ScriptEventLoop(NewScriptEventLoopProcessInfo {
                 initial_script_state,
                 constellation_to_bhm_receiver: backgrond_hand_monitor_receiver,
-                bhm_to_constellation_sender: constellation.background_hang_monitor_sender.clone(),
+                bhm_to_constellation_sender: channel_to_nobody()?,
                 lifeline_sender,
                 opts: (*opts::get()).clone(),
                 prefs: Box::new(prefs::get().clone()),

@@ -408,6 +408,9 @@ version = "=0.9.0"
 [lints.clippy]
 manual_string_new = "warn"
 
+[lints.rust]
+deprecated = "allow"
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0

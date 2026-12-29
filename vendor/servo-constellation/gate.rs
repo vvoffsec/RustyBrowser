@@ -2438,6 +2438,27 @@ mod tests {
     }
 
     #[test]
+    fn requests_end_with_their_process() {
+        let between = between();
+        let ends = between.fetch(request(OWN, RequestMode::NoCors)).unwrap();
+        let mut stays = request(OWN, RequestMode::NoCors).pipeline_id(Some(TEST_PIPELINE_ID));
+        stays.keep_alive = true;
+        let stays = between.fetch(stays).unwrap().id;
+
+        let Between { page, network, .. } = between;
+        drop(page);
+        // The channel closes after the last message. `Between::network` cancels something too.
+        let mut cancelled = vec![];
+        while let Ok(message) = network.recv() {
+            if let CoreResourceMsg::Cancel(ids) = message {
+                cancelled.extend(ids);
+            }
+        }
+        assert_eq!(cancelled.last(), Some(&ends.id));
+        assert!(!cancelled.contains(&stays));
+    }
+
+    #[test]
     fn cookie_stores_belong_to_a_process() {
         let between = between();
         let store = |namespace_id| CookieStoreId {

@@ -74,7 +74,6 @@ Known limits:
 - A sandboxed process can still make window system calls, which are a large part of the Windows kernel. Browsers like Chrome turn those off for pages. That needs a program that doesn't load the window libraries.
 - An AppContainer can read files that every app may read, such as those in the Windows folder.
 - If a message with a channel or shared memory in it is never received, the broker keeps that open until the browser ends. A process can only leave 10,000 of its own there.
-- Servo's memory reports keep entries for content processes that have ended, because Servo expects the launcher to be the content process. Nothing in RustyBrowser uses those reports.
 
 ## Messages between processes
 
@@ -139,12 +138,18 @@ The browser process also checks what a content process says about pages and fram
 - **The window around the page** (`embedder_messages.rs`). A process can only change the tabs that it has a page in. Only the main page of a tab can set the icon, show dialogs or ask for permissions, and only once the address bar shows its site. Frames from other sites can't. What RustyBrowser doesn't use, such as notifications and locations, is refused.
 - **The clipboard.** A process can read it once each time the person presses Ctrl+V in its page, and write to it after Ctrl+C or Ctrl+X. On macOS it's the Command key. Both have to happen within five seconds.
 - **Drawing** (`paint_messages.rs`, `display_lists.rs`). A process can only draw its own pages, and only with images and fonts that were made for it. A frame can only be shown in the page that it belongs to. What a page wants to draw is checked before the browser draws it, and a page that draws faster than the browser can keep up with has to wait.
+- **Reports about memory, time and hanging pages.** Content processes can neither ask for them nor add to them, because they tell about the pages of all sites.
 - **Fonts** (`font_messages.rs`). A font from the web is checked and written anew before the browser opens it.
 
 Servo draws canvases in the browser process. Here, each content process draws its own (`canvases.rs`), and only the finished pictures go to the browser process, with the same checks as other images.
 
+The web cache keeps answers to requests with cookies or passwords apart from answers to requests without them, and never uses one in place of the other. When it asks for a new answer in the background, the cookies are picked anew for each address, also after a redirect. That's in our changed copy of Servo's network crate, `vendor/servo-net`.
+
+The pages of a site share a process, also when they have different origins, such as `a.example.com` and `b.example.com`. There, only the page code keeps them apart. Our copy of Servo's page code, `vendor/servo-script`, takes the origin, the referrer and the rules of a new load from the page that asks for it. So a `javascript:` address only runs in a page of the same origin, whichever way it's opened.
+
 Known limits:
 
+- All sites share one web cache.
 - The `http` and `https` pages of a site share a process.
 - If the type and the first bytes of an answer from another site don't show that it's private, the page's process gets it, as in Chrome. Sites can prevent that with the `Cross-Origin-Resource-Policy` header.
 - Each request takes up to four open files in the browser process, which asks the system for 8192. Several hacked pages together could use them up.
@@ -163,4 +168,4 @@ Known limits:
 
 ## Tests
 
-`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `tests/checkpoint.rs` sends the checkpoint what a hacked page could send. `tests/channels.rs` sends messages that aren't valid, and starts a second process that doesn't read its messages. `tests/broker.rs` hands the broker on Windows what an honest process wouldn't. `cargo test --test page -- --ignored` opens a browser window and checks that a page and a frame still work after redirects to other sites, that they can send each other message ports and data, that sandboxed frames, forms, quick navigations, the history and canvases work, and that only the page or frame that crashes is replaced. On Linux, it also stops the process of a frame, to see that the browser goes on and replaces the frame, reads the window title while pages change it, and checks what page processes get from the browser and that they end with it.
+`cargo test` runs a list of escape attempts once inside the sandbox and once outside it, to show that each attempt really works when nothing stops it. `tests/checkpoint.rs` sends the checkpoint what a hacked page could send. `tests/channels.rs` sends messages that aren't valid, and starts a second process that doesn't read its messages. `tests/broker.rs` hands the broker on Windows what an honest process wouldn't. `cargo test --test page -- --ignored` opens a browser window and checks that a page and a frame still work after redirects to other sites, that they can send each other message ports and data, that scripts for another page only run if it has the same origin, that sandboxed frames, forms, quick navigations, the history and canvases work, that only the page or frame that crashes is replaced, that answers to requests with and without cookies are kept apart, and that cookies don't follow a redirect to another site. On Linux, it also stops the process of a frame, to see that the browser goes on and replaces the frame, reads the window title while pages change it, and checks what page processes get from the browser and that they end with it.

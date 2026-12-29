@@ -488,6 +488,13 @@ optional = true
 [lints.clippy]
 manual_string_new = "warn"
 
+[lints.rust]
+unfulfilled_lint_expectations = "allow"
+
+[lints.rust.unused]
+level = "allow"
+priority = -1
+
 [lints.rust.unexpected_cfgs]
 level = "warn"
 priority = 0

@@ -13,7 +13,6 @@ use rusqlite::Row;
 use sea_query::{ColumnDef, Expr, ExprTrait, Iden, OnConflict, Query, SqliteQueryBuilder, Table};
 use sea_query_rusqlite::RusqliteBinder;
 use servo_config::pref;
-use servo_url::ServoUrl;
 use tokio::sync::{Mutex as TokioMutex, RwLock as TokioRwLock};
 
 use crate::http_cache::{
@@ -31,7 +30,7 @@ impl From<&Row<'_>> for DiskCacheMetadata {
     fn from(row: &Row) -> Self {
         let s: String = row.get_unwrap("key");
         Self {
-            key: CacheKey::from_url(ServoUrl::parse(&s).unwrap()),
+            key: CacheKey::from_disk(&s).unwrap(),
             size: row.get_unwrap("size"),
         }
     }
@@ -149,6 +148,17 @@ impl DiskCache {
                 return (None, MemoryCacheLifecycle::empty());
             }
 
+            // Earlier versions stored only the URL as the key. It's not known whether those
+            // entries are for requests with credentials.
+            let (query, values) = Query::delete()
+                .from_table(DiskCacheTable::Table)
+                .and_where(Expr::col(DiskCacheTable::Key).not_like("_ %"))
+                .build_rusqlite(SqliteQueryBuilder);
+            if let Err(e) = db.execute(query.as_str(), &*values.as_params()) {
+                error!("Could not delete old entries. DB Error {:?}", e);
+                return (None, MemoryCacheLifecycle::empty());
+            }
+
             let (query, values) = Query::select()
                 .columns([DiskCacheTable::Key, DiskCacheTable::Size])
                 .from(DiskCacheTable::Table)
@@ -204,11 +214,11 @@ impl DiskCache {
                 let (query, query_values) = Query::select()
                     .columns([DiskCacheTable::Data])
                     .from(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
+                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.to_disk()))
                     .build_rusqlite(SqliteQueryBuilder);
                 let (delete, delete_values) = Query::delete()
                     .from_table(DiskCacheTable::Table)
-                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.as_ref()))
+                    .and_where(Expr::col(DiskCacheTable::Key).eq(key.to_disk()))
                     .build_rusqlite(SqliteQueryBuilder);
 
                 let mut st = inner.db.prepare(query.as_str()).ok()?;
@@ -295,7 +305,7 @@ impl DiskCache {
                         .to_owned(),
                 )
                 .values_panic([
-                    key.as_ref().into(),
+                    key.to_disk().into(),
                     data.into(),
                     (data_size as u32).into(),
                     timestamp.into(),
@@ -328,7 +338,7 @@ impl DiskCache {
             }
         }
 
-        let keys_ref = keys_to_delete.iter().map(|key| key.as_ref());
+        let keys_ref = keys_to_delete.iter().map(|key| key.to_disk());
         let (query, values) = Query::delete()
             .from_table(DiskCacheTable::Table)
             .and_where(Expr::col(DiskCacheTable::Key).is_in(keys_ref))

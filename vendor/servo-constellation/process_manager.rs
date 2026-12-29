@@ -6,7 +6,6 @@ use std::process::Child;
 
 use crossbeam_channel::{Receiver, Select};
 use log::{debug, warn};
-use profile_traits::mem::{ProfilerChan, ProfilerMsg};
 use servo_base::generic_channel::SendError;
 use servo_base::id::ScriptEventLoopId;
 
@@ -44,15 +43,11 @@ type ProcessReceiver = Receiver<Result<(), SendError>>;
 pub(crate) struct ProcessManager {
     /// Processes for service workers don't have an event loop.
     processes: Vec<(Process, ProcessReceiver, Option<ScriptEventLoopId>)>,
-    mem_profiler_chan: ProfilerChan,
 }
 
 impl ProcessManager {
-    pub fn new(mem_profiler_chan: ProfilerChan) -> Self {
-        Self {
-            processes: vec![],
-            mem_profiler_chan,
-        }
+    pub fn new() -> Self {
+        Self { processes: vec![] }
     }
 
     pub fn add(
@@ -90,17 +85,6 @@ impl ProcessManager {
     pub fn remove(&mut self, index: usize) -> Option<ScriptEventLoopId> {
         let (mut process, _, event_loop_id) = self.processes.swap_remove(index);
         debug!("Removing process pid={}", process.pid());
-        // Unregister this process system memory profiler. On Windows our launcher starts the page
-        // process, so it registered with another id than the one that is known here, and the
-        // thread of the profiler ends when it doesn't know an id. The old entries do no harm,
-        // because nothing here asks for memory reports.
-        if !cfg!(windows) {
-            self.mem_profiler_chan
-                .send(ProfilerMsg::UnregisterReporter(format!(
-                    "system-content-{}",
-                    process.pid()
-                )));
-        }
         process.wait();
         event_loop_id
     }

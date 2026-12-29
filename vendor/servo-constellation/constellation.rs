@@ -397,8 +397,8 @@ pub struct Constellation<STF, SWF> {
 
     /// A channel for the background hang monitor to send messages
     /// to the constellation.
-    #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
-    pub(crate) background_hang_monitor_sender: GenericSender<HangAlert>,
+    /// Page processes don't use it, but the channel has to stay open.
+    _background_hang_monitor_sender: GenericSender<HangAlert>,
 
     /// A channel for the constellation to receiver messages
     /// from the background hang monitor.
@@ -782,7 +782,7 @@ where
                     namespace_receiver,
                     namespace_ipc_sender,
                     script_sender: script_ipc_sender,
-                    background_hang_monitor_sender: background_hang_monitor_ipc_sender,
+                    _background_hang_monitor_sender: background_hang_monitor_ipc_sender,
                     background_hang_monitor_receiver,
                     background_monitor_register,
                     background_monitor_register_join_handle,
@@ -815,7 +815,7 @@ where
                     browsing_contexts: Default::default(),
                     next_pipeline_namespace_id: Cell::new(FIRST_CONTENT_PIPELINE_NAMESPACE_ID),
                     time_profiler_chan: state.time_profiler_chan,
-                    mem_profiler_chan: state.mem_profiler_chan.clone(),
+                    mem_profiler_chan: state.mem_profiler_chan,
                     phantom: PhantomData,
                     webdriver_load_status_senders: Default::default(),
                     webdriver_navigating_webviews: Default::default(),
@@ -844,7 +844,7 @@ where
                     #[cfg(feature = "multiprocess")]
                     broken_image_icon_data: broken_image_icon_data.clone(),
                     #[cfg(feature = "multiprocess")]
-                    process_manager: crate::process_manager::ProcessManager::new(state.mem_profiler_chan),
+                    process_manager: crate::process_manager::ProcessManager::new(),
                     async_runtime: state.async_runtime,
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
@@ -1116,6 +1116,10 @@ where
             None => Destination::Document,
         };
         shorten_referrer(&mut load_data);
+        // Only these have no address of their own. Others could belong to another site.
+        if !is_blank_or_srcdoc(&load_data.url) {
+            load_data.about_base_url = None;
+        }
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
         let (webview_hidden, webview_state) = {
@@ -2895,7 +2899,11 @@ where
         .filter_map(|interested_id| self.pipelines.get(interested_id));
 
         for pipeline in interested {
-            if pipeline.id == pipeline_id || pipeline.url.origin() != origin {
+            // A sandboxed page has the address of its site, but not its origin.
+            if pipeline.id == pipeline_id ||
+                pipeline.url.origin() != origin ||
+                !pipeline.event_loop.site().may_act_as(&origin)
+            {
                 continue;
             }
 
@@ -4724,10 +4732,12 @@ where
                 None
             },
             None => {
-                // Make sure no pending page would be overridden.
+                // Make sure no pending page would be overridden. A page whose process couldn't be
+                // started isn't in the list of pages.
                 if let Some(webview) = self.webviews.get(&webview_id) &&
                     webview.pending_changes.iter().any(|pending_change| {
-                        pending_change.browsing_context_id == browsing_context_id
+                        pending_change.browsing_context_id == browsing_context_id &&
+                            self.pipelines.contains_key(&pending_change.new_pipeline_id)
                     })
                 {
                     // id that sent load msg is being changed already; abort

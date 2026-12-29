@@ -72,6 +72,8 @@ mozangle = { version = "0.7", features = ["build_dlls", "egl"] }
 ipc-channel = { path = "vendor/ipc-channel" }
 mozjs = { path = "vendor/mozjs" }
 servo-constellation = { path = "vendor/servo-constellation" }
+servo-net = { path = "vendor/servo-net" }
+servo-script = { path = "vendor/servo-script" }
 surfman = { path = "vendor/surfman" }
 
 [profile.dev]

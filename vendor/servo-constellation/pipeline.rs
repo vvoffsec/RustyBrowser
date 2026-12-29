@@ -105,9 +105,15 @@ impl Pipeline {
             new_pipeline_info.new_pipeline_id,
             &new_pipeline_info.load_data,
         );
-        if let Err(error) = event_loop.send(ScriptThreadMessage::SpawnPipeline(
-            new_pipeline_info.clone(),
-        )) {
+        // The rules of the page that started this load can say something about it. The new page's
+        // process doesn't need them, because the checkpoint puts them into the request.
+        let mut sent = new_pipeline_info.clone();
+        if matches!(sent.load_data.url.scheme(), "http" | "https") &&
+            sent.load_data.js_eval_result.is_none()
+        {
+            sent.load_data.policy_container = None;
+        }
+        if let Err(error) = event_loop.send(ScriptThreadMessage::SpawnPipeline(sent)) {
             error!("Could not spawn Pipeline in EventLoop: {error}");
             return Err(error);
         }

@@ -344,7 +344,7 @@ impl RefreshRedirectDue {
         {
             return;
         }
-        let load_data = window.load_data_for_document(self.url, window.pipeline_id());
+        let load_data = window.load_data_for_document(self.url, window);
         navigate(
             cx,
             window,

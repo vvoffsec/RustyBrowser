@@ -3572,16 +3572,26 @@ impl Window {
         unsafe { SetRealmPrincipals(realm, new_principals.as_raw()) };
     }
 
-    pub(crate) fn load_data_for_document(
-        &self,
-        url: ServoUrl,
-        pipeline_id: PipelineId,
-    ) -> LoadData {
+    /// The [`LoadData`] for navigating `target` to `url`, where the [`Document`] of this
+    /// [`Window`] is the `sourceDocument` of <https://html.spec.whatwg.org/multipage/#navigate>.
+    pub(crate) fn load_data_for_document(&self, url: ServoUrl, target: &Window) -> LoadData {
         let source_document = self.Document();
-        let secure_context = if self.is_top_level() {
+        // A blank document doesn't come from a server, so it inherits these.
+        let (about_base_url, policy_container) = if url.matches_about_blank() {
+            (
+                Some(source_document.base_url()),
+                Some(source_document.policy_container().clone()),
+            )
+        } else {
+            (source_document.about_base_url(), None)
+        };
+
+        // These depend on where the new document will be, and not on who asked for it.
+        let target_document = target.Document();
+        let secure_context = if target.is_top_level() {
             None
         } else {
-            Some(self.IsSecureContext())
+            Some(target.IsSecureContext())
         };
 
         let upgrade_insecure_navigations_set = self
@@ -3589,19 +3599,21 @@ impl Window {
             .upgrade_insecure_navigations_set()
             .clone();
 
-        LoadData::new(
+        let mut load_data = LoadData::new(
             LoadOrigin::Script(self.origin().snapshot()),
             url,
-            source_document.about_base_url(),
-            Some(pipeline_id),
+            about_base_url,
+            Some(self.pipeline_id()),
             Referrer::ReferrerUrl(source_document.url()),
             source_document.get_referrer_policy(),
             secure_context,
             Some(source_document.insecure_requests_policy()),
             upgrade_insecure_navigations_set,
-            source_document.has_trustworthy_ancestor_origin(),
-            source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
-        )
+            target_document.has_trustworthy_ancestor_origin(),
+            target_document.creation_sandboxing_flag_set_considering_parent_iframe(),
+        );
+        load_data.policy_container = policy_container;
+        load_data
     }
 
     /// Handle a potential change to the [`ViewportDetails`] of this [`Window`],

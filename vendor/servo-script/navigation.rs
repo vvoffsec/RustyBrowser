@@ -390,7 +390,13 @@ pub(crate) fn navigate(
     // Step 2. Let sourceSnapshotParams be the result of snapshotting source snapshot params given sourceDocument.
     // TODO: Fully implement 'sourceSnaphotParams'. For now, we only store the parameters that we
     // care about directly in 'LoadData'.
-    load_data.has_transient_activation = window.has_transient_activation();
+    let source_window = load_data
+        .creator_pipeline_id
+        .and_then(ScriptThread::find_window);
+    load_data.has_transient_activation = source_window
+        .as_deref()
+        .unwrap_or(window)
+        .has_transient_activation();
 
     // Step 3. Let initiatorOriginSnapshot be sourceDocument's origin.
     let initiator_origin_snapshot = &load_data.load_origin;

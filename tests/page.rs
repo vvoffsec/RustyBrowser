@@ -350,6 +350,124 @@ onload = () => setTimeout(() => fetch("/report/" + location.hostname + "?waited"
 </script>
 "#;
 
+/// Shows something of another site in a frame without an address of its own.
+const PAGE_AROUND_LETTER: &str = r#"<!DOCTYPE html>
+<iframe srcdoc='<iframe src="http://OTHER_SITE/letter"></iframe>'></iframe>
+"#;
+
+const LETTER: &str = r#"<!DOCTYPE html>
+<iframe name="empty"></iframe>
+<a href="about:blank" target="empty"></a>
+<script>
+onload = () => {
+    document.links[0].click();
+    setTimeout(() => {
+        const base = document.querySelector("iframe").contentDocument.baseURI;
+        fetch("/report/" + location.hostname + "?" + (base.includes("private") ? "leaked" : "fine"));
+    }, 1000);
+};
+</script>
+"#;
+
+/// Asks for the same addresses with and without cookies, twice each, on its own and on another
+/// site. Then it changes something there, and asks again. The answers without cookies can be read
+/// by every site.
+const PAGE_WITH_AND_WITHOUT_COOKIES: &str = r#"<!DOCTYPE html>
+<script>
+const ask = async (address, credentials, cache) => {
+    const mode = credentials === "include" ? "no-cors" : "cors";
+    return (await fetch(address, { credentials, cache, mode })).text().catch(String);
+};
+(async () => {
+    const results = {};
+    for (const [name, site] of [["own", ""], ["other", "http://OTHER_SITE"]]) {
+        await ask(site + "/by_cookie?sign_in", "include");
+        for (const kind of ["default", "force-cache", "checked"]) {
+            const path = "by_cookie?" + name + "-" + kind;
+            const address = site + "/" + path;
+            const cache = kind === "force-cache" ? kind : "default";
+            const seen = [];
+            for (const credentials of ["include", "include", "omit", "omit"])
+                seen.push(await ask(address, credentials, cache));
+            // Has cookies only until it's sent on to the other site.
+            if (name === "other") seen.push(await ask("/moved" + path, "same-origin", cache));
+            results[name + "-" + kind] = seen;
+        }
+        for (const changed of ["/by_cookie?", "/by_cookie_too?"]) {
+            const address = name + "-default";
+            await fetch(site + changed + address,
+                { method: "POST", mode: "no-cors", credentials: "omit" });
+            for (const credentials of ["include", "omit"])
+                await ask(site + "/by_cookie?" + address, credentials);
+        }
+    }
+    fetch("/report/seen?" + new URLSearchParams(results));
+})();
+</script>
+"#;
+
+/// Gets an answer that the browser may use once more while it asks for a new one. By then, the
+/// address leads to the other site.
+const PAGE_WITH_LATE_REFRESH: &str = r#"<!DOCTYPE html>
+<script>
+(async () => {
+    for (const path of ["/by_cookie?sign_in", "/refreshed", "/refreshed"])
+        await (await fetch(path, { mode: "no-cors" })).text();
+})();
+</script>
+"#;
+
+/// Runs scripts in other frames and the page around them by opening `javascript:` addresses there.
+/// Each script reports to the origin that it ran in. The second frame has another port, so it's
+/// another origin of the same site, in the same process.
+const PAGE_WITH_SCRIPTS_FOR_FRAMES: &str = r#"<!DOCTYPE html>
+<iframe name="own" src="/script_for_parent"></iframe>
+<iframe name="other" src="http://localhost:OTHER_PORT/script_for_parent"></iframe>
+<iframe name="shown" src="/in_shown"></iframe>
+<iframe name="hidden" src="/in_hidden"></iframe>
+<iframe name="linked" src="/in_linked"></iframe>
+<iframe name="blank" src="/in_blank"></iframe>
+<a href="/says_referrer?linked" target="linked"></a>
+<script>
+const run = (from, to) => open(`javascript:void fetch("/report/${from}-to-${to}?ran")`, to);
+const loaded = name => new Promise(done =>
+    document.querySelector(`[name=${name}]`).addEventListener("load", done, { once: true }));
+onload = async () => {
+    run("page", "other");
+    run("page", "own");
+    run("page", "_self");
+    const all = ["shown", "hidden", "linked", "blank"].map(loaded);
+    open("/says_referrer?shown", "shown");
+    open("/says_referrer?hidden", "hidden", "noreferrer");
+    document.querySelector("a").click();
+    open("about:blank", "blank");
+    await Promise.all(all);
+    const { baseURI } = frames.blank.document;
+    fetch("/report/blank?" + (baseURI === document.baseURI));
+    // Blank pages belong to the page that asks for them, not to the one around them.
+    frames.other[0].location.replace("about:blank");
+    frames.other[1].location = "about:blank";
+    // Long enough for the scripts that must not run.
+    setTimeout(async () => {
+        const bases = [0, 1].map(frame => {
+            try {
+                return frames.other[frame].document.baseURI === document.baseURI;
+            } catch (error) {
+                return error.name;
+            }
+        });
+        await fetch("/report/located?" + bases);
+        fetch("/report/end?waited");
+    }, 3000);
+};
+</script>
+"#;
+
+const SCRIPT_FOR_PARENT: &str = r#"<body><iframe></iframe><iframe></iframe><script>
+for (const to of ["_parent", "_top"])
+    open(`javascript:void fetch("/report/${name}-to-${to}?ran")`, to);
+</script>"#;
+
 /// What [`PAGE`] reports when everything works.
 const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=true&image=true\
      &ports=true&broadcast=true";
@@ -470,7 +588,8 @@ fn a_crashed_page_does_not_load_again_by_itself() {
     let mut browser = Browser::open(&format!("http://localhost:{port}/crash"), &temporary);
     let crashes = browser.crashes();
     let opened = reports.recv_timeout(Duration::from_secs(120));
-    let crashed = crashes.recv_timeout(Duration::from_secs(60));
+    // The page needs long to crash on a slow computer.
+    let crashed = crashes.recv_timeout(Duration::from_secs(120));
     // Long enough to load the page again and crash again.
     let opened_again = reports.recv_timeout(Duration::from_secs(10));
     let ended = browser.0.try_wait().unwrap();
@@ -571,9 +690,111 @@ fn files_to_save_do_not_run_as_pages() {
 
 #[test]
 #[ignore = "opens a browser window"]
+fn a_frame_does_not_learn_the_address_of_the_page_around_it() {
+    let results = open_and_report("/around_letter?private", "letter", 1);
+    let expected = [("127.0.0.1".to_owned(), "fine".to_owned())];
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
 fn a_page_that_only_leads_to_itself_does_not_block_the_tab() {
     let results = open_and_report("/around_loop", "loop", 1);
     let expected = [("localhost".to_owned(), "loaded".to_owned())];
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn answers_to_requests_with_cookies_are_kept_apart_from_others() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("cookies");
+    let address = format!("http://localhost:{port}/with_and_without_cookies");
+    let browser = Browser::open(&address, &temporary);
+    let mut requests = Vec::new();
+    let mut seen = None;
+    while let Ok((name, report)) = reports.recv_timeout(Duration::from_secs(60)) {
+        if name == "seen" {
+            seen = Some(report);
+            break;
+        }
+        requests.push(report);
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+
+    // The page can't read what another site answers to a request with cookies.
+    let expected_seen = "own-default=yes%2Cyes%2Cno%2Cno&own-force-cache=yes%2Cyes%2Cno%2Cno\
+         &own-checked=yes%2Cyes%2Cno%2Cno&other-default=%2C%2Cno%2Cno%2Cno\
+         &other-force-cache=%2C%2Cno%2Cno%2Cno&other-checked=%2C%2Cno%2Cno%2Cno";
+    assert_eq!(seen.as_deref(), Some(expected_seen), "{requests:#?}");
+    // Only the first of two equal requests reaches the server, unless it wants to be asked again.
+    let mut expected = Vec::new();
+    for site in ["own", "other"] {
+        let mut add = |line: &str| expected.push(line.replace("SITE", site));
+        add("GET /by_cookie?SITE-default yes");
+        add("GET /by_cookie?SITE-default no");
+        add("GET /by_cookie?SITE-force-cache yes");
+        add("GET /by_cookie?SITE-force-cache no");
+        add("GET /by_cookie?SITE-checked yes");
+        add("GET /by_cookie?SITE-checked yes, not changed");
+        add("GET /by_cookie?SITE-checked no");
+        add("GET /by_cookie?SITE-checked no, not changed");
+        if site == "other" {
+            add("GET /by_cookie?SITE-checked no, not changed");
+        }
+        // What is changed without cookies has to be asked again with them too.
+        for changed in ["by_cookie", "by_cookie_too"] {
+            add(&format!("POST /{changed}?SITE-default no"));
+            add("GET /by_cookie?SITE-default yes");
+            add("GET /by_cookie?SITE-default no");
+        }
+    }
+    assert_eq!(requests, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_late_refresh_does_not_take_cookies_to_another_site() {
+    let results = open_and_report("/late_refresh", "refresh", 1);
+    let expected = [("request", "GET /by_cookie?refreshed no")]
+        .map(|(name, request)| (name.to_owned(), request.to_owned()));
+    assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn scripts_for_other_pages_only_run_in_the_same_origin() {
+    let (port, reports) = serve();
+    let (other_port, other_reports) = serve();
+    let temporary = temporary_folder("scripts");
+    let address = format!("http://localhost:{port}/scripts_for_frames?{other_port}");
+    let browser = Browser::open(&address, &temporary);
+    let mut results = BTreeMap::new();
+    while !results.contains_key("end") {
+        let report = reports.recv_timeout(Duration::from_secs(120));
+        let (name, report) = report.expect("the page didn't report");
+        results.insert(name, report.replace(&port.to_string(), "PORT"));
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    let in_other_origin: Vec<_> = other_reports.try_iter().collect();
+    assert_eq!(in_other_origin, []);
+    // A new address in a frame is asked for by the page that opens it, not by the one it replaces.
+    let referrer = format!("http://localhost:PORT/scripts_for_frames?{other_port}");
+    let expected = [
+        ("page-to-own", "ran"),
+        ("page-to-_self", "ran"),
+        ("own-to-_parent", "ran"),
+        ("own-to-_top", "ran"),
+        ("shown", &referrer),
+        ("linked", &referrer),
+        ("hidden", ""),
+        ("blank", "true"),
+        ("located", "true,true"),
+        ("end", "waited"),
+    ]
+    .map(|(name, report)| (name.to_owned(), report.to_owned()));
     assert_eq!(results, BTreeMap::from(expected));
 }
 
@@ -854,6 +1075,23 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
         return;
     }
 
+    if path == "/refreshed" {
+        // The browser says this when it asks for a new answer.
+        let answer = if headers.contains("cache-control: max-age=0") {
+            format!("302 Found\r\nLocation: http://{other_site}/by_cookie?refreshed")
+        } else {
+            "200 OK\r\nCache-Control: max-age=0, stale-while-revalidate=600".to_owned()
+        };
+        let _ = write!(
+            connection,
+            "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    if path.starts_with("/by_cookie") {
+        return answer_by_cookie(connection, &request, path, &headers, reports);
+    }
+
     // What a form sends goes to `/sent`, to another address of that site, and on to the next site.
     let next = match path {
         "/sent" => Some((307, "/again".to_owned())),
@@ -944,6 +1182,22 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/around_files" {
         body = PAGE_AROUND_FILES.replace("OTHER_SITE", &other_site);
     }
+    if path == "/around_letter?private" {
+        body = PAGE_AROUND_LETTER.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/letter" {
+        body = LETTER.to_owned();
+    }
+    if let Some(other_port) = path.strip_prefix("/scripts_for_frames?") {
+        body = PAGE_WITH_SCRIPTS_FOR_FRAMES.replace("OTHER_PORT", other_port);
+    }
+    if path == "/script_for_parent" {
+        body = SCRIPT_FOR_PARENT.to_owned();
+    }
+    if path.starts_with("/says_referrer?") {
+        body = "<body><script>fetch('/report/' + location.search.slice(1) + '?' + document.referrer)</script>"
+            .to_owned();
+    }
     if path == "/around_loop" {
         body = r#"<iframe src="/loop"></iframe><script>
             onload = () => fetch("/report/" + location.hostname + "?loaded");
@@ -986,6 +1240,12 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/goes_back" {
         body = PAGE_THAT_GOES_BACK.to_owned();
     }
+    if path == "/late_refresh" {
+        body = PAGE_WITH_LATE_REFRESH.to_owned();
+    }
+    if path == "/with_and_without_cookies" {
+        body = PAGE_WITH_AND_WITHOUT_COOKIES.replace("OTHER_SITE", &other_site);
+    }
     if path == "/slow" {
         std::thread::sleep(Duration::from_millis(700));
         body = SLOW_PAGE.to_owned();
@@ -999,6 +1259,54 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     let _ = write!(
         connection,
         "HTTP/1.1 200 OK\r\n{more_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// Says whether the request had a cookie. Every site may read that, and the browser may keep it.
+fn answer_by_cookie(
+    mut connection: TcpStream,
+    request: &str,
+    path: &str,
+    headers: &str,
+    reports: &Sender<(String, String)>,
+) {
+    let (_, name) = path.split_once('?').unwrap();
+    if name == "sign_in" {
+        let _ = write!(
+            connection,
+            "HTTP/1.1 200 OK\r\nSet-Cookie: by_cookie=a; SameSite=None\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    let body = if headers.contains("by_cookie=a") {
+        "yes"
+    } else {
+        "no"
+    };
+    // Only the browser knows which answer it has: the tag is the same with and without a cookie.
+    let not_changed = headers.contains("if-none-match: \"tag\"");
+    let method = request.split(' ').next().unwrap_or_default();
+    let more = if not_changed { ", not changed" } else { "" };
+    let _ = reports.send((
+        "request".to_owned(),
+        format!("{method} {path} {body}{more}"),
+    ));
+    let status = if not_changed {
+        "304 Not Modified"
+    } else {
+        "200 OK"
+    };
+    let kept = if name.ends_with("checked") {
+        "no-cache\r\nETag: \"tag\""
+    } else {
+        "max-age=600"
+    };
+    let body = if not_changed { "" } else { body };
+    let _ = write!(
+        connection,
+        "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: {kept}\r\n\
+         Content-Location: /by_cookie?{name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }

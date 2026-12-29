@@ -99,8 +99,7 @@ use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUs
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response,
-    invalidate_cached_resources, refresh,
+    CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response, refresh,
 };
 use crate::resource_thread::{AuthCache, AuthCacheEntry};
 use crate::websocket_loader::start_websocket;
@@ -1376,6 +1375,22 @@ pub async fn http_redirect_fetch(
     fetch_response
 }
 
+/// Whether the request is sent with credentials, such as cookies. This can change with a redirect,
+/// together with the request's current URL.
+///
+/// Step 8.3 of <https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch>
+pub(crate) fn request_includes_credentials(request: &Request) -> bool {
+    match request.credentials_mode {
+        // request’s credentials mode is "include"
+        CredentialsMode::Include => true,
+        // request’s credentials mode is "same-origin" and request’s response tainting is "basic"
+        CredentialsMode::CredentialsSameOrigin => {
+            request.response_tainting == ResponseTainting::Basic
+        },
+        CredentialsMode::Omit => false,
+    }
+}
+
 /// [HTTP network or cache fetch](https://fetch.spec.whatwg.org/#concept-http-network-or-cache-fetch)
 #[async_recursion]
 #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
@@ -1424,18 +1439,8 @@ async fn http_network_or_cache_fetch(
         &mut http_fetch_params.request
     };
 
-    // Step 8.3: Let includeCredentials be true if one of:
-    let include_credentials = match http_request.credentials_mode {
-        // request’s credentials mode is "include"
-        CredentialsMode::Include => true,
-        // request’s credentials mode is "same-origin" and request’s response tainting is "basic"
-        CredentialsMode::CredentialsSameOrigin
-            if http_request.response_tainting == ResponseTainting::Basic =>
-        {
-            true
-        },
-        _ => false,
-    };
+    // Step 8.3: Let includeCredentials be true if the request is sent with credentials.
+    let include_credentials = request_includes_credentials(http_request);
 
     // Step 8.4: If Cross-Origin-Embedder-Policy allows credentials with request returns false, then
     // set includeCredentials to false.
@@ -1644,25 +1649,21 @@ async fn http_network_or_cache_fetch(
                     .await;
 
             let http_request = &mut http_fetch_params.request;
-            let request_key = CacheKey::new(http_request);
-            cache_guard = context
-                .state
-                .http_cache
-                .get_or_guard(request_key.clone())
-                .await;
             // Step 10.3 If httpRequest’s method is unsafe and forwardResponse’s status is in the range 200 to 399,
             // inclusive, invalidate appropriate stored responses in httpCache, as per the
             // "Invalidating Stored Responses" chapter of HTTP Caching, and set storedResponse to null.
             if forward_response.status.in_range(200..=399) && !http_request.method.is_safe() {
-                if let Some(guard) = cache_guard.try_as_mut() {
-                    invalidate_cached_resources(guard);
-                }
                 context
                     .state
                     .http_cache
-                    .invalidate_related_urls(http_request, &forward_response, &request_key)
+                    .invalidate_urls(http_request, &forward_response)
                     .await;
             }
+            cache_guard = context
+                .state
+                .http_cache
+                .get_or_guard(CacheKey::new(http_request))
+                .await;
 
             // Step 10.4 If the revalidatingFlag is set and forwardResponse’s status is 304, then:
             if revalidating_flag && forward_response.status == StatusCode::NOT_MODIFIED {
@@ -1987,6 +1988,9 @@ fn spawn_stale_while_revalidate(
     // we ensure that the background revalidation fetch will always go to the network, and preventing an inifinite loop.
     let mut revalidation_request = http_request.clone();
     revalidation_request.cache_mode = CacheMode::NoCache;
+
+    // The new fetch adds the cookies for each URL itself, also after a redirect.
+    revalidation_request.headers.remove(header::COOKIE);
 
     // A background revalidation must not itself spin up service workers
     revalidation_request.service_workers_mode = ServiceWorkersMode::None;

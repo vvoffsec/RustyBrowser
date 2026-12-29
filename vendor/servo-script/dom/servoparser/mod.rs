@@ -27,6 +27,7 @@ use hyper_serde::Serde;
 use js::context::JSContext;
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
+use net_traits::fetch::headers::determine_nosniff;
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::response::RedirectTaint;
@@ -947,6 +948,8 @@ struct NavigationParams {
     policy_container: Arc<PolicyContainer>,
     /// content-type of this document, if known. Otherwise need to sniff it
     content_type: Option<Mime>,
+    /// <https://fetch.spec.whatwg.org/#determine-nosniff>
+    nosniff: bool,
     /// link headers from the response
     link_headers: Vec<LinkHeader>,
     /// redirect taint from the response
@@ -1011,6 +1014,7 @@ impl ParserContext {
             navigation_params: NavigationParams {
                 policy_container: Default::default(),
                 content_type: None,
+                nosniff: false,
                 link_headers: vec![],
                 final_sandboxing_flag_set: creation_sandboxing_flag_set,
                 resource_header: vec![],
@@ -1127,7 +1131,7 @@ impl ParserContext {
         let content_type = &self.navigation_params.content_type;
         let mime_type = MimeClassifier::default().classify(
             LoadContext::Browsing,
-            NoSniffFlag::Off,
+            NoSniffFlag::from(self.navigation_params.nosniff),
             ApacheBugFlag::from_content_type(content_type.as_ref()),
             content_type,
             &self.navigation_params.resource_header,
@@ -1408,6 +1412,10 @@ impl ParserContext {
             .and_then(|meta| meta.content_type)
             .map(Serde::into_inner)
             .map(Into::into);
+        let nosniff = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.headers.as_deref())
+            .is_some_and(determine_nosniff);
 
         // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
         // Step 21.9. Set responsePolicyContainer to the result of creating a
@@ -1532,6 +1540,7 @@ impl ParserContext {
         self.navigation_params = NavigationParams {
             policy_container: Arc::new(policy_container),
             content_type,
+            nosniff,
             final_sandboxing_flag_set,
             link_headers,
             about_base_url: document.about_base_url(),

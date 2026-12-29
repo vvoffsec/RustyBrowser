@@ -8,7 +8,7 @@ use html5ever::local_name;
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
 use net_traits::request::Referrer;
-use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior};
+use servo_constellation_traits::NavigationHistoryBehavior;
 use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::bindings::inheritance::Castable;
@@ -481,30 +481,15 @@ pub(crate) fn follow_hyperlink(
         let referrer = if relations.contains(LinkRelations::NO_REFERRER) {
             Referrer::NoReferrer
         } else {
-            target_window.as_global_scope().get_referrer()
+            window.as_global_scope().get_referrer()
         };
 
         // Step 13: Navigate targetNavigable to urlString using subject's node document,
         //          with referrerPolicy set to referrerPolicy, userInvolvement set to
         //          userInvolvement, and sourceElement set to subject.
-        let secure = target_window.as_global_scope().is_secure_context();
-        let upgrade_insecure_navigations_set = window
-            .as_global_scope()
-            .upgrade_insecure_navigations_set()
-            .clone();
-        let load_data = LoadData::new(
-            LoadOrigin::Script(document.origin().snapshot()),
-            url,
-            document.about_base_url(),
-            Some(window.pipeline_id()),
-            referrer,
-            referrer_policy,
-            Some(secure),
-            Some(document.insecure_requests_policy()),
-            upgrade_insecure_navigations_set,
-            document.has_trustworthy_ancestor_origin(),
-            document.creation_sandboxing_flag_set_considering_parent_iframe(),
-        );
+        let mut load_data = window.load_data_for_document(url, target_window);
+        load_data.referrer = referrer;
+        load_data.referrer_policy = referrer_policy;
         debug!("following hyperlink to {}", load_data.url);
         navigate(cx, target_window, history_handling, false, load_data);
     };

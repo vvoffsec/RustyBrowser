@@ -114,10 +114,9 @@ impl Location {
         let navigable_document = navigable.Document();
         // Step 2. Let sourceDocument be the incumbent global object's associated Document.
         let incumbent_global = GlobalScope::incumbent().expect("no incumbent global object");
-        let mut load_data = incumbent_global
+        let load_data = incumbent_global
             .as_window()
-            .load_data_for_document(url, incumbent_global.pipeline_id());
-        load_data.about_base_url = navigable_document.about_base_url();
+            .load_data_for_document(url, navigable);
         // Step 3. If location's relevant Document is not yet completely loaded,
         // and the incumbent global object does not have transient activation, then set historyHandling to "replace".
         //

@@ -37,6 +37,7 @@ use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
 use crate::disk_cache::DiskCache;
 use crate::fetch::methods::{Data, DoneChannel};
+use crate::http_loader::request_includes_credentials;
 
 /// A duration in seconds.
 ///
@@ -105,15 +106,13 @@ impl std::ops::Div<u64> for ApproxDuration {
 }
 
 /// The key used to differentiate requests in the cache.
+///
+/// A server may answer a request with credentials differently, and the CORS check relies on
+/// knowing which of the two an answer is for. So neither may be used in place of the other.
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 pub struct CacheKey {
     url: ServoUrl,
-}
-
-impl AsRef<str> for CacheKey {
-    fn as_ref(&self) -> &str {
-        self.url.as_str()
-    }
+    includes_credentials: bool,
 }
 
 impl CacheKey {
@@ -121,12 +120,30 @@ impl CacheKey {
     pub fn new(request: &Request) -> CacheKey {
         CacheKey {
             url: request.current_url(),
+            includes_credentials: request_includes_credentials(request),
         }
     }
 
-    /// Create a cache-key from a resolved URL.
-    pub fn from_url(url: ServoUrl) -> CacheKey {
-        CacheKey { url }
+    /// Create the cache-keys that requests for a resolved URL can have.
+    fn all_for_url(url: ServoUrl) -> [CacheKey; 2] {
+        [false, true].map(|includes_credentials| CacheKey {
+            url: url.clone(),
+            includes_credentials,
+        })
+    }
+
+    /// The text that stands for this key in the disk cache.
+    pub(crate) fn to_disk(&self) -> String {
+        format!("{} {}", u8::from(self.includes_credentials), self.url)
+    }
+
+    /// The opposite of [`Self::to_disk`].
+    pub(crate) fn from_disk(text: &str) -> Option<CacheKey> {
+        let (includes_credentials, url) = text.split_once(' ')?;
+        Some(CacheKey {
+            url: ServoUrl::parse(url).ok()?,
+            includes_credentials: includes_credentials == "1",
+        })
     }
 }
 
@@ -1121,28 +1138,21 @@ impl HttpCache {
             .map(|cached| cached.validation_status)
     }
 
-    /// Invalidate cache entries referenced by Location/Content-Location headers.
-    pub(crate) async fn invalidate_related_urls(
-        &self,
-        request: &Request,
-        response: &Response,
-        skip_key: &CacheKey,
-    ) {
-        for header_name in &[header::LOCATION, header::CONTENT_LOCATION] {
-            if let Some(location_url) = resolve_location_url(request, response, header_name.clone())
-            {
-                let location_key = CacheKey::from_url(location_url);
-                if &location_key != skip_key {
-                    self.invalidate_entry(&location_key).await;
-                }
+    /// Invalidate the cache entries for the request's URL, and for those in the
+    /// Location/Content-Location headers.
+    ///
+    /// This locks one entry after the other, so the caller must not hold any itself.
+    pub(crate) async fn invalidate_urls(&self, request: &Request, response: &Response) {
+        let locations = [header::LOCATION, header::CONTENT_LOCATION]
+            .map(|header_name| resolve_location_url(request, response, header_name));
+        let urls = locations
+            .into_iter()
+            .flatten()
+            .chain([request.current_url()]);
+        for key in urls.flat_map(CacheKey::all_for_url) {
+            if let CachedResourcesOrGuard::Value(mut resources) = self.get_or_guard(key).await {
+                invalidate_cached_resources(&mut resources);
             }
-        }
-    }
-
-    async fn invalidate_entry(&self, key: &CacheKey) {
-        if let Some(entry) = self.entries.get(key) {
-            let mut guarded_resources = entry.write().await;
-            invalidate_cached_resources(guarded_resources.as_mut_slice());
         }
     }
 

@@ -557,9 +557,10 @@ impl WindowProxy {
             // Step 9. Let noopener be the result of getting noopener for window open with sourceDocument,
             // tokenizedFeatures, and urlRecord.
             // Step 11. Let referrerPolicy be the empty string.
+            // Note: that stands for the policy of sourceDocument.
             (
                 parse_open_feature_boolean(&tokenized_features, "noopener"),
-                ReferrerPolicy::EmptyString,
+                source_document.get_referrer_policy(),
             )
         };
         // (TODO) Step 10. Remove tokenizedFeatures["noopener"] and tokenizedFeatures["noreferrer"].
@@ -579,7 +580,7 @@ impl WindowProxy {
         let referrer = if noreferrer {
             Referrer::NoReferrer
         } else {
-            target_window.as_global_scope().get_referrer()
+            source_document.window().as_global_scope().get_referrer()
         };
 
         // Step 15. If windowType is either "new and unrestricted" or "new with no opener":
@@ -612,8 +613,9 @@ impl WindowProxy {
                 // Step 15.5 Otherwise, navigate targetNavigable to urlRecord using sourceDocument,
                 // with referrerPolicy set to referrerPolicy and exceptionsEnabled set to true.
                 // FIXME: exceptionsEnabled not used.
-                let mut load_data =
-                    target_window.load_data_for_document(url_record, source_document.pipeline_id());
+                let mut load_data = source_document
+                    .window()
+                    .load_data_for_document(url_record, target_window);
                 load_data.referrer = referrer;
                 load_data.referrer_policy = referrer_policy;
                 load_data.has_trustworthy_ancestor_origin = has_trustworthy_ancestor_origin;
@@ -632,8 +634,9 @@ impl WindowProxy {
             // to urlRecord using sourceDocument, with referrerPolicy set to referrerPolicy
             // and exceptionsEnabled set to true.
             if let Some(url_record) = url_record {
-                let mut load_data =
-                    target_window.load_data_for_document(url_record, target_window.pipeline_id());
+                let mut load_data = source_document
+                    .window()
+                    .load_data_for_document(url_record, target_window);
                 load_data.referrer = referrer;
                 load_data.referrer_policy = referrer_policy;
                 navigate(
