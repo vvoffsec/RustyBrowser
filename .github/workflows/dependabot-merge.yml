@@ -1,0 +1,41 @@
+# Merges Dependabot's security fixes. The rules are in ../scripts/merge_dependabot.py.
+name: Merge security fixes
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+  # A trial run that changes nothing, when the rules themselves change.
+  push:
+    paths: ['.github/workflows/dependabot-merge.yml', '.github/scripts/**']
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
+jobs:
+  merge:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write # run failed tests again, and test main after a merge
+      contents: write # merge
+      pull-requests: write # say on a pull request why it was left open
+    steps:
+      # This gets main's copy. Nothing from a pull request is ever downloaded or run here.
+      # Plain git, so that no outside action runs in a job that can write to the repository.
+      - name: Get the rules
+        run: |
+          git init --quiet
+          git fetch --quiet --depth 1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout --quiet FETCH_HEAD
+
+      - name: Test the rules
+        run: python3 -I .github/scripts/test_merge_dependabot.py
+
+      - name: Merge
+        run: python3 -I .github/scripts/merge_dependabot.py
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ (github.event_name == 'push' || github.ref != 'refs/heads/main') && '1' || '' }}
