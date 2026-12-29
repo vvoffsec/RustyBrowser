@@ -1287,7 +1287,7 @@ fn follow_steps(
     let browser = Browser::open(&address, &temporary);
     let mut said = Vec::new();
     while said.len() < count
-        && let Ok(text) = reports.recv_timeout(Duration::from_secs(60))
+        && let Ok(text) = reports.recv_timeout(Duration::from_secs(120))
     {
         let replace = |text: String, (name, origin): &(&str, String)| text.replace(origin, name);
         said.push(names.iter().fold(text, replace));
@@ -1303,14 +1303,16 @@ const STEP: &str = r#"<!DOCTYPE html>
 <body><script>
 const next = name => new Promise(done => addEventListener(name, done, { once: true }));
 const wait = time => new Promise(done => setTimeout(done, time));
+const until = async address => { while (!location.href.endsWith(address)) await wait(10); };
 const say = () => fetch(`FIRST/say?NUMBER,${location.href.replace('#', '~')},${history.length},${history.state}`,
     { mode: "no-cors" });
 // An address that is set before the page has loaded doesn't get an entry of its own.
 onload = () => setTimeout(async () => { SCRIPT });
 </script>"#;
 
-/// Goes back, and says its address again if it's still there after that.
-const SAY_AND_GO_BACK: Step = Step::Page("await say(); history.back(); await wait(3000); say();");
+/// Goes back, and says its address again if it is still there long after that. The wait has to be
+/// longer than the slowest machine needs for a page.
+const SAY_AND_GO_BACK: Step = Step::Page("await say(); history.back(); await wait(60000); say();");
 const SAY: Step = Step::Page("say()");
 
 /// Checks steps with another origin of the same site and with another site, on their own and in a
@@ -1344,7 +1346,7 @@ fn a_page_does_not_get_the_history_of_the_one_it_replaces() {
     let first = "history.pushState(1, '', '/page/1'); history.pushState(2, '', '/page/2');
          history.back(); await next('popstate'); location.replace('OTHER/page/second');";
     let second = "await say(); onpageshow = async () => { await say(); history.forward(); };
-         history.back(); await wait(3000); say();";
+         history.back(); await wait(60000); say();";
     let back = "await say(); history.forward();";
     let steps = [Step::Page(first), Step::Page(second), Step::Page(back), SAY];
     let expected = [
@@ -1394,14 +1396,14 @@ fn a_page_keeps_its_own_history() {
     let first = "history.pushState('one', '', '/page/1'); location.hash = 'part';
          await next('hashchange'); location.reload();";
     let through_addresses = "await say();
-         history.back(); await wait(500); await say();
-         history.back(); await wait(500); await say();
-         history.forward(); await wait(500); await say();
+         history.back(); await until('/page/1'); await say();
+         history.back(); await until('/page/first'); await say();
+         history.forward(); await until('/page/1'); await say();
          history.replaceState('changed', '', '/page/changed'); await say();
          onbeforeunload = () => {}; location = '/page/next';";
-    let next = "await say(); history.back(); await wait(3000); say();";
-    let again = "await say(); history.back(); await wait(500); await say();
-         history.forward(); await wait(500); await say();";
+    let next = "await say(); history.back(); await wait(60000); say();";
+    let again = "await say(); history.back(); await until('/page/first'); await say();
+         history.forward(); await until('/page/changed'); await say();";
     let steps = [first, through_addresses, next, again].map(Step::Page);
     let expected = [
         "2,FIRST/page/1~part,3,null",
