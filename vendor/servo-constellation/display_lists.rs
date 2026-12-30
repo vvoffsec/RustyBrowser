@@ -28,6 +28,8 @@ pub(crate) const MOST_EFFECTS: usize = 500;
 pub(crate) const MOST_SPACES: usize = 2000;
 /// How deep clips can be nested. Drawing takes time for each level.
 const MOST_CLIPS: usize = 1000;
+/// WebRender keeps the colors of a gradient in one row of a texture, which has room for 720.
+const MOST_COLORS: usize = 700;
 /// The largest side of a border image.
 const MOST_PIXELS: i32 = 1 << 28;
 
@@ -38,6 +40,7 @@ const NOT_FROM_LAYOUT: Refused = "a display list has something that pages don't 
 const UNBALANCED: Refused = "a display list opens and closes things in the wrong order";
 const CUT_OFF: Refused = "a display list is cut off";
 const TOO_DEEP: Refused = "a display list is nested too deep";
+const TOO_MANY_COLORS: Refused = "a gradient has too many colors";
 const BAD_SCROLL_TREE: Refused = "a display list has a broken scroll tree";
 
 /// How deep something is nested.
@@ -548,6 +551,7 @@ impl Checker {
                         stops.iter().all(|stop| stop.offset.is_finite()),
                         NOT_A_NUMBER,
                     )?;
+                    ensure(stops.iter().len() <= MOST_COLORS, TOO_MANY_COLORS)?;
                     continue;
                 }
                 DisplayItem::SetFilterOps => {
@@ -1054,6 +1058,17 @@ pub(crate) mod tests {
         info.caret_property_binding = Some((caret_key(OTHER).unwrap(), ColorF::BLACK));
         let list = build(PAGE, |_| {});
         assert_eq!(check(&info, &list).unwrap_err(), NOT_FROM_LAYOUT);
+    }
+
+    #[test]
+    fn a_gradient_has_a_limit() {
+        let stop = GradientStop {
+            offset: 0.0,
+            color: ColorF::BLACK,
+        };
+        let with = |count| check_drawn(|builder| builder.push_stops(&vec![stop; count]));
+        assert!(with(MOST_COLORS).is_ok());
+        assert_eq!(with(MOST_COLORS + 1).unwrap_err(), TOO_MANY_COLORS);
     }
 
     #[test]

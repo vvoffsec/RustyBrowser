@@ -19,8 +19,10 @@ use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetPropertyReply, ImageFormat,
-    InputFocus,
+    InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
 };
+#[cfg(target_os = "linux")]
+use x11rb::protocol::xtest::ConnectionExt as _;
 
 /// Uses fonts, compiled JavaScript, time zones, cookies, storage, an image from another site and
 /// messages, then reports to the server it came from.
@@ -4560,6 +4562,167 @@ fn a_frame_knows_who_is_around_it_while_that_page_is_in_the_history() {
         ],
     );
     assert_eq!(said, ["right"]);
+}
+
+/// The focus goes along when the history shows another page.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn keys_reach_the_page_that_is_shown() {
+    let (_, titles) = say_and_look(
+        "keys",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe id="frame" src="/frame"></iframe><script>SAY
+                let shown = 0;
+                onpageshow = async () => {
+                    shown += 1;
+                    await wait(500);
+                    if (shown === 1) {
+                        location = "FAR/shown";
+                    } else if (shown === 2) {
+                        frame.contentDocument.querySelector("input").focus();
+                        await wait(500);
+                        history.forward();
+                    } else {
+                        document.title = `the frame got (${frame.contentWindow.keys})`;
+                    }
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                "<input><script>var keys = ''; onkeydown = event => { keys += event.key; }</script>",
+            ),
+            (
+                "/shown",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                let shown = 0;
+                let keys = "";
+                onpageshow = async () => {
+                    shown += 1;
+                    await wait(500);
+                    if (shown === 1) {
+                        history.back();
+                    } else {
+                        say("end");
+                    }
+                };
+                onkeydown = event => {
+                    keys += event.key;
+                    document.title = `the page got (${keys})`;
+                    if (event.key === "3") {
+                        history.back();
+                    }
+                };</script>"#,
+            ),
+        ],
+        |browser| {
+            let titles = Titles::new(browser.0.id());
+            // The keys 1, 2 and 3.
+            type_keys(browser.0.id(), &[10, 11, 12]);
+            titles.wait_for(|title| title.contains("the frame got"))
+        },
+    );
+    let has = |text| titles.iter().any(|title| title.contains(text));
+    assert!(has("the page got (12"), "{titles:?}");
+    assert!(has("the frame got ()"), "{titles:?}");
+}
+
+/// Presses the keys with these numbers, one after the other.
+#[cfg(target_os = "linux")]
+fn type_keys(process: u32, keys: &[u8]) {
+    let (display, screen) = x11rb::connect(None).unwrap();
+    let root = display.setup().roots[screen].root;
+    let window = window_of(&display, root, process).unwrap();
+    let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+    focus.unwrap().check().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    for key in keys {
+        for event in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            let input = display.xtest_fake_input(event, *key, 0, root, 0, 0, 0);
+            input.unwrap().check().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn an_address_moves_nothing_outside_its_frame() {
+    let said = say_in_order(
+        "targets",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<input id="own"><iframe id="frame" style="margin: 3000px 0"></iframe><script>SAY
+                onload = async () => {
+                    for (const frame_address of ["FAR/frame", "NEAR/frame"]) {
+                        for (const target of ["text", "button", "nothing"]) {
+                            own.focus();
+                            scrollTo(0, 0);
+                            frame.src = frame_address + '#' + target;
+                            await new Promise(done => frame.onload = done);
+                            await wait(500);
+                            say(document.activeElement.id + scrollY);
+                        }
+                    }
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<p id="text">Text</p><button id="button">Button</button>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["own0"; 6]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn huge_gradients_and_deep_effects_can_be_drawn() {
+    let said = say_in_order(
+        "drawings",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+                const colors = Array(5000).fill(["red", "blue"]).flat().join();
+                for (const kind of ["linear", "radial", "conic"]) {
+                    for (const space of ["", "in oklch,"]) {
+                        const box = document.createElement("div");
+                        box.style = `height: 50px; background: ${kind}-gradient(${space} ${colors})`;
+                        document.body.append(box);
+                    }
+                }
+                wait(2000).then(async () => { await say("gradients"); location = "/deep"; });
+                </script>"#,
+            ),
+            (
+                "/deep",
+                "Content-Type: text/html",
+                r#"<style>div { mix-blend-mode: multiply; isolation: isolate; filter: invert(1) }</style>
+                <body><script>SAY
+                let around = document.body;
+                for (let i = 0; i < 490; i++) {
+                    const box = document.createElement("div");
+                    around.append(box);
+                    around = box;
+                }
+                around.textContent = "Text";
+                wait(5000).then(() => { say("effects"); say("end"); });
+                </script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["gradients", "effects"]);
 }
 
 /// The worker has started to load when its address ends.

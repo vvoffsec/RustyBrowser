@@ -1176,6 +1176,9 @@ impl Document {
             ClientContextId::build(pipeline_id.namespace_id.0, pipeline_id.index.0.get());
 
         if activity != DocumentActivity::FullyActive {
+            // What the person did was for the page as they saw it.
+            self.event_handler
+                .clear_pending_events_and_notify_embedder(cx.no_gc());
             if !self.window_detached() {
                 self.window().suspend(cx);
             }
@@ -1564,12 +1567,14 @@ impl Document {
         );
 
         // Step 3.6. Run the focusing steps for target, with the Document's viewport as the fallback
-        // target.
-        indicated_part.run_the_focusing_steps(
-            cx,
-            Some(FocusableArea::Viewport),
-            FocusTrigger::Script,
-        );
+        // target. The focus doesn't come into a frame that way.
+        if self.window.is_top_level() || self.focus_handler().has_focus() {
+            indicated_part.run_the_focusing_steps(
+                cx,
+                Some(FocusableArea::Viewport),
+                FocusTrigger::Script,
+            );
+        }
 
         // Step 3.7. Move the sequential focus navigation starting point to target.
         self.focus_handler()

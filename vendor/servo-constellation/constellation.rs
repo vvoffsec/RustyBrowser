@@ -3770,8 +3770,22 @@ where
         let active_keyboard_modifiers = self.active_keyboard_modifiers;
 
         let event_id = event.id;
-        let Some(webview) = self.webviews.get_mut(&webview_id) else {
-            warn!("Got input event for unknown WebViewId: {webview_id:?}");
+        let event = ConstellationInputEvent {
+            hit_test_result,
+            pressed_mouse_buttons,
+            active_keyboard_modifiers,
+            event,
+        };
+
+        // What the person does is only for a page that they can see.
+        let target = self.webviews.get(&webview_id).and_then(|webview| {
+            webview.target_pipeline_id_for_input_event(&event, &self.browsing_contexts)
+        });
+        let target = target
+            .filter(|page| self.get_activity(*page) == DocumentActivity::FullyActive)
+            .and_then(|page| self.pipelines.get(&page));
+        let Some((webview, pipeline)) = self.webviews.get_mut(&webview_id).zip(target) else {
+            warn!("Got input event that is for no page in {webview_id:?}");
             self.constellation_to_embedder_proxy.send(
                 ConstellationToEmbedderMsg::InputEventsHandled(
                     webview_id,
@@ -3784,18 +3798,7 @@ where
             return;
         };
 
-        let event = ConstellationInputEvent {
-            hit_test_result,
-            pressed_mouse_buttons,
-            active_keyboard_modifiers,
-            event,
-        };
-
-        if opts::get().multiprocess &&
-            let Some(pipeline) = webview
-                .target_pipeline_id_for_input_event(&event, &self.browsing_contexts)
-                .and_then(|pipeline_id| self.pipelines.get(&pipeline_id))
-        {
+        if opts::get().multiprocess {
             self.person_input.sent(
                 pipeline.event_loop.id(),
                 webview_id,
@@ -3804,17 +3807,7 @@ where
             );
         }
 
-        if !webview.forward_input_event(event, &self.pipelines, &self.browsing_contexts) {
-            self.constellation_to_embedder_proxy.send(
-                ConstellationToEmbedderMsg::InputEventsHandled(
-                    webview_id,
-                    vec![InputEventOutcome {
-                        id: event_id,
-                        result: Default::default(),
-                    }],
-                ),
-            );
-        }
+        webview.forward_input_event(event, pipeline, &self.pipelines, &self.browsing_contexts);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -5366,6 +5359,7 @@ where
             },
         };
 
+        self.leave_frames_of(browsing_context_id);
         let (old_pipeline_id, parent_pipeline_id, webview_id) =
             match self.browsing_contexts.get_mut(&browsing_context_id) {
                 Some(browsing_context) => {
@@ -6020,14 +6014,7 @@ where
             change.browsing_context_id, change.new_pipeline_id
         );
 
-        // If the currently focused browsing context is a child of the browsing
-        // context in which the page is being loaded, then update the focused
-        // browsing context to be the one where the page is being loaded.
-        if self.focused_browsing_context_is_descendant_of(&change) &&
-            let Some(webview) = self.webviews.get_mut(&change.webview_id)
-        {
-            webview.focused_browsing_context_id = change.browsing_context_id;
-        }
+        self.leave_frames_of(change.browsing_context_id);
 
         let (old_pipeline_id, webview_id) =
             match self.browsing_contexts.get_mut(&change.browsing_context_id) {
@@ -6262,17 +6249,29 @@ where
         }
     }
 
+    /// Another page is about to take the place of the one in this tab or frame. If the focus is in a
+    /// frame inside it, the page that comes gets it. The mouse isn't over such a frame any more.
     #[servo_tracing::instrument(skip_all)]
-    fn focused_browsing_context_is_descendant_of(&self, change: &SessionHistoryChange) -> bool {
-        let focused_browsing_context_id = self
-            .webviews
-            .get(&change.webview_id)
-            .map(|webview| webview.focused_browsing_context_id);
-        focused_browsing_context_id.is_some_and(|focused_browsing_context_id| {
-            focused_browsing_context_id == change.browsing_context_id ||
-                self.fully_active_descendant_browsing_contexts_iter(change.browsing_context_id)
-                    .any(|nested_ctx| nested_ctx.id == focused_browsing_context_id)
-        })
+    fn leave_frames_of(&mut self, browsing_context_id: BrowsingContextId) {
+        let Some(place) = self.browsing_contexts.get(&browsing_context_id) else {
+            return;
+        };
+        let webview_id = place.webview_id;
+        let Some(webview) = self.webviews.get(&webview_id) else {
+            return;
+        };
+        let is_inside = |frame| {
+            self.ancestor_pipelines_of_browsing_context_iter(frame)
+                .any(|page| page.browsing_context_id == browsing_context_id)
+        };
+        let has_focus = is_inside(webview.focused_browsing_context_id);
+        let has_mouse = webview.hovered_browsing_context_id.is_some_and(is_inside);
+        if has_mouse && let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.hovered_browsing_context_id = None;
+        }
+        if has_focus {
+            self.focus_browsing_context(None, browsing_context_id);
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]

@@ -1010,6 +1010,11 @@ impl Element {
         let Some(frame_element) = window_proxy.frame_element() else {
             return;
         };
+        // The standard ends here at a page of another origin.
+        let outer = frame_element.owner_document();
+        if !self.owner_document().origin().same_origin(&*outer.origin()) {
+            return;
+        }
 
         let inner_target_rect = Some(get_target_rect(cx));
         let mut realm = enter_auto_realm(cx, frame_element);

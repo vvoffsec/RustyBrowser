@@ -18,6 +18,9 @@ use winit::event_loop::EventLoop;
 
 const START_PAGE: &str = "https://servo.org/";
 
+/// In bytes, for each thread. The system only uses memory for the part that is needed.
+const STACK_SIZE: &str = "16777216";
+
 fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     sandbox::load_only_trusted_libraries()?;
@@ -44,6 +47,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             std::env::set_var(sandbox::MOTION, "1");
         }
+        // WebRender's threads need more than usual to draw things that are nested deep. Page processes
+        // don't get this variable.
+        std::env::set_var("RUST_MIN_STACK", STACK_SIZE);
     }
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.

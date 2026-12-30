@@ -418,17 +418,27 @@ fn create_webrender_stops(
     extend_mode: ExtendMode,
 ) -> Vec<wr::GradientStop> {
     let stops = fixup_stops(stops);
-    if interpolation_method.space != ColorSpace::Srgb {
-        return interpolate_gradient_stop_colors(&stops, interpolation_method, extend_mode);
-    }
+    let mut stops: Vec<_> = if interpolation_method.space != ColorSpace::Srgb {
+        interpolate_gradient_stop_colors(&stops, interpolation_method, extend_mode)
+    } else {
+        stops
+            .iter()
+            .map(|stop| wr::GradientStop {
+                color: super::rgba(stop.color),
+                offset: stop.position,
+            })
+            .collect()
+    };
 
+    // The browser refuses more, because WebRender can't draw them. The last one always stays.
+    const MOST_COLORS: usize = 700;
+    let every = stops.len().div_ceil(MOST_COLORS);
+    let mut left = stops.len();
+    stops.retain(|_| {
+        left -= 1;
+        left % every == 0
+    });
     stops
-        .iter()
-        .map(|stop| wr::GradientStop {
-            color: super::rgba(stop.color),
-            offset: stop.position,
-        })
-        .collect()
 }
 
 #[derive(Clone, Copy)]

@@ -10,7 +10,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
 use euclid::Size2D;
-use log::{debug, warn};
+use log::debug;
 use paint_api::{PaintMessage, PaintProxy};
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_traits::{ConstellationInputEvent, ScriptThreadMessage, WebViewState};
@@ -209,24 +209,14 @@ impl ConstellationWebView {
         Some(browsing_contexts.get(&browsing_context_id)?.pipeline_id)
     }
 
-    /// Forward the [`InputEvent`] to this [`ConstellationWebView`]. Returns false if
-    /// the event could not be forwarded or true otherwise.
+    /// Forward the [`InputEvent`] to a page of this [`ConstellationWebView`].
     pub(crate) fn forward_input_event(
         &mut self,
         event: ConstellationInputEvent,
+        pipeline: &Pipeline,
         pipelines: &FxHashMap<PipelineId, Pipeline>,
         browsing_contexts: &FxHashMap<BrowsingContextId, BrowsingContext>,
-    ) -> bool {
-        let Some(pipeline_id) = self.target_pipeline_id_for_input_event(&event, browsing_contexts)
-        else {
-            warn!("Unknown pipeline for input event. Ignoring.");
-            return false;
-        };
-        let Some(pipeline) = pipelines.get(&pipeline_id) else {
-            warn!("Unknown pipeline id {pipeline_id:?} for input event. Ignoring.");
-            return false;
-        };
-
+    ) {
         let mut update_hovered_browsing_context =
             |newly_hovered_browsing_context_id, focus_moving_to_another_iframe: bool| {
                 let old_hovered_context_id = std::mem::replace(
@@ -247,6 +237,8 @@ impl ConstellationWebView {
                 };
 
                 let mut synthetic_mouse_leave_event = event.clone();
+                // This is about the page that the mouse is over now.
+                synthetic_mouse_leave_event.hit_test_result = None;
                 synthetic_mouse_leave_event.event.event =
                     InputEvent::MouseLeftViewport(MouseLeftViewportEvent {
                         focus_moving_to_another_iframe,
@@ -262,8 +254,7 @@ impl ConstellationWebView {
             };
 
         if let InputEvent::MouseLeftViewport(_) = &event.event.event {
-            update_hovered_browsing_context(None, false);
-            return true;
+            return update_hovered_browsing_context(None, false);
         }
 
         if let InputEvent::MouseMove(_) = &event.event.event {
@@ -277,7 +268,6 @@ impl ConstellationWebView {
                 pipeline.id,
                 event,
             ));
-        true
     }
 
     pub(crate) fn close_browsing_context(&mut self, browsing_context_id: BrowsingContextId) {
