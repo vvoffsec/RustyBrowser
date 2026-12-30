@@ -624,7 +624,7 @@ fn by_id(entries: &[Entry]) -> HashMap<ItemId, &Item> {
 fn remove_old_vaults(places: &Places) -> Result<()> {
     let results = [
         files::remove_old(&places.vault()),
-        files::remove_old(&places.folder.join(device::FILE_NAME)),
+        device::remove_old(&places.folder),
         left_overs(places).and_then(|all| all.iter().try_for_each(|it| remove_left_over(it))),
     ];
     results.into_iter().collect()

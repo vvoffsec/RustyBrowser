@@ -257,6 +257,34 @@ fn pages_that_nobody_chose_leave_room_for_the_person() {
     assert_eq!(page.join().unwrap(), "nothing");
 }
 
+/// The page decides where a click leads.
+#[test]
+fn clicks_leave_room_for_addresses_that_are_typed() {
+    let (vault, other_end) = MadeUpVault::start();
+    let no = Answer::MightHaveSignIn(false);
+    let answers = |domain: &str, is_asked: bool| {
+        let page = loading(vault, domain);
+        other_end.plays(&[status(true, true)]);
+        if is_asked {
+            other_end.plays(&[(might(domain), no.clone())]);
+        }
+        let expected = if is_asked { "nothing" } else { "locked" };
+        assert_eq!(page.join().unwrap(), expected, "{domain}");
+    };
+    // The same website again doesn't count.
+    for number in (0..MOST_LED).chain(0..MOST_LED) {
+        answers(&format!("{number}.example"), true);
+    }
+    answers("example.com", false);
+    // The page that the person opens may be on any host of the website, and no other one counts.
+    vault.person_opens(Some("www.example.com"));
+    answers("example.com", true);
+    answers("ample.com", false);
+    answers("www.example.com.example", false);
+    vault.person_opens(None);
+    answers("example.com", false);
+}
+
 #[test]
 fn a_vault_that_ends_holds_up_nobody() {
     let steps = [

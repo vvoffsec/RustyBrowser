@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 
-use super::{Event, No, Question, Refusals, Session, Surroundings};
+use super::{Event, No, Question, Refusals, Session, Surroundings, known_print};
 use crate::crypto::PasswordCost;
 use crate::desk::{Command, Overview, Reply};
 use crate::model::{About, Contents, Entry, History, Item, ItemId, Login, Summary};
@@ -14,7 +14,7 @@ use crate::sites::Name;
 use crate::store::{Keys, Store};
 use crate::strength::{Strength, judge};
 use crate::transfer::Report;
-use crate::{Error, Result, backup, device, harden, setup, transfer};
+use crate::{Error, Result, backup, device, harden, setup, store, transfer};
 
 /// A command with the way back to the window.
 pub(super) struct Order {
@@ -141,6 +141,11 @@ impl<S: Surroundings> Session<S> {
                 Reply::Done
             }
             Command::Show(id) => Reply::Login(Box::new(self.show(id)?)),
+            Command::Shown(id) => {
+                self.opened()?;
+                self.shown = Some(id);
+                Reply::Done
+            }
             Command::Save { id, before, login } => {
                 self.save(id, &before, *login)?;
                 self.back_up();
@@ -228,6 +233,10 @@ impl<S: Surroundings> Session<S> {
                 // Read only once, and all goes by that. Otherwise this could be about an older vault that
                 // has the same password.
                 let file = self.file()?;
+                if self.items.is_none() {
+                    let keys = store::open_keys(&file, &old, &self.device()?.key)?;
+                    self.is_known(&keys.items)?;
+                }
                 let (device, code) = (self.device()?, code.as_ref());
                 let (store, keys, unfinished) = setup::change_password(
                     &places,
@@ -311,6 +320,7 @@ impl<S: Surroundings> Session<S> {
         self.lock();
         // If the key is the same, the ones in memory are of use even if the file can't be read.
         (self.sign_ins).take_if(|open| open.key != keys.sign_ins);
+        self.known = Some(known_print(&keys.items));
         match self.open_with(store, keys.items, Some(keys.sign_ins)) {
             Ok(()) => {
                 self.refusals = Refusals::default();

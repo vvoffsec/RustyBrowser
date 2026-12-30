@@ -416,6 +416,25 @@ fn one_check_shows_one_login() {
     assert_eq!(setup.questions(), 0);
 }
 
+/// A login that was being edited comes back on the screen with the unlock.
+#[test]
+fn a_login_that_is_edited_counts_as_the_one_that_is_shown() {
+    let mut setup = setup();
+    let edited = setup.save(SITE, "someone", "hunter2");
+    let other = setup.save("https://example.org", "someone", "hunter3");
+    setup.done(Command::Lock);
+    assert!(matches!(setup.error(Command::Shown(edited)), Error::Locked));
+    setup.done(Command::Unlock);
+    setup.done(Command::Shown(edited));
+    setup.questions();
+    setup.show(other);
+    assert_eq!(setup.questions(), 1);
+    // Its own password needs no other check.
+    setup.done(Command::Shown(edited));
+    setup.show(edited);
+    assert_eq!(setup.questions(), 0);
+}
+
 #[test]
 fn the_password_of_another_vault_proves_nothing() {
     let mut setup = setup();
@@ -784,6 +803,33 @@ fn a_new_vault_opens_again_after_the_device_secret_was_gone() {
     setup.restart();
     setup.person.password.replace(Some(NEW));
     setup.done(Command::Unlock);
+}
+
+#[test]
+fn a_device_secret_that_vanishes_is_written_again() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    fs::remove_file(setup.places.folder.join(device::FILE_NAME)).unwrap();
+    let command = setup.change_password(None);
+    setup.done(command);
+    setup.device = device::load_or_create(&setup.places.folder, true).unwrap();
+    setup.restart();
+    setup.person.password.replace(Some(NEW));
+    assert_eq!(setup.found(SITE).len(), 1);
+}
+
+/// Windows Hello and Touch ID don't need the device secret, but the next start does.
+#[test]
+fn a_device_secret_that_vanishes_is_written_again_without_the_password() {
+    let mut setup = Setup::with_finger(Finger::Right);
+    setup.save(SITE, "someone", "hunter2");
+    setup.done(Command::Lock);
+    let path = setup.places.folder.join(device::FILE_NAME);
+    fs::remove_file(&path).unwrap();
+    setup.person.password.replace(None);
+    setup.done(Command::Unlock);
+    let again = device::load_or_create(&setup.places.folder, true).unwrap();
+    assert_eq!(again.key, setup.device.key);
 }
 
 #[test]
@@ -1245,8 +1291,10 @@ fn an_unlock_never_exchanges_an_open_vault() {
     assert_eq!(setup.overview().items, summaries);
     let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
     assert_eq!(setup.session.handle(load(SITE)), cookies);
-    // Once it's locked, the person can have the other one.
+    // Nor a locked one. The person can have the other one after the next start.
     setup.done(Command::Lock);
+    assert!(is_refused(&setup.error(Command::Unlock)));
+    setup.restart();
     setup.done(Command::Unlock);
     assert!(setup.overview().items.unwrap().is_empty());
 }
@@ -2145,7 +2193,10 @@ fn a_key_from_before_a_new_password_opens_nothing() {
         setup::change_password(places, &file, &old, &new, device, COST, Some(&code), false);
     assert!(changed.is_ok());
     assert!(setup.is_declined(Command::Unlock) && setup.session.items.is_none());
+    // It counts as another vault until the next start.
     setup.person.password.replace(Some(NEW));
+    assert!(is_refused(&setup.error(Command::Unlock)));
+    setup.restart();
     setup.done(Command::Unlock);
 }
 

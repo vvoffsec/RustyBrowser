@@ -3275,6 +3275,79 @@ fn a_login_that_is_edited_survives_everything_else() {
     }
 }
 
+/// Otherwise one check would show two logins: this one and any other.
+#[test]
+fn the_vault_hears_which_login_comes_back_after_a_lock() {
+    let (summary, login) = login("example.com", "someone");
+    let id = summary.id;
+    let mut stage = Stage::opened(overview(Some(vec![summary])));
+    stage.activate("example.com, someone");
+    stage.activate("Edit");
+    stage.reply(Reply::Login(Box::new(login)));
+    stage.pass(ABOVE_TIME_TO_READ);
+    let items = stage.overview.borrow_mut().items.take();
+    stage.pass(6000);
+    assert!(stage.shows("Your vault is locked"));
+    assert!(!stage.has_command());
+    stage.overview.borrow_mut().items = items;
+    stage.activate("Unlock");
+    stage.reply(Reply::Done);
+    stage.pass(100);
+    assert!(matches!(stage.command().0, Command::Shown(shown) if shown == id));
+}
+
+/// The restored vault may be somebody else's.
+#[test]
+fn a_login_that_is_edited_does_not_get_into_another_vault() {
+    for is_restored in [true, false] {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.act("Name", Action::Focus);
+        stage.write("My shop");
+        stage.overview.borrow_mut().items = None;
+        stage.pass(6000);
+        stage.activate("Forgot your master password? Restore a backup");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.input(Input::Dropped("/somewhere/a.rbvault".into()));
+        stage.pass(ABOVE_TIME_TO_READ);
+        let code = crate::recovery::RecoveryCode::generate();
+        stage.input(Input::Paste(code.words().reveal().into()));
+        stage.hit(Key::Enter);
+        assert!(stage.shows("Choose a new master password"));
+        assert!(stage.shows("this deletes what you have typed there"));
+        for _ in 0..2 {
+            stage.write(GOOD_PASSWORD);
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.hit(Key::Enter);
+        }
+        let reply = if is_restored {
+            stage.overview.borrow_mut().items = Some(Vec::new());
+            Reply::Restored {
+                backup: crate::backup::Backup {
+                    path: "/somewhere/a.rbvault".into(),
+                    made: 1_790_000_000,
+                    number: 1,
+                    is_renamed: false,
+                    salt: Default::default(),
+                    line: Default::default(),
+                },
+                other_backups: Vec::new(),
+                of_unknown_codes: Vec::new(),
+            }
+        } else {
+            Reply::Failed(crate::Error::WrongKey)
+        };
+        assert!(matches!(stage.reply(reply), Command::Restore { .. }));
+        stage.view.close_button(stage.now);
+        stage.view.close_all();
+        stage.overview.borrow_mut().items = Some(Vec::new());
+        stage.focus(true);
+        stage.hear(Message::Show);
+        stage.pass(ABOVE_TIME_TO_READ);
+        assert_eq!(stage.shows("My shop"), !is_restored);
+    }
+}
+
 #[test]
 fn a_save_that_fails_after_closing_is_told() {
     let mut stage = Stage::opened(overview(Some(Vec::new())));

@@ -271,6 +271,7 @@ impl Browser {
 
     /// Opens an address in the tab in front.
     fn load(self: &Rc<Self>, url: Url) {
+        self.vault.person_opens(url.host_str());
         let page = self.page();
         if let Some(page) = &page {
             page.load(url.clone());

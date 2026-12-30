@@ -5,8 +5,11 @@
 //! checksum of all that. The checksum is there to tell damage from a wrong computer. It doesn't
 //! stop anyone from changing the file, but a changed secret only makes the vault stay closed.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use zeroize::Zeroizing;
 
@@ -20,12 +23,17 @@ mod system;
 
 /// In the folder of the vault.
 pub const FILE_NAME: &str = "device-secret";
+/// What [`seal_again`] has replaced. A power cut may take the chip's new key, but not this file. It
+/// begins with the hash of the file that took its place, and only stands in for that one, or if there
+/// is none.
+const KEPT: &str = "device-secret.before";
 const MAGIC: &[u8; 8] = b"RB-DEVIC";
 /// Version 1 had no [`Protection::Chip`].
 const VERSION: u8 = 2;
 const CHECKSUM_SIZE: usize = 32;
 /// Far more than any kind of protection needs.
 const LARGEST_FILE: u64 = 16 * 1024;
+const LARGEST_KEPT: u64 = LARGEST_FILE + CHECKSUM_SIZE as u64;
 
 /// Held for every change of the file, because [`upgrade`] runs beside everything else. Other
 /// programs are kept away by the lock of the folder.
@@ -82,25 +90,89 @@ pub fn load_or_create(folder: &Path, vault_exists: bool) -> Result<DeviceSecret>
 pub fn create(folder: &Path) -> Result<DeviceSecret> {
     files::make_private_folder(folder)?;
     let key = Key::random();
-    let (protection, sealed) = system::seal(&key)?;
-    let path = folder.join(FILE_NAME);
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    files::set_aside(&path)?;
-    files::replace_checked(&path, &encode(protection, &sealed), |written| {
-        // Before anything depends on it.
-        let (protection, sealed) = decode(written)?;
-        if system::unseal(protection, sealed)? != key {
-            return Err(Error::Damaged("the new device secret"));
-        }
-        Ok(())
+    let protection = write(folder, &key, || {
+        set_kept_aside(folder)?;
+        files::set_aside(&folder.join(FILE_NAME))
     })?;
     Ok(DeviceSecret { key, protection })
+}
+
+/// Writes the secret again if its file has vanished while the vault runs, because the next start needs
+/// it. Never replaces a file, as that may have another secret by now.
+///
+/// A security chip can take many seconds for this, but only if the file is missing.
+pub fn put_back(folder: &Path, secret: &mut DeviceSecret) -> Result<()> {
+    let path = folder.join(FILE_NAME);
+    let is_there = || match fs::symlink_metadata(&path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    };
+    // Mostly it's there, and then nobody has to wait for `upgrade`.
+    if is_there()? {
+        return Ok(());
+    }
+    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    if is_there()? {
+        return Ok(());
+    }
+    // A new key of the chip could be lost in a power cut, but this one has opened already.
+    if let Ok(before) = kept(folder)
+        && let Ok(found) = open(&before.1)
+        && found.key == secret.key
+    {
+        files::replace(&path, &before.1)?;
+        secret.protection = found.protection;
+        return Ok(());
+    }
+    secret.protection = write(folder, &secret.key, || Ok(()))?;
+    Ok(())
+}
+
+/// Seals the key and writes it to the file. `prepare` comes right before that. The caller has to hold
+/// [`CHANGING`]. Then [`upgrade`] waits for a slow chip, but nobody else does.
+fn write(folder: &Path, key: &Key, prepare: impl FnOnce() -> Result<()>) -> Result<Protection> {
+    let (protection, sealed) = system::seal(key)?;
+    prepare()?;
+    files::replace_checked(
+        &folder.join(FILE_NAME),
+        &encode(protection, &sealed),
+        |written| {
+            // Before anything depends on it.
+            let (protection, sealed) = decode(written)?;
+            if system::unseal(protection, sealed)? != *key {
+                return Err(Error::Damaged("the new device secret"));
+            }
+            Ok(())
+        },
+    )?;
+    Ok(protection)
+}
+
+/// Comes before another secret takes the place of this one, so that the kept file is never beside one
+/// that it doesn't belong to.
+fn set_kept_aside(folder: &Path) -> Result<()> {
+    let kept = folder.join(KEPT);
+    files::set_aside(&kept)?;
+    // It may still have its first name too.
+    match fs::remove_file(&kept) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Removes the secrets that were set aside.
+pub fn remove_old(folder: &Path) -> Result<()> {
+    let results = [KEPT, FILE_NAME].map(|name| files::remove_old(&folder.join(name)));
+    results.into_iter().collect()
 }
 
 /// Moves the secret that [`create`] made in the folder `new` to `folder`. The one that was there is
 /// set aside.
 pub fn put_in_place(new: &Path, folder: &Path) -> Result<()> {
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    set_kept_aside(folder)?;
     files::put_in_place(&new.join(FILE_NAME), &folder.join(FILE_NAME))
 }
 
@@ -109,14 +181,76 @@ pub fn put_in_place(new: &Path, folder: &Path) -> Result<()> {
 /// while the folder is locked.
 pub fn upgrade(folder: &Path) -> Result<()> {
     #[cfg(windows)]
-    seal_again(
-        folder,
-        &[Protection::Account, Protection::ChipAlone],
-        system::seal_with_chip,
-    )?;
+    {
+        settle(folder, system::uptime(), system::forget)?;
+        seal_again(
+            folder,
+            &[Protection::Account, Protection::ChipAlone],
+            system::seal_with_chip,
+            system::forget,
+        )?;
+    }
     #[cfg(not(windows))]
     let _ = folder;
     Ok(())
+}
+
+/// Ends what [`seal_again`] began, before it may begin again. If the new file doesn't open, the old one
+/// takes its place again. If it does, the old one goes, but only after a later start of the computer:
+/// before that, nobody knows whether the chip's key is safely on the disk. If the clock was changed in
+/// between, it can go too early, which only matters if a power cut comes right then.
+///
+/// `forget` gets what nothing needs any more.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(Protection, &[u8])) -> Result<()> {
+    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = folder.join(KEPT);
+    let is_from_earlier_start = match fs::symlink_metadata(&kept) {
+        Ok(about) => (about.modified()?.elapsed()).is_ok_and(|age| age > uptime),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let path = folder.join(FILE_NAME);
+    let data = files::read(&path, LARGEST_FILE)?;
+    let before = kept_for(folder, &data);
+    let opens = open(&data).is_ok();
+    if !opens {
+        open(before.as_ref().map_err(|_| Error::WrongKey)?)?;
+    }
+    // Only if they belong together. Otherwise the file in place may still need the same key.
+    let Ok(before) = before else {
+        if is_from_earlier_start {
+            fs::remove_file(&kept)?;
+        }
+        return Ok(());
+    };
+    let unused = if !opens {
+        files::replace(&path, &before)?;
+        data
+    } else if is_from_earlier_start {
+        fs::remove_file(&kept)?;
+        before
+    } else {
+        return Ok(());
+    };
+    let (protection, sealed) = decode(&unused)?;
+    forget(protection, sealed);
+    Ok(())
+}
+
+/// The hash of the file that has replaced the kept one, and what the kept one was.
+fn kept(folder: &Path) -> Result<([u8; CHECKSUM_SIZE], Zeroizing<Vec<u8>>)> {
+    let kept = files::read(&folder.join(KEPT), LARGEST_KEPT)?;
+    let (replaced_by, before) = kept.split_first_chunk().ok_or(Error::NotFound)?;
+    Ok((*replaced_by, Zeroizing::new(before.to_vec())))
+}
+
+/// What the file with this `data` has replaced, if that was kept.
+fn kept_for(folder: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let (replaced_by, before) = kept(folder)?;
+    (replaced_by == sha256(data))
+        .then_some(before)
+        .ok_or(Error::NotFound)
 }
 
 // Built everywhere, so that CodeQL reads it, which runs on Linux and without the tests.
@@ -125,6 +259,7 @@ fn seal_again(
     folder: &Path,
     from: &[Protection],
     seal: impl FnOnce(&Key) -> Result<(Protection, Zeroizing<Vec<u8>>)>,
+    forget: impl FnOnce(Protection, &[u8]),
 ) -> Result<()> {
     let path = folder.join(FILE_NAME);
     let before = files::read(&path, LARGEST_FILE)?;
@@ -135,19 +270,47 @@ fn seal_again(
     // Not under the lock, because nobody should have to wait for a slow chip.
     let (protection, sealed) = seal(&system::unseal(protection, sealed)?)?;
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    // The person may have restored a backup in the meantime, with a new secret.
-    if files::read(&path, LARGEST_FILE)? != before {
-        return Err(Error::Refused("the device secret has changed"));
+    let result = files::read(&path, LARGEST_FILE).and_then(|now| {
+        // The person may have restored a backup in the meantime, with a new secret.
+        if now != before {
+            return Err(Error::Refused("the device secret has changed"));
+        }
+        let new = encode(protection, &sealed);
+        let kept = Zeroizing::new([&sha256(&new)[..], &before].concat());
+        // First, so that there is always one that opens. See `settle` for when it goes.
+        files::replace(&folder.join(KEPT), &kept)?;
+        files::replace(&path, &new)
+    });
+    if result.is_err() {
+        forget(protection, &sealed);
     }
-    files::replace(&path, &encode(protection, &sealed))
+    result
 }
 
 fn load(folder: &Path) -> Result<DeviceSecret> {
     let path = folder.join(FILE_NAME);
     #[cfg(unix)]
-    make_private(&path)?;
-    let data = files::read(&path, LARGEST_FILE)?;
-    let (protection, sealed) = decode(&data)?;
+    match make_private(&path) {
+        Err(Error::NotFound) => {}
+        result => result?,
+    }
+    let data = match files::read(&path, LARGEST_FILE) {
+        // Something has removed it, and any other secret would have taken the kept one away.
+        Err(Error::NotFound) => {
+            return open(&kept(folder)?.1);
+        }
+        data => data?,
+    };
+    open(&data).or_else(|error| {
+        // The first error says more about what is wrong.
+        kept_for(folder, &data)
+            .and_then(|before| open(&before))
+            .map_err(|_| error)
+    })
+}
+
+fn open(data: &[u8]) -> Result<DeviceSecret> {
+    let (protection, sealed) = decode(data)?;
     Ok(DeviceSecret {
         key: system::unseal(protection, sealed)?,
         protection,
@@ -217,7 +380,8 @@ fn exact_key(bytes: &[u8]) -> Result<Key> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::cell::RefCell;
+    use std::time::SystemTime;
 
     use proptest::prelude::*;
 
@@ -244,21 +408,219 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_file_is_written_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let path = folder.join(FILE_NAME);
+        let mut secret = create(folder).unwrap();
+        fs::remove_file(&path).unwrap();
+        {
+            let _full = files::full_disk();
+            assert!(put_back(folder, &mut secret).is_err());
+            assert!(!path.exists());
+        }
+        put_back(folder, &mut secret).unwrap();
+        let again = load(folder).unwrap();
+        assert_eq!(again.key, secret.key);
+        assert_eq!(again.protection, secret.protection);
+
+        // Whatever is there stays, as it may be the secret that the vault has now.
+        let other = create(folder).unwrap();
+        put_back(folder, &mut secret).unwrap();
+        assert_eq!(load(folder).unwrap().key, other.key);
+        fs::write(&path, "broken").unwrap();
+        put_back(folder, &mut secret).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"broken");
+    }
+
+    /// What was sealed with keys that are deleted now.
+    #[derive(Default)]
+    struct Forgotten(RefCell<Vec<Vec<u8>>>);
+
+    impl Forgotten {
+        fn add(&self) -> impl FnOnce(Protection, &[u8]) {
+            |_, sealed| self.0.borrow_mut().push(sealed.to_vec())
+        }
+    }
+
+    /// Seals with a key of the chip that is gone at the next start.
+    fn seal_in_vain(_: &Key) -> Result<(Protection, Zeroizing<Vec<u8>>)> {
+        Ok((Protection::Chip, Zeroizing::new(b"in vain".to_vec())))
+    }
+
+    fn sealed_in(path: &Path) -> Vec<u8> {
+        decode(&fs::read(path).unwrap()).unwrap().1.to_vec()
+    }
+
+    /// As if the old file was kept yesterday.
+    fn wait_a_day(folder: &Path) {
+        let kept = fs::File::options().write(true).open(folder.join(KEPT));
+        let yesterday = SystemTime::now() - 24 * HOUR;
+        kept.unwrap().set_modified(yesterday).unwrap();
+    }
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    #[test]
+    fn a_lost_key_of_the_chip_loses_nothing() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let path = folder.join(FILE_NAME);
+        let first = create(folder).unwrap();
+        let before = sealed_in(&path);
+        let forgotten = Forgotten::default();
+        seal_again(folder, &[first.protection], seal_in_vain, forgotten.add()).unwrap();
+        assert_eq!(sealed_in(&path), b"in vain");
+        let loaded = load(folder).unwrap();
+        assert_eq!(loaded.key, first.key);
+        assert_eq!(loaded.protection, first.protection);
+
+        // The old file takes its place again, and then the chip can try once more.
+        wait_a_day(folder);
+        settle(folder, HOUR, forgotten.add()).unwrap();
+        assert_eq!(sealed_in(&path), before);
+        assert_eq!(*forgotten.0.borrow(), [b"in vain"]);
+        seal_again(folder, &[first.protection], seal_in_vain, forgotten.add()).unwrap();
+        assert_eq!(load(folder).unwrap().key, first.key);
+        settle(folder, HOUR, forgotten.add()).unwrap();
+        seal_again(folder, &[first.protection], system::seal, forgotten.add()).unwrap();
+        assert_eq!(load(folder).unwrap().key, first.key);
+    }
+
+    #[test]
+    fn a_kept_file_helps_if_the_new_one_is_gone() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let first = create(folder).unwrap();
+        let before = sealed_in(&folder.join(FILE_NAME));
+        seal_again(folder, &[first.protection], seal_in_vain, |_, _| {}).unwrap();
+        fs::remove_file(folder.join(FILE_NAME)).unwrap();
+        let mut loaded = load_or_create(folder, true).unwrap();
+        assert_eq!(loaded.key, first.key);
+        put_back(folder, &mut loaded).unwrap();
+        // The same bytes as before, and not a new key of the chip.
+        assert_eq!(sealed_in(&folder.join(FILE_NAME)), before);
+        fs::remove_file(folder.join(KEPT)).unwrap();
+        assert_eq!(load(folder).unwrap().key, first.key);
+    }
+
+    #[test]
+    fn the_old_file_stays_until_a_later_start_of_the_computer() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let first = create(folder).unwrap();
+        let before = sealed_in(&folder.join(FILE_NAME));
+        let forgotten = Forgotten::default();
+        settle(folder, HOUR, forgotten.add()).unwrap();
+        seal_again(folder, &[first.protection], system::seal, forgotten.add()).unwrap();
+        wait_a_day(folder);
+        // Only the browser was started again.
+        settle(folder, 48 * HOUR, forgotten.add()).unwrap();
+        assert!(folder.join(KEPT).exists() && forgotten.0.borrow().is_empty());
+        settle(folder, HOUR, forgotten.add()).unwrap();
+        assert!(!folder.join(KEPT).exists());
+        assert_eq!(*forgotten.0.borrow(), [before]);
+        assert_eq!(load(folder).unwrap().key, first.key);
+    }
+
+    #[test]
+    fn a_key_that_is_still_needed_is_not_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let first = create(folder).unwrap();
+        let forgotten = Forgotten::default();
+        seal_again(folder, &[first.protection], seal_in_vain, forgotten.add()).unwrap();
+        settle(folder, HOUR, forgotten.add()).unwrap();
+        // The kept file is the same as the one in place now.
+        wait_a_day(folder);
+        settle(folder, HOUR, forgotten.add()).unwrap();
+        assert!(!folder.join(KEPT).exists());
+        assert_eq!(*forgotten.0.borrow(), [b"in vain"]);
+        assert_eq!(load(folder).unwrap().key, first.key);
+    }
+
+    #[test]
+    fn a_new_key_that_nothing_needs_is_deleted() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let first = create(folder).unwrap();
+        let forgotten = Forgotten::default();
+        {
+            let _full = files::full_disk();
+            let result = seal_again(folder, &[first.protection], seal_in_vain, forgotten.add());
+            assert!(matches!(result, Err(Error::Io(_))));
+        }
+        let result = seal_again(
+            folder,
+            &[first.protection],
+            |key| {
+                create(folder)?;
+                seal_in_vain(key)
+            },
+            forgotten.add(),
+        );
+        assert!(matches!(result, Err(Error::Refused(_))));
+        assert_eq!(*forgotten.0.borrow(), [b"in vain", b"in vain"]);
+    }
+
+    #[test]
+    fn a_kept_file_never_stands_in_for_another_secret() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let path = folder.join(FILE_NAME);
+        let new = folder.join("new");
+        let changes: [&dyn Fn(); 3] = [
+            &|| {
+                create(folder).unwrap();
+            },
+            &|| {
+                create(&new).unwrap();
+                put_in_place(&new, folder).unwrap();
+            },
+            // The person has copied another one here.
+            &|| fs::write(&path, encode(Protection::Chip, b"another")).unwrap(),
+        ];
+        for (number, change) in changes.iter().enumerate() {
+            let first = create(folder).unwrap();
+            seal_again(folder, &[first.protection], seal_in_vain, |_, _| {}).unwrap();
+            assert_eq!(load(folder).unwrap().key, first.key);
+            change();
+            if number < 2 {
+                // It may still turn out to be of use, but only the person can bring it back.
+                assert!(!folder.join(KEPT).exists());
+                assert!(files::has_old(&folder.join(KEPT)).unwrap());
+                fs::write(&path, encode(Protection::Chip, b"broken")).unwrap();
+            }
+            assert!(load(folder).is_err());
+            let _ = settle(folder, HOUR, |_, _| {});
+            assert!(load(folder).is_err());
+            remove_old(folder).unwrap();
+            assert!(!files::has_old(&folder.join(KEPT)).unwrap());
+            assert!(!files::has_old(&path).unwrap());
+        }
+    }
+
+    #[test]
     fn sealing_again_never_brings_back_an_old_secret() {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
         let first = create(folder).unwrap();
-        seal_again(folder, &[first.protection], system::seal).unwrap();
+        seal_again(folder, &[first.protection], system::seal, |_, _| {}).unwrap();
         assert_eq!(load(folder).unwrap().key, first.key);
 
         // While the chip is busy, the person restores a backup.
         let mut second = None;
-        let result = seal_again(folder, &[first.protection], |key| {
-            let new = folder.join("new");
-            second = Some(create(&new)?.key);
-            put_in_place(&new, folder)?;
-            system::seal(key)
-        });
+        let result = seal_again(
+            folder,
+            &[first.protection],
+            |key| {
+                let new = folder.join("new");
+                second = Some(create(&new)?.key);
+                put_in_place(&new, folder)?;
+                system::seal(key)
+            },
+            |_, _| {},
+        );
         assert!(matches!(result, Err(Error::Refused(_))));
         assert_eq!(load(folder).unwrap().key, second.unwrap());
     }

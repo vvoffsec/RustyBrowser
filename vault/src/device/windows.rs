@@ -12,6 +12,7 @@
 
 use std::io;
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     GetLastError, LocalFree, NTE_BAD_KEY_STATE, NTE_BAD_KEYSET, NTE_NO_KEY, NTE_NOT_FOUND,
@@ -23,6 +24,7 @@ use windows_sys::Win32::Security::Cryptography::{
     NCryptCreatePersistedKey, NCryptDecrypt, NCryptDeleteKey, NCryptEncrypt, NCryptFinalizeKey,
     NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty,
 };
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::core::PCWSTR;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -66,6 +68,24 @@ pub fn unseal(protection: Protection, sealed: &[u8]) -> Result<Key> {
     }
 }
 
+/// Removes the chip's key that sealed this, if there is one. Then nothing opens it any more.
+pub fn forget(protection: Protection, sealed: &[u8]) {
+    // A key that stays does no harm.
+    let _ = match protection {
+        Protection::Chip => dpapi(Direction::Unprotect, sealed)
+            .and_then(|once| delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once)),
+        Protection::ChipAlone => delete_key(MS_PLATFORM_CRYPTO_PROVIDER, sealed),
+        Protection::Account | Protection::FileOnly => Ok(()),
+    };
+}
+
+/// Since the last start of Windows. Shutting down with its fast startup doesn't end this time, so
+/// whoever waits for a later start may wait for a real one.
+pub fn uptime() -> Duration {
+    // SAFETY: only returns a number.
+    Duration::from_millis(unsafe { GetTickCount64() })
+}
+
 /// Seals the key with a new one of the provider, and that with the account.
 fn seal_with(provider: PCWSTR, key: &Key) -> Result<Zeroizing<Vec<u8>>> {
     let name: [u8; NAME_SIZE] = random_array();
@@ -95,6 +115,13 @@ fn unseal_alone(provider: PCWSTR, sealed: &[u8]) -> Result<Key> {
         .filter(|(_, sealed)| sealed.len() == RSA_SIZE)
         .ok_or(Error::Damaged("the size of the device secret"))?;
     decrypt(&open_key(&open_provider(provider)?, name)?, sealed)
+}
+
+/// Deletes the key that has sealed `once`, which is what [`unseal_alone`] opens.
+fn delete_key(provider: PCWSTR, once: &[u8]) -> Result<()> {
+    let name = once.first_chunk().ok_or(Error::NotFound)?;
+    open_key(&open_provider(provider)?, name)?.delete();
+    Ok(())
 }
 
 /// A provider or a key.
@@ -367,7 +394,7 @@ mod tests {
             unseal_with(MS_KEY_STORAGE_PROVIDER, &once),
             unseal_alone(MS_KEY_STORAGE_PROVIDER, &changed),
         ];
-        delete_key(MS_KEY_STORAGE_PROVIDER, &once);
+        delete_key(MS_KEY_STORAGE_PROVIDER, &once).unwrap();
         assert!(opened.into_iter().all(|opened| opened.unwrap() == key));
         assert!(bad.iter().all(Result::is_err));
         assert!(matches!(
@@ -389,10 +416,40 @@ mod tests {
                 let once = dpapi(Direction::Unprotect, &sealed).unwrap();
                 // How older vaults have it.
                 assert!(unseal(Protection::ChipAlone, &once).unwrap() == key);
-                delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once);
+                forget(protection, &sealed);
+                assert!(unseal(protection, &sealed).is_err());
             }
             Err(error) => eprintln!("SKIPPED, no chip: {error}"),
         }
+    }
+
+    /// The whole way of a file that was made without the chip, until the chip's key is lost.
+    #[test]
+    fn a_file_gets_the_chip_later_and_survives_without_it() {
+        use super::super::{FILE_NAME, decode, encode, load, upgrade};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join(FILE_NAME);
+        let key = Key::random();
+        let sealed = dpapi(Direction::Protect, key.bytes()).unwrap();
+        std::fs::write(&path, encode(Protection::Account, &sealed)).unwrap();
+        if let Err(error) = upgrade(folder.path()) {
+            eprintln!("SKIPPED, no chip: {error}");
+            assert!(load(folder.path()).unwrap().key == key);
+            return;
+        }
+        let with_chip = load(folder.path());
+        let data = std::fs::read(&path).unwrap();
+        let (protection, sealed) = decode(&data).unwrap();
+        // First, so that no key stays if something is wrong.
+        forget(protection, sealed);
+        let with_chip = with_chip.unwrap();
+        assert!(with_chip.key == key);
+        assert_eq!(with_chip.protection, Protection::Chip);
+        assert!(unseal(protection, sealed).is_err());
+        let without = load(folder.path()).unwrap();
+        assert!(without.key == key);
+        assert_eq!(without.protection, Protection::Account);
     }
 
     #[test]
@@ -408,11 +465,5 @@ mod tests {
         assert!(damaged(unseal(Protection::ChipAlone, short)));
         assert!(damaged(unseal(Protection::Chip, &twice)));
         assert!(!damaged(unseal(Protection::Chip, short)));
-    }
-
-    fn delete_key(provider: PCWSTR, once: &[u8]) {
-        let name = once.first_chunk().unwrap();
-        let provider = open_provider(provider).unwrap();
-        open_key(&provider, name).unwrap().delete();
     }
 }

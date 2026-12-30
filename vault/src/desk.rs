@@ -32,6 +32,9 @@ pub enum Command {
     /// One login with its password. Asks who is there first, unless the person was just checked and
     /// no other login was shown since then.
     Show(ItemId),
+    /// A login that was being edited when the vault was locked is on the screen again. It counts as
+    /// the one that was shown, so any other one needs a check of its own.
+    Shown(ItemId),
     /// A new login without `id`. A changed password keeps the old one, whatever `previous` says.
     /// Refused if the login isn't the same as `before` any more, such as when a website has changed
     /// the password while the person was editing.

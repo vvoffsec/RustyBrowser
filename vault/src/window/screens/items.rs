@@ -211,6 +211,14 @@ impl Items {
         matches!(self.detail, Detail::Edit(_))
     }
 
+    /// The login that is being edited, unless it's a new one.
+    pub fn edited(&self) -> Option<ItemId> {
+        match &self.detail {
+            Detail::Edit(edit) => edit.id,
+            _ => None,
+        }
+    }
+
     pub fn hide_at(&self) -> Option<Instant> {
         match self.detail {
             Detail::Opened { until, .. } => Some(until),

@@ -368,6 +368,11 @@ impl SealedKey {
     }
 }
 
+/// Tells whether a vault is the one that was open before, without saying anything about its key.
+fn known_print(items: &Key) -> Key {
+    items.derive("rustybrowser vault: print of the open vault")
+}
+
 /// Why something that isn't only for a website didn't happen.
 enum No {
     /// The person said no, or wasn't there.
@@ -392,6 +397,10 @@ impl From<No> for Reason {
     }
 }
 
+/// What to tell the person who tries to open another vault than before.
+const OTHER_VAULT: &str = "this isn't the vault that was open before. Somebody may have exchanged its \
+     file. If that was you, close the browser and start it again";
+
 struct OpenItems {
     store: Store,
     key: Key,
@@ -414,6 +423,9 @@ pub struct Session<S> {
     is_screen_locked: Arc<dyn Fn() -> bool + Send + Sync>,
     items: Option<OpenItems>,
     sign_ins: Option<OpenSignIns>,
+    /// A print of the key for the items, once they or the sign-ins were open. It stays when they are
+    /// locked: until the browser closes, no other vault may open unless the person has just made it.
+    known: Option<Key>,
     /// Stays when the items are locked. Only there if this computer has Windows Hello or Touch ID.
     sealed: Option<Arc<SealedKey>>,
     /// When logins were filled since the person last answered about that. A lock doesn't end this.
@@ -429,7 +441,8 @@ pub struct Session<S> {
     sign_ins_wait: bool,
     /// When the person last proved who they are.
     checked: Option<Time>,
-    /// The login that was shown since then. Any other one needs a check of its own.
+    /// The login that was shown since then, or came back while it was being edited. Any other one
+    /// needs a check of its own.
     shown: Option<ItemId>,
     /// When the window was last brought to the front, or a question ended.
     window_used: Option<Instant>,
@@ -470,6 +483,7 @@ impl<S: Surroundings> Session<S> {
             is_screen_locked: Arc::new(away::is_screen_locked),
             items: None,
             sign_ins: None,
+            known: None,
             sealed: None,
             filled: Vec::new(),
             searched: Searched::default(),
@@ -1097,8 +1111,11 @@ impl<S: Surroundings> Session<S> {
                 return Err(self.broken(error));
             }
         };
+        self.is_known(&items)?;
         self.refusals.by_cause.remove(&Cause::Broken);
         self.person_is_here(&items, store.header(), sign_ins.is_some());
+        // Its file may have vanished, and the next start needs it. Not worth more than a try.
+        let _ = self.device();
         // Finishes what a crash may have interrupted. The person can go on without it.
         let found = setup::check_backups(&self.places, &mut store, &items);
         let is_checked = found.is_ok();
@@ -1123,6 +1140,16 @@ impl<S: Surroundings> Session<S> {
             since: self.surroundings.time(),
             is_checked,
         });
+        Ok(())
+    }
+
+    /// Makes sure that the key is of the vault that was open before, if there was one. The password
+    /// of another one says nothing about who is there.
+    fn is_known(&mut self, items: &Key) -> crate::Result<()> {
+        let print = known_print(items);
+        if self.known.as_ref().is_some_and(|known| *known != print) {
+            return Err(self.broken(Error::Refused(OTHER_VAULT)));
+        }
         Ok(())
     }
 
@@ -1157,12 +1184,7 @@ impl<S: Surroundings> Session<S> {
         } else {
             self.ask_password(question)?
         };
-        // While the items are locked, the file could have been exchanged for one with another password.
-        let is_other = (self.sign_ins.as_ref().zip(proof.sign_ins.as_ref()))
-            .is_some_and(|(open, key)| open.key != *key);
-        if is_other {
-            return Err(self.broken(Error::WrongKey).into());
-        }
+        self.is_known(&proof.items).map_err(No::from)?;
         let was_typed = proof.sign_ins.is_some();
         if let Some(key) = proof.sign_ins {
             self.load_sign_ins(key)?;
@@ -1276,6 +1298,7 @@ impl<S: Surroundings> Session<S> {
     /// Call this only once the keys that the person brought have opened the vault or fit the open
     /// one. The password of another file says nothing about who is there.
     fn person_is_here(&mut self, items: &Key, header: &Header, was_typed: bool) {
+        self.known = Some(known_print(items));
         self.checked = Some(self.surroundings.time());
         self.shown = None;
         // So the browser isn't alone with its questions.
@@ -1293,7 +1316,11 @@ impl<S: Surroundings> Session<S> {
     /// Tries again if it didn't work before: a security chip may not have been ready.
     fn device(&mut self) -> crate::Result<&DeviceSecret> {
         let device = match self.device.take() {
-            Some(device) => device,
+            Some(mut device) => {
+                // If this fails, the one in memory is still the right one.
+                let _ = device::put_back(&self.places.folder, &mut device);
+                device
+            }
             None => device::load_or_create(&self.places.folder, self.places.has_vault())?,
         };
         Ok(self.device.insert(device))

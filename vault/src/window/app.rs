@@ -141,6 +141,8 @@ pub struct Desk {
     pub is_in_front: bool,
     /// Windows Hello works on this computer, but the vault doesn't use it yet.
     pub can_set_up: bool,
+    /// A login that was being edited waits for the person to unlock this vault.
+    has_draft: bool,
     toast: Option<Toast>,
     /// How the screen came here, and when.
     arrival: Option<(Arrival, Instant)>,
@@ -253,6 +255,7 @@ impl App {
                 now,
                 is_in_front: false,
                 can_set_up: false,
+                has_draft: false,
                 toast: None,
                 arrival: None,
                 lock_at: egui::Pos2::ZERO,
@@ -452,7 +455,14 @@ impl App {
                 Screen::Setup(Box::new(Setup::new(!overview.backups.is_empty())))
             }
             Some(overview) if overview.items.is_none() => Screen::Locked,
-            Some(_) => Screen::Items(self.draft.take().unwrap_or_default()),
+            Some(_) => {
+                let items = self.draft.take().unwrap_or_default();
+                if let Some(id) = items.edited() {
+                    // Nothing depends on the reply.
+                    (self.desk.send)(Command::Shown(id));
+                }
+                Screen::Items(items)
+            }
         };
         self.go_to(screen);
     }
@@ -481,6 +491,13 @@ impl App {
             }
             reply => reply,
         };
+        if matches!(
+            (&purpose, &reply),
+            (For::Creating, Reply::Done) | (For::Restoring, Reply::Restored { .. })
+        ) {
+            // It was of another vault, whose owner may be somebody else.
+            self.draft = None;
+        }
         match (&mut self.screen, purpose, reply) {
             (_, For::Locking, Reply::Done) => self.go_to(Screen::Locked),
             (_, For::Creating, Reply::Done) => {
@@ -557,11 +574,12 @@ impl App {
 
     fn show_screen(&mut self, ui: &mut Ui, typed: &mut Typed) {
         let desk = &mut self.desk;
+        desk.has_draft = self.draft.is_some();
         let overview = self.overview.as_ref();
         let next = match &mut self.screen {
             Screen::Starting => None,
             Screen::Setup(setup) => setup.show(ui, typed, desk),
-            Screen::Locked => locked(ui, desk, self.draft.is_some()),
+            Screen::Locked => locked(ui, desk),
             Screen::Items(items) => {
                 let all = overview.and_then(|overview| overview.items.as_deref());
                 items.show(ui, typed, desk, all.unwrap_or_default())
@@ -727,7 +745,7 @@ pub fn working(ui: &mut Ui, text: &str) {
     }
 }
 
-fn locked(ui: &mut Ui, desk: &mut Desk, has_draft: bool) -> Option<Next> {
+fn locked(ui: &mut Ui, desk: &mut Desk) -> Option<Next> {
     let all = ui.max_rect();
     let part = desk.arrived(ui, Arrival::Closing, CLOSING);
     let next = look::page(ui, "locked", 360.0, |ui| {
@@ -747,7 +765,7 @@ fn locked(ui: &mut Ui, desk: &mut Desk, has_draft: bool) -> Option<Next> {
                 ui,
                 "It locks itself after a while, so that nobody else can use it when you're away.",
             );
-            if has_draft {
+            if desk.has_draft {
                 ui.add_space(look::NEAR);
                 look::note(
                     ui,
@@ -784,6 +802,18 @@ pub fn header(ui: &mut Ui, text: &str) -> bool {
     ui.add_space(look::NEAR);
     look::heading(ui, text);
     wants_back
+}
+
+/// Comes before another vault takes the place of this one.
+pub fn draft_goes(ui: &mut Ui, desk: &Desk) {
+    if desk.has_draft {
+        look::note(
+            ui,
+            Tone::Warning,
+            "The login that you were editing isn't saved, and this deletes what you have typed there. \
+             If you can still unlock your vault, do that and save it first.",
+        );
+    }
 }
 
 /// What went wrong, for the person.
@@ -1003,3 +1033,24 @@ pub fn names(paths: &[PathBuf]) -> String {
 
 /// A text in a field of egui, wiped when it's done.
 pub type Text = Zeroizing<String>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_login_that_is_edited_waits_only_for_its_own_vault() {
+        for (purpose, reply, stays) in [
+            (For::Creating, Reply::Declined, true),
+            (For::Changing, Reply::Done, true),
+            (For::Creating, Reply::Done, false),
+        ] {
+            let send = |_| std::sync::mpsc::sync_channel(1).1;
+            let folders = Folders::in_test(std::path::Path::new("/nowhere"));
+            let mut app = App::new(Box::new(send), folders, Instant::now());
+            app.draft = Some(Box::default());
+            app.replied(purpose, reply);
+            assert_eq!(app.has_draft(), stays);
+        }
+    }
+}

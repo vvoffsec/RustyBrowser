@@ -1991,7 +1991,7 @@ fn an_unlock_opens_changed_sign_ins_again() {
         setup::change_password(places, &file, &old, &new, device, COST, Some(&code), false);
     assert!(matches!(changed, Ok((_, _, setup::Unfinished(None)))));
     setup.person.password.replace(Some("new"));
-    setup.session.lock();
+    setup.restart();
     works_after_unlock(&mut setup);
 
     // Without a file that can be read, the ones in memory are better than none.
@@ -2183,6 +2183,67 @@ fn the_password_of_another_vault_does_not_touch_the_sign_ins() {
     assert_eq!(answer, Answer::Refused(Reason::Failed));
     assert_eq!(std::fs::read(setup.places.sign_ins()).unwrap(), before);
     assert!(setup.session.sign_ins.is_none() && !setup.session.was_just_checked());
+}
+
+#[test]
+fn an_exchanged_vault_does_not_open_after_a_lock() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let own = std::fs::read(setup.places.vault()).unwrap();
+    let saved = std::fs::read(setup.places.sign_ins()).unwrap();
+    setup.session.lock();
+    setup.wait(CHECKED_WITHIN);
+    exchange_vault_for(&setup, "something else");
+    setup.person.password.replace(Some("something else"));
+    assert!(setup.session.unlock_by_person().is_err());
+    assert!(matches!(setup.find(SITE), Answer::Refused(Reason::Failed)));
+    let new = SecretString::from("a whole new password for it");
+    let change = Command::ChangePassword {
+        old: "something else".into(),
+        new,
+        code: None,
+        although_not_confirmed: true,
+    };
+    assert!(matches!(
+        setup.session.obey(change),
+        Reply::Failed(Error::Refused(_))
+    ));
+    assert!(setup.session.items.is_none() && !setup.session.was_just_checked());
+    assert_eq!(std::fs::read(setup.places.sign_ins()).unwrap(), saved);
+    // The sign-ins still belong to the person.
+    let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
+    assert_eq!(answer, all_saved());
+    std::fs::write(setup.places.vault(), own).unwrap();
+    setup.person.password.replace(Some(PASSWORD));
+    setup.unlock();
+    setup.restart();
+    let answer = setup.session.handle(load(SITE));
+    assert_eq!(answer, Answer::SignIn(Some(b"newer"[..].into())));
+}
+
+#[test]
+fn an_exchanged_vault_does_not_open_the_sign_ins_after_a_lock() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.session.lock();
+    setup.session.sign_ins = None;
+    exchange_vault(&setup);
+    let answer = setup.session.handle(load(SITE));
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+}
+
+/// The sign-ins alone can be what was opened first.
+#[test]
+fn an_exchanged_vault_does_not_open_after_the_sign_ins() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    assert!(matches!(
+        setup.session.handle(load(SITE)),
+        Answer::SignIn(Some(_))
+    ));
+    exchange_vault(&setup);
+    assert!(setup.session.unlock_by_person().is_err());
 }
 
 #[test]

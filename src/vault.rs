@@ -24,9 +24,10 @@ const TRY_AGAIN: Duration = Duration::from_secs(60);
 /// How long the last save may hold up the end of the browser.
 const TIME_TO_FINISH: Duration = Duration::from_secs(2);
 
-/// The vault is asked about at most this many websites in this time that the person didn't choose.
-/// After 300 of all kinds, it wants the person to prove who they are, and no page should be able to
-/// cause that.
+/// The vault is asked about at most this many websites in this time that the person didn't choose, and
+/// about as many that they chose with a click in a page, which decides where that leads. After 300 of
+/// all kinds, it wants the person to prove who they are, and no page should be able to cause that.
+/// The rest is for addresses that the person has opened in the address bar.
 const MOST_LED: usize = 100;
 const LED_WITHIN: Duration = Duration::from_secs(5 * 60);
 
@@ -54,8 +55,13 @@ struct State {
     is_closing: bool,
     /// The vault may have asked the person something. Until they answer, it does nothing else.
     is_asking: bool,
-    /// When the vault was asked because of pages that the person didn't choose.
-    led: Vec<Instant>,
+    /// The websites that the vault was asked about because of pages that the person didn't choose, and
+    /// when.
+    led: Vec<(String, Instant)>,
+    /// The same for those that they chose in a page.
+    clicked: Vec<(String, Instant)>,
+    /// The host of the last address that they opened themselves.
+    opened: Option<String>,
 }
 
 /// Starts the vault on a thread of its own, so that the window doesn't wait for it. Call this once,
@@ -100,6 +106,8 @@ impl Vault {
                 is_closing: false,
                 is_asking: false,
                 led: vec![],
+                clicked: vec![],
+                opened: None,
             }),
             changed: Condvar::new(),
         }));
@@ -166,13 +174,29 @@ impl Vault {
         let _ = is_done.recv_timeout(TIME_TO_FINISH);
     }
 
-    /// Counts a page that the person didn't choose, if there haven't been too many.
-    fn has_room_for_led(&self) -> bool {
-        let led = &mut self.state().led;
-        led.retain(|when| when.elapsed() < LED_WITHIN);
+    /// The person opens this address themselves, not with a page.
+    pub fn person_opens(&self, host: Option<&str>) {
+        self.state().opened = host.map(str::to_owned);
+    }
+
+    /// Counts a website that a page leads to, if there haven't been too many.
+    fn has_room_for(&self, domain: &str, is_chosen: bool) -> bool {
+        let state = &mut *self.state();
+        let is_opened = (state.opened.as_deref())
+            .and_then(|host| host.strip_suffix(domain))
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'));
+        if is_chosen && is_opened {
+            return true;
+        }
+        let led = if is_chosen {
+            &mut state.clicked
+        } else {
+            &mut state.led
+        };
+        led.retain(|(other, when)| other != domain && when.elapsed() < LED_WITHIN);
         let has_room = led.len() < MOST_LED;
         if has_room {
-            led.push(Instant::now());
+            led.push((domain.into(), Instant::now()));
         }
         has_room
     }
@@ -209,7 +233,7 @@ impl SignIns for &'static Vault {
         }
         let mut asks = !sign_ins_open;
         // This comes before anything that depends on what is saved.
-        if !may_ask && (asks || !self.has_room_for_led()) {
+        if (!may_ask && asks) || !self.has_room_for(domain, may_ask) {
             return Load::Locked;
         }
         match turn.ask(&Request::MightHaveSignIn { site: site.clone() }) {

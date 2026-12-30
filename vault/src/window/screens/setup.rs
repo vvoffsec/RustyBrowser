@@ -57,6 +57,7 @@ impl Setup {
                     self.step = Step::Welcome;
                     desk.arrive();
                 }
+                app::draft_goes(ui, desk);
                 self.password.show(ui, typed);
                 let clicked = look::buttons(ui, |ui| button(ui, Kind::Main, "Continue").clicked());
                 if (clicked || self.password.entered)
