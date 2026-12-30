@@ -1106,7 +1106,7 @@ fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io
 
     let stream = body.clone_stream();
     let mut stream = stream.lock();
-    let (body_chan, body_port) = ipc::channel().unwrap();
+    let (body_chan, body_port) = ipc::channel()?;
     let Some(chunk_requester) = stream.as_mut() else {
         log::error!(
             "Could not connect to the request body stream because it has already been closed."

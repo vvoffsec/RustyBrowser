@@ -998,48 +998,6 @@ impl WindowProxy {
         result
     }
 
-    pub(crate) fn document_origin_and_internal_ancestor_origin_objects_list(
-        &self,
-    ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
-        let pipeline_id = self.currently_active()?;
-        let (result_sender, result_receiver) = generic_channel::channel().unwrap();
-        self.global()
-            .script_to_constellation_chan()
-            .send(ScriptToConstellationMessage::GetDocumentOriginDetails(
-                pipeline_id,
-                result_sender,
-            ))
-            .ok()?;
-        result_receiver.recv().ok()?
-    }
-
-    /// <https://html.spec.whatwg.org/multipage/#internal-ancestor-origin-objects-list-creation-steps>
-    pub(crate) fn parent_origin_and_internal_ancestor_origin_objects_list(
-        &self,
-    ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
-        if let Some(frame_element) = self.frame_element() {
-            let parent_document = frame_element.owner_document();
-            // Step 4. Assert: parentDoc is fully active.
-            // TODO(47417): Once "creating a new browsing context" properly exists, remove this check
-            if !parent_document.is_fully_active() {
-                return None;
-            }
-            Some((
-                parent_document.origin().snapshot(),
-                parent_document
-                    .internal_ancestor_origin_objects_list()
-                    .clone()
-                    .expect("Must always be fully active"),
-            ))
-        } else if let Some(parent_proxy) = self.parent() {
-            // Step 4. Assert: parentDoc is fully active.
-            // It can have been left while this page was on its way. Then this returns None.
-            parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
-        } else {
-            None
-        }
-    }
-
     #[expect(unsafe_code)]
     /// Change the Window that this WindowProxy resolves to.
     // TODO: support setting the window proxy to a dummy value,

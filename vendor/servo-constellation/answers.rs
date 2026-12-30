@@ -89,11 +89,11 @@ struct Answer {
     _running: Running,
 }
 
-/// Counts a request until it is dropped.
-struct Running(Arc<AtomicUsize>);
+/// Counts something, such as a request, until it is dropped.
+pub(crate) struct Running(Arc<AtomicUsize>);
 
 impl Running {
-    fn new(all: &Arc<AtomicUsize>) -> Self {
+    pub(crate) fn new(all: &Arc<AtomicUsize>) -> Self {
         all.fetch_add(1, Ordering::Relaxed);
         Self(all.clone())
     }

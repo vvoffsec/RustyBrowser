@@ -3891,13 +3891,22 @@ impl ScriptThread {
                     encoding_hint_from_content_type,
                 );
             } else {
+                // In another encoding than its own, text that a page has made harmless can become a
+                // script. The network code can have changed the address since the load started.
+                let is_same_origin = final_url.scheme() == "about" ||
+                    matches!(&incomplete.load_data.load_origin, LoadOrigin::Script(origin)
+                        if *origin.immutable() == final_url.origin());
+                let container_document_encoding = incomplete
+                    .load_data
+                    .container_document_encoding
+                    .filter(|_| is_same_origin);
                 ServoParser::parse_html_document(
                     cx,
                     &document,
                     None,
                     final_url,
                     encoding_hint_from_content_type,
-                    incomplete.load_data.container_document_encoding,
+                    container_document_encoding,
                 );
             }
         }

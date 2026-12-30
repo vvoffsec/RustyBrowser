@@ -83,6 +83,8 @@ use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{self, GenericCallback, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 #[cfg(feature = "bluetooth")]
 use servo_bluetooth_traits::BluetoothRequest;
@@ -94,7 +96,7 @@ use servo_constellation_traits::{
     ScriptToConstellationSender, StructuredSerializedData, WindowSizeType,
 };
 use servo_geometry::DeviceIndependentIntRect;
-use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 use storage_traits::StorageThreads;
 use storage_traits::webstorage_thread::WebStorageType;
 use style::dom::OpaqueNode;
@@ -646,6 +648,51 @@ impl Window {
 
     pub(crate) fn parent_info(&self) -> Option<PipelineId> {
         self.parent_info
+    }
+
+    /// The origins of the pages around this one, from the inside, also if they are only in the
+    /// history. Our window proxies can stand for a page that has taken the place of the one around
+    /// this one in the meantime. So this goes by the ids of the pages.
+    pub(crate) fn origins_around(&self) -> Vec<ImmutableOrigin> {
+        let mut origins = vec![];
+        let mut around = self.parent_info;
+        while let Some(page) = around {
+            // Nobody may be around the page that the browser doesn't know.
+            origins.push(self.origin_and_ancestors_of(page).map_or_else(
+                ImmutableOrigin::new_opaque,
+                |(origin, _)| origin.immutable().clone(),
+            ));
+            let info = self.ask_constellation(|answer| {
+                ScriptToConstellationMessage::GetBrowsingContextInfo(page, answer)
+            });
+            let Some((_, next)) = info else {
+                // The page has just closed, and nobody knows who was around it.
+                origins.push(ImmutableOrigin::new_opaque());
+                break;
+            };
+            around = next;
+        }
+        origins
+    }
+
+    /// The origin of a page, and the ones for its `location.ancestorOrigins`.
+    pub(crate) fn origin_and_ancestors_of(
+        &self,
+        page: PipelineId,
+    ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
+        self.ask_constellation(|answer| {
+            ScriptToConstellationMessage::GetDocumentOriginDetails(page, answer)
+        })
+    }
+
+    fn ask_constellation<T: DeserializeOwned + Serialize>(
+        &self,
+        question: impl FnOnce(GenericSender<Option<T>>) -> ScriptToConstellationMessage,
+    ) -> Option<T> {
+        let (sender, answer) = generic_channel::channel()?;
+        let constellation = self.as_global_scope().script_to_constellation_chan();
+        constellation.send(question(sender)).ok()?;
+        answer.recv().ok()?
     }
 
     pub(crate) fn new_script_pair(&self) -> (ScriptEventLoopSender, ScriptEventLoopReceiver) {

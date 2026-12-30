@@ -110,6 +110,7 @@ impl EventLoop {
                 pages: constellation.paint_rules.clone(),
                 is_private,
                 running: constellation.running_requests.clone(),
+                waiting: constellation.waiting_requests.clone(),
                 resources: resource_threads,
                 storage: storage_threads,
                 constellation: constellation.gate_sender.clone(),

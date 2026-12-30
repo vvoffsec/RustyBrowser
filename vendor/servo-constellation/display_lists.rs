@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use embedder_traits::ViewportDetails;
 use euclid::{Box2D, Point2D, SideOffsets2D, Size2D, Vector2D};
 use paint_api::display_list::{PaintDisplayListInfo, ScrollTree, SpatialTreeNodeInfo};
 use servo_base::id::PipelineId as PageId;
@@ -100,14 +101,17 @@ pub(crate) fn check(
     .unwrap_or(Err(CUT_OFF))
 }
 
+/// Whether a page can be shown like this. The page code can't go on with other numbers.
+pub(crate) fn can_exist(details: &ViewportDetails) -> bool {
+    finite_size(details.size)
+        && finite_size(details.device_size)
+        && (0.01..=100.0).contains(&details.hidpi_scale_factor.get())
+}
+
 fn check_info(info: &PaintDisplayListInfo) -> Result<(), Refused> {
-    let details = &info.viewport_details;
+    ensure(finite_size(info.content_size), NOT_A_NUMBER)?;
     ensure(
-        finite_size(details.size) && finite_size(info.content_size),
-        NOT_A_NUMBER,
-    )?;
-    ensure(
-        (0.01..=100.0).contains(&details.hidpi_scale_factor.get()),
+        can_exist(&info.viewport_details),
         "a display list is for a screen that can't exist",
     )?;
     if let Some((key, _)) = info.caret_property_binding {

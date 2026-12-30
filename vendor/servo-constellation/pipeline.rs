@@ -115,6 +115,15 @@ impl Pipeline {
             sent.load_data.js_eval_result.is_none()
         {
             sent.load_data.policy_container = None;
+            if sent.parent_info.is_none() {
+                // The page that started this load isn't around the new one.
+                sent.load_data.inherited_secure_context = None;
+                sent.load_data.inherited_insecure_requests_policy = None;
+                sent.load_data
+                    .inherited_upgrade_insecure_navigations_set
+                    .clear();
+                sent.load_data.has_trustworthy_ancestor_origin = false;
+            }
         }
         if let Err(error) = event_loop.send(ScriptThreadMessage::SpawnPipeline(sent)) {
             error!("Could not spawn Pipeline in EventLoop: {error}");

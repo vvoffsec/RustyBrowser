@@ -5166,7 +5166,6 @@ dependencies = [
  "bytes",
  "content-security-policy",
  "crossbeam-channel",
- "encoding_rs",
  "env_logger",
  "euclid",
  "flate2",

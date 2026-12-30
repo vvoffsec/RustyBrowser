@@ -454,20 +454,35 @@ const MOST_STORED_FOR_SITE: usize = 64 * 1024 * 1024;
 /// Whose bytes are counted together.
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub(crate) struct Owner {
+    /// None for all tabs without a site together, because a page can open many of them.
     tab: NetworkPartitionKey,
-    /// Set for a WebSocket that a frame of another site has opened. Together, these can't use up
-    /// what the page around them may send.
-    is_frame: bool,
+    /// Set for a WebSocket that a frame of another site has opened, to the host of that site.
+    /// Together, these can't use up what the page around them may send.
+    frame: Option<Host>,
 }
 
 impl Owner {
-    pub(crate) fn of_socket(request: &Request) -> Self {
+    fn of_body(request: &Request) -> Self {
         let tab = network_partition_key_for_request(request);
-        let is_frame = match &request.origin {
-            Origin::Origin(origin) => tab != Some(Site::from_origin(origin)),
-            Origin::Client => false,
+        Self {
+            tab: tab.filter(|site| matches!(site, Site::Tuple { .. })),
+            frame: None,
+        }
+    }
+
+    pub(crate) fn of_socket(request: &Request) -> Self {
+        let Self { tab, .. } = Self::of_body(request);
+        // The checkpoint leaves out the scheme of the tab's site.
+        let host = |site: &Site| match site {
+            Site::Tuple { host, .. } => Some(host.clone()),
+            Site::Opaque(_) => None,
         };
-        Self { tab, is_frame }
+        let frame = match &request.origin {
+            Origin::Origin(origin) => host(&Site::from_origin(origin)),
+            Origin::Client => None,
+        };
+        let frame = frame.filter(|site| Some(site) != tab.as_ref().and_then(host).as_ref());
+        Self { tab, frame }
     }
 }
 
@@ -504,11 +519,18 @@ impl ArrivingBody {
     /// Whether there's room for this many more bytes. If not, nothing of it may be kept.
     pub(crate) fn grow(&mut self, by: usize) -> bool {
         let mut all = self.all.lock();
-        let all_have_room = all.values().sum::<usize>() + by <= MOST_ARRIVING;
+        let (mut of_all, mut of_site) = (by, by);
+        for (owner, size) in all.iter() {
+            of_all += size;
+            // All frames of other sites in a tab count together.
+            if owner.tab == self.owner.tab && owner.frame.is_some() == self.owner.frame.is_some() {
+                of_site += size;
+            }
+        }
+        let have_room = of_all <= MOST_ARRIVING && of_site <= MOST_ARRIVING_FOR_SITE;
         let total = all.entry(self.owner.clone()).or_default();
-        let has_room = (all_have_room || *total + by <= FEW_ARRIVING)
-            && self.size + by <= self.largest
-            && *total + by <= MOST_ARRIVING_FOR_SITE;
+        let has_room =
+            (have_room || *total + by <= FEW_ARRIVING) && self.size + by <= self.largest;
         if has_room {
             self.size += by;
             *total += by;
@@ -591,10 +613,7 @@ impl HttpCache {
     pub(crate) fn start_body(&self, request: &Request) -> ArrivingBody {
         ArrivingBody {
             all: self.arriving.clone(),
-            owner: Owner {
-                tab: network_partition_key_for_request(request),
-                is_frame: false,
-            },
+            owner: Owner::of_body(request),
             size: 0,
             largest: LARGEST_BODY,
         }

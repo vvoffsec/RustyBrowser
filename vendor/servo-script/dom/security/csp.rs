@@ -200,30 +200,8 @@ impl CspReporting for Option<CspList> {
             return false;
         };
 
-        let mut window_proxy = window.window_proxy();
-        let mut parent_navigable_origins = vec![];
-        loop {
-            // Same-origin parents can go via their own script-thread (fast-path)
-            if let Some(container_element) = window_proxy.frame_element() {
-                let container_document = container_element.owner_document();
-                parent_navigable_origins.push(origin_url(container_document.origin().immutable()));
-                window_proxy = container_document.window().window_proxy();
-                continue;
-            }
-            // Cross-origin parents go via the constellation (slower)
-            if let Some(parent_proxy) = window_proxy.parent() {
-                let Some((parent_origin, _)) =
-                    parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
-                else {
-                    break;
-                };
-                parent_navigable_origins.push(origin_url(parent_origin.immutable()));
-                window_proxy = DomRoot::from_ref(parent_proxy);
-                continue;
-            }
-            // We don't have a parent, hence we stop traversing
-            break;
-        }
+        let around = window.origins_around();
+        let parent_navigable_origins: Vec<_> = around.iter().map(origin_url).collect();
 
         let (is_navigation_response_blocked, violations) = csp_list
             .should_navigation_response_to_navigation_request_be_blocked(

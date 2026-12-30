@@ -54,7 +54,7 @@ use crate::tasks::task::TaskOnce;
 use crate::tasks::task_source::SendableTaskSource;
 
 /// How many bytes can be on their way to the server. The rest waits here, in the page's own process.
-const MOST_ON_THE_WAY: usize = 4 * 1024 * 1024;
+const MOST_ON_THE_WAY: usize = 2 * 1024 * 1024;
 
 /// What a message counts for besides its data.
 const MESSAGE_SIZE: usize = 1024;

@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
 
 use servo_url::ImmutableOrigin;
+use uuid::Uuid;
 
 use crate::site::Site;
 
@@ -21,7 +22,7 @@ const MOST_STATES: usize = 1000;
 const MOST_STATE_BYTES: usize = 64 * 1024 * 1024;
 
 /// For how many origins without a name the browser remembers which process they belong to.
-const MOST_ORIGINS: usize = 10_000;
+const MOST_ORIGINS: usize = 100_000;
 
 /// Who a history state belongs to. A page that someone goes back to can be in a new process, so
 /// it belongs to the site, unless there is none.
@@ -56,6 +57,8 @@ struct Lists {
     /// The origins without a name that each process has used. Others can hear of them, for example
     /// with a message.
     origins: HashMap<ScriptEventLoopId, HashSet<ImmutableOrigin>>,
+    /// The files, the processes that made them, and whether they are of these origins.
+    files: HashMap<Uuid, (ScriptEventLoopId, bool)>,
     /// Tabs that a process has just opened from another tab.
     new_tabs: HashSet<(ScriptEventLoopId, WebViewId, WebViewId)>,
 }
@@ -79,7 +82,8 @@ impl Claims {
     }
 
     /// Whether `process` may act as `origin`, as far as others have used it before. If nobody has,
-    /// it belongs to `process` from now on. Origins with a name belong to a site instead.
+    /// it belongs to `process` from now on, unless that has too many. Origins with a name belong
+    /// to a site instead.
     pub(crate) fn hold_origin(&self, process: ScriptEventLoopId, origin: &ImmutableOrigin) -> bool {
         if origin.is_tuple() {
             return true;
@@ -93,15 +97,45 @@ impl Claims {
             return false;
         }
         let own = lists.origins.entry(process).or_default();
-        if own.len() < MOST_ORIGINS {
-            own.insert(origin.clone());
+        if own.len() >= MOST_ORIGINS && !own.contains(origin) {
+            return false;
         }
+        own.insert(origin.clone());
         true
     }
 
     /// The process has ended, and so has everything under its origins.
     pub(crate) fn forget_origins(&self, process: ScriptEventLoopId) {
-        self.lists().origins.remove(&process);
+        let mut lists = self.lists();
+        lists.origins.remove(&process);
+        lists.files.retain(|_, (owner, _)| *owner != process);
+    }
+
+    /// Notes that `process` has made a file. Returns false if another process has one with this id.
+    pub(crate) fn hold_file(
+        &self,
+        process: ScriptEventLoopId,
+        id: Uuid,
+        origin: &ImmutableOrigin,
+    ) -> bool {
+        let mut lists = self.lists();
+        let (owner, _) = lists
+            .files
+            .entry(id)
+            .or_insert((process, !origin.is_tuple()));
+        *owner == process
+    }
+
+    /// Whether this file is only for another process.
+    pub(crate) fn is_foreign_file(&self, process: ScriptEventLoopId, id: Uuid) -> bool {
+        self.lists()
+            .files
+            .get(&id)
+            .is_some_and(|(owner, is_nameless)| *owner != process && *is_nameless)
+    }
+
+    pub(crate) fn forget_file(&self, id: Uuid) {
+        self.lists().files.remove(&id);
     }
 
     /// Forgets the processes that have ended.
@@ -285,6 +319,11 @@ mod tests {
         claims.keep_only(&HashSet::from([second]));
         assert!(!claims.hold_origin(second, &origin));
         claims.forget_origins(first);
+        assert!(claims.hold_origin(second, &origin));
+
+        let new = || claims.hold_origin(second, &ImmutableOrigin::new_opaque());
+        assert!((2..MOST_ORIGINS).all(|_| new()));
+        assert!(!new());
         assert!(claims.hold_origin(second, &origin));
     }
 

@@ -12,6 +12,7 @@ use content_security_policy::sandboxing_directive::{
     SandboxingFlagSet, parse_a_sandboxing_directive,
 };
 use http::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_SECURITY_POLICY};
+use net::http_loader::extract_source;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::RequestPolicyContainer;
 use net_traits::request::{InsecureRequestsPolicy, Origin, RequestBuilder};
@@ -196,11 +197,12 @@ impl GivenLoads {
             let nobody = MutableOrigin::new(ImmutableOrigin::new_opaque());
             load_data.load_origin = LoadOrigin::Script(nobody.snapshot());
         }
-        if let Some(body) = &mut load_data.data {
-            if body.source_is_null() {
-                return Ok(Redirect::Failed(NetworkError::ConnectionFailure));
-            }
-            body.extract_source();
+        let body = load_data.data.as_mut();
+        if body.as_ref().is_some_and(|body| body.source_is_null()) {
+            return Ok(Redirect::Failed(NetworkError::ConnectionFailure));
+        }
+        if let Err(error) = extract_source(body) {
+            return Ok(Redirect::Failed(error));
         }
         Ok(Redirect::Away(Box::new(load_data)))
     }

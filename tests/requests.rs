@@ -436,9 +436,24 @@ fn open_socket_in_tab(
     Receiver<WebSocketNetworkEvent>,
     BufReader<TcpStream>,
 ) {
+    // The checkpoint names the main page of a tab like this.
+    let tab = Site::Tuple {
+        scheme: String::new(),
+        host: ServoUrl::parse(tab).unwrap().host().unwrap().to_owned(),
+    };
+    open_socket_in(site, tab)
+}
+
+fn open_socket_in(
+    site: &str,
+    tab: Site,
+) -> (
+    LazyCallback<WebSocketDomAction>,
+    Receiver<WebSocketNetworkEvent>,
+    BufReader<TcpStream>,
+) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut request = get(server.local_addr().unwrap().port(), "", site);
-    let tab = Site::from_origin(&ServoUrl::parse(tab).unwrap().origin());
     request.client.as_mut().unwrap().network_partition_key = Some(tab);
     let (page, events) = ask_for_socket(request);
 
@@ -527,15 +542,33 @@ fn a_socket_closes_if_too_much_waits_for_its_server() {
 fn a_frame_does_not_use_up_what_the_page_around_it_may_send() {
     let tab = "http://around.example";
     let (frame, _frame_events, _frame_server) = open_socket_in_tab("http://ad.example", tab);
-    frame.send(binary(100 * MB)).unwrap();
+    frame.send(binary(127 * MB)).unwrap();
     let (page, events, _server) = open_socket_in_tab(tab, tab);
     page.send(binary(100 * MB)).unwrap();
     let event = events.recv_timeout(Duration::from_secs(2));
     assert!(event.is_err(), "{event:?}");
 
-    // Otherwise many frames could use up what all tabs have together.
+    // Many frames together can't have more either, but each site can always send a little.
     let (frame, events, _server) = open_socket_in_tab("http://other-ad.example", tab);
-    frame.send(binary(100 * MB)).unwrap();
+    frame.send(binary(3 * MB)).unwrap();
+    let event = events.recv_timeout(Duration::from_secs(2));
+    assert!(!matches!(event, Ok(WebSocketNetworkEvent::Fail)));
+    frame.send(binary(5 * MB)).unwrap();
+    let event = events.recv_timeout(LONG).unwrap();
+    assert!(matches!(event, WebSocketNetworkEvent::Fail), "{event:?}");
+}
+
+/// A page can open many of them, and each one has a process with a partition of its own.
+#[test]
+fn sandboxed_frames_share_what_they_may_send() {
+    let open = || {
+        let tab = Site::Opaque(ImmutableOrigin::new_opaque());
+        open_socket_in("http://sandboxed.example", tab)
+    };
+    let (first, _first_events, _first_server) = open();
+    first.send(binary(100 * MB)).unwrap();
+    let (second, events, _server) = open();
+    second.send(binary(100 * MB)).unwrap();
     let event = events.recv_timeout(LONG).unwrap();
     assert!(matches!(event, WebSocketNetworkEvent::Fail), "{event:?}");
 }
@@ -1218,7 +1251,8 @@ fn a_page_load_has_a_stored_answer_of_its_own() {
 static SPACE: Mutex<()> = Mutex::new(());
 
 /// Also when macOS has no space for a while, because many servers send much at once. It takes a
-/// piece of this size as a whole or not at all, but can take a part of a larger one and still say so.
+/// piece of this size as a whole or not at all, but can take a part of a larger one and still say
+/// that it has none.
 fn write_patiently(connection: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
     const PIECE: usize = 2048;
     const NO_SPACE: i32 = 55;
@@ -1694,6 +1728,50 @@ fn policies_do_not_tell_where_a_redirect_leads() {
     assert!(is_shown("start", "OWN/start OWN/guess"));
     assert!(!is_shown("start", "OWN/guess"));
     assert!(!is_shown("secret", "OWN/start"));
+}
+
+#[test]
+fn a_file_that_only_a_load_still_has_gets_no_address() {
+    let send = |message| {
+        let message = CoreResourceMsg::ToFileManager(message);
+        NETWORK.lock().unwrap().send(message).unwrap();
+    };
+    let id = uuid::Uuid::new_v4();
+    let origin = ServoUrl::parse("https://ended.example").unwrap().origin();
+    let new_token = || {
+        let (sender, answer) = generic_channel::channel().unwrap();
+        send(FileManagerThreadMsg::GetTokenForFile(id, sender));
+        answer.recv().unwrap().token
+    };
+    let file = BlobBuf {
+        filename: None,
+        type_string: String::new(),
+        size: 0,
+        bytes: vec![],
+    };
+    send(FileManagerThreadMsg::PromoteMemory(
+        id,
+        file,
+        false,
+        origin.clone(),
+    ));
+    let (sender, answers) = generic_channel::channel().unwrap();
+    let activate = FileManagerThreadMsg::ActivateBlobURL;
+    send(activate(id, sender.clone(), origin.clone()));
+    assert!(answers.recv().unwrap().is_ok());
+    assert!(new_token().is_some());
+
+    let revoke = FileManagerThreadMsg::RevokeBlobURL;
+    send(revoke(id, origin.clone(), sender.clone()));
+    assert!(answers.recv().unwrap().is_ok());
+    let release = FileManagerThreadMsg::DecRef;
+    send(release(id, origin.clone(), sender.clone()));
+    assert!(answers.recv().unwrap().is_ok());
+    send(release(id, origin.clone(), sender.clone()));
+    assert!(answers.recv().unwrap().is_err());
+    send(activate(id, sender, origin));
+    assert!(answers.recv().unwrap().is_err());
+    assert_eq!(new_token(), None);
 }
 
 #[test]

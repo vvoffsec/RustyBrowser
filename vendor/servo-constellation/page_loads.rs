@@ -128,16 +128,29 @@ pub(crate) fn clean_load(
     }
 }
 
-/// Takes out what belongs to pages of another kind or origin than the new one.
+/// Takes out what belongs to pages of another kind than the new one.
 pub(crate) fn keep_what_fits(load_data: &mut LoadData) {
     if is_blank_or_srcdoc(&load_data.url) {
         return;
     }
     load_data.about_base_url = None;
-    // In another encoding than its own, text that a page has made harmless can become a script.
-    let is_same_origin = matches!(&load_data.load_origin, LoadOrigin::Script(origin) if *origin.immutable() == load_data.url.origin());
-    if !is_same_origin {
-        load_data.container_document_encoding = None;
+}
+
+/// Leaves only as much of the address of a new frame as the page around it needs for its rules.
+pub(crate) fn keep_what_rules_ask_for(url: &mut ServoUrl) {
+    let url = url.as_mut_url();
+    url.set_query(None);
+    url.set_fragment(None);
+    match url.scheme() {
+        "http" | "https" => {
+            url.set_path("");
+            let _ = url.set_username("");
+            let _ = url.set_password(None);
+        }
+        // The rules only ask for the scheme of these.
+        "data" => url.set_path(","),
+        "blob" => url.set_path("null/"),
+        _ => {}
     }
 }
 
@@ -319,7 +332,6 @@ pub(crate) fn follow(load_data: &mut LoadData, answer: &ResponseInit, location: 
     }
 
     load_data.url = location;
-    load_data.container_document_encoding = None;
     // These are for pages that don't come from a server.
     load_data.about_base_url = None;
     load_data.creator_pipeline_id = None;
@@ -594,20 +606,38 @@ mod tests {
     }
 
     #[test]
-    fn a_page_gets_only_what_is_meant_for_its_kind() {
+    fn only_a_page_without_an_address_gets_a_base_address() {
         let kept = |from: &str, address: &str| {
             let mut load_data = load(from, address);
             load_data.about_base_url = Some(url(from));
-            load_data.container_document_encoding = Some(encoding_rs::SHIFT_JIS);
             keep_what_fits(&mut load_data);
-            let has_encoding = load_data.container_document_encoding.is_some();
-            (load_data.about_base_url.is_some(), has_encoding)
+            load_data.about_base_url.is_some()
         };
         let page = "https://a.example/page";
-        assert_eq!(kept(page, "about:srcdoc"), (true, true));
-        assert_eq!(kept(page, "https://a.example/frame"), (false, true));
-        for other in ["https://b.example", "http://a.example", "data:text/html,"] {
-            assert_eq!(kept(page, other), (false, false), "{other}");
+        assert!(kept(page, "about:srcdoc"));
+        for other in [
+            "https://a.example/frame",
+            "https://b.example",
+            "data:text/html,",
+        ] {
+            assert!(!kept(page, other), "{other}");
+        }
+    }
+
+    #[test]
+    fn the_page_around_a_frame_only_hears_what_its_rules_ask_for() {
+        for (address, shown) in [
+            (
+                "https://me:secret@a.example:81/secret?secret#secret",
+                "https://a.example:81/",
+            ),
+            ("data:text/html,secret?secret#secret", "data:,"),
+            ("blob:https://a.example/secret#secret", "blob:null/"),
+            ("about:srcdoc", "about:srcdoc"),
+        ] {
+            let mut url = url(address);
+            keep_what_rules_ask_for(&mut url);
+            assert_eq!(url.as_str(), shown);
         }
     }
 

@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::iter::FromIterator;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
@@ -46,7 +47,7 @@ use net_traits::policy_container::{EmbedderPolicyValue, RequestPolicyContainer};
 use net_traits::pub_domains::{is_same_site, reg_suffix};
 use net_traits::request::{
     BodyChunkRequest, BodyChunkResponse, CacheMode, CredentialsMode, Destination, Initiator,
-    Origin, RedirectMode, Referrer, Request, RequestBuilder, RequestClient, RequestMode,
+    Origin, RedirectMode, Referrer, Request, RequestBody, RequestBuilder, RequestClient, RequestMode,
     ResponseTainting, ServiceWorkersMode, TraversableForUserPrompts, get_cors_unsafe_header_names,
     is_cors_non_wildcard_request_header_name, is_cors_safelisted_method,
     is_cors_safelisted_request_header,
@@ -783,7 +784,7 @@ fn obtain_response_setup_router_callback(
     chunk_requester: &Mutex<Option<IpcSender<BodyChunkRequest>>>,
     sink: Sender<BodyChunk>,
 ) -> Result<(), NetworkError> {
-    let (body_chan, body_port) = ipc::channel().unwrap();
+    let (body_chan, body_port) = ipc::channel().map_err(|_| NetworkError::ConnectionFailure)?;
 
     {
         let mut lock = chunk_requester.lock();
@@ -1204,6 +1205,16 @@ fn location_url_for_response(
     location
 }
 
+/// Makes the page send the body again. This panics if the browser has no files left, and then the
+/// page would never get an answer.
+pub fn extract_source(body: Option<&mut RequestBody>) -> Result<(), NetworkError> {
+    let Some(body) = body else {
+        return Ok(());
+    };
+    catch_unwind(AssertUnwindSafe(|| body.extract_source()))
+        .map_err(|_| NetworkError::ConnectionFailure)
+}
+
 /// [HTTP redirect fetch](https://fetch.spec.whatwg.org/#http-redirect-fetch)
 #[async_recursion]
 pub async fn http_redirect_fetch(
@@ -1325,8 +1336,8 @@ pub async fn http_redirect_fetch(
 
     // Step 14: If request’s body is non-null, then set request’s body to the body of the result of
     // safely extracting request’s body’s source.
-    if let Some(body) = request.body.as_mut() {
-        body.extract_source();
+    if let Err(error) = extract_source(request.body.as_mut()) {
+        return Response::network_error(error);
     }
 
     // Steps 15-17 relate to timing, which is not implemented 1:1 with the spec.
@@ -1814,8 +1825,8 @@ async fn http_network_or_cache_fetch(
         *done_chan = None;
 
         // Step 14.2 (second half): the first try has used up the body.
-        if let Some(body) = &mut fetch_params.request.body {
-            body.extract_source();
+        if let Err(error) = extract_source(fetch_params.request.body.as_mut()) {
+            return Response::network_error(error);
         }
 
         // Step 14.4 Set response to the result of running HTTP-network-or-cache fetch given fetchParams and true.

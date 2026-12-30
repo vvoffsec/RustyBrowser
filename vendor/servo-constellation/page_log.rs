@@ -7,22 +7,27 @@
 //! there.
 
 use std::io::{BufRead, BufReader, Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{io, thread};
 
 /// Longer lines are split, in bytes.
 const LONGEST_LINE: u64 = 1000;
 
-/// How much one process may print, in bytes. It mustn't fill up the disk.
+/// How much of the log one process may fill, in bytes. It mustn't fill up the disk.
 const MOST_TEXT: usize = 10 << 20;
+
+/// The same for all processes together, also the ones that have ended.
+const MOST_TEXT_IN_TOTAL: usize = 10 * MOST_TEXT;
+static PRINTED: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn pass_on(from: impl Read + Send + 'static, process: u32) -> io::Result<()> {
     thread::Builder::new()
         .name("PageLog".into())
-        .spawn(move || copy(from, io::stderr(), process))?;
+        .spawn(move || copy(from, io::stderr(), process, &PRINTED))?;
     Ok(())
 }
 
-fn copy(from: impl Read, mut to: impl Write, process: u32) {
+fn copy(from: impl Read, mut to: impl Write, process: u32, printed: &AtomicUsize) {
     let mut from = BufReader::new(from).take(0);
     let mut left = MOST_TEXT;
     let mut line = Vec::new();
@@ -37,9 +42,13 @@ fn copy(from: impl Read, mut to: impl Write, process: u32) {
         if left == 0 {
             continue;
         }
-        left = left.saturating_sub(line.len());
+        let text = format!("[page {process}] {}\n", printable(&line));
+        left = left.saturating_sub(text.len());
+        if printed.fetch_add(text.len(), Ordering::Relaxed) >= MOST_TEXT_IN_TOTAL {
+            left = 0;
+        }
         // The log can be gone, which is no reason to stop.
-        let _ = writeln!(to, "[page {process}] {}", printable(&line));
+        let _ = to.write_all(text.as_bytes());
         if left == 0 {
             let _ = writeln!(
                 to,
@@ -67,15 +76,16 @@ fn printable(line: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    fn log_of(printed: &[u8]) -> String {
+    fn log_of(text: &[u8], printed: &AtomicUsize) -> String {
         let mut log = Vec::new();
-        copy(printed, &mut log, 7);
+        copy(text, &mut log, 7, printed);
         String::from_utf8(log).unwrap()
     }
 
     #[test]
     fn a_page_cannot_control_the_terminal_or_print_as_the_browser() {
-        let log = log_of(b"\x1b[2J\x07thread panicked:\r\n\tat 1\xff\nA page crashed\xe2\x80\xae");
+        let text = b"\x1b[2J\x07thread panicked:\r\n\tat 1\xff\nA page crashed\xe2\x80\xae";
+        let log = log_of(text, &AtomicUsize::new(0));
         assert_eq!(
             log,
             "[page 7] \\u{1b}[2J\\u{7}thread panicked:\n\
@@ -87,9 +97,19 @@ mod tests {
     #[test]
     fn a_page_cannot_fill_the_disk() {
         // The end of the line never comes.
-        let log = log_of(&vec![b'a'; 3 * MOST_TEXT]);
+        let (text, printed) = (vec![b'a'; 3 * MOST_TEXT], AtomicUsize::new(0));
+        let log = log_of(&text, &printed);
         assert!(log.len() < MOST_TEXT + MOST_TEXT / 20);
         assert!(log.lines().all(|line| line.len() < 1100));
         assert!(log.ends_with("printed too much, the rest is left out\n"));
+
+        // Empty lines are longer in the log.
+        let log = log_of(&vec![b'\n'; MOST_TEXT], &AtomicUsize::new(0));
+        assert!(log.len() < MOST_TEXT + 1000);
+
+        for _ in 0..12 {
+            log_of(&text, &printed);
+        }
+        assert_eq!(log_of(&text, &printed).lines().count(), 2);
     }
 }

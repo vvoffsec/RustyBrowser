@@ -13,7 +13,8 @@
 //! load is done. It only gives out new ones while the file has an address. After that, the newest
 //! token that is still there is shared, and ends when everyone who has it is done.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeMap, HashMap};
 use std::thread;
 
 use log::warn;
@@ -29,6 +30,8 @@ pub(crate) fn start(network: CoreResourceThread) -> Result<CoreResourceThread, S
     let mut tokens = BlobTokens {
         network,
         own_channel: sender.clone(),
+        given_out: 0,
+        of_file: HashMap::new(),
         holders: HashMap::new(),
     };
     thread::Builder::new()
@@ -48,8 +51,11 @@ pub(crate) fn start(network: CoreResourceThread) -> Result<CoreResourceThread, S
 struct BlobTokens {
     network: CoreResourceThread,
     own_channel: CoreResourceThread,
-    /// For each file, its tokens and how many holders each one has, the newest last.
-    holders: HashMap<Uuid, Vec<(Uuid, usize)>>,
+    given_out: u64,
+    /// The tokens of each file by their numbers, the newest last.
+    of_file: HashMap<Uuid, BTreeMap<u64, Uuid>>,
+    /// The number of each token of a file, and how many holders it has.
+    holders: HashMap<(Uuid, Uuid), (u64, usize)>,
 }
 
 impl BlobTokens {
@@ -84,39 +90,39 @@ impl BlobTokens {
             .send(CoreResourceMsg::ToFileManager(question))
             .ok()?;
         let token = receiver.recv().ok()?.token?;
-        self.holders.entry(file).or_default().push((token, 1));
+        self.given_out += 1;
+        let tokens = self.of_file.entry(file).or_default();
+        tokens.insert(self.given_out, token);
+        self.holders.insert((file, token), (self.given_out, 1));
         Some(token)
     }
 
     fn share_token(&mut self, file: Uuid) -> Uuid {
-        match self
-            .holders
-            .get_mut(&file)
-            .and_then(|tokens| tokens.last_mut())
-        {
-            Some((token, holders)) => {
-                *holders += 1;
-                *token
-            }
+        let tokens = self.of_file.get(&file);
+        let Some((_, token)) = tokens.and_then(|tokens| tokens.last_key_value()) else {
             // The other side needs an answer. This one won't give access to anything.
-            None => Uuid::new_v4(),
+            return Uuid::new_v4();
+        };
+        if let Some((_, holders)) = self.holders.get_mut(&(file, *token)) {
+            *holders += 1;
         }
+        *token
     }
 
     fn end_token(&mut self, file: Uuid, token: Uuid) {
-        let Some(tokens) = self.holders.get_mut(&file) else {
+        let Entry::Occupied(mut holders) = self.holders.entry((file, token)) else {
             return;
         };
-        let Some(index) = tokens.iter().position(|(other, _)| *other == token) else {
-            return;
-        };
-        tokens[index].1 -= 1;
-        if tokens[index].1 > 0 {
+        holders.get_mut().1 -= 1;
+        if holders.get().1 > 0 {
             return;
         }
-        tokens.remove(index);
-        if tokens.is_empty() {
-            self.holders.remove(&file);
+        let (number, _) = holders.remove();
+        if let Entry::Occupied(mut tokens) = self.of_file.entry(file) {
+            tokens.get_mut().remove(&number);
+            if tokens.get().is_empty() {
+                tokens.remove();
+            }
         }
         let end = FileManagerThreadMsg::RevokeTokenForFile(token, file);
         let _ = self.network.send(CoreResourceMsg::ToFileManager(end));

@@ -9,7 +9,8 @@ mod sandbox;
 mod shown_text;
 
 use std::error::Error;
-use std::io::Write;
+use std::io::{self, Write};
+use std::sync::{Mutex, PoisonError};
 
 use winit::event_loop::EventLoop;
 
@@ -51,14 +52,47 @@ fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// How long the log may get, in bytes. Pages can cause messages, and mustn't fill up the disk.
+const LONGEST_LOG: usize = 100 << 20;
+
 /// Prints what Servo reports, as `RUST_LOG` asks for. Servo's own way to do this would let text from
 /// a page, such as the name of a database, control the terminal.
 fn start_log() {
+    let left = Mutex::new(LONGEST_LOG);
     env_logger::Builder::from_default_env()
-        .format(|log, record| {
+        .format(move |log, record| {
             let message = shown_text::clean(&record.args().to_string(), 10_000);
             let (level, source) = (record.level(), record.target());
-            writeln!(log, "[{} {level} {source}] {message}", log.timestamp())
+            let line = format!("[{} {level} {source}] {message}", log.timestamp());
+            let mut left = left.lock().unwrap_or_else(PoisonError::into_inner);
+            print(log, &line, &mut left)
         })
         .init();
+}
+
+fn print(log: &mut impl Write, line: &str, left: &mut usize) -> io::Result<()> {
+    if *left == 0 {
+        return Ok(());
+    }
+    *left = left.saturating_sub(line.len());
+    writeln!(log, "{line}")?;
+    if *left == 0 {
+        writeln!(log, "The log is too long, and the rest is left out")?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_log_ends_when_it_is_too_long() {
+        let (mut log, mut left) = (Vec::new(), 8);
+        for line in ["first", "second", "third"] {
+            print(&mut log, line, &mut left).unwrap();
+        }
+        let end = "The log is too long, and the rest is left out";
+        assert_eq!(log, format!("first\nsecond\n{end}\n").as_bytes());
+    }
 }

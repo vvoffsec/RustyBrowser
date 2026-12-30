@@ -10,11 +10,9 @@
 //! messages, checks them and passes them on.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, Sender, unbounded};
 use fonts::FontIdentifier;
 use log::{error, warn};
 use paint_api::display_list::PaintDisplayListInfo;
@@ -33,7 +31,7 @@ use servo_config::pref;
 use servo_url::Host;
 use webrender_api::{
     BuiltDisplayList, DisplayListPayload, FontInstanceKey, FontKey, FontVariation, IdNamespace,
-    ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey,
+    ImageDescriptor, ImageFormat, ImageKey,
 };
 
 use crate::display_lists::{self, Depth, Drawing, finite_vector, page_id};
@@ -42,14 +40,13 @@ use crate::site::Site;
 
 pub(crate) type Refused = &'static str;
 
-/// How long a page can hold back new frames of its window, to wait for its canvases.
-const LONGEST_CANVAS_WAIT: Duration = Duration::from_secs(5);
-
 /// How many pages of a process the constellation may not know yet.
 const MOST_EARLY_PAGES: usize = 5_000;
 /// How many frames that have closed are remembered for the page around them. Its next display
 /// list can still show them.
 const MOST_CLOSED_FRAMES: usize = 64;
+/// A page only waits for the first ones.
+const MOST_WAITING_CANVASES: usize = 100;
 const MOST_IMAGES: usize = 200_000;
 const MOST_ENDED_IMAGES: usize = 100_000;
 const MOST_FONTS: usize = 20_000;
@@ -86,7 +83,11 @@ struct Page {
     top_site: Option<Host>,
     /// The constellation doesn't know this page yet.
     is_early: bool,
+    /// Whether it's the main page that its tab shows now.
+    is_shown: bool,
     exited: PipelineExitSource,
+    /// The canvases that the page waits for before it goes on, and the update that they need.
+    waits_for: Option<(Epoch, Vec<ImageKey>)>,
     /// Frames of this page that have closed.
     closed_frames: VecDeque<PipelineId>,
     /// What its last display list shows.
@@ -103,7 +104,9 @@ impl Page {
             parent,
             top_site: None,
             is_early: false,
+            is_shown: false,
             exited: PipelineExitSource::empty(),
+            waits_for: None,
             closed_frames: VecDeque::new(),
             frames: Vec::new(),
             web_fonts: HashSet::new(),
@@ -120,8 +123,6 @@ struct Image {
     animated: Option<usize>,
     /// The last update that the browser has seen.
     seen: Option<Epoch>,
-    /// The update that new frames wait for, and since when.
-    waits_for: Option<(Epoch, Instant)>,
 }
 
 enum FontInstance {
@@ -160,7 +161,6 @@ impl Process {
             bytes: 0,
             animated: None,
             seen: None,
-            waits_for: None,
         });
         Ok(())
     }
@@ -202,10 +202,11 @@ impl Process {
                 length as u64
             }
             ImageUpdate::UpdateImage(_, descriptor, data, epoch) => {
+                // Also if it's refused, because a page may wait for it.
+                image.seen = image.seen.max(*epoch);
                 ensure(image.exists, OTHER_IMAGE)?;
                 let length = check_image(descriptor, data)? as u64;
                 ensure(self.bytes - image.bytes + length <= MOST_BYTES, TOO_MANY)?;
-                image.saw(*epoch);
                 length
             }
             ImageUpdate::UpdateImageForAnimation(_, descriptor) => {
@@ -220,18 +221,6 @@ impl Process {
         self.bytes = self.bytes - image.bytes + new_bytes;
         image.bytes = new_bytes;
         Ok(())
-    }
-}
-
-impl Image {
-    fn saw(&mut self, epoch: Option<Epoch>) {
-        self.seen = self.seen.max(epoch);
-        if self
-            .waits_for
-            .is_some_and(|(epoch, _)| self.seen >= Some(epoch))
-        {
-            self.waits_for = None;
-        }
     }
 }
 
@@ -280,13 +269,6 @@ pub(crate) fn check_variations(variations: &[FontVariation]) -> Result<(), Refus
     )
 }
 
-/// A canvas that new frames wait for.
-struct CanvasWait {
-    process: ScriptEventLoopId,
-    key: ImageKey,
-    since: Instant,
-}
-
 /// What to send before and after a display list.
 #[derive(Default)]
 struct Around {
@@ -301,7 +283,6 @@ struct Rules {
     /// The page that shows each frame, by its last display list.
     shown_in: HashMap<PipelineId, PipelineId>,
     namespaces: HashMap<PipelineNamespaceId, ScriptEventLoopId>,
-    canvas_waits: Option<Sender<CanvasWait>>,
 }
 
 impl Rules {
@@ -357,9 +338,10 @@ impl Rules {
     }
 
     fn own_main_page(&self, process: ScriptEventLoopId, tab: WebViewId) -> Result<(), Refused> {
-        let is_own = self.pages.values().any(|page| {
-            page.process == process && page.tab == tab && page.parent.is_none() && !page.is_early
-        });
+        let is_own = self
+            .pages
+            .values()
+            .any(|page| page.process == process && page.tab == tab && page.is_shown);
         ensure(is_own, OTHER_TAB)
     }
 
@@ -437,29 +419,47 @@ impl Rules {
             PaintMessage::GenerateFrame(mut painters) => {
                 painters.retain(|painter| self.has_page_drawn_by(process, *painter));
                 ensure(!painters.is_empty(), OTHER_TAB)?;
+                // `end_canvas_waits` asks for this frame when the canvases are drawn.
+                let pages = self.pages.values();
+                let waiting: Vec<_> = pages
+                    .filter(|page| page.process == process && page.waits_for.is_some())
+                    .map(|page| PainterId::from(page.tab))
+                    .collect();
+                painters.retain(|painter| !waiting.contains(painter));
+                if painters.is_empty() {
+                    return Ok(Vec::new());
+                }
                 return Ok(vec![PaintMessage::GenerateFrame(painters)]);
             },
             PaintMessage::UpdateImages(painter, mut updates) => {
-                let process = self.process(process)?;
+                let owner = self.process(process)?;
                 let mut result = Ok(());
                 updates.retain(|update| {
-                    let checked = process.check_image_update(painter, update);
+                    let checked = owner.check_image_update(painter, update);
                     result = result.and(checked);
                     checked.is_ok()
                 });
-                if updates.is_empty() {
+                let mut messages = Vec::new();
+                if !updates.is_empty() {
+                    messages.push(PaintMessage::UpdateImages(painter, updates));
+                }
+                messages.extend(self.end_canvas_waits(process));
+                if messages.is_empty() {
                     result?;
                 } else if let Err(reason) = result {
                     error!("Refused an image of a page process: {reason}");
                 }
-                return Ok(vec![PaintMessage::UpdateImages(painter, updates)]);
+                return Ok(messages);
             },
-            PaintMessage::DelayNewFrameForCanvas(tab, page, epoch, keys) => {
+            PaintMessage::DelayNewFrameForCanvas(tab, page, epoch, mut keys) => {
+                // Only this process waits. `Paint` would hold back the whole window.
                 self.own_page(process, tab, page)?;
-                let keys = self.wait_for_canvases(process, tab, epoch, keys)?;
-                return Ok(vec![PaintMessage::DelayNewFrameForCanvas(
-                    tab, page, epoch, keys,
-                )]);
+                keys.truncate(MOST_WAITING_CANVASES);
+                keys.shrink_to_fit();
+                if let Some(page) = self.pages.get_mut(&page) {
+                    page.waits_for = Some((epoch, keys));
+                }
+                return Ok(self.end_canvas_waits(process));
             },
             PaintMessage::AddFontInstance(painter, key, font, size, _, _, ref variations) => {
                 check_variations(variations)?;
@@ -666,6 +666,10 @@ impl Rules {
                 PipelineExitSource::all(),
             ));
         }
+        if page.waits_for.is_some() {
+            // Other pages of the process may have asked for a frame in the meantime.
+            messages.push(PaintMessage::GenerateFrame(vec![page.tab.into()]));
+        }
         messages.extend(self.remove_unused_fonts(page.process));
         messages
     }
@@ -725,63 +729,35 @@ impl Rules {
             .collect()
     }
 
-    /// Returns the canvases that a page may wait for.
-    fn wait_for_canvases(
-        &mut self,
-        id: ScriptEventLoopId,
-        tab: WebViewId,
-        epoch: Epoch,
-        mut keys: Vec<ImageKey>,
-    ) -> Result<Vec<ImageKey>, Refused> {
-        let waits = self.canvas_waits.clone();
-        let process = self.process(id)?;
-        keys.retain(|key| {
-            PainterId::from(*key) == PainterId::from(tab) && process.images.contains_key(key)
-        });
-        ensure(!keys.is_empty(), OTHER_IMAGE)?;
-        for key in &keys {
-            let Some(image) = process.images.get_mut(key) else {
+    /// Tells the pages of a process to go on if all canvases that they wait for have been drawn.
+    fn end_canvas_waits(&mut self, id: ScriptEventLoopId) -> Vec<PaintMessage> {
+        let Some(process) = self.processes.get(&id) else {
+            return Vec::new();
+        };
+        let mut messages = Vec::new();
+        for (page_id, page) in &mut self.pages {
+            if page.process != id {
+                continue;
+            }
+            let Some((epoch, keys)) = &mut page.waits_for else {
                 continue;
             };
-            if image.seen >= Some(epoch) {
-                continue;
-            }
-            if let Some((waits_for, _)) = &mut image.waits_for {
-                *waits_for = (*waits_for).max(epoch);
-                continue;
-            }
-            let since = Instant::now();
-            image.waits_for = Some((epoch, since));
-            if let Some(waits) = &waits {
-                let _ = waits.send(CanvasWait {
-                    process: id,
-                    key: *key,
-                    since,
-                });
+            let is_missing = |image: &Image| image.seen < Some(*epoch);
+            keys.retain(|key| process.images.get(key).is_some_and(is_missing));
+            if keys.is_empty() {
+                // `Paint` tells the page with the next frame.
+                let (tab, epoch) = (page.tab, *epoch);
+                messages.push(PaintMessage::DelayNewFrameForCanvas(
+                    tab,
+                    *page_id,
+                    epoch,
+                    Vec::new(),
+                ));
+                messages.push(PaintMessage::GenerateFrame(vec![tab.into()]));
+                page.waits_for = None;
             }
         }
-        Ok(keys)
-    }
-
-    /// Lets the browser show new frames again if it has waited too long for a canvas.
-    fn end_canvas_wait(&mut self, wait: &CanvasWait) -> Option<PaintMessage> {
-        let process = self.processes.get_mut(&wait.process)?;
-        let image = process.images.get_mut(&wait.key)?;
-        let (epoch, since) = image.waits_for?;
-        if since != wait.since {
-            return None;
-        }
-        image.saw(Some(epoch));
-        let update = if !image.exists {
-            ImageUpdate::DeleteImage(wait.key)
-        } else {
-            let empty =
-                ImageDescriptor::new(1, 1, ImageFormat::BGRA8, ImageDescriptorFlags::empty());
-            let data = SerializableImageData::Raw(GenericSharedMemory::from_bytes(&[0; 4]));
-            ImageUpdate::UpdateImage(wait.key, empty, data, Some(epoch))
-        };
-        let updates = std::iter::once(update).collect();
-        Some(PaintMessage::UpdateImages(wait.key.into(), updates))
+        messages
     }
 
     fn keep_only(&mut self, running: &HashSet<ScriptEventLoopId>) -> Vec<PaintMessage> {
@@ -935,6 +911,15 @@ impl PaintRules {
         }
     }
 
+    pub(crate) fn main_page_shown(&self, tab: WebViewId, id: PipelineId) {
+        let mut rules = self.lock();
+        for (other, page) in &mut rules.pages {
+            if page.tab == tab {
+                page.is_shown = *other == id;
+            }
+        }
+    }
+
     /// Has to be called after the browser has told `Paint`.
     pub(crate) fn page_closed(&self, id: PipelineId, source: PipelineExitSource) {
         let mut rules = self.lock();
@@ -1069,41 +1054,6 @@ impl PaintRules {
         instances.entry(key).or_insert(FontInstance::Given);
         Ok(())
     }
-
-    fn start_canvas_waits(&self) -> Result<(), Refused> {
-        let mut rules = self.lock();
-        if rules.canvas_waits.is_some() {
-            return Ok(());
-        }
-        let (sender, receiver) = unbounded();
-        let weak = Arc::downgrade(&self.rules);
-        let paint = self.paint.clone();
-        thread::Builder::new()
-            .name("CanvasWaits".to_owned())
-            .spawn(move || end_canvas_waits(&receiver, &weak, &paint))
-            .map_err(|_| NO_CHANNEL)?;
-        rules.canvas_waits = Some(sender);
-        Ok(())
-    }
-}
-
-/// Every wait has the same length, so they end in the order they started in.
-fn end_canvas_waits(
-    receiver: &Receiver<CanvasWait>,
-    rules: &Weak<Mutex<Rules>>,
-    paint: &PaintProxy,
-) {
-    while let Ok(wait) = receiver.recv() {
-        thread::sleep(LONGEST_CANVAS_WAIT.saturating_sub(wait.since.elapsed()));
-        let Some(rules) = rules.upgrade() else {
-            return;
-        };
-        let mut rules = rules.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(message) = rules.end_canvas_wait(&wait) {
-            warn!("A page took too long to draw a canvas");
-            paint.send(message);
-        }
-    }
 }
 
 /// Reads the messages of one process.
@@ -1167,9 +1117,6 @@ impl Checkpoint {
                 self.add_font(painter, key, &data, index)
             }
             message => {
-                if matches!(message, PaintMessage::DelayNewFrameForCanvas(..)) {
-                    self.rules.start_canvas_waits()?;
-                }
                 let mut rules = self.rules.lock();
                 let messages = rules.check(self.process, message)?;
                 self.rules.send_all(&rules, messages);
@@ -1300,13 +1247,16 @@ impl Checkpoint {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::Duration;
+
+    use crossbeam_channel::{Receiver, unbounded};
     use embedder_traits::EventLoopWaker;
     use servo_base::generic_channel::SendError;
     use servo_base::id::{Index, PipelineNamespace};
     use webrender_api::units::{DeviceIntSize, LayoutVector2D};
     use webrender_api::{
         AlphaType, ColorF, DisplayListBuilder, ExternalImageData, ExternalImageId,
-        ExternalImageType, ExternalScrollId, GlyphInstance, ImageRendering,
+        ExternalImageType, ExternalScrollId, GlyphInstance, ImageDescriptorFlags, ImageRendering,
         PipelineId as DrawnPageId,
     };
 
@@ -1379,6 +1329,7 @@ pub(crate) mod tests {
             // The constellation makes these ids.
             let (page_a, page_b) = (page(1, 1), page(1, 2));
             rules.page_opened(page_a, a.process, tab, None);
+            rules.main_page_shown(tab, page_a);
             rules.page_opened(page_b, b.process, tab, Some(page_a));
             Self {
                 rules,
@@ -1559,10 +1510,18 @@ pub(crate) mod tests {
             Some(OTHER_TAB)
         );
         let endless = LayoutVector2D::new(f32::NAN, 0.0);
-        let scroll = PaintMessage::ScrollViewportByDelta(tab, endless);
+        let scroll_far = PaintMessage::ScrollViewportByDelta(tab, endless);
         assert_eq!(
-            rules.check(browser.a.process, scroll).err(),
+            rules.check(browser.a.process, scroll_far).err(),
             Some(NOT_A_NUMBER)
+        );
+        // The next page is there, and this one is only in the history.
+        drop(rules);
+        browser.rules.main_page_shown(tab, page_b);
+        let mut rules = browser.rules.lock();
+        assert_eq!(
+            rules.check(browser.a.process, scroll()).err(),
+            Some(OTHER_TAB)
         );
 
         let painters = vec![other_tab.into(), tab.into()];
@@ -1842,64 +1801,73 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_window_does_not_wait_forever_for_a_canvas() {
+    fn only_the_page_itself_waits_for_its_canvases() {
         let browser = Browser::new();
-        let process = browser.a.process;
-        let (own, given) = (
-            browser.image_key(&browser.a, 1),
-            browser.image_key(&browser.a, 2),
-        );
+        let (tab, page) = (browser.tab, browser.page_a);
+        let [first, second] = [1, 2].map(|key| browser.image_key(&browser.a, key));
         let other = browser.image_key(&browser.b, 3);
         let (descriptor, data) = pixels(2, 2, 16);
-        let (sender, waits) = unbounded();
         let mut rules = browser.rules.lock();
-        rules.canvas_waits = Some(sender);
-        let change = |rules: &mut Rules, change| {
-            let message = update(browser.painter(), change);
-            assert!(rules.check(process, message).is_ok());
+        let mut names = |message| -> Vec<&'static str> {
+            let messages = rules.check(browser.a.process, message).unwrap();
+            for message in &messages {
+                if let PaintMessage::DelayNewFrameForCanvas(.., keys) = message {
+                    assert!(keys.is_empty());
+                }
+            }
+            messages.iter().map(Into::into).collect()
         };
-        let add = ImageUpdate::AddImage(own, descriptor, copy(&data), false);
-        change(&mut rules, add);
-
-        let delay = |rules: &mut Rules, epoch, keys: &[ImageKey]| {
-            let keys = keys.to_vec();
-            let (tab, page) = (browser.tab, browser.page_a);
-            let message = PaintMessage::DelayNewFrameForCanvas(tab, page, Epoch(epoch), keys);
-            rules.check(process, message).map(|messages| {
-                let [PaintMessage::DelayNewFrameForCanvas(.., keys)] = messages.as_slice() else {
-                    panic!("no delay");
-                };
-                keys.clone()
-            })
+        let change = |change| update(browser.painter(), change);
+        let drawn = |key, epoch| {
+            change(ImageUpdate::UpdateImage(
+                key,
+                descriptor,
+                copy(&data),
+                Some(Epoch(epoch)),
+            ))
         };
-        assert_eq!(delay(&mut rules, 5, &[other]), Err(OTHER_IMAGE));
-        assert_eq!(
-            delay(&mut rules, 5, &[own, other, given]),
-            Ok(vec![own, given])
-        );
-        let (first, second) = (waits.try_recv().unwrap(), waits.try_recv().unwrap());
-
-        // The canvas was drawn in time, and is drawn again.
-        let drawn = ImageUpdate::UpdateImage(own, descriptor, data, Some(Epoch(5)));
-        change(&mut rules, drawn);
-        assert!(rules.end_canvas_wait(&first).is_none());
-        thread::sleep(Duration::from_millis(2));
-        assert_eq!(delay(&mut rules, 6, &[own]), Ok(vec![own]));
-        assert!(rules.end_canvas_wait(&first).is_none());
-
-        let end = |rules: &mut Rules, wait: &CanvasWait| {
-            let Some(PaintMessage::UpdateImages(_, updates)) = rules.end_canvas_wait(wait) else {
-                panic!("nothing ends the wait");
-            };
-            updates.into_iter().next().unwrap()
+        let delay = |epoch, keys: &[ImageKey]| {
+            PaintMessage::DelayNewFrameForCanvas(tab, page, Epoch(epoch), keys.to_vec())
         };
-        let update = end(&mut rules, &waits.try_recv().unwrap());
-        assert!(
-            matches!(update, ImageUpdate::UpdateImage(key, _, _, Some(Epoch(6))) if key == own)
-        );
-        let update = end(&mut rules, &second);
-        assert!(matches!(update, ImageUpdate::DeleteImage(key) if key == given));
-        assert!(rules.end_canvas_wait(&second).is_none());
+        let goes_on = ["DelayNewFrameForCanvas", "GenerateFrame"];
+        let updated = [&["UpdateImages"], &goes_on[..]].concat();
+        for key in [first, second] {
+            names(change(ImageUpdate::AddImage(
+                key,
+                descriptor,
+                copy(&data),
+                false,
+            )));
+        }
+
+        assert!(names(delay(5, &[first, second, other])).is_empty());
+        let frame = || PaintMessage::GenerateFrame(vec![browser.painter()]);
+        assert!(names(frame()).is_empty());
+        assert_eq!(names(drawn(first, 5)), ["UpdateImages"]);
+        assert_eq!(names(drawn(second, 4)), ["UpdateImages"]);
+        assert_eq!(names(drawn(second, 5)), updated);
+        assert_eq!(names(frame()), ["GenerateFrame"]);
+        assert_eq!(names(drawn(second, 6)), ["UpdateImages"]);
+        // This one was drawn first.
+        assert_eq!(names(delay(6, &[second])), goes_on);
+        // A picture that is refused doesn't come again.
+        assert!(names(delay(7, &[second])).is_empty());
+        let refused = change(ImageUpdate::UpdateImage(
+            second,
+            descriptor,
+            SerializableImageData::Raw(GenericSharedMemory::from_bytes(&[0])),
+            Some(Epoch(7)),
+        ));
+        assert_eq!(names(refused), goes_on);
+        assert!(names(delay(7, &[first])).is_empty());
+        assert_eq!(names(change(ImageUpdate::DeleteImage(first))), updated);
+
+        // Another page of the process may have asked for a frame while this one waited.
+        assert!(names(delay(8, &[second])).is_empty());
+        drop(rules);
+        browser.rules.page_closed(page, PipelineExitSource::all());
+        let is_frame = |message| matches!(message, Ok(Ok(PaintMessage::GenerateFrame(_))));
+        assert!(browser.paint.try_iter().map(Ok::<_, ()>).any(is_frame));
     }
 
     #[test]

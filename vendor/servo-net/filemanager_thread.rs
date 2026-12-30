@@ -440,14 +440,22 @@ impl FileManagerStore {
                     Err(BlobURLStoreError::InvalidOrigin)
                 } else {
                     match file_token {
-                        FileTokenCheck::NotRequired => Ok(entry.file_impl.clone()),
+                        // Otherwise only a load still has the file, and that has a token.
+                        FileTokenCheck::NotRequired
+                            if entry.refs.load(Ordering::Acquire) > 0 ||
+                                entry.is_valid_url.load(Ordering::Acquire) =>
+                        {
+                            Ok(entry.file_impl.clone())
+                        },
                         FileTokenCheck::Required(token) => {
                             if entry.outstanding_tokens.contains(token) {
                                 return Ok(entry.file_impl.clone());
                             }
                             Err(BlobURLStoreError::InvalidFileID)
                         },
-                        FileTokenCheck::ShouldFail => Err(BlobURLStoreError::InvalidFileID),
+                        FileTokenCheck::NotRequired | FileTokenCheck::ShouldFail => {
+                            Err(BlobURLStoreError::InvalidFileID)
+                        },
                     }
                 }
             },
@@ -807,6 +815,10 @@ impl FileManagerStore {
         let (do_remove, opt_parent_id) = match self.entries.read().get(id) {
             Some(entry) => {
                 if entry.origin == *origin_in {
+                    // Only a load or an address still has it. The number mustn't fall below zero.
+                    if entry.refs.load(Ordering::Acquire) == 0 {
+                        return Err(BlobURLStoreError::InvalidFileID);
+                    }
                     let old_refs = entry.refs.fetch_sub(1, Ordering::Release);
 
                     if old_refs > 1 {
@@ -890,7 +902,10 @@ impl FileManagerStore {
     ) -> Result<(), BlobURLStoreError> {
         let (do_remove, opt_parent_id, res) = match self.entries.read().get(id) {
             Some(entry) => {
-                if entry.origin == *origin_in {
+                if validity && entry.refs.load(Ordering::Acquire) == 0 {
+                    // No page has the file itself any more.
+                    (false, None, Err(BlobURLStoreError::InvalidFileID))
+                } else if entry.origin == *origin_in {
                     entry.is_valid_url.store(validity, Ordering::Release);
 
                     if !validity {

@@ -2444,11 +2444,12 @@ impl Document {
         // Step 1. Let output be « ».
         let mut output = vec![];
         // Step 2. Let parentDoc be document's container document.
-        // Step 4. Assert: parentDoc is fully active.
         // Step 5. Let ancestorOrigins be parentDoc's internal ancestor origin objects list.
-        let window_proxy = self.window().window_proxy();
+        // That page can be in the history by now, and then none of our window proxies stands for it.
+        let window = self.window();
+        let around = window.parent_info();
         let Some((parent_origin, ancestor_origins)) =
-            window_proxy.parent_origin_and_internal_ancestor_origin_objects_list()
+            around.and_then(|page| window.origin_and_ancestors_of(page))
         else {
             // Step 3. If parentDoc is null, then return output.
             return output;

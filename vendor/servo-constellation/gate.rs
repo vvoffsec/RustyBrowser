@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -40,8 +41,9 @@ use net_traits::request::{
 use net_traits::{
     BlobTokenRefreshRequest, BlobTokenRevocationRequest, CookieSource, CoreResourceMsg,
     CoreResourceThread, FetchChannels, FetchResponseMsg, NetworkError, ResourceFetchTiming,
-    ResourceThreads, ResourceTimingType,
+    ResourceThreads, ResourceTimingType, WebSocketNetworkEvent,
 };
+use profile_traits::generic_callback::GenericCallback as ProfiledCallback;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendError};
 use servo_base::id::{
@@ -63,7 +65,7 @@ use storage_traits::indexeddb::{
 use storage_traits::webstorage_thread::WebStorageThreadMsg;
 use uuid::Uuid;
 
-use crate::answers::{Answers, Delivery};
+use crate::answers::{Answers, Delivery, Running};
 use crate::claims::{Claims, StateOwner};
 use crate::given_loads::{GivenLoads, Redirect};
 use crate::page_answers::{
@@ -72,15 +74,27 @@ use crate::page_answers::{
 use crate::paint_messages::PaintRules;
 use crate::site::Site;
 
-/// How many requests of all processes run at once. Each one takes up to seven open files, of which
-/// the browser can have a few thousand.
+/// How many requests and WebSockets of all processes run at once. Each one takes up to seven open
+/// files, of which the browser can have a few thousand.
 const MOST_RUNNING: usize = 500;
 
-/// A process with fewer than this can always start another, so that no site stops the others.
+/// A process of a site with fewer requests or WebSockets than this can start another even then, so
+/// that a few sites don't stop the others. Those without a site can't, because one page can have
+/// many of them in its frames.
 const FEW_RUNNING: usize = 20;
 
-/// How many more wait for their turn.
-const MOST_WAITING: usize = 3000;
+/// But no process can start any when there are this many, because the browser would run out of
+/// files.
+const MOST_WITH_FEW: usize = 1000;
+
+/// How many WebSockets a process can have, because they may never end.
+const MOST_SOCKETS: usize = 100;
+
+/// How many more of all processes wait for their turn. Each one keeps a file open as well.
+const MOST_WAITING: usize = 1000;
+
+/// A process of a site can have this many of them whatever the others do, enough for most pages.
+const FEW_WAITING: usize = 100;
 
 type Routed<T> = Receiver<Result<T, SendError>>;
 type FromScript = (WebViewId, PipelineId, ScriptToConstellationMessage);
@@ -190,8 +204,10 @@ pub(crate) struct RealChannels {
     /// Knows which pages the process has.
     pub(crate) pages: PaintRules,
     pub(crate) is_private: bool,
-    /// How many requests of all processes are running.
+    /// How many requests and WebSockets of all processes are running.
     pub(crate) running: Arc<AtomicUsize>,
+    /// How many requests of all processes wait.
+    pub(crate) waiting: Arc<AtomicUsize>,
     pub(crate) constellation: Sender<GateMessage>,
     /// Leads back to the process, which draws its canvases itself.
     pub(crate) canvases: Option<GenericSender<ScriptToConstellationMessage>>,
@@ -228,6 +244,9 @@ pub(crate) fn start(
     let (tokens, from_tokens) = routed()?;
     let (deliveries, to_page) = unbounded();
     let network_thread = real.resources.core_thread.clone();
+    // This panics if the browser has no files left, and would take all pages along.
+    let embedder = catch_unwind(|| ScriptToEmbedderChan::new(embedder, Box::new(NoWaker)))
+        .map_err(|_| SendError::Disconnected)?;
     let answers = Answers::new(
         site.clone(),
         given_loads.clone(),
@@ -252,6 +271,7 @@ pub(crate) fn start(
         files: Default::default(),
         answers,
         waiting_fetches: VecDeque::new(),
+        sockets: Arc::default(),
         later,
         copies,
     };
@@ -278,7 +298,7 @@ pub(crate) fn start(
 
     Ok(GatedChannels {
         script,
-        embedder: ScriptToEmbedderChan::new(embedder, Box::new(NoWaker)),
+        embedder,
         namespaces,
         resources: ResourceThreads::new(network),
         storage: StorageThreads::new(client_storage, indexed_db, web_storage, cache_storage),
@@ -332,7 +352,9 @@ struct Gate {
     files: Files,
     /// The answers to requests, which are looked at before the page gets them.
     answers: Answers,
-    waiting_fetches: VecDeque<(RequestBuilder, GenericCallback<FetchResponseMsg>)>,
+    waiting_fetches: VecDeque<(RequestBuilder, GenericCallback<FetchResponseMsg>, Running)>,
+    /// How many WebSockets the process has.
+    sockets: Arc<AtomicUsize>,
     /// For answers of the constellation, and those of the network and storage code that take
     /// longer.
     later: Sender<SendAnswer>,
@@ -371,6 +393,12 @@ const NOT_USED: Refused = "this is turned off";
 const OTHER_FILE: Refused = "the process doesn't have this file";
 const TAKEN_ID: Refused = "it has the id of a request that is still running";
 
+/// Some code of Servo panics if the browser has no files left. The process can go on then, without
+/// what it asked for.
+fn go_on(handle: impl FnOnce() -> Result<(), Refused>) -> Result<(), Refused> {
+    catch_unwind(AssertUnwindSafe(handle)).unwrap_or(Err("the browser couldn't handle it"))
+}
+
 impl Gate {
     fn run(mut self, mut inputs: Inputs) {
         // The channels for client storage and for tokens never close, because this thread holds
@@ -395,7 +423,7 @@ impl Gate {
                 operation
             } else {
                 // Requests of other processes may have ended.
-                if let Err(reason) = self.start_waiting_fetches() {
+                if let Err(reason) = go_on(|| self.start_waiting_fetches()) {
                     error!("Refused a message from a page process: {reason}");
                 }
                 continue;
@@ -404,7 +432,7 @@ impl Gate {
             macro_rules! handle {
                 ($input:ident, $handler:ident) => {
                     match operation.recv(&inputs.$input) {
-                        Ok(Ok(message)) => self.$handler(message),
+                        Ok(Ok(message)) => go_on(|| self.$handler(message)),
                         Ok(Err(error)) => {
                             warn!("Bad message from a page process: {error}");
                             Ok(())
@@ -446,7 +474,7 @@ impl Gate {
                     if let Ok(delivery) = operation.recv(&inputs.to_page) {
                         delivery.send();
                     }
-                    self.start_waiting_fetches()
+                    go_on(|| self.start_waiting_fetches())
                 }
                 _ => handle!(from_tokens, token),
             };
@@ -512,7 +540,7 @@ impl Gate {
             // The page code only ends what the page itself has asked for. Its own load can also
             // still wait, or arrive after this.
             self.given_loads.forget(pipeline_id);
-            self.waiting_fetches.retain(|(request, _)| {
+            self.waiting_fetches.retain(|(request, ..)| {
                 request.mode != RequestMode::Navigate || request.pipeline_id != Some(pipeline_id)
             });
             let load = self.answers.load_of(pipeline_id);
@@ -530,10 +558,26 @@ impl Gate {
             ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
                 origin_of(&request.load_data)
             }
+            ScriptToConstellationMessage::NewBroadcastChannelRouter(_, _, origin)
+            | ScriptToConstellationMessage::RemoveBroadcastChannelRouter(_, origin)
+            | ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(_, _, origin)
+            | ScriptToConstellationMessage::RemoveBroadcastChannelNameInRouter(_, _, origin) => {
+                Some(origin)
+            }
+            ScriptToConstellationMessage::ScheduleBroadcast(_, message) => Some(&message.origin),
             _ => None,
         };
-        if let Some(origin) = origin {
-            self.real.claims.hold_origin(self.event_loop_id, origin);
+        // Ports and frames also pass on what comes from other processes.
+        let may_be_foreign = matches!(
+            message,
+            ScriptToConstellationMessage::RerouteMessagePort(..)
+                | ScriptToConstellationMessage::ScriptLoadedURLInIFrame(_)
+        );
+        if let Some(origin) = origin
+            && !self.real.claims.hold_origin(self.event_loop_id, origin)
+            && !may_be_foreign
+        {
+            return Err(OTHER_SITE);
         }
         // The constellation knows which pages are in which process, so it does the checks. It also
         // knows the tab of each page.
@@ -713,7 +757,7 @@ impl Gate {
             // Requests have ids that can't be guessed.
             CoreResourceMsg::Cancel(ids) => {
                 self.answers.cut_off(ids);
-                self.waiting_fetches.retain(|(request, page)| {
+                self.waiting_fetches.retain(|(request, page, _)| {
                     let is_cancelled = ids.contains(&request.id);
                     if is_cancelled {
                         fail(page, request.id, NetworkError::LoadCancelled);
@@ -771,6 +815,7 @@ impl Gate {
 
     fn file(&mut self, mut message: FileManagerThreadMsg) -> Result<(), Refused> {
         let mut answer: Option<PassOn> = None;
+        let mut gone = None;
         match &mut message {
             FileManagerThreadMsg::SelectFiles(_, request, page) => {
                 self.check_origin(&request.origin)?;
@@ -778,11 +823,13 @@ impl Gate {
                 request.accept_current_paths_for_testing = false;
                 request.current_paths.clear();
                 let (files, origin) = (self.files.clone(), request.origin.clone());
+                let (claims, process) = (self.real.claims.clone(), self.event_loop_id);
                 look_and_pass_on(page, &self.later, move |answer| {
                     let EmbedderControlResponse::FilePicker(Some(picked)) = answer else {
                         return;
                     };
                     let picked = picked.iter().map(|file| {
+                        claims.hold_file(process, file.id, &origin);
                         let held = HeldFile {
                             origin: origin.clone(),
                             has_object: true,
@@ -824,6 +871,9 @@ impl Gate {
                 if files.len() >= MOST_FILES || files.contains_key(id) {
                     return Err("it has too many blobs, or the id is taken");
                 }
+                if !self.real.claims.hold_file(self.event_loop_id, *id, origin) {
+                    return Err(OTHER_FILE);
+                }
                 let held = HeldFile {
                     origin: origin.clone(),
                     has_object: true,
@@ -835,6 +885,7 @@ impl Gate {
             FileManagerThreadMsg::AddSlicedURLEntry(..) => return Err(NOT_USED),
             FileManagerThreadMsg::DecRef(id, origin, page) => {
                 self.check_origin(origin)?;
+                answer = Some(stand_between(page)?);
                 let mut files = lock(&self.files);
                 let file = files.get_mut(id);
                 let file = file.filter(|file| file.has_object && file.origin == *origin);
@@ -842,8 +893,8 @@ impl Gate {
                 file.has_object = false;
                 if !file.has_address {
                     files.remove(id);
+                    gone = Some(*id);
                 }
-                answer = Some(stand_between(page)?);
             }
             FileManagerThreadMsg::ActivateBlobURL(id, page, origin) => {
                 self.check_origin(origin)?;
@@ -855,18 +906,23 @@ impl Gate {
             // Pages can also end the addresses of other pages with the same origin.
             FileManagerThreadMsg::RevokeBlobURL(id, origin, page) => {
                 self.check_origin(origin)?;
+                answer = Some(stand_between(page)?);
                 let mut files = lock(&self.files);
                 // The network code keeps a blob of any other origin.
                 if let Some(file) = files.get_mut(id).filter(|file| file.origin == *origin) {
                     file.has_address = false;
                     if !file.has_object {
                         files.remove(id);
+                        gone = Some(*id);
                     }
                 }
-                answer = Some(stand_between(page)?);
             }
         }
         self.to_network(CoreResourceMsg::ToFileManager(message));
+        if let Some(id) = gone {
+            // From here on the network code gives out no token for it any more.
+            self.real.claims.forget_file(id);
+        }
         if let Some(answer) = answer {
             answer();
         }
@@ -878,10 +934,11 @@ impl Gate {
         match message {
             CoreResourceMsg::RefreshTokenForFile(request) => {
                 let file = request.blob_id;
-                if self.tokens.len() >= MOST_TOKENS {
+                let has_one = self.tokens.keys().any(|(id, _)| *id == file);
+                if !has_one || self.tokens.len() >= MOST_TOKENS {
                     // The process needs an answer. This one won't give access to anything.
                     let _ = request.new_token_sender.send(Uuid::new_v4());
-                    return Err("the process has too many tokens");
+                    return Err("the process has too many tokens, or none for this file");
                 }
                 let token = ask(|new_token_sender| {
                     let question = CoreResourceMsg::RefreshTokenForFile(BlobTokenRefreshRequest {
@@ -905,7 +962,8 @@ impl Gate {
     }
 
     fn new_token(&mut self, file: Uuid) -> Option<Uuid> {
-        if self.tokens.len() >= MOST_TOKENS {
+        let is_foreign = self.real.claims.is_foreign_file(self.event_loop_id, file);
+        if is_foreign || self.tokens.len() >= MOST_TOKENS {
             return None;
         }
         let reply: GetTokenForFileReply = ask(|sender| {
@@ -949,51 +1007,100 @@ impl Gate {
         // The network code would load the last of these instead of the address that is checked
         // below. For a first request it's the same one.
         request.url_list.clear();
-        if let Err(reason) = self.check_request(&mut request, &channels) {
-            if let FetchChannels::ResponseMsg(page) = channels {
-                let error = NetworkError::ResourceLoadError(reason.to_owned());
-                fail(&page, request.id, error);
+        let mut checked = self.check_request(&mut request, &channels);
+        if checked.is_ok()
+            && let FetchChannels::WebSocket { event_sender, .. } = &mut channels
+        {
+            checked = self.count_socket(event_sender);
+        }
+        if let Err(reason) = checked {
+            match channels {
+                FetchChannels::ResponseMsg(page) => {
+                    let error = NetworkError::ResourceLoadError(reason.to_owned());
+                    fail(&page, request.id, error);
+                }
+                FetchChannels::WebSocket { event_sender, .. } => {
+                    let _ = event_sender.send(WebSocketNetworkEvent::Fail);
+                }
+                FetchChannels::Prefetch => {}
             }
             return Err(reason);
-        }
-        if let FetchChannels::WebSocket { event_sender, .. } = &mut channels {
-            self.pass_on(event_sender)?;
         }
 
         let FetchChannels::ResponseMsg(page) = channels else {
             self.to_network(CoreResourceMsg::Fetch(request, channels));
             return Ok(());
         };
-        if self.waiting_fetches.len() >= MOST_WAITING {
+        if self.waiting_fetches.len() >= self.site.data().map_or(0, |_| FEW_WAITING)
+            && self.real.waiting.load(Ordering::Relaxed) >= MOST_WAITING
+        {
             let reason = "it has too many requests already";
             let error = NetworkError::ResourceLoadError(reason.to_owned());
             fail(&page, request.id, error);
             return Err(reason);
         }
-        self.waiting_fetches.push_back((request, page));
+        let counted = Running::new(&self.real.waiting);
+        self.waiting_fetches.push_back((request, page, counted));
         self.start_waiting_fetches()
     }
 
+    /// Counts a WebSocket until the network code lets go of its channel to the page, which it keeps
+    /// for as long as the connection.
+    fn count_socket(
+        &self,
+        page: &mut ProfiledCallback<WebSocketNetworkEvent>,
+    ) -> Result<(), Refused> {
+        let count = self.sockets.load(Ordering::Relaxed);
+        if count >= MOST_SOCKETS || !self.may_start(count) {
+            return Err("it has too many WebSockets already");
+        }
+        let counted = Arc::new([&self.sockets, &self.real.running].map(Running::new));
+        look_and_pass_on(page, &self.later, move |_| {
+            let _ = &counted;
+        })
+    }
+
+    /// Whether the process can start another when it has `count`.
+    fn may_start(&self, count: usize) -> bool {
+        let most = if count < FEW_RUNNING && self.site.data().is_some() {
+            MOST_WITH_FEW
+        } else {
+            MOST_RUNNING
+        };
+        self.real.running.load(Ordering::Relaxed) < most
+    }
+
     fn may_start_request(&self) -> bool {
-        self.answers.count() < FEW_RUNNING
-            || self.real.running.load(Ordering::Relaxed) < MOST_RUNNING
+        self.may_start(self.answers.count())
     }
 
     fn start_waiting_fetches(&mut self) -> Result<(), Refused> {
         let mut result = Ok(());
         while !self.waiting_fetches.is_empty()
             && self.may_start_request()
-            && let Some((request, page)) = self.waiting_fetches.pop_front()
+            && let Some((request, page, _)) = self.waiting_fetches.pop_front()
         {
-            match self.expect_answer(&request, page) {
-                Ok(channel) => {
-                    let channels = FetchChannels::ResponseMsg(channel);
-                    self.to_network(CoreResourceMsg::Fetch(request, channels));
-                }
-                Err(reason) => result = Err(reason),
-            }
+            let started = self
+                .expect_answer(&request, page)
+                .and_then(|channel| self.start_fetch(request, channel));
+            result = result.and(started);
         }
         result
+    }
+
+    /// `channel` leads to [`Answers`], which has to hear of it if this fails.
+    fn start_fetch(
+        &self,
+        request: RequestBuilder,
+        channel: GenericCallback<FetchResponseMsg>,
+    ) -> Result<(), Refused> {
+        let id = request.id;
+        let channels = FetchChannels::ResponseMsg(channel.clone());
+        go_on(|| {
+            self.to_network(CoreResourceMsg::Fetch(request, channels));
+            Ok(())
+        })
+        .inspect_err(|_| fail(&channel, id, NetworkError::ConnectionFailure))
     }
 
     /// Loads something into the web cache that the page will probably ask for soon.
@@ -1005,9 +1112,7 @@ impl Gate {
             return Ok(());
         }
         let channel = self.answers.expect(&request, None).ok_or(TAKEN_ID)?;
-        let channels = FetchChannels::ResponseMsg(channel);
-        self.to_network(CoreResourceMsg::Fetch(request, channels));
-        Ok(())
+        self.start_fetch(request, channel)
     }
 
     /// Returns a channel that looks at the answer of the network before `page` gets it.
@@ -1637,8 +1742,8 @@ mod tests {
     use servo_base::Epoch;
     use servo_base::generic_channel::GenericReceiver;
     use servo_base::id::{
-        Index, PainterId, PipelineNamespace, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID,
-        TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID,
+        BroadcastChannelRouterId, Index, PainterId, PipelineNamespace, PipelineNamespaceId,
+        TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID,
     };
     use servo_config::prefs::{self, Preferences};
     use servo_constellation_traits::LoadOrigin;
@@ -1669,6 +1774,7 @@ mod tests {
         claims: Claims,
         pages: PaintRules,
         running: Arc<AtomicUsize>,
+        waiting: Arc<AtomicUsize>,
     }
 
     fn url(address: &str) -> ServoUrl {
@@ -1693,7 +1799,7 @@ mod tests {
         let (cache_storage_sender, cache_storage) = generic_channel::channel().unwrap();
         let (constellation_sender, constellation) = unbounded();
         let (canvas_sender, canvases) = generic_channel::channel().unwrap();
-        let running: Arc<AtomicUsize> = Arc::default();
+        let [running, waiting]: [Arc<AtomicUsize>; 2] = Default::default();
         let claims = Claims::default();
         claims.add_namespace(OWN_NAMESPACE, TEST_SCRIPT_EVENT_LOOP_ID);
         let (pages, _) = paint_messages::tests::rules();
@@ -1710,6 +1816,7 @@ mod tests {
             pages: pages.clone(),
             is_private: false,
             running: running.clone(),
+            waiting: waiting.clone(),
             resources: ResourceThreads::new(network_sender),
             storage: StorageThreads::new(
                 client_storage_sender,
@@ -1723,6 +1830,7 @@ mod tests {
         let given_loads = GivenLoads::default();
         Between {
             running,
+            waiting,
             page: start(TEST_SCRIPT_EVENT_LOOP_ID, site, given_loads.clone(), real).unwrap(),
             given_loads,
             network,
@@ -1942,7 +2050,7 @@ mod tests {
                 pipeline_id: TEST_PIPELINE_ID,
                 index: Epoch(0),
             };
-            let answer = profile_traits::generic_callback::GenericCallback::new(|_| {}).unwrap();
+            let answer = ProfiledCallback::new(|_| {}).unwrap();
             between.network(CoreResourceMsg::ToFileManager(
                 FileManagerThreadMsg::SelectFiles(id, request, answer),
             ))
@@ -2255,13 +2363,22 @@ mod tests {
         for _ in 0..MOST_WAITING {
             assert!(between.fetch(new()).is_none());
         }
-        let (channel, answers) = page_channel();
-        let fetch = CoreResourceMsg::Fetch(new(), channel);
-        assert!(between.network(fetch).is_none());
-        assert!(matches!(
-            next(&answers),
-            FetchResponseMsg::ProcessResponse(_, Err(_))
-        ));
+        let is_refused = |between: &Between| {
+            let (channel, answers) = page_channel();
+            let fetch = CoreResourceMsg::Fetch(new(), channel);
+            assert!(between.network(fetch).is_none());
+            let answer = answers.try_recv();
+            matches!(answer, Ok(FetchResponseMsg::ProcessResponse(_, Err(_))))
+        };
+        assert!(is_refused(&between));
+
+        // They count for all processes, but each one can have a few.
+        assert_eq!(between.waiting.load(Ordering::Relaxed), MOST_WAITING);
+        let between = self::between();
+        between.running.store(MOST_WITH_FEW, Ordering::Relaxed);
+        between.waiting.store(MOST_WAITING, Ordering::Relaxed);
+        assert!((0..FEW_WAITING).all(|_| !is_refused(&between)));
+        assert!(is_refused(&between));
     }
 
     #[test]
@@ -2289,6 +2406,18 @@ mod tests {
         assert!(between.fetch(new()).is_none());
         between.running.fetch_sub(others, Ordering::Relaxed);
         assert!(between.network.recv().is_ok());
+    }
+
+    #[test]
+    fn a_process_without_a_site_has_no_request_of_its_own() {
+        let data = LoadData::new_for_new_unrelated_webview(url("data:text/html,"));
+        let between = between_for(&data);
+        let nameless =
+            || request(OTHER, RequestMode::CorsMode).origin(ImmutableOrigin::new_opaque());
+        between.running.store(MOST_RUNNING, Ordering::Relaxed);
+        assert!(between.fetch(nameless()).is_none());
+        between.running.store(0, Ordering::Relaxed);
+        assert!(between.fetch(nameless()).is_some());
     }
 
     #[test]
@@ -2452,7 +2581,7 @@ mod tests {
         });
         assert!(between.cache_storage.try_recv().is_err());
 
-        let page = profile_traits::generic_callback::GenericCallback::new(|_| {}).unwrap();
+        let page = ProfiledCallback::new(|_| {}).unwrap();
         let list = SyncOperation::GetDatabases(page, origin(OWN));
         GenericSend::send(&between.page.storage, IndexedDBThreadMsg::Sync(list)).unwrap();
         wait_until_refused(|sender| {
@@ -2472,7 +2601,7 @@ mod tests {
                 bottle_id,
                 handle: own_handle.clone().into(),
             };
-            let answer = profile_traits::generic_callback::GenericCallback::new(|_| {}).unwrap();
+            let answer = ProfiledCallback::new(|_| {}).unwrap();
             let message = IndexedDBThreadMsg::Sync(SyncOperation::DeleteDatabase(
                 answer,
                 origin(OWN),
@@ -2663,8 +2792,7 @@ mod tests {
             };
             let (_, action_receiver) = generic_channel::lazy_callback();
             let channels = FetchChannels::WebSocket {
-                event_sender: profile_traits::generic_callback::GenericCallback::new(|_| {})
-                    .unwrap(),
+                event_sender: ProfiledCallback::new(|_| {}).unwrap(),
                 action_receiver,
             };
             let message = CoreResourceMsg::Fetch(request(address, mode), channels);
@@ -2677,6 +2805,76 @@ mod tests {
             };
             assert_eq!(original_url, url(address));
         }
+    }
+
+    #[test]
+    fn a_process_has_a_limited_number_of_web_sockets() {
+        let between = between();
+        let open = || {
+            let mode = RequestMode::WebSocket {
+                protocols: vec![],
+                original_url: url("wss://b.example/chat"),
+            };
+            let (sender, events) = unbounded();
+            let event_sender = ProfiledCallback::new(move |event| {
+                let _ = sender.send(event);
+            });
+            let (_, action_receiver) = generic_channel::lazy_callback();
+            let channels = FetchChannels::WebSocket {
+                event_sender: event_sender.unwrap(),
+                action_receiver,
+            };
+            let request = request("wss://b.example/chat", mode);
+            let passed = between.network(CoreResourceMsg::Fetch(request, channels));
+            (passed, events)
+        };
+        let is_refused = || {
+            let (passed, events) = open();
+            passed.is_none() && matches!(events.recv(), Ok(Ok(WebSocketNetworkEvent::Fail)))
+        };
+        let mut open_sockets: Vec<_> = (0..MOST_SOCKETS).map(|_| open().0.unwrap()).collect();
+        assert!(is_refused());
+        open_sockets.pop();
+        open_sockets.push(open().0.unwrap());
+        assert!(is_refused());
+
+        // They count for all processes, but each one can have a few.
+        assert_eq!(between.running.load(Ordering::Relaxed), MOST_SOCKETS);
+        between.running.fetch_add(MOST_RUNNING, Ordering::Relaxed);
+        open_sockets.truncate(FEW_RUNNING - 1);
+        open_sockets.push(open().0.unwrap());
+        assert!(is_refused());
+        open_sockets.pop();
+        between.running.store(MOST_WITH_FEW, Ordering::Relaxed);
+        assert!(is_refused());
+    }
+
+    /// The page would wait forever for a WebSocket that nobody opens.
+    #[test]
+    fn a_page_hears_of_a_web_socket_that_is_refused() {
+        let between = between();
+        let address = format!("wss://{}example/", "long.".repeat(60));
+        let mode = RequestMode::WebSocket {
+            protocols: vec![],
+            original_url: url(&address),
+        };
+        let (sender, events) = unbounded();
+        let event_sender = ProfiledCallback::new(move |event| {
+            let _ = sender.send(event);
+        });
+        let channels = FetchChannels::WebSocket {
+            event_sender: event_sender.unwrap(),
+            action_receiver: generic_channel::lazy_callback().1,
+        };
+        let message = CoreResourceMsg::Fetch(request(&address, mode), channels);
+        assert!(between.network(message).is_none());
+        assert!(matches!(events.recv(), Ok(Ok(WebSocketNetworkEvent::Fail))));
+    }
+
+    #[test]
+    fn a_panic_only_ends_what_caused_it() {
+        assert!(go_on(|| panic!("no files left")).is_err());
+        assert!(go_on(|| Ok(())).is_ok());
     }
 
     /// Only service workers use these, and the network code keeps a channel for each.
@@ -2884,19 +3082,96 @@ mod tests {
         let heard_of = ImmutableOrigin::new_opaque();
         between.claims.hold_origin(other, &heard_of);
         assert!(ask(heard_of.clone()).is_none());
-        let request = request(OTHER, RequestMode::NoCors).origin(heard_of);
+        let request = request(OTHER, RequestMode::NoCors).origin(heard_of.clone());
         assert!(between.fetch(request).is_none());
+
+        PipelineNamespace::install(PipelineNamespaceId(81));
+        let listen = ScriptToConstellationMessage::NewBroadcastChannelRouter(
+            BroadcastChannelRouterId::new(),
+            GenericCallback::new(|_| {}).unwrap(),
+            heard_of,
+        );
+        let message = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID, listen);
+        between.page.script.send(message).unwrap();
 
         let Between {
             page,
             network,
             claims,
+            constellation,
             ..
         } = between;
         drop(page);
+        assert!(constellation.recv().is_err());
         // Until everything of the process has ended.
         while network.recv().is_ok() {}
         assert!(claims.hold_origin(other, &posts) && claims.hold_origin(other, &loads));
+    }
+
+    /// With a token, the file would outlast its process, and then nobody holds the origin.
+    #[test]
+    fn a_file_without_a_named_origin_has_no_token_for_other_processes() {
+        let between = between();
+        let (id, nameless) = (Uuid::new_v4(), ImmutableOrigin::new_opaque());
+        let make = |origin: &ImmutableOrigin| {
+            let make = FileManagerThreadMsg::PromoteMemory(id, blob("", 5), true, origin.clone());
+            let passed = between.network(CoreResourceMsg::ToFileManager(make));
+            passed.is_some()
+        };
+        let ask = || {
+            let (sender, answer) = generic_channel::channel().unwrap();
+            let ask = FileManagerThreadMsg::GetTokenForFile(id, sender);
+            let passed = between.network(CoreResourceMsg::ToFileManager(ask));
+            (passed.is_some(), answer)
+        };
+        let owner = ScriptEventLoopId::new();
+        assert!(between.claims.hold_file(owner, id, &nameless));
+        for _ in 0..2 {
+            let (passed, answer) = ask();
+            assert!(!passed && answer.recv().unwrap().token.is_none());
+            assert!(!make(&origin(OWN)));
+        }
+
+        // Nor for one that the process has no token for yet.
+        let (new_token_sender, answer) = generic_channel::channel().unwrap();
+        let refresh = CoreResourceMsg::RefreshTokenForFile(BlobTokenRefreshRequest {
+            blob_id: id,
+            new_token_sender,
+        });
+        let (sender, reply) = generic_channel::channel().unwrap();
+        let known = FileManagerThreadMsg::GetTokenForFile(Uuid::new_v4(), sender);
+        let core_thread = &between.page.resources.core_thread;
+        core_thread
+            .send(CoreResourceMsg::ToFileManager(known))
+            .unwrap();
+        let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(_, sender))) =
+            between.network.recv()
+        else {
+            panic!("expected the question for a token");
+        };
+        drop(sender);
+        let tokens = reply.recv().unwrap().refresh_sender;
+        tokens.send(refresh).unwrap();
+        assert!(answer.recv().is_ok());
+        assert!(between.network.try_recv().is_err());
+
+        between.claims.forget_origins(owner);
+        assert!(make(&nameless));
+    }
+
+    #[test]
+    fn a_process_can_not_take_the_file_of_another_one() {
+        let between = between();
+        let (id, owner) = (Uuid::new_v4(), ScriptEventLoopId::new());
+        assert!(between.claims.hold_file(owner, id, &origin(OTHER)));
+        let nameless = ImmutableOrigin::new_opaque();
+        let make = FileManagerThreadMsg::PromoteMemory(id, blob("", 5), true, nameless);
+        assert!(
+            between
+                .network(CoreResourceMsg::ToFileManager(make))
+                .is_none()
+        );
+        assert!(!between.claims.is_foreign_file(owner, id));
     }
 
     #[test]
@@ -2985,7 +3260,7 @@ mod tests {
 
         // Only the thread of the process may wait for the page.
         let (sender, threads) = unbounded();
-        let page = profile_traits::generic_callback::GenericCallback::new(move |_| {
+        let page = ProfiledCallback::new(move |_| {
             let _ = sender.send(thread::current().name().map(str::to_owned));
         })
         .unwrap();
@@ -3312,6 +3587,9 @@ mod tests {
     }
 
     fn file_manager() -> FileManager {
+        // The network code reads files there.
+        static RUNTIME: std::sync::Once = std::sync::Once::new();
+        RUNTIME.call_once(|| std::mem::forget(net::async_runtime::init_async_runtime()));
         let embedder = GenericEmbedderProxy {
             sender: unbounded().0,
             event_loop_waker: Box::new(NoWaker),
@@ -3408,6 +3686,16 @@ mod tests {
         let (id, process) = make_blob(&between, &files);
         let (other_id, _) = make_blob(&between, &files);
         assert!(has_address(&files, id) && has_address(&files, other_id));
+        let can_read = |id| {
+            let (sender, answer) = std::sync::mpsc::channel();
+            let page = ProfiledCallback::new(move |part| {
+                let _ = sender.send(matches!(part, Ok(Ok(_))));
+            });
+            let read = FileManagerThreadMsg::ReadFile(page.unwrap(), id, origin(OWN));
+            files.handle(read);
+            answer.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+        assert!(can_read(id));
 
         // Something still loads one of them.
         let (sender, token) = generic_channel::channel().unwrap();
@@ -3426,6 +3714,8 @@ mod tests {
             }
         }
         assert!(!has_address(&files, id) && !has_address(&files, other_id));
+        // What is left is only for that load.
+        assert!(!can_read(id));
 
         // There is room for as much as a process can have only after the load has ended.
         let all = |id| {
@@ -3502,7 +3792,7 @@ mod tests {
             index: Epoch(0),
         };
         let (sender, answered) = unbounded();
-        let page = profile_traits::generic_callback::GenericCallback::new(move |answer| {
+        let page = ProfiledCallback::new(move |answer| {
             let _ = sender.send(answer.is_ok());
         });
         let question = FileManagerThreadMsg::SelectFiles(control, request, page.unwrap());

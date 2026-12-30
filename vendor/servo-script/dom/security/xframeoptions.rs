@@ -9,7 +9,6 @@ use net_traits::fetch::headers::get_decode_and_split_header_name;
 use rustc_hash::FxHashSet;
 use servo_url::MutableOrigin;
 
-use crate::dom::node::NodeTraits;
 use crate::dom::window::Window;
 
 /// <https://html.spec.whatwg.org/multipage/#check-a-navigation-response%027s-adherence-to-x-frame-options>
@@ -20,7 +19,7 @@ pub(crate) fn check_a_navigation_response_adherence_to_x_frame_options(
     headers: Option<&Serde<HeaderMap>>,
 ) -> bool {
     // Step 1. If navigable is not a child navigable, then return true.
-    if window.window_proxy().parent().is_none() {
+    if window.parent_info().is_none() {
         return true;
     }
     // Step 2. For each policy of cspList:
@@ -71,25 +70,12 @@ pub(crate) fn check_a_navigation_response_adherence_to_x_frame_options(
     }
     // Step 9. If xFrameOptions[0] is "sameorigin", then:
     if first_item == "sameorigin" {
-        let mut window_proxy = window.window_proxy();
+        // Step 9.1. Let containerDocument be navigable's container document.
         // Step 9.2. While containerDocument is not null:
-        while let Some(container_element) = window_proxy.frame_element() {
-            // Step 9.1. Let containerDocument be navigable's container document.
-            let container_document = container_element.owner_document();
-            // Step 9.2.1. If containerDocument's origin is not same origin with destinationOrigin, then return false.
-            if !container_document.origin().same_origin(destination_origin) {
-                return false;
-            }
-            // Step 9.2.2. Set containerDocument to containerDocument's container document.
-            window_proxy = container_document.window().window_proxy()
-        }
-        // If the `frame_element` is None, it could be two options:
-        // 1. There is no parent, in which case we are top-level. We can stop the loop
-        // 2. There is a parent, but it isn't same origin. Therefore, we need to double
-        //    check here that we actually cover this case.
-        if window_proxy.parent().is_some() {
-            return false;
-        }
+        // Step 9.2.1. If containerDocument's origin is not same origin with destinationOrigin, then return false.
+        // Step 9.2.2. Set containerDocument to containerDocument's container document.
+        let mut around = window.origins_around().into_iter();
+        return around.all(|origin| origin == *destination_origin.immutable());
     }
     // Step 10. Return true.
     true

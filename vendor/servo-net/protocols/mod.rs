@@ -234,7 +234,10 @@ pub fn is_url_potentially_trustworthy(
     protocol_registry: &ProtocolRegistry,
     url: &ServoUrl,
 ) -> bool {
-    url.is_potentially_trustworthy() || protocol_registry.is_secure(url.scheme())
+    url.is_potentially_trustworthy() ||
+        protocol_registry.is_secure(url.scheme()) ||
+        // It never leaves the browser, also if the page has no origin with a name.
+        url.scheme() == "blob"
 }
 
 pub fn range_not_satisfiable_error(response: &mut Response) {

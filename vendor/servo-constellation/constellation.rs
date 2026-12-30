@@ -359,8 +359,11 @@ pub struct Constellation<STF, SWF> {
     /// Which drawing messages of page processes are allowed.
     pub(crate) paint_rules: PaintRules,
 
-    /// How many requests of all page processes are running.
+    /// How many requests and WebSockets of all page processes are running.
     pub(crate) running_requests: Arc<AtomicUsize>,
+
+    /// How many requests of all page processes wait.
+    pub(crate) waiting_requests: Arc<AtomicUsize>,
 
     /// What the person did, for messages of page processes that need it.
     person_input: PersonInput,
@@ -765,6 +768,7 @@ where
                     port_rules: Default::default(),
                     paint_rules: PaintRules::new(state.paint_proxy.clone()),
                     running_requests: Arc::default(),
+                    waiting_requests: Arc::default(),
                     person_input: Default::default(),
                     early_messages: Default::default(),
                     evaluations: Default::default(),
@@ -5579,16 +5583,16 @@ where
             Some(browsing_context) => browsing_context.pipeline_id,
         };
         // The page there checks this too, but only after its process has the message.
+        let (source_webview, from) = match self.pipelines.get(&source_pipeline) {
+            Some(pipeline) => (pipeline.webview_id, pipeline.event_loop.id()),
+            None => return warn!("{}: PostMessage from closed pipeline", source_pipeline),
+        };
         if self
-            .process_for_message(browsing_context_id, origin.as_ref())
+            .process_for_message(from, browsing_context_id, origin.as_ref())
             .is_none()
         {
             return warn!("{browsing_context_id}: PostMessage for another site");
         }
-        let source_webview = match self.pipelines.get(&source_pipeline) {
-            Some(pipeline) => pipeline.webview_id,
-            None => return warn!("{}: PostMessage from closed pipeline", source_pipeline),
-        };
 
         let browsing_context_for_pipeline = |pipeline_id| {
             self.pipelines
@@ -6850,6 +6854,8 @@ where
         let new_pipeline_id = frame_tree.pipeline.id;
 
         debug!("{}: Sending frame tree", browsing_context_id);
+        self.paint_rules
+            .main_page_shown(webview_id, new_pipeline_id);
         self.paint_proxy
             .send(PaintMessage::SetFrameTreeForWebView(webview_id, frame_tree));
 

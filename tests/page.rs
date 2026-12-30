@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -2863,6 +2863,8 @@ fn flood(
     }
     // "Going away", the same as the browser said.
     let _ = connection.write_all(&[0x88, 2, 3, 0xe9]);
+    // The browser waits for this a while.
+    let _ = connection.shutdown(Shutdown::Write);
 }
 
 /// The ids of the page processes.
@@ -3403,6 +3405,39 @@ fn pages_with_rules_open_in_a_sandbox() {
     assert_eq!(said, ["far", "own"]);
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+fn x_frame_options_are_about_every_page_around() {
+    let said = visit(
+        "x-frame-options",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/same?own"></iframe><iframe src="FAR/same?far"></iframe>
+                <iframe src="/denied"></iframe><iframe src="FAR/around"></iframe>
+                <script>SAY setTimeout(() => say("end"), 4000);</script>"#,
+            ),
+            (
+                "/around",
+                "Content-Type: text/html",
+                r#"<iframe src="OWN/same?inside"></iframe><script>SAY say("around");</script>"#,
+            ),
+            (
+                "/same",
+                "Content-Type: text/html\r\nX-Frame-Options: SAMEORIGIN",
+                "<script>SAY say(location.search.slice(1));</script>",
+            ),
+            (
+                "/denied",
+                "Content-Type: text/html\r\nX-Frame-Options: DENY",
+                "<script>SAY say('denied');</script>",
+            ),
+        ],
+    );
+    assert_eq!(said, ["around", "own"]);
+}
+
 /// The frames are still loading when the forms are sent to them.
 #[test]
 #[ignore = "opens a browser window"]
@@ -3526,6 +3561,32 @@ fn a_large_file_waits_in_its_page_until_a_server_takes_it() {
         )],
     );
     assert_eq!(said, ["waiting", "arrived"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn closed_sockets_make_room_for_others() {
+    let said = say_in_order(
+        "many-sockets",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<script>SAY (async () => {
+                let opened = 0;
+                for (let count = 0; count < 150; count++) {
+                    await new Promise(done => {
+                        const socket = new WebSocket("OWN/socket");
+                        socket.onopen = () => { opened++; socket.close(); };
+                        socket.onclose = done;
+                    });
+                }
+                await say("opened-" + opened);
+                say("end");
+            })();</script>"#,
+        )],
+    );
+    // The server says something for each one as well.
+    assert!(said.contains(&"opened-150".to_owned()), "{said:?}");
 }
 
 /// Opens a WebSocket, and another one when it's closed.
@@ -4392,6 +4453,139 @@ fn a_busy_frame_does_not_hold_up_the_page_around_it() {
     assert_eq!(said, ["right", "alive"]);
 }
 
+/// The page around the frames is only in the history when their pages arrive.
+/// The scripts of a page may not run while it's in the history, but it loads when it comes back.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_frame_knows_who_is_around_it_while_that_page_is_in_the_history() {
+    let said = say_in_order(
+        "left-around",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+                let left = false;
+                onpageshow = async () => {
+                    if (left) {
+                        await wait(1500);
+                        return say("end");
+                    }
+                    left = true;
+                    for (const path of ["/slow_closed", "/slow_denied", "/slow_open"]) {
+                        const frame = document.createElement("iframe");
+                        frame.src = path;
+                        document.body.append(frame);
+                    }
+                    await wait(300);
+                    location = "/away";
+                };</script>"#,
+            ),
+            ("/slow_closed", "Location: FAR/closed", ""),
+            ("/slow_denied", "Location: FAR/denied", ""),
+            ("/slow_open", "Location: FAR/open", ""),
+            (
+                "/closed",
+                "Content-Type: text/html\r\nContent-Security-Policy: frame-ancestors 'none'",
+                "<body onload=\"new Image().src = 'OWN/say?shown'\">",
+            ),
+            (
+                "/denied",
+                "Content-Type: text/html\r\nX-Frame-Options: DENY",
+                "<body onload=\"new Image().src = 'OWN/say?denied'\">",
+            ),
+            (
+                "/open",
+                "Content-Type: text/html",
+                r#"<body onload="const right = [...location.ancestorOrigins].join() === 'OWN';
+                new Image().src = 'OWN/say?' + (right ? 'right' : 'wrong')">"#,
+            ),
+            (
+                "/away",
+                "Content-Type: text/html",
+                "<script>SAY wait(2500).then(() => history.back());</script>",
+            ),
+        ],
+    );
+    assert_eq!(said, ["right"]);
+}
+
+/// The worker has started to load when its address ends.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_sandboxed_page_can_start_a_worker_from_a_blob() {
+    let said = say_in_order(
+        "sandboxed-worker",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe sandbox="allow-scripts" src="/frame"></iframe>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                const address = URL.createObjectURL(new Blob(["postMessage('works')"]));
+                const worker = new Worker(address);
+                URL.revokeObjectURL(address);
+                worker.onmessage = ({ data }) => { say(data); say("end"); };
+                worker.onerror = () => { say("fails"); say("end"); };</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["works"]);
+}
+
+/// In the encoding of another page, text can become a script.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_frame_only_has_the_encoding_of_a_page_of_its_own_origin() {
+    let said = visit(
+        "encoding",
+        &[
+            (
+                "/",
+                "Content-Type: text/html; charset=iso-2022-jp",
+                r#"<iframe src="/plain?own"></iframe><iframe src="NEAR/plain?near"></iframe>
+                <iframe src="/moves"></iframe>
+                <script>SAY onload = () => setTimeout(() => say("end"), 2000);</script>"#,
+            ),
+            ("/moves", "Location: NEAR/plain?moved", ""),
+            (
+                "/plain",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                const isJapanese = document.characterSet === "ISO-2022-JP";
+                say(location.search.slice(1) + "-" + isJapanese);</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["moved-false", "near-false", "own-true"]);
+}
+
+/// The new page asks for something from an `http` address.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_new_page_in_a_tab_only_has_its_own_rules_for_insecure_requests() {
+    let said = say_in_order(
+        "insecure",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: upgrade-insecure-requests",
+                r#"<script>onload = () => { location = "FAR/after"; };</script>"#,
+            ),
+            (
+                "/after",
+                "Content-Type: text/html",
+                r#"<script>SAY say("works"); say("end");</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["works"]);
+}
+
 /// Another page on the same site has the address.
 #[test]
 #[ignore = "opens a browser window"]
@@ -4446,7 +4640,10 @@ fn a_request_with_keepalive_goes_on_after_its_page() {
                 "Content-Type: text/html",
                 r#"<iframe src="/frame"></iframe><script>SAY
                 onmessage = async () => {
-                    await wait(300);
+                    let heard = "";
+                    while (!heard.includes("slow-false") || !heard.includes("slow-true")) {
+                        heard = await (await fetch("/heard")).text();
+                    }
                     document.querySelector("iframe").remove();
                     await wait(3000);
                     say("end");
@@ -4658,18 +4855,18 @@ fn the_browser_goes_on_after_it_had_no_files_left() {
             "/",
             "Content-Type: text/html",
             r#"<body>text<script>SAY
-            const open = async src => {
+            const open = async (src, time) => {
                 const frame = document.createElement("iframe");
                 frame.src = src;
                 document.body.append(frame);
-                await wait(1000);
+                await wait(time);
             };
             onload = async () => {
                 // Afterwards a new frame needs no other files in the browser than its process.
-                await open("/frame");
+                await open("/frame", 1000);
                 await say("end");
                 await wait(1000);
-                for (;;) await open("FAR/frame");
+                for (;;) await open("FAR/frame", 200);
             };</script>"#,
         )],
         |browser| {
@@ -4677,6 +4874,12 @@ fn the_browser_goes_on_after_it_had_no_files_left() {
             let limit = limit_files(browser, 3);
             std::thread::sleep(Duration::from_secs(5));
             assert_eq!(page_processes(browser).len(), before);
+            // Each channel of a new process can be the one that gets no file.
+            for room in 0..60 {
+                let files = std::fs::read_dir(format!("/proc/{}/fd", browser.0.id())).unwrap();
+                limit_files(browser, files.count() as u64 + room);
+                std::thread::sleep(Duration::from_millis(250));
+            }
             limit_files(browser, limit);
             let start = Instant::now();
             while page_processes(browser).len() == before
