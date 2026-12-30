@@ -2422,6 +2422,54 @@ fn a_page_that_is_not_kept_opens_again_after_a_quick_return() {
     ];
     let said = follow_steps("return-around", "127.0.0.1", false, &steps, 1);
     assert_eq!(said, ["5,OTHER/page/frame,3,null"]);
+
+    // The step back to it leads the frame to its other page, which is still there.
+    let steps = [
+        Step::Page(
+            "onpageshow = async () => { await wait(3000); history.go(2); };
+             location = '/page/around';",
+        ),
+        Step::Page(
+            "const frame = document.createElement('iframe'); frame.src = 'OTHER/page/frame';
+             document.body.append(frame);",
+        ),
+        Step::Page(in_frame),
+        Step::Page("onpageshow = async () => { await wait(3000); say(); }; history.go(-2)"),
+    ];
+    let said = follow_steps("return-to-other", "127.0.0.1", false, &steps, 1);
+    assert_eq!(said, ["4,FIRST/page/second,3,null"]);
+
+    // The frame's page is gone already when the step away leads the frame to it.
+    let around = "const frame = document.createElement('iframe'); frame.src = 'OTHER/page/frame';
+         document.body.append(frame);";
+    let steps = [
+        Step::Page(
+            "onpageshow = async () => { await wait(3000); history.forward(); };
+             location = '/page/around';",
+        ),
+        Step::Page(around),
+        Step::Page(in_frame),
+        Step::Page("await wait(3000); history.go(-2)"),
+        // This one comes while the page around it isn't shown.
+        Step::Page(""),
+        SAY,
+    ];
+    let said = follow_steps("return-to-gone", "127.0.0.1", false, &steps, 1);
+    assert_eq!(said, ["6,OTHER/page/frame,3,null"]);
+
+    // It's still loading when another step leads the frame to its other page.
+    let steps = [
+        Step::Page(
+            "onpageshow = async () => { await wait(3000); history.go(2); };
+             location = '/page/around';",
+        ),
+        Step::Page(around),
+        Step::Page(in_frame),
+        Step::Page("await wait(3000); history.go(-2); await wait(12000); say()"),
+        Step::Late(""),
+    ];
+    let said = follow_steps("return-before-load", "127.0.0.1", false, &steps, 1);
+    assert_eq!(said, ["4,FIRST/page/second,3,null"]);
 }
 
 #[test]
@@ -3190,7 +3238,8 @@ fn say_and_look<T>(
                 let _ = sender.send(said.to_owned());
             }
             if path.contains("slow") {
-                std::thread::sleep(Duration::from_secs(1));
+                let seconds = if path.contains("slower") { 4 } else { 1 };
+                std::thread::sleep(Duration::from_secs(seconds));
             }
             if path == "/only-once" && heard.lock().unwrap().contains("only-once") {
                 std::thread::sleep(Duration::from_secs(60));
@@ -5942,13 +5991,14 @@ fn the_next_page_does_not_wait_for_old_pictures() {
 /// Presses the keys for this text on an English keyboard, while others are held down.
 #[cfg(target_os = "linux")]
 fn write(browser: &Browser, held: &[u8], text: &str) {
-    const ROWS: [(u8, &str); 6] = [
+    const ROWS: [(u8, &str); 7] = [
         (9, "\x1b1234567890"),
         (23, "\tqwertyuiop"),
         (36, "\n"),
         (38, "asdfghjkl;"),
         (52, "zxcvbnm,./"),
         (65, " "),
+        (113, "←"),
     ];
     let (display, root) = browser.1.connect();
     let window = window_of(&display, root, browser.0.id()).unwrap();
@@ -6470,31 +6520,281 @@ fn the_loading_line_ends_if_there_is_nothing_to_show() {
     ];
     say_and_look("tabs-line", pages.leak(), |browser| {
         let address = other_address(&Titles::new(browser));
-        let (display, root) = browser.1.connect();
-        let window = window_of(&display, root, browser.0.id()).unwrap();
-        // The line starts at the left, and only gets to the right when a page is there.
-        let wait_for_line = |is_there: bool| {
-            let end = Instant::now() + Duration::from_secs(20);
-            loop {
-                let [left, right] = [5, 700].map(|x| {
-                    let line = BAR - 2;
-                    let ink = display.get_image(ImageFormat::Z_PIXMAP, window, x, line, 1, 1, !0);
-                    ink.unwrap().reply().unwrap().data
-                });
-                if (left != right) == is_there {
-                    return;
-                }
-                assert!(Instant::now() < end, "{is_there}: {left:?} {right:?}");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        };
-        wait_for_line(false);
+        wait_for_line(browser, false);
         write(browser, CONTROL, "l");
         let nothing = address.replace("/other", "/nothingslow");
         write(browser, &[], &format!("{nothing}\n"));
-        wait_for_line(true);
-        wait_for_line(false);
+        wait_for_line(browser, true);
+        wait_for_line(browser, false);
     });
+}
+
+/// The line starts at the left, and only gets to the right when a page is there.
+#[cfg(target_os = "linux")]
+fn wait_for_line(browser: &Browser, is_there: bool) {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let [left, right] = [5, 700].map(|x| {
+            let line = BAR - 2;
+            let ink = display.get_image(ImageFormat::Z_PIXMAP, window, x, line, 1, 1, !0);
+            ink.unwrap().reply().unwrap().data
+        });
+        if (left != right) == is_there {
+            return;
+        }
+        assert!(Instant::now() < end, "{is_there}: {left:?} {right:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The page that someone leaves still waits for a picture.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_loading_line_ends_after_going_back() {
+    let html = "Content-Type: text/html";
+    let first = r#"<script>onload = () => setTimeout(() => {
+            if (!sessionStorage.seen) {
+                sessionStorage.seen = "yes";
+                location = "FAR/picture";
+            }
+        }, 100);</script>"#;
+    let picture = r#"<script>SAY
+        say("only-once").then(() => document.body.append(
+            Object.assign(new Image(), { src: "/only-once" })));
+        setTimeout(() => say("end"), 1000);</script><body><img src="/slow">"#;
+    let pages = vec![("/", html, first), ("/picture", html, picture)];
+    say_and_look("line-after-back", pages.leak(), |browser| {
+        wait_for_line(browser, true);
+        write(browser, &[64], "←");
+        wait_for_line(browser, false);
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_loading_line_ends_when_a_load_is_given_up() {
+    let html = "Content-Type: text/html";
+    let page = r#"<title>NEAR/slower first got ()</title><script>SAY
+        onload = () => setTimeout(() => say("end"), 100);</script>"#;
+    // F5 instead of the address that the person has typed.
+    let pages = vec![("/", html, page), ("/slower", html, "")];
+    say_and_look("line-after-f5", pages.leak(), |browser| {
+        let address = other_address(&Titles::new(browser));
+        wait_for_line(browser, false);
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{address}\n"));
+        wait_for_line(browser, true);
+        type_keys(browser, &[71]);
+        wait_for_line(browser, false);
+    });
+
+    // Back to another place in the page instead of F5.
+    let page = r#"<script>SAY
+        onload = () => setTimeout(() => {
+            history.pushState(null, "", "/slower");
+            say("end");
+        }, 100);</script>"#;
+    let pages = vec![("/", html, page), ("/slower", html, "")];
+    say_and_look("line-after-place", pages.leak(), |browser| {
+        wait_for_line(browser, false);
+        type_keys(browser, &[71]);
+        wait_for_line(browser, true);
+        write(browser, &[64], "←");
+        wait_for_line(browser, false);
+    });
+}
+
+/// What the page area shows now, as blue, green and red.
+#[cfg(target_os = "linux")]
+fn color(browser: &Browser) -> [u8; 3] {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 300, 300, 1, 1, !0);
+    pixel.unwrap().reply().unwrap().data[..3]
+        .try_into()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_color(browser: &Browser, expected: [u8; 3]) {
+    let end = Instant::now() + Duration::from_secs(20);
+    while color(browser) != expected {
+        assert!(Instant::now() < end, "it is still {:?}", color(browser));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// It asked for these steps before, and its server answers after that.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_does_not_come_back_by_itself() {
+    let html = "Content-Type: text/html";
+    // The browser doesn't keep this page, so it asks for it again.
+    let first = r#"<title>first</title><body style="background: red"><script>
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => location = "/steps", 100);</script>"#;
+    let steps = r#"<title>NEAR/other first got ()</title><script>SAY
+        onload = () => setTimeout(() => say("end").then(() => {
+            history.back();
+            for (let i = 0; i < 9; i++) {
+                history.forward();
+                history.back();
+            }
+        }), 100);</script>"#;
+    let other = r#"<title>other</title><body style="background: lime">"#;
+    let pages = vec![
+        ("/slower", html, first),
+        ("/steps", html, steps),
+        ("/other", html, other),
+    ];
+    // The person types another address.
+    say_and_look("left-by-address", pages.leak(), |browser| {
+        let address = other_address(&Titles::new(browser));
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{address}\n"));
+        wait_for_color(browser, LIME);
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(color(browser), LIME, "the page came back");
+    });
+
+    // The page goes back to another one by itself, and wants to be shown again after that.
+    let other = r#"<body style="background: lime"><script>
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => {
+            if (!sessionStorage.seen) {
+                sessionStorage.seen = "yes";
+                location = "/slower";
+            }
+        }, 100);</script>"#;
+    let back = r#"<body style="background: red"><script>SAY
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => say("end").then(() => {
+            history.back();
+            history.forward();
+        }), 100);</script>"#;
+    let pages = vec![("/", html, other), ("/slower", html, back)];
+    say_and_look("left-by-itself", pages.leak(), |browser| {
+        wait_for_color(browser, LIME);
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(color(browser), LIME, "the page came back");
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_newest_choice_of_the_person_wins() {
+    let html = "Content-Type: text/html";
+    let slow = r#"<body style="background: red">"#;
+    let other = r#"<body style="background: lime">"#;
+    // The page only follows the click later in the second case.
+    for (time, expected) in [(0, LIME), (2000, RED)] {
+        let first = r#"<title>NEAR/other first got ()</title><script>SAY
+            onclick = () => setTimeout(() => location = "/other", TIME);
+            onload = () => setTimeout(() => say("end"), 500);</script>"#;
+        let first = first.replace("TIME", &time.to_string()).leak();
+        let pages = vec![
+            ("/", html, &*first),
+            ("/other", html, other),
+            ("/slower", html, slow),
+        ];
+        say_and_look("newest-choice", pages.leak(), |browser| {
+            let address = other_address(&Titles::new(browser)).replace("/other", "/slower");
+            let write_address = || {
+                write(browser, CONTROL, "l");
+                write(browser, &[], &format!("{address}\n"));
+            };
+            if time == 0 {
+                write_address();
+                std::thread::sleep(Duration::from_millis(500));
+                click(browser, 300, 300);
+            } else {
+                click(browser, 300, 300);
+                write_address();
+            }
+            wait_for_color(browser, expected);
+        });
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_hidden_tab_does_not_empty_the_window() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>NEAR/other first got ()</title><body style="background: lime">
+        <script>SAY onload = () => say("end");</script>"#;
+    // These two take turns, without loading again.
+    let other = r#"<title>other</title><body style="background: red"><script>
+        onpageshow = ({ persisted }) => {
+            if (persisted) history.forward();
+            else setTimeout(() => location = "/next", 100);
+        };</script>"#;
+    let next = r#"<title>next</title><body style="background: red"><script>
+        onpageshow = () => history.back();</script>"#;
+    let pages = vec![
+        ("/", html, first),
+        ("/other", html, other),
+        ("/next", html, next),
+    ];
+    say_and_look("hidden-tab", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let address = other_address(&titles);
+        write(browser, CONTROL, "t");
+        write(browser, &[], &format!("{address}\n"));
+        titles.wait_for(|title| title.contains("next"));
+        write(browser, CONTROL, "1");
+        wait_for_color(browser, LIME);
+        let empty = (0..100).filter(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            color(browser) != LIME
+        });
+        assert!(empty.count() < 5, "the window is empty");
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_file_can_be_loaded_again_after_another_page() {
+    let temporary = temporary_folder("reloaded-file");
+    let file = temporary.join("file.html");
+    let page = "<script>document.title = `file ${Date.now()} END`;</script>";
+    std::fs::write(&file, page).unwrap();
+    let (port, server) = listen();
+    handle_connections(server, move |mut connection| {
+        let mut line = String::new();
+        let _ = BufReader::new(connection.try_clone().unwrap()).read_line(&mut line);
+        let _ = write!(
+            connection,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 20\r\n\
+             Connection: close\r\n\r\n<title>other</title>"
+        );
+    });
+    let browser = Browser::open(&format!("file://{}", file.display()), &temporary);
+    let titles = Titles::new(&browser);
+    let is_file = |title: &str| title.contains("file ") && title.contains(" END");
+    let first = titles.wait_for(is_file).pop().unwrap();
+    write(&browser, CONTROL, "l");
+    write(&browser, &[], &format!("http://localhost:{port}/\n"));
+    titles.wait_for(|title| title.contains("other"));
+    write(&browser, &[64], "←");
+    let back = titles.wait_for(is_file).pop().unwrap();
+    assert_eq!(back, first, "the file was kept");
+    type_keys(&browser, &[71]);
+    let again = titles.wait_for(|title| is_file(title) && title != first);
+    assert!(
+        is_file(again.last().expect("nothing happened")),
+        "{again:?}"
+    );
+    wait_for_line(&browser, false);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
 }
 
 #[test]

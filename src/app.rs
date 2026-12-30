@@ -683,8 +683,11 @@ impl WebViewDelegate for Browser {
         self.is_changed.set(true);
     }
 
-    fn notify_load_status_changed(&self, page: WebView, _: LoadStatus) {
-        if let Some(tab) = self.tabs.borrow_mut().of(&page) {
+    fn notify_load_status_changed(&self, page: WebView, status: LoadStatus) {
+        // The page before can still finish while the tab waits for the next one.
+        if status == LoadStatus::Started
+            && let Some(tab) = self.tabs.borrow_mut().of(&page)
+        {
             tab.is_waiting = false;
         }
         self.is_changed.set(true);
@@ -727,7 +730,9 @@ impl WebViewDelegate for Browser {
 
     fn request_navigation(&self, page: WebView, request: NavigationRequest) {
         let opened = (self.tabs.borrow_mut().of(&page)).and_then(|tab| tab.opened.clone());
-        if policy::page_may_navigate_to(&request.url, opened.as_ref()) {
+        // A file that is shown can be loaded again, also after the person was somewhere else.
+        let is_same = page.url().as_ref() == Some(&request.url);
+        if is_same || policy::page_may_navigate_to(&request.url, opened.as_ref()) {
             request.allow();
         } else {
             let address = shown_text::clean(request.url.as_str(), 1000);

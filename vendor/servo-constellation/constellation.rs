@@ -112,9 +112,9 @@ use embedder_traits::resources::ResourceBytes;
 use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
-    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
+    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EmbedderProxy, FocusSequenceNumber,
     GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
-    JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
+    JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, LoadStatus, MediaSessionActionType,
     MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
     NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
     WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
@@ -692,6 +692,9 @@ const LONGEST_BACKTRACE: usize = 256 * 1024;
 
 /// How many entries the history of a tab has, so that a page can't fill the memory with them.
 const MOST_HISTORY_ENTRIES: usize = 50;
+
+/// How many history steps that pages asked for can wait in a tab.
+const MOST_WAITING_STEPS: usize = 50;
 
 /// How many sites a page can have that are only loaded over HTTPS because it asked for that.
 const MOST_UPGRADED_SITES: usize = 1000;
@@ -1532,6 +1535,7 @@ where
                     load_data.headers.extend(url_request.headers);
                 }
 
+                self.forget_choices_in(webview_id);
                 let ctx_id = BrowsingContextId::from(webview_id);
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
@@ -4794,6 +4798,7 @@ where
                             webview_id,
                             WebDriverLoadStatus::NavigationStop,
                         );
+                        self.notify_if_tab_has_loaded(webview_id);
                     }
                     // If the navigation is refused, and this concerns an iframe,
                     // we need to take it out of it's "delaying-load-events-mode".
@@ -4911,16 +4916,26 @@ where
             },
             None => {
                 // The newest load wins, but a page can't stop one that it didn't ask for, such as
-                // when the person wants to leave it.
-                if starter == LoadStarter::Page && self.is_loading_for_person(webview_id) {
+                // when the person wants to leave it. A click there after that is newer, of course.
+                if starter == LoadStarter::Page &&
+                    !load_data.has_transient_activation &&
+                    self.is_loading_for_person(webview_id)
+                {
                     return None;
                 }
+                self.drop_waiting_steps(webview_id);
                 self.return_to_shown_page(webview_id);
                 let superseded_pending_changes = self
                     .webviews
                     .get_mut(&webview_id)
                     .map(|webview| {
-                        webview.remove_pending_changes_for_browsing_context_id(browsing_context_id)
+                        let changes = webview
+                            .remove_pending_changes_for_browsing_context_id(browsing_context_id);
+                        if !changes.is_empty() {
+                            // The window may still wait for the page that doesn't come.
+                            webview.shown_history = None;
+                        }
+                        changes
                     })
                     .unwrap_or_default();
                 for change in superseded_pending_changes {
@@ -4971,6 +4986,59 @@ where
         }
     }
 
+    /// The person goes elsewhere with the browser's own buttons or its bar. So pages of the tab can't
+    /// say any more that an earlier click was for something else.
+    fn forget_choices_in(&mut self, webview_id: WebViewId) {
+        for page in self.pipelines.values() {
+            if page.webview_id == webview_id {
+                self.person_input
+                    .take_choice(page.event_loop.id(), Instant::now());
+            }
+        }
+        for (page, navigation) in &mut self.pending_approval_navigations {
+            if self
+                .pipelines
+                .get(page)
+                .is_none_or(|page| page.webview_id != webview_id)
+            {
+                continue;
+            }
+            let others = [&mut navigation.next, &mut navigation.before];
+            for other in others.into_iter().flatten() {
+                other.load_data.has_transient_activation = false;
+            }
+            navigation.load_data.has_transient_activation = false;
+        }
+    }
+
+    /// Forgets the history steps that a page asked for and that wait for others. They were meant for
+    /// what the tab showed then, and the page may be gone.
+    fn drop_waiting_steps(&mut self, webview_id: WebViewId) {
+        let steps = self
+            .webviews
+            .get_mut(&webview_id)
+            .map(|webview| std::mem::take(&mut webview.session_history_traversal_request_queue));
+        for step in steps.into_iter().flatten() {
+            self.notify_embedder_of_completed_session_history_traversal_request(&step);
+        }
+    }
+
+    /// The window only hears from pages that load. So if the tab goes back to one that has loaded,
+    /// or stays there, it has to be told.
+    fn notify_if_tab_has_loaded(&self, webview_id: WebViewId) {
+        let shown = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+            .and_then(|context| self.pipelines.get(&context.pipeline_id));
+        if shown.is_some_and(|page| page.load_finished) {
+            self.embedder_proxy
+                .send(EmbedderMsg::NotifyLoadStatusChanged(
+                    webview_id,
+                    LoadStatus::Complete,
+                ));
+        }
+    }
+
     /// Whether the whole tab loads something that no page asked for.
     fn is_loading_for_person(&self, webview_id: WebViewId) -> bool {
         self.webviews.get(&webview_id).is_some_and(|webview| {
@@ -5010,7 +5078,20 @@ where
         }
     }
 
-    /// Loads the page of a tab or frame again if it's gone, unless another one is on its way.
+    /// Loads the pages of frames again that are gone, now that the page around them is shown.
+    fn open_closed_frames_of(&mut self, webview_id: WebViewId, browsing_context_id: BrowsingContextId) {
+        let frames: Vec<_> = self
+            .all_descendant_browsing_contexts_iter(browsing_context_id)
+            .filter(|context| context.closed.is_some())
+            .map(|context| context.id)
+            .collect();
+        for frame in frames {
+            self.open_closed_page(webview_id, frame);
+        }
+    }
+
+    /// Loads the page of a tab or frame again if it's gone, unless another one is on its way. The
+    /// scripts of a frame don't run in a page that isn't shown, so there it has to wait.
     fn open_closed_page(&mut self, webview_id: WebViewId, browsing_context_id: BrowsingContextId) {
         let is_loading = self.webviews.get(&webview_id).is_some_and(|webview| {
             webview
@@ -5020,6 +5101,9 @@ where
         });
         if !is_loading &&
             let Some(context) = self.browsing_contexts.get(&browsing_context_id) &&
+            context
+                .parent_pipeline_id
+                .is_none_or(|parent| self.get_activity(parent) == DocumentActivity::FullyActive) &&
             let Some(closed) = context.closed.clone()
         {
             let entry = NeedsToReload::Yes(context.pipeline_id, closed);
@@ -5067,11 +5151,14 @@ where
             !self.webview_is_navigating(webview_id)
         {
             self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+        }
+        if change.browsing_context_id == webview_id {
             // The window may still wait for the page.
             if let Some(webview) = self.webviews.get_mut(&webview_id) {
                 webview.shown_history = None;
             }
             self.notify_history_changed(webview_id);
+            self.notify_if_tab_has_loaded(webview_id);
         }
 
         if let Some(webview) = self.webviews.get_mut(&webview_id) {
@@ -5205,6 +5292,11 @@ where
         } {
             // The person is leaving the page that asks. It mustn't bring them back afterwards.
             return;
+        } else if webview.session_history_traversal_request_queue.len() >= MOST_WAITING_STEPS {
+            return;
+        }
+        if traversal_request.source == HistoryTraversalSource::Embedder {
+            self.forget_choices_in(webview_id);
         }
         for request in given_up {
             self.notify_embedder_of_completed_session_history_traversal_request(&request);
@@ -5371,19 +5463,16 @@ where
                     .replace
                     .as_ref()
                     .filter(|entry| entry.alive_pipeline_id().is_none());
+                // The history has moved past the entry that loads.
+                let is_passed = matches!(entry, Some(NeedsToReload::Yes(id, _)) if
+                    url_to_load.contains_key(id) ||
+                        browsing_context_changes.contains_key(&change.browsing_context_id));
                 let ends = match traversal_request.source {
-                    HistoryTraversalSource::Embedder => {
-                        is_whole_tab ||
-                            matches!(entry, Some(NeedsToReload::Yes(id, _)) if
-                                url_to_load.contains_key(id) ||
-                                    browsing_context_changes
-                                        .contains_key(&change.browsing_context_id))
+                    HistoryTraversalSource::Embedder => is_whole_tab || is_passed,
+                    HistoryTraversalSource::Script if is_whole_tab => {
+                        is_left && webview.load_by_page == Some(change.new_pipeline_id)
                     },
-                    HistoryTraversalSource::Script => {
-                        is_whole_tab &&
-                            is_left &&
-                            webview.load_by_page == Some(change.new_pipeline_id)
-                    },
+                    HistoryTraversalSource::Script => is_passed,
                 };
                 if !ends {
                     continue;
@@ -5408,6 +5497,7 @@ where
 
         // If the whole tab goes to another page, nobody waits for the frames of the one before.
         let is_left = browsing_context_changes.contains_key(&whole_tab);
+        let changed: Vec<_> = browsing_context_changes.keys().copied().collect();
         let pipelines_awaiting_activation: FxHashSet<_> = browsing_context_changes
             .drain()
             .filter_map(|(browsing_context_id, mut pipeline_reloader)| {
@@ -5423,6 +5513,10 @@ where
                 .filter(|_| !is_left || browsing_context_id == whole_tab)
             })
             .collect();
+        // Only now, because this step may have led some of the frames to other pages.
+        for browsing_context_id in changed {
+            self.open_closed_frames_of(webview_id, browsing_context_id);
+        }
 
         for (pipeline_id, (history_state_id, url)) in pipeline_changes.drain() {
             self.update_pipeline_history_state(pipeline_id, history_state_id, url);
@@ -5473,6 +5567,7 @@ where
             // Otherwise do it manually.
             if !self.webview_is_navigating(webview_id) {
                 self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+                self.notify_if_tab_has_loaded(webview_id);
             }
         }
     }
@@ -5539,6 +5634,7 @@ where
         // A traversal or document still in flight reports its own.
         if completed_any && !self.webview_is_navigating(webview_id) {
             self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+            self.notify_if_tab_has_loaded(webview_id);
         }
     }
 
@@ -5668,6 +5764,9 @@ where
             };
 
         self.unload_document(old_pipeline_id);
+        if browsing_context_id == webview_id {
+            self.drop_waiting_steps(webview_id);
+        }
 
         if let Some(new_pipeline) = self.pipelines.get_mut(&new_pipeline_id) {
             #[cfg(feature = "devtools")]
@@ -6313,6 +6412,9 @@ where
             change.browsing_context_id, change.new_pipeline_id
         );
 
+        if change.browsing_context_id == change.webview_id {
+            self.drop_waiting_steps(change.webview_id);
+        }
         self.leave_frames_of(change.browsing_context_id);
 
         let (old_reloader, webview_id) =
@@ -6671,6 +6773,22 @@ where
                 },
             },
         };
+        if let Some(NeedsToReload::Yes(entry, closed)) = &change.replace &&
+            parent_pipeline_id
+                .is_some_and(|parent| self.get_activity(parent) != DocumentActivity::FullyActive) &&
+            let Some(context) = self.browsing_contexts.get_mut(&change.browsing_context_id)
+        {
+            // Its scripts wouldn't run now, so it loads again when the page around it is shown.
+            let old_pipeline_id = context.pipeline_id;
+            context.update_current_entry(*entry);
+            context.closed = Some(closed.clone());
+            self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
+            if old_pipeline_id != *entry {
+                self.unload_document(old_pipeline_id);
+                self.update_activity(old_pipeline_id);
+            }
+            return;
+        }
         if let Some(parent_pipeline_id) = parent_pipeline_id &&
             let Some(parent_pipeline) = self.pipelines.get(&parent_pipeline_id)
         {

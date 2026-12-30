@@ -645,6 +645,15 @@ impl Painter {
         for (pipeline_id, (epoch, display_list)) in waiting.display_lists {
             transaction.set_display_list(epoch, (pipeline_id, display_list));
         }
+        for pipeline_id in waiting.closed_pages {
+            transaction.remove_pipeline(pipeline_id);
+        }
+        for instance in waiting.removed_font_instances {
+            transaction.delete_font_instance(instance);
+        }
+        for font in waiting.removed_fonts {
+            transaction.delete_font(font);
+        }
         if waiting.has_new_root {
             self.add_root_pipeline_display_list_to_transaction(&mut transaction);
         }
@@ -932,7 +941,7 @@ impl Painter {
 
         let old_page = webview_renderer.root_pipeline_id;
         webview_renderer.set_frame_tree(frame_tree);
-        if old_page != webview_renderer.root_pipeline_id {
+        if old_page != webview_renderer.root_pipeline_id && !webview_renderer.hidden() {
             self.waiting.shows_other_page = true;
             // Otherwise, the old page would stay in the window until the next frame arrives.
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
@@ -981,10 +990,17 @@ impl Painter {
         // WebRender as well. Without this, `Scene.pipelines` accumulates one
         // entry per navigation for the lifetime of the process.
         if fully_exited {
-            let mut transaction = Transaction::new();
-            self.waiting.display_lists.remove(&pipeline_id.into());
-            transaction.remove_pipeline(pipeline_id.into());
-            self.send_transaction(transaction);
+            let pipeline_id = pipeline_id.into();
+            if let Some((_, display_list)) = self.waiting.display_lists.get_mut(&pipeline_id) {
+                // WebRender still draws an older one, so it has to hear of the change first.
+                *display_list = Default::default();
+                self.waiting.closed_pages.push(pipeline_id);
+                self.request_frame(RenderReasons::SCENE);
+            } else {
+                let mut transaction = Transaction::new();
+                transaction.remove_pipeline(pipeline_id);
+                self.send_transaction(transaction);
+            }
         }
     }
 
@@ -1334,17 +1350,12 @@ impl Painter {
         self.send_transaction(transaction);
     }
 
+    /// The pages that drew with these fonts may only have changed in what still waits. WebRender
+    /// would stop the whole browser if it had to draw with a font that is gone.
     pub(crate) fn remove_fonts(&mut self, keys: Vec<FontKey>, instance_keys: Vec<FontInstanceKey>) {
-        let mut transaction = Transaction::new();
-
-        for instance in instance_keys.into_iter() {
-            transaction.delete_font_instance(instance);
-        }
-        for key in keys.into_iter() {
-            transaction.delete_font(key);
-        }
-
-        self.send_transaction(transaction);
+        self.waiting.removed_fonts.extend(keys);
+        self.waiting.removed_font_instances.extend(instance_keys);
+        self.request_frame(RenderReasons::SCENE);
     }
 
     pub(crate) fn set_viewport_description(
@@ -1397,7 +1408,7 @@ impl Painter {
         }
         self.send_transaction(transaction);
 
-        self.waiting.shows_other_page = true;
+        self.waiting.shows_other_page |= !webview_renderer.hidden();
         self.send_root_pipeline_display_list();
     }
 
@@ -1658,6 +1669,10 @@ const MOST_PENDING_FRAMES: usize = 2;
 #[derive(Default)]
 struct Waiting {
     display_lists: FxHashMap<WebRenderPipelineId, (WebRenderEpoch, BuiltDisplayList)>,
+    /// Pages that closed after their last display list, which is one of those above.
+    closed_pages: Vec<WebRenderPipelineId>,
+    removed_fonts: Vec<FontKey>,
+    removed_font_instances: Vec<FontInstanceKey>,
     images: FxHashMap<ImageKey, WaitingImage>,
     scrolled_nodes: FxHashSet<ExternalScrollId>,
     has_new_root: bool,
