@@ -182,10 +182,11 @@ impl Layer {
             viewport.native_pixels_per_point = Some(screen.scale);
         }
         let mut output = self.context.run_ui(input, show);
+        let last = std::mem::take(&mut self.secrets);
         self.secrets =
             (self.context).data(|data| data.get_temp(Id::NULL).map_or(0, |Secrets(it)| it));
         let lost = (self.context).data_mut(|data| data.remove_temp::<HasLostSecrets>(Id::NULL));
-        self.has_lost_secrets = lost.is_some();
+        self.has_lost_secrets = lost.is_some() || self.secrets < last;
         let mut changed = !output.textures_delta.is_empty();
         self.textures.apply(&mut output.textures_delta);
         self.pixels_per_point = output.pixels_per_point;
@@ -501,7 +502,10 @@ impl View {
         self.composing = None;
         self.unfinished.zeroize();
         self.waits = Waits::Nothing;
-        self.gate = Gate::default();
+        // Not a new one: its numbers would come again, and the display may still answer for the last.
+        self.gate.end_all();
+        self.gate.cover(false);
+        self.gate.focus(false);
         self.screen.is_focused = false;
         self.app.desk.is_in_front = false;
         self.pointer = AWAY;

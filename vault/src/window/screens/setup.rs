@@ -234,6 +234,7 @@ impl NewPassword {
             ui.add_space(4.0);
             if look::link(ui, "Show me another one").clicked() {
                 self.suggestion = suggest();
+                look::lose_secrets(ui.ctx());
             }
         });
         ui.add_space(look::APART);

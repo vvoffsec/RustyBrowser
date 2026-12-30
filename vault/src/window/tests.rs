@@ -2014,6 +2014,29 @@ fn only_a_picture_of_what_is_there_now_starts_the_time() {
     }
 }
 
+/// The display may still have to answer for the window before this one.
+#[test]
+fn an_answer_for_a_window_that_was_closed_doesnt_count_for_the_next() {
+    let mut stage = Stage::new(overview(None));
+    let now = stage.now;
+    let open = |stage: &mut Stage| {
+        let (answer, answers) = sync_channel(1);
+        let what = sign_in();
+        stage.view.hear(Message::Ask(Ask { what, answer }), now);
+        stage.view.focus(true, now);
+        answers
+    };
+    let _first = open(&mut stage);
+    let old = stage.view.unseen().unwrap();
+    stage.view.close_all();
+    let _second = open(&mut stage);
+    for _ in 0..20 {
+        stage.view.hear(Message::Shown(old), now);
+        assert!(stage.view.unseen().is_some());
+        stage.view.moved(now);
+    }
+}
+
 #[test]
 fn an_accent_without_its_letter_stays_in_its_field() {
     type Go = fn(&mut Stage);
@@ -2252,7 +2275,7 @@ fn the_view_says_when_a_secret_has_left_the_picture() {
 
 #[test]
 fn a_shown_secret_that_is_replaced_by_a_longer_one_is_gone_too() {
-    let replaces: [fn(&mut Stage); 5] = [
+    let replaces: [fn(&mut Stage); 6] = [
         |stage| stage.activate("Make a random one"),
         |stage| {
             select_all(stage);
@@ -2270,6 +2293,12 @@ fn a_shown_secret_that_is_replaced_by_a_longer_one_is_gone_too() {
             select_all(stage);
             paste(stage, "a longer one");
         },
+        |stage| {
+            // Without a picture in between.
+            stage.activate("Hide: Password");
+            stage.write("er");
+            stage.activate("Show: Password");
+        },
         |stage| stage.write("er"),
     ];
     for (place, replace) in replaces.into_iter().enumerate() {
@@ -2281,8 +2310,22 @@ fn a_shown_secret_that_is_replaced_by_a_longer_one_is_gone_too() {
         replace(&mut stage);
         assert!(stage.view.secrets() >= before, "{place}");
         // The last one only adds something.
-        assert_eq!(stage.view.is_other, place < 4, "{place}");
+        assert_eq!(stage.view.is_other, place < 5, "{place}");
     }
+}
+
+/// The next one may be as long, or longer.
+#[test]
+fn a_suggestion_is_gone_when_there_is_another_one() {
+    let mut stage = Stage::opened(Overview {
+        exists: false,
+        ..overview(None)
+    });
+    stage.activate("Create my vault");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.view.is_other = false;
+    stage.activate("Show me another one");
+    assert!(stage.view.is_other);
 }
 
 #[test]
