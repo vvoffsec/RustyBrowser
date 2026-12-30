@@ -314,6 +314,13 @@ fn a_long_address_is_edited_from_its_start() {
 }
 
 #[test]
+fn a_name_and_a_password_are_not_edited() {
+    let mut stage = Stage::new("https://www.bank.test:443%2Flogin@evil.test/a");
+    assert_eq!(stage.click(FIELD, PointerButton::Primary), []);
+    find(&stage.settle(), "https://evil.test/a");
+}
+
+#[test]
 fn keys_go_to_the_field_right_after_the_click() {
     let mut stage = Stage::new("https://example.com/");
     let press = Event::PointerButton {
@@ -362,7 +369,16 @@ fn an_empty_tab_waits_for_an_address() {
 fn what_was_typed_goes_when_the_person_leaves() {
     let mut stage = Stage::new("https://example.com/");
     let leaves: [fn(&mut Stage); 2] = [
-        |stage| assert_eq!(stage.press(Key::Escape), []),
+        |stage| {
+            assert_eq!(stage.press(Key::Escape), []);
+            // What comes next isn't for the page yet.
+            assert!(stage.view.has_keyboard());
+            find(&stage.settle(), "https://example.com/");
+            stage.write("bank.example");
+            find(&stage.settle(), "bank.example");
+            stage.press(Key::Escape);
+            stage.press(Key::Escape);
+        },
         |stage| stage.view.leave(),
     ];
     for leave in leaves {

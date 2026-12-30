@@ -15,7 +15,7 @@ use url::Url;
 
 use super::look::{self, Icon, Look};
 use super::motion::{self, Glide, IsStill, Tween};
-use crate::shown_text::Address;
+use crate::shown_text::{self, Address};
 
 /// How high the bar is, in points, and the part of it with the tabs.
 pub const HEIGHT: f32 = 84.0;
@@ -300,7 +300,7 @@ impl View {
         }
         // Also right after the click, so that no letter goes to the page.
         if self.typed.is_some() {
-            self.show_field(ui, field, orders);
+            self.show_field(ui, field, shown, orders);
         }
     }
 
@@ -320,7 +320,7 @@ impl View {
             && !is_on_lock
             && ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
         if is_pressed || response.gained_focus() {
-            self.edit(address.map_or("", Url::as_str));
+            self.edit(&shown_text::to_edit(address));
             return;
         }
         let mut inside = rect.shrink2(vec2(12.0, 0.0));
@@ -386,7 +386,7 @@ impl View {
         }
     }
 
-    fn show_field(&mut self, ui: &mut Ui, rect: Rect, orders: &mut Vec<Order>) {
+    fn show_field(&mut self, ui: &mut Ui, rect: Rect, shown: &Shown, orders: &mut Vec<Order>) {
         let Some(typed) = &mut self.typed else { return };
         look::field_frame(ui, rect, true, false);
         let inside = rect.shrink2(vec2(12.0, 0.0));
@@ -428,7 +428,12 @@ impl View {
         // Not `response.has_focus`, which is also over while the person is in another window.
         let has_focus = ui.memory(|memory| memory.has_focus(field()));
         if is_ended || !has_focus {
-            self.typed = None;
+            let address = shown_text::to_edit(shown.address.as_ref());
+            let is_changed = self.typed.take().is_some_and(|typed| typed != address);
+            // What the person types next isn't for the page. Only a second Escape leads there.
+            if is_ended && is_changed {
+                self.edit(&address);
+            }
             ui.request_repaint();
         }
     }

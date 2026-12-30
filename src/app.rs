@@ -346,7 +346,10 @@ impl Browser {
     fn carry_out(self: &Rc<Self>, order: Order) {
         let page = self.page();
         match (order, page) {
-            (Order::Open(text), _) => self.load(policy::destination(&text)),
+            (Order::Open(text), _) => match policy::destination(&text) {
+                Some(url) => self.load(url),
+                None => self.bar.borrow_mut().edit(&text),
+            },
             (Order::NewTab, _) => {
                 self.tabs.borrow_mut().open();
                 self.show_front();
@@ -440,9 +443,9 @@ impl Browser {
     }
 
     fn edit_address(&self) {
-        let address = self.page().and_then(|page| page.url());
-        let text = address.as_ref().map_or("", Url::as_str);
-        self.bar.borrow_mut().edit(text);
+        let address = address(self.tabs.borrow().front());
+        let text = shown_text::to_edit(address.as_ref());
+        self.bar.borrow_mut().edit(&text);
     }
 
     fn hear_key(self: &Rc<Self>, whole: &WindowEvent, event: &KeyEvent) {

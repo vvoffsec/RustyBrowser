@@ -1,20 +1,40 @@
 //! Decisions about what web content may do.
 
+use std::path::Path;
+
 use url::{Host, Url};
 
 /// Where words go that aren't an address. They are added to its end.
 const SEARCH: &str = "https://duckduckgo.com/?q=";
 
-/// Where the address bar leads. What isn't an address, or not clearly one, is searched for.
-pub fn destination(input: &str) -> Url {
+/// Where the address bar leads. What isn't an address, or not clearly one, is searched for. Nowhere
+/// if it's a file that can't be opened, because its name is nothing for the search engine.
+pub fn destination(input: &str) -> Option<Url> {
     let input = input.trim();
+    if names_file(input) {
+        let url = if Path::new(input).is_absolute() {
+            Url::from_file_path(input).ok()
+        } else {
+            Url::parse(input).ok()
+        };
+        // As in `parse_address`.
+        return url.filter(|url| url.scheme() == "file" && !url.has_host());
+    }
     match parse_address(input) {
-        Ok(url) if is_address(input, &url) => url,
+        Ok(url) if is_address(input, &url) => Some(url),
         _ => {
             let words: String = url::form_urlencoded::byte_serialize(input.as_bytes()).collect();
-            Url::parse(&format!("{SEARCH}{words}")).expect("the words are encoded")
+            Some(Url::parse(&format!("{SEARCH}{words}")).expect("the words are encoded"))
         }
     }
+}
+
+fn names_file(input: &str) -> bool {
+    let starts_with =
+        |start: &str| (input.get(..start.len())).is_some_and(|it| it.eq_ignore_ascii_case(start));
+    let has_drive =
+        matches!(input.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic());
+    has_drive || ["/", "~/", "\\\\", "file:"].into_iter().any(starts_with)
 }
 
 /// Whether a person who typed `input` meant `url`, which is what it was understood as.
@@ -24,18 +44,18 @@ fn is_address(input: &str, url: &Url) -> bool {
     if names_scheme {
         return true;
     }
-    if input.contains(char::is_whitespace) {
+    let host = input.split(['/', '?', '#']).next().unwrap_or_default();
+    if host.contains(char::is_whitespace) {
         return false;
     }
     if !url.username().is_empty() {
         // Without a password it's an email address, for example. A password isn't for the search engine.
         return url.password().is_some() && url.username() != "mailto";
     }
-    let host = input.split(['/', '?', '#']).next().unwrap_or_default();
     match url.host() {
         Some(Host::Domain(name)) => {
             name == "localhost"
-                || input.contains('/')
+                || input.contains('/') && !input.contains(char::is_whitespace)
                 // `url.port()` leaves out the usual one.
                 || host.split_once(':').is_some_and(|(_, port)| !port.is_empty())
                 || name.trim_end_matches('.').contains('.')
@@ -119,10 +139,9 @@ mod tests {
             "note:",
             "c++: how?",
             "javascript:alert(1)",
-            "file://server/share",
             "",
         ] {
-            let url = destination(words);
+            let url = destination(words).unwrap();
             assert_eq!(url.domain(), Some("duckduckgo.com"), "{words}");
             let query: Vec<_> = url.query_pairs().collect();
             assert_eq!(query, [("q".into(), words.into())]);
@@ -145,11 +164,34 @@ mod tests {
             // The search engine must not get the password.
             ("me:secret@example.com/a", "https://me:secret@example.com/a"),
             ("me:secret@printer", "https://me:secret@printer/"),
+            ("10.0.0.1:8080/a b", "https://10.0.0.1:8080/a%20b"),
+            ("nas.local/a b", "https://nas.local/a%20b"),
+            ("localhost/a b", "https://localhost/a%20b"),
             ("about:blank", "about:blank"),
             ("file:///tmp/a.html", "file:///tmp/a.html"),
         ] {
-            assert_eq!(destination(input), url(address), "{input}");
+            assert_eq!(destination(input), Some(url(address)), "{input}");
         }
+    }
+
+    #[test]
+    fn files_are_never_searched_for() {
+        for input in [
+            "file://server/share",
+            "FILE://server/a b",
+            r"\\server\share\a b",
+            "~/a b.txt",
+        ] {
+            assert_eq!(destination(input), None, "{input}");
+        }
+        let (unix, windows) = ("/tmp/a b.txt", r"C:\tmp\a b.txt");
+        let (path, other, address) = if cfg!(windows) {
+            (windows, unix, "file:///C:/tmp/a%20b.txt")
+        } else {
+            (unix, windows, "file:///tmp/a%20b.txt")
+        };
+        assert_eq!(destination(path), Some(url(address)));
+        assert_eq!(destination(other), None);
     }
 
     #[test]

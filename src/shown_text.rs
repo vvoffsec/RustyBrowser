@@ -65,6 +65,18 @@ impl Address {
     }
 }
 
+/// What the person gets to edit. A name and a password in front of the site could look like another
+/// site, and push the real one out of sight.
+pub fn to_edit(url: Option<&Url>) -> String {
+    let Some(mut url) = url.cloned() else {
+        return String::new();
+    };
+    // Those that can't have them don't have any.
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.into()
+}
+
 /// The part of the address that says whose page it is, and whether nobody on the way can change the
 /// page. That part is the registered domain: everything before it can be chosen freely by its owner,
 /// to look like another site. International names stay in the form that starts with `xn--`, because
