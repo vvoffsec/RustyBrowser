@@ -555,9 +555,6 @@ impl Gate {
             ScriptToConstellationMessage::LoadUrl(load, ..) => origin_of(load),
             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load)
             | ScriptToConstellationMessage::ScriptNewIFrame(load) => origin_of(&load.load_data),
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
-                origin_of(&request.load_data)
-            }
             ScriptToConstellationMessage::NewBroadcastChannelRouter(_, _, origin)
             | ScriptToConstellationMessage::RemoveBroadcastChannelRouter(_, origin)
             | ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(_, _, origin)

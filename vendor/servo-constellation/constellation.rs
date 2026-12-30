@@ -3588,8 +3588,15 @@ where
             );
         }
 
-        // The person is about to see the page that they asked for.
-        if self.is_loading_for_person(webview_id) {
+        // Another page is about to come that the person asked for, or that the history is at already.
+        let loads_entry = self.webviews.get(&webview_id).is_some_and(|webview| {
+            webview.pending_changes.iter().any(|change| {
+                change.browsing_context_id == webview_id &&
+                    matches!(change.replace, Some(NeedsToReload::Yes(..))) &&
+                    self.pipelines.contains_key(&change.new_pipeline_id)
+            })
+        });
+        if loads_entry || self.is_loading_for_person(webview_id) {
             return;
         }
         // The page that crashed doesn't go anywhere else any more.
@@ -5414,6 +5421,10 @@ where
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             return Some(traversal_request);
         };
+        if is_left && traversal_request.source == HistoryTraversalSource::Script {
+            // So the page can still go elsewhere instead.
+            webview.load_by_page = pipelines_awaiting_activation.iter().next().copied();
+        }
         webview.ongoing_history_traversal_request = Some(OngoingHistoryTraversalRequest {
             traversal_request,
             pipelines_awaiting_activation,

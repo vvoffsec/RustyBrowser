@@ -36,6 +36,7 @@ use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
+use crate::connector::is_post_quantum;
 use crate::disk_cache::DiskCache;
 use crate::fetch::cors_cache::network_partition_key_for_request;
 use crate::fetch::methods::{Data, DoneChannel};
@@ -1160,8 +1161,15 @@ pub fn refresh(
         stored_headers.extend(new_headers);
         constructed_response.headers = stored_headers.clone().into_inner();
     }
-    // The page is about the connection that was used last, like in other browsers.
-    cached_resource.metadata.tls_security_info = response.tls_security_info;
+    // The content came over the stored connection, and that it's still current over the new one. The
+    // answer is only as well protected as the weaker of the two.
+    if !response
+        .tls_security_info
+        .as_ref()
+        .is_some_and(is_post_quantum)
+    {
+        cached_resource.metadata.tls_security_info = response.tls_security_info;
+    }
     constructed_response
         .tls_security_info
         .clone_from(&cached_resource.metadata.tls_security_info);

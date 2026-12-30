@@ -24,6 +24,7 @@ use hyper_util::client::legacy::connect::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
+use net_traits::TlsSecurityInfo;
 use net_traits::request::Request;
 use parking_lot::Mutex;
 use quick_cache::sync::Cache;
@@ -403,6 +404,18 @@ static KEY_EXCHANGES: [&dyn SupportedKxGroup; 6] = [
     kx_group::SECP384R1,
     kx_group::SECP256R1,
 ];
+
+/// Whether the key of a connection was agreed on with ML-KEM.
+pub fn is_post_quantum(tls: &TlsSecurityInfo) -> bool {
+    tls.kea_group_name.as_ref().is_some_and(|group| {
+        matches!(
+            group.0,
+            NamedGroup::X25519MLKEM768 |
+                NamedGroup::secp384r1MLKEM1024 |
+                NamedGroup::secp256r1MLKEM768
+        )
+    })
+}
 
 /// By itself, rustls only sends a key for what the server chose the last time. A server that has
 /// learned ML-KEM since then, or another one with the same name, could then do without it.

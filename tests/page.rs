@@ -6802,6 +6802,34 @@ fn a_page_does_not_come_back_by_itself() {
     });
 }
 
+/// Only a load that the person asked for keeps a page from choosing another one.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_can_go_elsewhere_after_a_step_back() {
+    let html = "Content-Type: text/html";
+    // It isn't kept, so the step has to load it again.
+    let first = r#"<body style="background: red"><script>
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => location = "/undecided", 100);</script>"#;
+    let undecided = r#"<script>SAY
+        onload = () => setTimeout(() => {
+            history.back();
+            setTimeout(() => say("end").then(() => location = "/other"), 500);
+        }, 100);</script>"#;
+    let other = r#"<body style="background: lime">"#;
+    let pages = vec![
+        ("/slower", html, first),
+        ("/undecided", html, undecided),
+        ("/other", html, other),
+    ];
+    say_and_look("elsewhere", pages.leak(), |browser| {
+        wait_for_color(browser, LIME);
+        std::thread::sleep(Duration::from_secs(5));
+        assert_eq!(color(browser), LIME, "the page came back");
+    });
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]

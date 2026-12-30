@@ -2,6 +2,7 @@
 //! sent, whatever a page process says about it, and no server can stop or fill the network code,
 //! which all sites share.
 
+use std::collections::VecDeque;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -803,26 +804,31 @@ struct Handshake {
 /// Speaks HTTP/2 over TLS. Leads from `/moved` to another address with a user name and a password,
 /// and wants a password for `/locked`.
 fn serve_securely() -> (u16, Receiver<SecureRequest>) {
-    serve_securely_with(rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS)
+    serve_securely_with(&[rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS])
 }
 
+/// Each connection takes the next of these, and ends after a request until the last one stays.
 fn serve_securely_with(
-    key_exchanges: &[&'static dyn SupportedKxGroup],
+    key_exchanges: &[&[&'static dyn SupportedKxGroup]],
 ) -> (u16, Receiver<SecureRequest>) {
     // An Ed25519 key that is no secret.
     let mut key = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
     key.extend([1; 32]);
     let certificate = CertificateDer::from_slice(include_bytes!("tls.der"));
-    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
-    provider.kx_groups = key_exchanges.to_vec();
-    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate], PrivatePkcs8KeyDer::from(key).into())
-        .unwrap();
-    config.alpn_protocols = vec![b"h2".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let acceptor = |key_exchanges: &&[&'static dyn SupportedKxGroup]| {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = key_exchanges.to_vec();
+        let key = PrivatePkcs8KeyDer::from(key.clone()).into();
+        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.clone()], key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        TlsAcceptor::from(Arc::new(config))
+    };
+    let mut acceptors: VecDeque<_> = key_exchanges.iter().map(acceptor).collect();
 
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     server.set_nonblocking(true).unwrap();
@@ -834,7 +840,11 @@ fn serve_securely_with(
             let server = tokio::net::TcpListener::from_std(server).unwrap();
             loop {
                 let (connection, _) = server.accept().await.unwrap();
-                let acceptor = acceptor.clone();
+                let acceptor = acceptors[0].clone();
+                let is_last = acceptors.len() == 1;
+                if !is_last {
+                    acceptors.pop_front();
+                }
                 let sender = sender.clone();
                 tokio::spawn(async move {
                     let is_post_quantum_ready = has_post_quantum_key(&connection).await;
@@ -849,6 +859,9 @@ fn serve_securely_with(
                     while let Some(Ok((request, respond))) = connection.accept().await {
                         let sender = sender.clone();
                         tokio::spawn(answer_securely(request, respond, about, sender));
+                        if !is_last {
+                            connection.graceful_shutdown();
+                        }
                     }
                 });
             }
@@ -1001,7 +1014,7 @@ fn connections_are_post_quantum_if_the_server_can() {
             NamedGroup::secp256r1MLKEM768,
         ),
     ] {
-        let (port, requests) = serve_securely_with(&server);
+        let (port, requests) = serve_securely_with(&[&server]);
         assert!(send(secure_request(port, "", "", SITE)), "{expected:?}");
         let handshake = requests.recv_timeout(LONG).unwrap().handshake;
         assert_eq!(handshake.key_exchange, expected);
@@ -1012,18 +1025,28 @@ fn connections_are_post_quantum_if_the_server_can() {
 /// The address bar shows it, also for a page that comes from the web cache.
 #[test]
 fn the_web_cache_knows_how_an_answer_came() {
-    for (path, asked) in [("kept", 1), ("checked", 2)] {
-        let (port, requests) = serve_securely();
-        for _ in 0..2 {
+    let best = NamedGroup::X25519MLKEM768;
+    let older = NamedGroup::X25519;
+    // An answer that is asked about again is only as good as the weaker of the two connections.
+    for (path, servers, expected) in [
+        ("kept", [X25519MLKEM768, X25519], [best, best]),
+        ("kept", [X25519, X25519MLKEM768], [older, older]),
+        ("checked", [X25519MLKEM768, X25519MLKEM768], [best, best]),
+        ("checked", [X25519MLKEM768, X25519], [best, older]),
+        ("checked", [X25519, X25519MLKEM768], [older, older]),
+    ] {
+        let (port, requests) = serve_securely_with(&servers.each_ref().map(std::slice::from_ref));
+        for expected in expected {
             let request = secure_request(port, "", path, SITE).method(Method::GET);
             let answer = start(request).recv_timeout(LONG).unwrap();
-            assert_eq!(
-                answer.key_exchange,
-                Some(NamedGroup::X25519MLKEM768),
-                "{path}"
-            );
+            assert_eq!(answer.key_exchange, Some(expected), "{path}, {servers:?}");
         }
-        assert_eq!(requests.try_iter().count(), asked, "{path}");
+        let asked: Vec<_> = requests
+            .try_iter()
+            .map(|request| request.handshake.key_exchange)
+            .collect();
+        let used = if path == "kept" { 1 } else { 2 };
+        assert_eq!(asked, servers.map(|server| server.name())[..used], "{path}");
     }
 }
 

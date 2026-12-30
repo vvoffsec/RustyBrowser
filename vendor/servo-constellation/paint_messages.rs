@@ -97,7 +97,7 @@ struct Page {
     closed_frames: VecDeque<PipelineId>,
     /// What its last display list shows.
     frames: Vec<(PipelineId, Depth)>,
-    web_fonts: HashSet<FontInstanceKey>,
+    fonts_drawn: HashSet<FontInstanceKey>,
     depth: Depth,
 }
 
@@ -114,7 +114,7 @@ impl Page {
             waits_for: None,
             closed_frames: VecDeque::new(),
             frames: Vec::new(),
-            web_fonts: HashSet::new(),
+            fonts_drawn: HashSet::new(),
             depth: Depth::default(),
         }
     }
@@ -568,14 +568,13 @@ impl Rules {
             drawing.images.iter().all(|key| own.has_or_had_image(key)),
             OTHER_IMAGE,
         )?;
-        let mut web_fonts = HashSet::new();
+        let mut fonts_drawn = HashSet::new();
         for key in &drawing.fonts {
             ensure(PainterId::from(*key) == PainterId::from(tab), OTHER_FONT)?;
             match own.font_instances.get(key) {
-                Some(FontInstance::Web(_)) => {
-                    web_fonts.insert(*key);
+                Some(FontInstance::Web(_) | FontInstance::System) => {
+                    fonts_drawn.insert(*key);
                 }
-                Some(FontInstance::System) => {}
                 _ => return Err(OTHER_FONT),
             }
         }
@@ -635,7 +634,7 @@ impl Rules {
                 self.show(*frame, Vec::new(), HashSet::new(), Depth::default());
             }
         }
-        self.show(page, frames, web_fonts, drawing.depth);
+        self.show(page, frames, fonts_drawn, drawing.depth);
         messages.after = self.remove_unused_fonts(process);
         Ok(messages)
     }
@@ -655,7 +654,7 @@ impl Rules {
         &mut self,
         id: PipelineId,
         frames: Vec<(PipelineId, Depth)>,
-        web_fonts: HashSet<FontInstanceKey>,
+        fonts_drawn: HashSet<FontInstanceKey>,
         depth: Depth,
     ) {
         let Some(page) = self.pages.get_mut(&id) else {
@@ -668,7 +667,7 @@ impl Rules {
             self.shown_in.insert(*frame, id);
         }
         page.frames = frames;
-        page.web_fonts = web_fonts;
+        page.fonts_drawn = fonts_drawn;
         page.depth = depth;
     }
 
@@ -698,7 +697,7 @@ impl Rules {
             }
         }
         let mut messages = Vec::new();
-        if !page.web_fonts.is_empty() {
+        if !page.fonts_drawn.is_empty() {
             // The browser keeps drawing a page that has gone until something else changes, so
             // its fonts couldn't be removed.
             messages.push(PaintMessage::SendInitialTransaction(page.tab, id.into()));
@@ -716,7 +715,7 @@ impl Rules {
         messages
     }
 
-    /// Removes the web fonts that a process doesn't need any more, once no page draws with them.
+    /// Removes the fonts that a process doesn't need any more, once no page draws with them.
     fn remove_unused_fonts(&mut self, id: ScriptEventLoopId) -> Vec<PaintMessage> {
         let Some(process) = self.processes.get_mut(&id) else {
             return Vec::new();
@@ -728,7 +727,7 @@ impl Rules {
         let mut drawn_fonts = HashSet::new();
         let mut drawn_instances = HashSet::new();
         for page in self.pages.values().filter(|page| page.process == id) {
-            for key in &page.web_fonts {
+            for key in &page.fonts_drawn {
                 drawn_instances.insert(*key);
                 if let Some(FontInstance::Web(font)) = process.font_instances.get(key) {
                     drawn_fonts.insert(*font);
@@ -2068,6 +2067,14 @@ pub(crate) mod tests {
         assert_eq!(browser.a.handle(remove), Ok(()));
         assert!(browser.sent().is_empty());
         let messages = browser.rules.lock().keep_only(&HashSet::new());
+        // The page still drawn with them is emptied first.
+        let emptied = messages.iter().position(|message| {
+            matches!(message, PaintMessage::SendInitialTransaction(_, page) if *page == page_a.into())
+        });
+        let first = messages
+            .iter()
+            .position(|message| matches!(message, PaintMessage::RemoveFonts(..)));
+        assert!(emptied.is_some() && emptied < first, "{messages:?}");
         let removed: Vec<_> = messages
             .iter()
             .filter_map(|message| match message {
