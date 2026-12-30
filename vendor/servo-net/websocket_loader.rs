@@ -11,6 +11,7 @@
 //! the network and one for events from the DOM, using async/await to avoid the need for a
 //! dedicated thread per websocket.
 
+use std::io::ErrorKind;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -280,6 +281,21 @@ async fn run_ws_loop(
                 DomMsg::Send(data, kind, size) => {
                     if let Err(e) = send_message(&mut sender, data, kind).await {
                         warn!("error sending websocket message: {:?}", e);
+                        // The server can have said why it ended the connection.
+                        let has_ended = match e {
+                            Error::Io(e) => matches!(
+                                e.kind(),
+                                ErrorKind::BrokenPipe |
+                                    ErrorKind::ConnectionReset |
+                                    ErrorKind::ConnectionAborted
+                            ),
+                            _ => true,
+                        };
+                        if has_ended {
+                            sleep(TIME_AFTER_PAGE).await;
+                        }
+                        // Otherwise nobody knows how much was sent, so nothing may follow it.
+                        break;
                     }
                     drop(size);
                     // An empty report tells the page that there's space for another message.

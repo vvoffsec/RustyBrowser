@@ -366,6 +366,7 @@ fn a_page_is_only_asked_for_what_the_server_takes() {
 
 #[test]
 fn a_large_chunk_is_only_taken_as_the_server_reads() {
+    let _alone = SPACE.lock();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let (body, asked, _closed) = pieces(BodySource::Object, Some(80 * MB), 40 * MB, 2);
@@ -589,6 +590,7 @@ fn a_socket_brings_only_the_cookies_of_its_server() {
 
 #[test]
 fn a_server_gets_large_messages_whole() {
+    let _alone = SPACE.lock();
     let (page, events, mut server) = open_socket("http://honest.example");
     std::thread::spawn(move || {
         // Together, this is more than can wait.
@@ -622,6 +624,7 @@ fn a_server_gets_large_messages_whole() {
 
 #[test]
 fn a_server_can_answer_before_it_reads_on() {
+    let _alone = SPACE.lock();
     let (page, events, mut server) = open_socket("http://echo.example");
     std::thread::spawn(move || {
         let mut message = vec![];
@@ -1211,25 +1214,24 @@ fn a_page_load_has_a_stored_answer_of_its_own() {
     assert_eq!(count(&requests, sent), [1, 1]);
 }
 
-/// The tests that need much of the space for answers on their way take turns.
+/// The tests that need much of the space for what is on its way take turns.
 static SPACE: Mutex<()> = Mutex::new(());
 
-/// Also when macOS has no space for a while, because many servers send much at once.
-fn write_patiently(connection: &mut TcpStream, mut bytes: &[u8]) -> io::Result<()> {
-    const NO_BUFFER_SPACE: i32 = 55;
+/// Also when macOS has no space for a while, because many servers send much at once. It takes a
+/// piece of this size as a whole or not at all, but can take a part of a larger one and still say so.
+fn write_patiently(connection: &mut TcpStream, bytes: &[u8]) -> io::Result<()> {
+    const PIECE: usize = 2048;
+    const NO_SPACE: i32 = 55;
     let mut has_waited = false;
-    while !bytes.is_empty() {
-        match connection.write(bytes) {
-            Ok(written) => bytes = &bytes[written..],
-            Err(error)
-                if cfg!(target_os = "macos") && error.raw_os_error() == Some(NO_BUFFER_SPACE) =>
-            {
-                if !std::mem::replace(&mut has_waited, true) {
-                    eprintln!("No space for {} bytes", bytes.len());
-                }
-                std::thread::sleep(Duration::from_millis(10));
+    for piece in bytes.chunks(PIECE) {
+        while let Err(error) = connection.write_all(piece) {
+            if !cfg!(target_os = "macos") || error.raw_os_error() != Some(NO_SPACE) {
+                return Err(error);
             }
-            Err(error) => return Err(error),
+            if !std::mem::replace(&mut has_waited, true) {
+                eprintln!("No space for a while");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
     Ok(())
