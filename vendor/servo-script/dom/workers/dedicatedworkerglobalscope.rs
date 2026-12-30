@@ -405,6 +405,7 @@ impl DedicatedWorkerGlobalScope {
             &scope.origin(),
             scope,
         );
+        scope.upcast::<GlobalScope>().fix_prototypes(cx);
         #[cfg(feature = "devtools")]
         scope
             .upcast::<WorkerGlobalScope>()

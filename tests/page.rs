@@ -4533,6 +4533,44 @@ fn a_damaged_answer_does_not_end_the_page() {
     assert_eq!(said, ["refused", "cancelled", "alive"]);
 }
 
+/// <https://webidl.spec.whatwg.org/#interface-prototype-object>
+#[test]
+#[ignore = "opens a browser window"]
+fn the_prototypes_of_a_global_object_stay() {
+    const TRY: &str = r#"
+        const change = (name) => {
+            for (let object = self; object; object = Object.getPrototypeOf(object)) {
+                const other = Object.create(Object.getPrototypeOf(object));
+                if (Reflect.setPrototypeOf(object, other)) return `${name}-changed`;
+            }
+            return `${name}-stays`;
+        };"#;
+    let page = r#"<script>SAY TRY
+        const hear = (port) => new Promise((done) => (port.onmessage = ({ data }) => done(say(data))));
+        onload = async () => {
+            say(change("page"));
+            await hear(new Worker("/worker.js?worker"));
+            await hear(new SharedWorker("/worker.js?shared").port);
+            say("end");
+        };</script>"#;
+    let worker = "TRY const said = change(location.search.slice(1));
+        if (self.postMessage) postMessage(said);
+        onconnect = ({ ports: [port] }) => port.postMessage(said);";
+    let filled = |text: &str| &*text.replace("TRY", TRY).leak();
+    let pages = [
+        ("/", "Content-Type: text/html", filled(page)),
+        (
+            "/worker.js",
+            "Content-Type: text/javascript",
+            filled(worker),
+        ),
+    ];
+    assert_eq!(
+        say_in_order("prototypes", pages.to_vec().leak()),
+        ["page-stays", "worker-stays", "shared-stays"]
+    );
+}
+
 /// The page is busy while the frame sends more than can wait.
 #[test]
 #[ignore = "opens a browser window"]

@@ -29,7 +29,9 @@ use js::jsapi::{GetNonCCWObjectGlobal, HandleObject, Heap, JSObject};
 use js::jsval::UndefinedValue;
 use js::panic::maybe_resume_unwind;
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{Compile1, CurrentGlobalOrNull, JS_ExecuteScript};
+use js::rust::wrappers2::{
+    Compile1, CurrentGlobalOrNull, JS_ExecuteScript, JS_GetPrototype, JS_SetImmutablePrototype,
+};
 use js::rust::{
     HandleValue, MutableHandleValue, ParentRuntime, get_object_class, transform_str_to_source_text,
 };
@@ -350,6 +352,25 @@ pub(crate) struct GlobalScope {
 }
 
 impl GlobalScope {
+    /// <https://webidl.spec.whatwg.org/#interface-prototype-object>
+    #[expect(unsafe_code)]
+    pub(crate) fn fix_prototypes(&self, cx: &mut JSContext) {
+        let mut realm = enter_auto_realm(cx, self);
+        let cx = &mut realm;
+        rooted!(&in(cx) let mut object = self.reflector().get_jsobject().get());
+        while !object.is_null() {
+            let mut is_fixed = false;
+            rooted!(&in(cx) let mut prototype = std::ptr::null_mut::<JSObject>());
+            // SAFETY: both are rooted, and belong to this realm.
+            unsafe {
+                assert!(JS_SetImmutablePrototype(cx, object.handle(), &mut is_fixed));
+                assert!(JS_GetPrototype(cx, object.handle(), prototype.handle_mut()));
+            }
+            assert!(is_fixed);
+            object.set(prototype.get());
+        }
+    }
+
     /// Terminate any ongoing fetches, close event source, and clear loaded script modules.
     pub(crate) fn tear_down(&self) {
         self.fetch_group_mut().terminate(self);

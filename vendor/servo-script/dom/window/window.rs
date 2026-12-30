@@ -4355,7 +4355,9 @@ impl Window {
             close_watcher_manager: CloseWatcherManager::new(),
         });
 
-        WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win)
+        let win = WindowBinding::Wrap::<crate::DomTypeHolder>(cx, &origin, win);
+        win.upcast::<GlobalScope>().fix_prototypes(cx);
+        win
     }
 
     pub(crate) fn task_manager(&self) -> Rc<TaskManager> {
