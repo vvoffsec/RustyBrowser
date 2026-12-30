@@ -2426,20 +2426,8 @@ impl Document {
         if has_listeners {
             self.salvageable.set(false);
         }
+        // Step 8. This browser never lets a page keep the person from leaving it.
         let mut can_unload = true;
-        // TODO: Step 8, also check sandboxing modals flag.
-        let default_prevented = event.DefaultPrevented();
-        let return_value_not_empty = !event
-            .downcast::<BeforeUnloadEvent>()
-            .unwrap()
-            .ReturnValue()
-            .is_empty();
-        if default_prevented || return_value_not_empty {
-            let (chan, port) = generic_channel::channel().expect("Failed to create IPC channel!");
-            let msg = EmbedderMsg::AllowUnload(self.webview_id(), chan);
-            self.send_to_embedder(msg);
-            can_unload = port.recv().unwrap() == AllowOrDeny::Allow;
-        }
         // Step 9
         if !recursive_flag {
             // `check_if_unloading_is_cancelled` might cause futher modifications to the DOM so collecting here prevents

@@ -1646,13 +1646,6 @@ where
             },
             EmbedderToConstellationMessage::SendImageKeysForPipeline(pipeline_id, image_keys) => {
                 if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
-                    if opts::get().multiprocess
-                        && !self
-                            .paint_rules
-                            .give_image_keys(pipeline.event_loop.id(), &image_keys)
-                    {
-                        return warn!("{pipeline_id}: Its process has too many images");
-                    }
                     if pipeline
                         .event_loop
                         .send(ScriptThreadMessage::SendImageKeysBatch(
@@ -4740,13 +4733,23 @@ where
     ) {
         let url = navigation.load_data.url.clone();
         let is_initial_about_blank = navigation.load_data.is_initial_about_blank;
+        // A page can load such addresses again and again, and would learn from the time until the
+        // window's thread answers what other sites do. `src/policy.rs` always allows them. Only what
+        // the person has chosen in a tab still waits, because the page may name a newer address right
+        // after that, and only the last one may use the choice.
+        let is_always_allowed = match url.scheme() {
+            "http" | "https" | "blob" | "data" => true,
+            "about" => matches!(url.path(), "blank" | "srcdoc"),
+            _ => false,
+        };
+        let is_choice = navigation.load_data.has_transient_activation
+            && self.pipelines.get(&source_id).is_some_and(|page| {
+                page.browsing_context_id == page.webview_id
+            });
         self.pending_approval_navigations
             .insert(source_id, navigation);
 
-        if is_initial_about_blank {
-            assert_eq!(url.as_str(), "about:blank");
-            // The initial about:blank is not a navigation; the embedder only
-            // cares about a navigation that follows it.
+        if is_initial_about_blank || is_always_allowed && !is_choice {
             self.handle_allow_navigation_response(source_id, true);
         } else {
             // Allow the embedder to handle the url itself
@@ -5286,10 +5289,14 @@ where
             if let Some(ongoing) = webview.ongoing_history_traversal_request.take() {
                 given_up.push(ongoing.traversal_request);
             }
-        } else if match &webview.ongoing_history_traversal_request {
-            Some(ongoing) => ongoing.traversal_request.source == HistoryTraversalSource::Embedder,
-            None => is_loading_for_person,
-        } {
+        } else if is_loading_for_person ||
+            webview
+                .ongoing_history_traversal_request
+                .as_ref()
+                .is_some_and(|ongoing| {
+                    ongoing.traversal_request.source == HistoryTraversalSource::Embedder
+                })
+        {
             // The person is leaving the page that asks. It mustn't bring them back afterwards.
             return;
         } else if webview.session_history_traversal_request_queue.len() >= MOST_WAITING_STEPS {

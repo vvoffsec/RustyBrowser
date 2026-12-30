@@ -45,7 +45,6 @@ use servo_base::generic_channel::{
     GenericSender,
 };
 use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
 
 use crate::async_runtime::{init_async_runtime, spawn_task};
 use crate::connector::{
@@ -66,7 +65,6 @@ use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
-use crate::request_interceptor::RequestInterceptor;
 use crate::sign_ins;
 use crate::websocket_loader::create_handshake_request;
 
@@ -711,7 +709,6 @@ pub struct CoreResourceManager {
     devtools_sender: Option<crossbeam_channel::Sender<DevtoolsMessage>>,
     sw_managers: HashMap<ImmutableOrigin, GenericSender<CustomResponseMediator>>,
     filemanager: FileManager,
-    request_interceptor: RequestInterceptor,
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     preloaded_resources: SharedPreloadedResources,
@@ -731,8 +728,7 @@ impl CoreResourceManager {
         CoreResourceManager {
             devtools_sender,
             sw_managers: Default::default(),
-            filemanager: FileManager::new(embedder_proxy.clone(), blob_token_communicator),
-            request_interceptor: RequestInterceptor::new(embedder_proxy),
+            filemanager: FileManager::new(embedder_proxy, blob_token_communicator),
             ca_certificates,
             ignore_certificate_errors,
             preloaded_resources: Default::default(),
@@ -793,7 +789,6 @@ impl CoreResourceManager {
         #[cfg(feature = "devtools")]
         let devtools_chan = self.devtools_sender.clone();
         let filemanager = self.filemanager.clone();
-        let request_interceptor = self.request_interceptor.clone();
 
         let timing_type = match request_builder.destination {
             Destination::Document => ResourceTimingType::Navigation,
@@ -847,7 +842,6 @@ impl CoreResourceManager {
                 devtools_chan,
                 filemanager,
                 file_token,
-                request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
                 cancellation_listener,
                 protocols,
                 websocket_chan: None,
@@ -913,7 +907,6 @@ impl CoreResourceManager {
         #[cfg(feature = "devtools")]
         let devtools_chan = self.devtools_sender.clone();
         let filemanager = self.filemanager.clone();
-        let request_interceptor = self.request_interceptor.clone();
 
         let ca_certificates = self.ca_certificates.clone();
         let ignore_certificate_errors = self.ignore_certificate_errors;
@@ -944,7 +937,6 @@ impl CoreResourceManager {
                         devtools_chan,
                         filemanager,
                         file_token: FileTokenCheck::NotRequired,
-                        request_interceptor: Arc::new(TokioMutex::new(request_interceptor)),
                         cancellation_listener,
                         protocols: protocols.clone(),
                         websocket_chan: Some(Arc::new(Mutex::new(WebSocketChannel::new(

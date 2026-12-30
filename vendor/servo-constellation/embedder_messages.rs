@@ -193,9 +193,6 @@ pub(crate) fn check(
     match message {
         EmbedderMsg::Status(tab, _)
         | EmbedderMsg::SetCursor(tab, _)
-        | EmbedderMsg::GetWindowRect(tab, _)
-        | EmbedderMsg::GetScreenMetrics(tab, _)
-        | EmbedderMsg::AllowUnload(tab, _)
         | EmbedderMsg::NotifyFullscreenStateChanged(tab, _)
         | EmbedderMsg::ShowConsoleApiMessage(Some(tab), ..) => has_page_in(*tab)?,
         // Some kinds of workers don't know their tab.
@@ -267,6 +264,11 @@ pub(crate) fn check(
 
         // Pages also send it to the constellation, which knows whether they are shown.
         EmbedderMsg::ChangePageTitle(..) => return Err("the title comes from the constellation"),
+
+        // The time until the window's thread answers would tell what other sites do.
+        EmbedderMsg::GetWindowRect(..)
+        | EmbedderMsg::GetScreenMetrics(..)
+        | EmbedderMsg::AllowUnload(..) => return Err("pages may not wait for the window"),
 
         // Either only the browser itself sends these, or they're for something that is turned off:
         // notifications, locations, protocol handlers, Bluetooth, screen readers and gamepads.
@@ -430,16 +432,27 @@ mod tests {
 
     #[test]
     fn a_process_only_speaks_for_its_own_tabs() {
-        let messages: [fn(WebViewId) -> EmbedderMsg; 4] = [
+        let messages: [fn(WebViewId) -> EmbedderMsg; 2] = [
             |tab| EmbedderMsg::Status(tab, None),
             |tab| EmbedderMsg::SetCursor(tab, Cursor::Default),
-            |tab| EmbedderMsg::GetWindowRect(tab, generic_channel::channel().unwrap().0),
-            |tab| EmbedderMsg::AllowUnload(tab, generic_channel::channel().unwrap().0),
         ];
         for message in messages {
             assert_eq!(decide(&FRAME, message(TEST_WEBVIEW_ID)), Ok(Decision::Pass));
             assert_eq!(decide(&FRAME, message(other_tab())), Err(OTHER_TAB));
             assert_eq!(decide(&MAIN, message(other_tab())), Err(OTHER_TAB));
+        }
+    }
+
+    #[test]
+    fn no_page_waits_for_the_window() {
+        let tab = TEST_WEBVIEW_ID;
+        let messages = [
+            EmbedderMsg::GetWindowRect(tab, generic_channel::channel().unwrap().0),
+            EmbedderMsg::GetScreenMetrics(tab, generic_channel::channel().unwrap().0),
+            EmbedderMsg::AllowUnload(tab, generic_channel::channel().unwrap().0),
+        ];
+        for message in messages {
+            assert!(decide(&MAIN, message).is_err());
         }
     }
 

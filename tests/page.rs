@@ -5716,6 +5716,37 @@ fn a_frame_cannot_tell_whether_the_page_around_it_moves() {
     assert_eq!(said, ["same-clock", "same-time"]);
 }
 
+/// A page would have to ask the thread of the window for more, and could time the answers.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_only_knows_its_own_size() {
+    let said = say_in_order(
+        "size",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+            onbeforeunload = event => event.preventDefault();
+            onload = async () => {
+                const place = [screenX, screenY, screen.width, screen.height, outerWidth, outerHeight];
+                const page = [0, 0, innerWidth, innerHeight, innerWidth, innerHeight];
+                say(innerWidth > 0 && `${place}` === `${page}` ? "own-size" : `${place}`);
+                await wait(1000);
+                location = "/next";
+            };
+            </script>"#,
+            ),
+            (
+                "/next",
+                "Content-Type: text/html",
+                r#"<script>SAY say("left"); say("end"); </script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["own-size", "left"]);
+}
+
 /// Moves all the time, and draws a large picture 50 times a second.
 #[cfg(target_os = "linux")]
 const PAGE_THAT_MOVES: &str = r#"<body><canvas id="canvas" width="900" height="500"></canvas><script>
@@ -6646,11 +6677,11 @@ fn a_page_does_not_come_back_by_itself() {
                 history.back();
             }
         }), 100);</script>"#;
-    let other = r#"<title>other</title><body style="background: lime">"#;
+    let other_page = r#"<title>other</title><body style="background: lime">"#;
     let pages = vec![
         ("/slower", html, first),
         ("/steps", html, steps),
-        ("/other", html, other),
+        ("/other", html, other_page),
     ];
     // The person types another address.
     say_and_look("left-by-address", pages.leak(), |browser| {
@@ -6679,6 +6710,35 @@ fn a_page_does_not_come_back_by_itself() {
         }), 100);</script>"#;
     let pages = vec![("/", html, other), ("/slower", html, back)];
     say_and_look("left-by-itself", pages.leak(), |browser| {
+        wait_for_color(browser, LIME);
+        std::thread::sleep(Duration::from_secs(6));
+        assert_eq!(color(browser), LIME, "the page came back");
+    });
+
+    // One of its steps still loads a frame when the person leaves, and it asks for more of them
+    // while the address loads.
+    let first = r#"<body style="background: red"><script>
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => location = "/steps", 100);</script>"#;
+    let steps = r#"<title>NEAR/slower/other first got ()</title><script>SAY
+        onmessage = () => {
+            onmessage = null;
+            say("end").then(() => setInterval(() => history.back(), 100));
+        };</script><iframe src="/frame-slower"></iframe>"#;
+    let frame = r#"<script>onbeforeunload = () => {};
+        onload = () => setTimeout(() => location = "/frame-two", 100);</script>"#;
+    let two = r#"<script>onload = () => parent.postMessage("", "*");</script>"#;
+    let pages = vec![
+        ("/slower", html, first),
+        ("/steps", html, steps),
+        ("/frame-slower", html, frame),
+        ("/frame-two", html, two),
+        ("/slower/other", html, other_page),
+    ];
+    say_and_look("left-in-a-step", pages.leak(), |browser| {
+        let address = other_address(&Titles::new(browser));
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{address}\n"));
         wait_for_color(browser, LIME);
         std::thread::sleep(Duration::from_secs(6));
         assert_eq!(color(browser), LIME, "the page came back");

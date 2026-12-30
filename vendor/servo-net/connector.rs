@@ -28,8 +28,11 @@ use net_traits::request::Request;
 use parking_lot::Mutex;
 use quick_cache::sync::Cache;
 use rustls::client::danger::ServerCertVerifier;
-use rustls::client::{ClientConnection, EchStatus, Resumption};
-use rustls::crypto::CryptoProvider;
+use rustls::client::{
+    ClientConnection, EchStatus, KeyShareSelection, KeyShareSelector, Resumption,
+};
+use rustls::crypto::aws_lc_rs::kx_group;
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use servo_config::pref;
@@ -380,10 +383,51 @@ pub fn create_tls_config(
     );
     // TODO: After <https://github.com/rustls/rustls-platform-verifier/pull/204> is merged,
     // `dangerous` can be removed.
-    rustls::ClientConfig::builder()
+    let mut config = rustls::ClientConfig::builder_with_provider(CRYPTO_PROVIDER_CACHE.clone())
+        .with_safe_default_protocol_versions()
+        .expect("The provider has cipher suites for every version")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(verifier))
-        .with_no_client_auth()
+        .with_no_client_auth();
+    config.kx_selector = &AlwaysPostQuantum;
+    config
+}
+
+/// The ways to agree on a key with a server, the best first. Those with ML-KEM also protect what is
+/// recorded today from a quantum computer that somebody builds later.
+static KEY_EXCHANGES: [&dyn SupportedKxGroup; 6] = [
+    kx_group::X25519MLKEM768,
+    kx_group::SECP384R1MLKEM1024,
+    kx_group::SECP256R1MLKEM768,
+    kx_group::X25519,
+    kx_group::SECP384R1,
+    kx_group::SECP256R1,
+];
+
+/// By itself, rustls only sends a key for what the server chose the last time. A server that has
+/// learned ML-KEM since then, or another one with the same name, could then do without it.
+#[derive(Debug)]
+struct AlwaysPostQuantum;
+
+impl KeyShareSelector for AlwaysPostQuantum {
+    fn select_key_shares(
+        &self,
+        last_choice: Option<usize>,
+        supported: &[&'static dyn SupportedKxGroup],
+    ) -> KeyShareSelection {
+        let mut selection = KeyShareSelection::new();
+        // The second one is a part of the first, and costs nothing.
+        for wanted in [NamedGroup::X25519MLKEM768, NamedGroup::X25519] {
+            if let Some(index) = supported.iter().position(|group| group.name() == wanted) {
+                selection.insert(index);
+            }
+        }
+        // Saves asking twice.
+        if let Some(index) = last_choice {
+            selection.insert(index);
+        }
+        selection
+    }
 }
 
 #[derive(Clone)]
@@ -399,7 +443,7 @@ where
 }
 
 static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
-    CryptoProvider::get_default()
+    let provider = CryptoProvider::get_default()
         .cloned()
         // The embedder should have initialized the default crypto provider before
         // initializing servo, so this should never fail.
@@ -413,7 +457,11 @@ static CRYPTO_PROVIDER_CACHE: LazyLock<Arc<CryptoProvider>> = LazyLock::new(|| {
             {
                 panic!("Default crypto provider not initialized before first access in connector.");
             }
-        })
+        });
+    Arc::new(CryptoProvider {
+        kx_groups: KEY_EXCHANGES.to_vec(),
+        ..(*provider).clone()
+    })
 });
 
 /// A cache for the default rustls platform verifier.

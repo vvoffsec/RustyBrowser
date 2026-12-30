@@ -36,8 +36,12 @@ use net_traits::{
     fetch_async,
 };
 use profile_traits::generic_callback::GenericCallback as ProfiledCallback;
+use rustls::crypto::SupportedKxGroup;
+use rustls::crypto::aws_lc_rs::kx_group::{
+    SECP256R1, SECP256R1MLKEM768, SECP384R1, SECP384R1MLKEM1024, X25519, X25519MLKEM768,
+};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rustls::{HandshakeKind, ServerConfig};
+use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 // Brings the list of domains that are shared by several people.
 use servo as _;
 use servo_base::generic_channel::{self, GenericSharedMemory, LazyCallback, lazy_callback};
@@ -777,19 +781,35 @@ struct SecureRequest {
     has_password: bool,
     /// Its length, if all of it came.
     body: Option<usize>,
+    handshake: Handshake,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Handshake {
     /// Whether the connection goes on with the TLS session of an earlier one.
     is_resumed: bool,
+    /// How both sides agreed on the key of the connection.
+    key_exchange: NamedGroup,
+    /// Whether the first message already had a key for X25519MLKEM768.
+    is_post_quantum_ready: bool,
 }
 
 /// Speaks HTTP/2 over TLS. Leads from `/moved` to another address with a user name and a password,
 /// and wants a password for `/locked`.
 fn serve_securely() -> (u16, Receiver<SecureRequest>) {
+    serve_securely_with(rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS)
+}
+
+fn serve_securely_with(
+    key_exchanges: &[&'static dyn SupportedKxGroup],
+) -> (u16, Receiver<SecureRequest>) {
     // An Ed25519 key that is no secret.
     let mut key = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
     key.extend([1; 32]);
     let certificate = CertificateDer::from_slice(include_bytes!("tls.der"));
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut config = ServerConfig::builder_with_provider(provider)
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = key_exchanges.to_vec();
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .unwrap()
         .with_no_client_auth()
@@ -808,16 +828,21 @@ fn serve_securely() -> (u16, Receiver<SecureRequest>) {
             let server = tokio::net::TcpListener::from_std(server).unwrap();
             loop {
                 let (connection, _) = server.accept().await.unwrap();
-                let connection = acceptor.accept(connection);
+                let acceptor = acceptor.clone();
                 let sender = sender.clone();
                 tokio::spawn(async move {
-                    let connection = connection.await.unwrap();
-                    let kind = connection.get_ref().1.handshake_kind();
-                    let is_resumed = kind == Some(HandshakeKind::Resumed);
+                    let is_post_quantum_ready = has_post_quantum_key(&connection).await;
+                    let connection = acceptor.accept(connection).await.unwrap();
+                    let tls = connection.get_ref().1;
+                    let about = Handshake {
+                        is_resumed: tls.handshake_kind() == Some(HandshakeKind::Resumed),
+                        key_exchange: tls.negotiated_key_exchange_group().unwrap().name(),
+                        is_post_quantum_ready,
+                    };
                     let mut connection = h2::server::handshake(connection).await.unwrap();
                     while let Some(Ok((request, respond))) = connection.accept().await {
                         let sender = sender.clone();
-                        tokio::spawn(answer_securely(request, respond, is_resumed, sender));
+                        tokio::spawn(answer_securely(request, respond, about, sender));
                     }
                 });
             }
@@ -826,10 +851,26 @@ fn serve_securely() -> (u16, Receiver<SecureRequest>) {
     (port, requests)
 }
 
+/// Looks into the first message of a TLS connection, and leaves it there.
+async fn has_post_quantum_key(connection: &tokio::net::TcpStream) -> bool {
+    let mut message = [0; 1 << 14];
+    loop {
+        let length = connection.peek(&mut message).await.unwrap();
+        assert_ne!(length, 0);
+        // The type, the version and the length come first.
+        if length > 5 && length >= 5 + usize::from(u16::from_be_bytes([message[3], message[4]])) {
+            // The number of the key exchange, and the length of its key.
+            let start = [0x11, 0xec, 0x04, 0xc0];
+            return message[..length].windows(4).any(|part| part == start);
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 async fn answer_securely(
     request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<bytes::Bytes>,
-    is_resumed: bool,
+    handshake: Handshake,
     requests: Sender<SecureRequest>,
 ) {
     let (head, mut stream) = request.into_parts();
@@ -864,7 +905,7 @@ async fn answer_securely(
         authority,
         has_password,
         body,
-        is_resumed,
+        handshake,
     });
     let _ = respond.send_response(answer.body(()).unwrap(), true);
 }
@@ -923,7 +964,34 @@ fn sites_do_not_share_their_tls_sessions() {
     let (port, requests) = serve_securely();
     for site in [SITE, "http://b.example"] {
         assert!(send(secure_request(port, "", "", site)));
-        assert!(!requests.recv_timeout(LONG).unwrap().is_resumed, "{site}");
+        let request = requests.recv_timeout(LONG).unwrap();
+        assert!(!request.handshake.is_resumed, "{site}");
+    }
+}
+
+/// These connections stay secret even if somebody records them now, and has a quantum computer later.
+#[test]
+fn connections_are_post_quantum_if_the_server_can() {
+    // All of them have the same name, so the browser remembers what the one before chose.
+    for (server, expected) in [
+        (vec![X25519MLKEM768, X25519], NamedGroup::X25519MLKEM768),
+        (vec![X25519], NamedGroup::X25519),
+        (vec![X25519, X25519MLKEM768], NamedGroup::X25519MLKEM768),
+        (vec![SECP384R1], NamedGroup::secp384r1),
+        (
+            vec![SECP384R1, SECP384R1MLKEM1024],
+            NamedGroup::secp384r1MLKEM1024,
+        ),
+        (
+            vec![SECP256R1, SECP256R1MLKEM768],
+            NamedGroup::secp256r1MLKEM768,
+        ),
+    ] {
+        let (port, requests) = serve_securely_with(&server);
+        assert!(send(secure_request(port, "", "", SITE)), "{expected:?}");
+        let handshake = requests.recv_timeout(LONG).unwrap().handshake;
+        assert_eq!(handshake.key_exchange, expected);
+        assert!(handshake.is_post_quantum_ready, "{expected:?}");
     }
 }
 

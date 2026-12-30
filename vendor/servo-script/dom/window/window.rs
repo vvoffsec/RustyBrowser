@@ -2820,12 +2820,11 @@ impl Window {
         self.viewport_details.get().hidpi_scale_factor
     }
 
-    fn client_window(&self) -> DeviceIndependentIntRect {
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-
-        self.send_to_embedder(EmbedderMsg::GetWindowRect(self.webview_id(), sender));
-
-        receiver.recv().unwrap_or_default()
+    /// Nothing but the page itself. The window's thread also draws all other sites, so how long it
+    /// takes to answer would tell what happens there.
+    pub(crate) fn client_window(&self) -> DeviceIndependentIntRect {
+        let size = Size2D::new(self.InnerWidth(), self.InnerHeight());
+        DeviceIndependentIntRect::from_size(size)
     }
 
     /// Prepares to tick animations and then does a reflow which also advances the

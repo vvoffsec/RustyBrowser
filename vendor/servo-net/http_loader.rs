@@ -173,8 +173,9 @@ impl HttpState {
         let webview_id = request.target_webview_id?;
         let for_proxy = response.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED;
 
-        // If this is not actually a navigation request return None.
-        if request.mode != RequestMode::Navigate {
+        // Only a page of its own can ask the person. A frame could load again and again, and learn
+        // how busy the window is.
+        if request.destination != Destination::Document {
             return None;
         }
 

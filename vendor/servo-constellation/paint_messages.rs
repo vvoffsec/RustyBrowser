@@ -23,8 +23,7 @@ use paint_api::{
 };
 use servo_base::Epoch;
 use servo_base::generic_channel::{
-    self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, ReceiveError,
-    SendError,
+    self, GenericCallback, GenericReceiver, GenericSharedMemory, ReceiveError, SendError,
 };
 use servo_base::id::{PainterId, PipelineId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
@@ -54,10 +53,15 @@ pub(crate) const MOST_FONT_VARIATIONS: usize = 100;
 /// For the images and the web fonts of a process together.
 const MOST_BYTES: u64 = 4 << 30;
 
-/// A process waits for the browser after this many messages, or this many bytes of display
-/// lists, so that it can't send them faster than the browser handles them.
-const MOST_UNHANDLED_MESSAGES: usize = 64;
+/// After this many messages, the window is asked to say when it has handled them.
+const MESSAGES_PER_BATCH: usize = 256;
+/// A process waits once this many batches, or this many bytes of display lists, are unhandled, so
+/// that it can't send them faster than the browser handles them. A page that has to wait notices
+/// when the window is busy with other sites, so that must not happen to one that sends little.
+const MOST_UNHANDLED_BATCHES: usize = 16;
 const MOST_UNHANDLED_BYTES: usize = 16 << 20;
+/// WebRender gives out the keys below this for the fonts of the system.
+const FIRST_KEY: u32 = 1 << 31;
 
 const BROWSER_ONLY: Refused = "only the browser itself may send it";
 const OTHER_PAGE: Refused = "it's about a page that the process doesn't have";
@@ -154,15 +158,13 @@ struct Process {
 }
 
 impl Process {
-    fn give_image_key(&mut self, key: ImageKey) -> Result<(), Refused> {
-        ensure(self.images.len() < MOST_IMAGES, TOO_MANY)?;
+    fn give_image_key(&mut self, key: ImageKey) {
         self.images.entry(key).or_insert(Image {
             exists: false,
             bytes: 0,
             animated: None,
             seen: None,
         });
-        Ok(())
     }
 
     fn has_or_had_image(&self, key: &ImageKey) -> bool {
@@ -283,9 +285,22 @@ struct Rules {
     /// The page that shows each frame, by its last display list.
     shown_in: HashMap<PipelineId, PipelineId>,
     namespaces: HashMap<PipelineNamespaceId, ScriptEventLoopId>,
+    /// How many keys pages have been given.
+    keys: u32,
 }
 
 impl Rules {
+    /// Makes a key that no process has. The numbers start again when all have been used.
+    fn new_key<T>(&mut self, make: impl Fn(u32) -> T, has: impl Fn(&Process, &T) -> bool) -> T {
+        loop {
+            let key = make(FIRST_KEY | self.keys);
+            self.keys = (self.keys + 1) % FIRST_KEY;
+            if !self.processes.values().any(|process| has(process, &key)) {
+                return key;
+            }
+        }
+    }
+
     fn process(&mut self, id: ScriptEventLoopId) -> Result<&mut Process, Refused> {
         self.processes.get_mut(&id).ok_or("its process has ended")
     }
@@ -383,10 +398,6 @@ impl Rules {
                 pipeline_id,
                 ..
             } => self.own_page(process, webview_id, pipeline_id)?,
-            PaintMessage::GenerateImageKeysForPipeline(tab, page) => {
-                self.own_page(process, tab, page)?;
-                ensure(self.process(process)?.images.len() < MOST_IMAGES, TOO_MANY)?;
-            },
             PaintMessage::ScrollNodeByDelta(tab, page, delta, node) => {
                 ensure(node.1 == page, OTHER_PAGE)?;
                 ensure(finite_vector(delta), NOT_A_NUMBER)?;
@@ -498,6 +509,7 @@ impl Rules {
             | PaintMessage::GenerateImageKey(..)
             | PaintMessage::AddFont(..)
             // The rest never comes from a page.
+            | PaintMessage::GenerateImageKeysForPipeline(..)
             | PaintMessage::ChangeRunningAnimationsState(..)
             | PaintMessage::SetFrameTreeForWebView(..)
             | PaintMessage::SetThrottled(..)
@@ -862,6 +874,7 @@ impl PaintRules {
             rules: self.clone(),
             unhandled_messages: 0,
             unhandled_bytes: 0,
+            batches: VecDeque::new(),
         };
         thread::Builder::new()
             .name("PagePaint".to_owned())
@@ -925,15 +938,6 @@ impl PaintRules {
         let mut rules = self.lock();
         let messages = rules.page_exited(id, source);
         self.send_all(&rules, messages);
-    }
-
-    /// Returns whether the process may have these keys.
-    pub(crate) fn give_image_keys(&self, process: ScriptEventLoopId, keys: &[ImageKey]) -> bool {
-        let mut rules = self.lock();
-        let Ok(process) = rules.process(process) else {
-            return false;
-        };
-        keys.iter().all(|key| process.give_image_key(*key).is_ok())
     }
 
     /// Forgets the processes that have ended, and removes what they have left.
@@ -1031,37 +1035,52 @@ impl PaintRules {
         Ok(())
     }
 
-    pub(crate) fn give_font_key(
+    /// Keys for web fonts are made here, so that no page waits for the window. See
+    /// [`MOST_UNHANDLED_BATCHES`].
+    pub(crate) fn new_font_key(
         &self,
         process: ScriptEventLoopId,
-        key: FontKey,
-    ) -> Result<(), Refused> {
+        painter: PainterId,
+    ) -> Result<FontKey, Refused> {
         let mut rules = self.lock();
-        let fonts = &mut rules.process(process)?.fonts;
-        ensure(fonts.len() < MOST_FONTS, TOO_MANY)?;
-        fonts.entry(key).or_default();
-        Ok(())
+        ensure(rules.process(process)?.fonts.len() < MOST_FONTS, TOO_MANY)?;
+        let key = rules.new_key(
+            |number| FontKey::new(painter.into(), number),
+            |process, key| process.fonts.contains_key(key),
+        );
+        rules.process(process)?.fonts.insert(key, None);
+        Ok(key)
     }
 
-    pub(crate) fn give_font_instance_key(
+    pub(crate) fn new_font_instance_key(
         &self,
         process: ScriptEventLoopId,
-        key: FontInstanceKey,
-    ) -> Result<(), Refused> {
+        painter: PainterId,
+    ) -> Result<FontInstanceKey, Refused> {
         let mut rules = self.lock();
-        let instances = &mut rules.process(process)?.font_instances;
+        let instances = &rules.process(process)?.font_instances;
         ensure(instances.len() < MOST_FONTS, TOO_MANY)?;
-        instances.entry(key).or_insert(FontInstance::Given);
-        Ok(())
+        let key = rules.new_key(
+            |number| FontInstanceKey::new(painter.into(), number),
+            |process, key| process.font_instances.contains_key(key),
+        );
+        let instances = &mut rules.process(process)?.font_instances;
+        instances.insert(key, FontInstance::Given);
+        Ok(key)
     }
 }
+
+type FontKeys = (Vec<FontKey>, Vec<FontInstanceKey>);
 
 /// Reads the messages of one process.
 struct Checkpoint {
     process: ScriptEventLoopId,
     rules: PaintRules,
+    /// The messages and bytes since the last batch.
     unhandled_messages: usize,
     unhandled_bytes: usize,
+    /// The batches that the window may not have handled yet. Each answers when it has.
+    batches: VecDeque<(GenericReceiver<FontKeys>, usize)>,
 }
 
 impl Checkpoint {
@@ -1100,16 +1119,17 @@ impl Checkpoint {
                 self.display_list(webview_id, info, list)
             }
             PaintMessage::GenerateImageKey(tab, answer) => {
-                ensure(self.rules.lock().has_page_in(self.process, tab), OTHER_TAB)?;
-                let (sender, receiver) = generic_channel::channel().ok_or(NO_CHANNEL)?;
-                self.rules
-                    .paint
-                    .send(PaintMessage::GenerateImageKey(tab, sender));
-                let key = receiver.recv().map_err(|_| NO_CHANNEL)?;
-                self.rules
-                    .lock()
-                    .process(self.process)?
-                    .give_image_key(key)?;
+                let mut rules = self.rules.lock();
+                ensure(rules.has_page_in(self.process, tab), OTHER_TAB)?;
+                let images = &rules.process(self.process)?.images;
+                ensure(images.len() < MOST_IMAGES, TOO_MANY)?;
+                let namespace = PainterId::from(tab).into();
+                let key = rules.new_key(
+                    |number| ImageKey::new(namespace, number),
+                    |process, key| process.has_or_had_image(key),
+                );
+                rules.process(self.process)?.give_image_key(key);
+                drop(rules);
                 let _ = answer.send(key);
                 Ok(())
             }
@@ -1225,14 +1245,14 @@ impl Checkpoint {
 
     fn wait_if_far_ahead(&mut self) {
         self.unhandled_messages += 1;
-        if self.unhandled_messages < MOST_UNHANDLED_MESSAGES
+        if self.unhandled_messages < MESSAGES_PER_BATCH
             && self.unhandled_bytes < MOST_UNHANDLED_BYTES
         {
             return;
         }
         self.unhandled_messages = 0;
-        self.unhandled_bytes = 0;
-        let (sender, receiver): (GenericSender<_>, _) = match generic_channel::channel() {
+        let bytes = std::mem::take(&mut self.unhandled_bytes);
+        let (sender, receiver) = match generic_channel::channel() {
             Some(channel) => channel,
             None => return,
         };
@@ -1241,7 +1261,15 @@ impl Checkpoint {
         self.rules
             .paint
             .send(PaintMessage::GenerateFontKeys(0, 0, sender, painter));
-        let _ = receiver.recv();
+        self.batches.push_back((receiver, bytes));
+        while self.batches.len() > MOST_UNHANDLED_BATCHES
+            || self.batches.iter().map(|batch| batch.1).sum::<usize>() >= MOST_UNHANDLED_BYTES
+        {
+            let Some((answer, _)) = self.batches.pop_front() else {
+                return;
+            };
+            let _ = answer.recv();
+        }
     }
 }
 
@@ -1299,6 +1327,7 @@ pub(crate) mod tests {
             rules: rules.clone(),
             unhandled_messages: 0,
             unhandled_bytes: 0,
+            batches: VecDeque::new(),
         }
     }
 
@@ -1354,21 +1383,19 @@ pub(crate) mod tests {
 
         fn image_key(&self, process: &Checkpoint, number: u32) -> ImageKey {
             let key = ImageKey::new(self.painter().into(), number);
-            assert!(self.rules.give_image_keys(process.process, &[key]));
+            let mut rules = self.rules.lock();
+            rules.process(process.process).unwrap().give_image_key(key);
+            drop(rules);
             key
         }
 
         /// A web font of this process that is ready to be drawn with.
-        fn web_font(&mut self, of_b: bool, number: u32) -> (FontKey, FontInstanceKey) {
-            let font = FontKey::new(self.painter().into(), number);
-            let instance = FontInstanceKey::new(self.painter().into(), number);
+        fn web_font(&mut self, of_b: bool) -> (FontKey, FontInstanceKey) {
             let painter = self.painter();
             let checkpoint = if of_b { &mut self.b } else { &mut self.a };
             let process = checkpoint.process;
-            self.rules.give_font_key(process, font).unwrap();
-            self.rules
-                .give_font_instance_key(process, instance)
-                .unwrap();
+            let font = self.rules.new_font_key(process, painter).unwrap();
+            let instance = self.rules.new_font_instance_key(process, painter).unwrap();
             checkpoint
                 .handle(PaintMessage::AddFont(painter, font, web_font_data(), 0))
                 .unwrap();
@@ -1481,7 +1508,6 @@ pub(crate) mod tests {
                     epoch,
                 },
                 PaintMessage::ScrollNodeByDelta(tab, id, delta, ExternalScrollId(0, id)),
-                PaintMessage::GenerateImageKeysForPipeline(tab, page),
                 PaintMessage::PipelineExited(tab, page, PipelineExitSource::Script),
             ]
         };
@@ -1875,20 +1901,19 @@ pub(crate) mod tests {
         let mut browser = Browser::new();
         let painter = browser.painter();
         let (page_a, page_b) = (browser.page_a, browser.page_b);
-        let (font, instance) = browser.web_font(false, 1);
+        let (font, instance) = browser.web_font(false);
         let shows = |key| move |builder: &mut DisplayListBuilder, id| show_text(builder, id, key);
         assert_eq!(browser.draw(false, page_a, shows(instance)), Ok(()));
         assert_eq!(browser.draw(true, page_b, shows(instance)), Err(OTHER_FONT));
 
         let process = browser.b.process;
-        let own = FontInstanceKey::new(painter.into(), 2);
-        browser.rules.give_font_instance_key(process, own).unwrap();
+        let own = browser.rules.new_font_instance_key(process, painter);
+        let own = own.unwrap();
         // Not added yet.
         assert_eq!(browser.draw(true, page_b, shows(own)), Err(OTHER_FONT));
         let result = browser.b.handle(add_instance(painter, own, font));
         assert_eq!(result, Err(OTHER_FONT));
-        let own_font = FontKey::new(painter.into(), 2);
-        browser.rules.give_font_key(process, own_font).unwrap();
+        let own_font = browser.rules.new_font_key(process, painter).unwrap();
         // The font isn't there.
         let result = browser.b.handle(add_instance(painter, own, own_font));
         assert_eq!(result, Err(OTHER_FONT));
@@ -1918,7 +1943,7 @@ pub(crate) mod tests {
         let painter = browser.painter();
         let (tab, page_b) = (browser.tab, browser.page_b);
         let shows = |key| move |builder: &mut DisplayListBuilder, id| show_text(builder, id, key);
-        let (font, instance) = browser.web_font(true, 1);
+        let (font, instance) = browser.web_font(true);
         browser.draw(true, page_b, shows(instance)).unwrap();
         browser.sent();
         let remove = PaintMessage::RemoveFonts(painter, vec![font], vec![instance]);
@@ -1930,7 +1955,7 @@ pub(crate) mod tests {
         assert_eq!(result, Err(OTHER_FONT));
 
         // The page closes.
-        let (font, instance) = browser.web_font(true, 2);
+        let (font, instance) = browser.web_font(true);
         browser.draw(true, page_b, shows(instance)).unwrap();
         browser.sent();
         let exit = PaintMessage::PipelineExited(tab, page_b, PipelineExitSource::Script);
@@ -1950,7 +1975,7 @@ pub(crate) mod tests {
     fn an_ended_process_leaves_nothing() {
         let mut browser = Browser::new();
         let (page_a, page_b, painter) = (browser.page_a, browser.page_b, browser.painter());
-        let (_, instance) = browser.web_font(true, 1);
+        let (_, instance) = browser.web_font(true);
         let key = browser.image_key(&browser.b, 1);
         let shows = |key| move |builder: &mut DisplayListBuilder, id| show_text(builder, id, key);
         browser.draw(true, page_b, shows(instance)).unwrap();
@@ -1998,25 +2023,55 @@ pub(crate) mod tests {
 
     #[test]
     fn keys_come_from_the_browser() {
+        // Nobody answers for the window here, so this also shows that no page waits for it.
         let mut browser = Browser::new();
-        let (tab, painter) = (browser.tab, browser.painter());
-        let real = ImageKey::new(painter.into(), 5);
-        let paint = browser.paint.clone();
-        let answers = thread::spawn(move || match paint.recv() {
-            Ok(Ok(PaintMessage::GenerateImageKey(_, answer))) => answer.send(real).is_ok(),
-            _ => false,
-        });
+        let tab = browser.tab;
+        let mut ask = |of_b: bool, tab| {
+            let (sender, receiver) = generic_channel::channel().unwrap();
+            let process = if of_b { &mut browser.b } else { &mut browser.a };
+            process.handle(PaintMessage::GenerateImageKey(tab, sender))?;
+            Ok(receiver.recv().unwrap())
+        };
+        let key = ask(false, tab).unwrap();
+        assert_ne!(ask(true, tab).unwrap(), key);
+        assert_eq!(ask(false, new_tab()), Err(OTHER_TAB));
+
+        // When the numbers start again, those that are in use are left out.
+        browser.rules.lock().keys = 0;
         let (sender, receiver) = generic_channel::channel().unwrap();
         let ask = PaintMessage::GenerateImageKey(tab, sender);
-        assert_eq!(browser.a.handle(ask), Ok(()));
-        assert!(answers.join().unwrap());
-        assert_eq!(receiver.recv().unwrap(), real);
-        assert!(browser.rules.lock().processes[&browser.a.process].has_or_had_image(&real));
+        assert_eq!(browser.b.handle(ask), Ok(()));
+        let next = receiver.recv().unwrap();
+        assert_eq!((next.0, next.1), (key.0, key.1 + 2));
+        let rules = browser.rules.lock();
+        assert!(rules.processes[&browser.a.process].has_or_had_image(&key));
+        assert!(!rules.processes[&browser.b.process].has_or_had_image(&key));
+    }
 
-        let (sender, _receiver) = generic_channel::channel().unwrap();
-        let other_tab = new_tab();
-        let ask = PaintMessage::GenerateImageKey(other_tab, sender);
-        assert_eq!(browser.a.handle(ask), Err(OTHER_TAB));
+    #[test]
+    fn a_process_waits_only_when_it_is_far_ahead() {
+        let mut browser = Browser::new();
+        let limit = MESSAGES_PER_BATCH * MOST_UNHANDLED_BATCHES;
+        for _ in 0..limit {
+            browser.a.wait_if_far_ahead();
+        }
+        let paint = browser.paint.clone();
+        let window = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            let mut answers = 0;
+            while let Ok(Ok(message)) = paint.recv_timeout(Duration::from_secs(1)) {
+                if let PaintMessage::GenerateFontKeys(_, _, answer, _) = message {
+                    answers += usize::from(answer.send((vec![], vec![])).is_ok());
+                }
+            }
+            answers
+        });
+        let start = std::time::Instant::now();
+        for _ in 0..MESSAGES_PER_BATCH {
+            browser.a.wait_if_far_ahead();
+        }
+        assert!(start.elapsed() >= Duration::from_millis(100));
+        assert_eq!(window.join().unwrap(), MOST_UNHANDLED_BATCHES + 1);
     }
 
     #[test]

@@ -3,10 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use embedder_traits::{EmbedderMsg, ScreenMetrics};
+use embedder_traits::ScreenMetrics;
 use js::context::JSContext;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
-use servo_base::generic_channel;
 
 use crate::dom::bindings::codegen::Bindings::ScreenBinding::ScreenMethods;
 use crate::dom::bindings::num::Finite;
@@ -31,16 +30,13 @@ impl Screen {
         reflect_dom_object(cx, Box::new(Screen::new_inherited(window)), window)
     }
 
-    /// Retrives [`ScreenMetrics`] from the embedder.
+    /// As if the page filled the screen, see [`Window::client_window`].
     fn screen_metrics(&self) -> ScreenMetrics {
-        let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-
-        self.window.send_to_embedder(EmbedderMsg::GetScreenMetrics(
-            self.window.webview_id(),
-            sender,
-        ));
-
-        receiver.recv().unwrap_or_default()
+        let size = self.window.client_window().size();
+        ScreenMetrics {
+            screen_size: size,
+            available_size: size,
+        }
     }
 }
 

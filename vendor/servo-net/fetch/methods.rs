@@ -44,7 +44,7 @@ use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
-use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit};
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::sleep;
 
 use crate::connector::CACertificates;
@@ -63,7 +63,6 @@ use crate::http_loader::{
     HttpState, MOST_ON_THE_WAY, determine_requests_referrer, http_fetch, set_default_accept,
 };
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
-use crate::request_interceptor::RequestInterceptor;
 use crate::subresource_integrity::{IntegrityCheck, is_eligible_for_integrity_validation};
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
@@ -110,7 +109,6 @@ pub struct FetchContext {
     pub devtools_chan: Option<crossbeam_channel::Sender<devtools_traits::DevtoolsControlMsg>>,
     pub filemanager: FileManager,
     pub file_token: FileTokenCheck,
-    pub request_interceptor: Arc<TokioMutex<RequestInterceptor>>,
     pub cancellation_listener: Arc<CancellationListener>,
     pub protocols: Arc<ProtocolRegistry>,
     pub websocket_chan: Option<Arc<Mutex<WebSocketChannel>>>,
@@ -603,14 +601,6 @@ pub async fn main_fetch(
 
     let current_url = request.current_url();
     let current_scheme = current_url.scheme();
-
-    // Intercept the request and maybe override the response.
-    context
-        .request_interceptor
-        .lock()
-        .await
-        .intercept_request(request, &mut response, &fetch_params.timing_info)
-        .await;
 
     let mut response = match response {
         Some(response) => response,

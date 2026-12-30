@@ -3,9 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, OnceCell};
-use std::cmp::min;
 use std::collections::hash_map::Entry::{Occupied, Vacant};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::{mem, thread_local};
@@ -38,8 +37,6 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 use webrender_api::ImageKey as WebRenderImageKey;
 use webrender_api::units::DeviceIntSize;
-
-use crate::image_cache::KeyCacheState::PipelineClosed;
 
 const MAX_SVG_DEPTH: u32 = 500;
 
@@ -425,55 +422,6 @@ enum PendingKey {
     Svg((LoadKey, RasterImage, DeviceIntSize)),
 }
 
-/// The state of the `WebRenderImageKey`` cache
-#[derive(Debug, Default, MallocSizeOf)]
-enum KeyCacheState {
-    /// We already requested a batch of keys.
-    PendingBatch,
-    /// We have some keys in the cache.
-    Ready(Vec<WebRenderImageKey>),
-    /// Currently filling images from the KeyCache. No new keys will be requested.
-    Processing,
-    /// We will not process any images anymore because the pipeline is shut down.
-    #[default]
-    PipelineClosed,
-}
-
-impl KeyCacheState {
-    fn size(&self) -> usize {
-        match self {
-            KeyCacheState::PendingBatch |
-            KeyCacheState::Processing |
-            KeyCacheState::PipelineClosed => 0,
-            KeyCacheState::Ready(items) => items.len(),
-        }
-    }
-}
-
-/// As getting new keys takes a round trip over the constellation, we keep a small cache of them.
-/// Additionally, this cache will store image resources that do not have a key yet because those
-/// are needed to complete the load.
-#[derive(Default, MallocSizeOf)]
-struct KeyCache {
-    /// A cache of `WebRenderImageKey`.
-    cache: KeyCacheState,
-    /// These images are loaded but have no key assigned to yet.
-    images_pending_keys: VecDeque<PendingKey>,
-    /// A set of `LoadKey` and image size pairs which have been evicted
-    /// but are either being rasterized or are in images_pending_key
-    evicted_images: HashSet<(LoadKey, DeviceIntSize)>,
-}
-
-impl KeyCache {
-    fn new() -> Self {
-        KeyCache {
-            cache: KeyCacheState::Ready(Vec::new()),
-            images_pending_keys: VecDeque::new(),
-            evicted_images: HashSet::new(),
-        }
-    }
-}
-
 #[derive(Debug, Default, MallocSizeOf)]
 /// A structure that stores if a current SVG element with a PendingImageId and a DeviceIntSize is already being rasterized.
 struct SvgRasterizationTaskStore(FxHashSet<(PendingImageId, DeviceIntSize)>);
@@ -530,12 +478,8 @@ struct ImageCacheStore {
     /// The [`WebView`] of the `Webview` associated with this [`ImageCache`].
     webview_id: WebViewId,
 
-    /// The [`PipelineId`] of the `Pipeline` associated with this [`ImageCache`].
-    pipeline_id: PipelineId,
-
-    /// Main struct to handle the cache of `WebRenderImageKey` and
-    /// images that do not have a key yet.
-    key_cache: KeyCache,
+    /// The sizes of vector images that aren't needed any more, but that are still being drawn.
+    evicted_images: HashSet<(PendingImageId, DeviceIntSize)>,
 
     /// The size of the images that came since unused ones were last dropped.
     new_bytes: usize,
@@ -553,109 +497,39 @@ impl ImageCacheStore {
         self.svg_rasterization_task_store.0.len()
     }
 
-    /// Finishes loading the image by setting the WebRenderImageKey and calling `compete_load` or `complete_load_svg`.
-    fn set_key_and_finish_load(&mut self, pending_image: PendingKey, image_key: WebRenderImageKey) {
-        match pending_image {
-            PendingKey::RasterImage((pending_id, mut raster_image)) => {
-                // We can have concurrent sync and async loads for the same image, so if it's
-                // not pending anymore we early return since the async result will be ignored in that case.
-                if self.pending_loads.get_by_key_mut(&pending_id).is_none() {
+    /// Gives the image a `WebRenderImageKey`, and calls `complete_load` or `complete_load_svg`.
+    fn load_image(&mut self, pending_image: PendingKey) {
+        // We can have concurrent sync and async loads for the same image, so if it's
+        // not pending anymore we early return since the async result will be ignored in that case.
+        let is_needed = match &pending_image {
+            PendingKey::RasterImage((id, _)) => self.pending_loads.get_by_key_mut(id).is_some(),
+            PendingKey::Svg((id, _, size)) => {
+                if self.evicted_images.remove(&(*id, *size)) {
+                    self.svg_rasterization_task_store
+                        .remove_being_rasterized(*id, *size);
                     return;
                 }
+                self.rasterized_vector_images.contains_key(&(*id, *size))
+            },
+        };
+        if !is_needed {
+            return;
+        }
+        // A thread of its own answers, so this doesn't tell how busy the window is with others.
+        let Some(image_key) = self.paint_api.generate_image_key_blocking(self.webview_id) else {
+            return warn!("There is no key for an image");
+        };
+        match pending_image {
+            PendingKey::RasterImage((pending_id, mut raster_image)) => {
                 set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
                 self.complete_load(pending_id, LoadResult::LoadedRasterImage(raster_image));
             },
             PendingKey::Svg((pending_id, mut raster_image, requested_size)) => {
-                // We can have concurrent sync and async loads for the same image, so if it's
-                // not pending anymore we early return since the async result will be ignored in that case.
-                if !self
-                    .rasterized_vector_images
-                    .contains_key(&(pending_id, requested_size))
-                {
-                    return;
-                }
                 set_webrender_image_key(&self.paint_api, &mut raster_image, image_key);
                 self.svg_rasterization_task_store
                     .remove_being_rasterized(pending_id, requested_size);
                 self.complete_load_svg(raster_image, pending_id, requested_size);
             },
-        }
-    }
-
-    /// If a key is available the image will be immediately loaded, otherwise it will load then the next batch of
-    /// keys is received. Only call this if the image does not have a `LoadKey` yet.
-    fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
-        if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image &&
-            self.key_cache
-                .evicted_images
-                .remove(&(pending_id, requested_size))
-        {
-            self.svg_rasterization_task_store
-                .remove_being_rasterized(pending_id, requested_size);
-            return;
-        }
-        match self.key_cache.cache {
-            KeyCacheState::PendingBatch | KeyCacheState::Processing => {
-                self.key_cache.images_pending_keys.push_back(pending_image);
-            },
-            KeyCacheState::Ready(ref mut cache) => match cache.pop() {
-                Some(image_key) => {
-                    self.set_key_and_finish_load(pending_image, image_key);
-                },
-                None => {
-                    self.key_cache.images_pending_keys.push_back(pending_image);
-                    self.fetch_more_image_keys();
-                },
-            },
-            KeyCacheState::PipelineClosed => {},
-        }
-    }
-
-    fn evict_image_from_keycache(
-        &mut self,
-        image_id: &PendingImageId,
-        requested_size: &DeviceIntSize,
-    ) {
-        self.key_cache
-            .evicted_images
-            .insert((*image_id, *requested_size));
-    }
-
-    fn fetch_more_image_keys(&mut self) {
-        self.key_cache.cache = KeyCacheState::PendingBatch;
-        self.paint_api
-            .generate_image_key_async(self.webview_id, self.pipeline_id);
-    }
-
-    /// Insert received keys into the cache and complete the loading of images.
-    fn insert_keys_and_load_images(&mut self, image_keys: Vec<WebRenderImageKey>) {
-        match &mut self.key_cache.cache {
-            KeyCacheState::Processing => {
-                // We can set this now to ready as we have the exclusive write access.
-                self.key_cache.cache = KeyCacheState::Ready(image_keys);
-                let len = min(
-                    self.key_cache.cache.size(),
-                    self.key_cache.images_pending_keys.len(),
-                );
-                let images = self
-                    .key_cache
-                    .images_pending_keys
-                    .drain(0..len)
-                    .collect::<Vec<PendingKey>>();
-                for key in images {
-                    self.load_image_with_keycache(key);
-                }
-                // It is important to fetch new image keys as we might have missed previous returns.
-                if !self.key_cache.images_pending_keys.is_empty() {
-                    self.paint_api
-                        .generate_image_key_async(self.webview_id, self.pipeline_id);
-                    self.key_cache.cache = KeyCacheState::PendingBatch
-                }
-            },
-            KeyCacheState::PendingBatch | KeyCacheState::Ready(_) => {
-                unreachable!("A batch was received while we didn't request one")
-            },
-            PipelineClosed => {},
         }
     }
 
@@ -831,18 +705,11 @@ impl ImageCacheStore {
                     );
                 }
             } else {
-                // If there is no corresponding rasterized_vector_image result,
-                // then the vector image is either being rasterized or is in
-                // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-                // KeyCache that it was evicted.
-                self.evict_image_from_keycache(image_id, device_size);
+                // It's still being rasterized.
+                self.evicted_images.insert((*image_id, *device_size));
             }
         } else {
-            // If there is no corresponding rasterized_vector_image result,
-            // then the vector image is either being rasterized or is in
-            // self.store.key_cache.pending_image_keys. Either way, we need to notify the
-            // KeyCache that it was evicted.
-            self.evict_image_from_keycache(image_id, device_size);
+            self.evicted_images.insert((*image_id, *device_size));
         }
     }
 
@@ -868,7 +735,7 @@ impl ImageCacheStore {
         let image = match msg.image {
             None => LoadResult::FailedToLoadOrDecode,
             Some(DecodedImage::Raster(raster_image)) => {
-                self.load_image_with_keycache(PendingKey::RasterImage((msg.key, raster_image)));
+                self.load_image(PendingKey::RasterImage((msg.key, raster_image)));
                 return;
             },
             Some(DecodedImage::Vector(vector_image_data)) => {
@@ -901,7 +768,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
     fn create(
         &self,
         webview_id: WebViewId,
-        pipeline_id: PipelineId,
+        _: PipelineId,
         paint_api: &CrossProcessPaintApi,
         font_resolver: Arc<dyn FontResolver>,
     ) -> Arc<dyn ImageCache> {
@@ -937,9 +804,8 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 rasterized_vector_images: FxHashMap::default(),
                 broken_image_icon_image: OnceCell::new(),
                 paint_api: paint_api.clone(),
-                pipeline_id,
                 webview_id,
-                key_cache: KeyCache::new(),
+                evicted_images: HashSet::new(),
                 new_bytes: 0,
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
@@ -1012,15 +878,7 @@ impl ImageCache for ImageCacheImpl {
     }
 
     fn get_image_key(&self) -> Option<WebRenderImageKey> {
-        let mut store = self.store.lock();
-        if let KeyCacheState::Ready(ref mut cache) = store.key_cache.cache {
-            if let Some(image_key) = cache.pop() {
-                return Some(image_key);
-            }
-
-            store.fetch_more_image_keys();
-        }
-
+        let store = self.store.lock();
         store
             .paint_api
             .generate_image_key_blocking(store.webview_id)
@@ -1256,7 +1114,7 @@ impl ImageCache for ImageCacheImpl {
             match resvg_result {
                 Ok(rasterized_image) => {
                     let mut store = store.lock();
-                    store.load_image_with_keycache(PendingKey::Svg((
+                    store.load_image(PendingKey::Svg((
                         image_id,
                         rasterized_image,
                         requested_size,
@@ -1416,20 +1274,8 @@ impl ImageCache for ImageCacheImpl {
         }
     }
 
-    /// This method does not block
-    fn dispatch_fill_key_cache_with_batch_of_keys(&self, image_keys: Vec<WebRenderImageKey>) {
-        // This is safe to do because of the following reason.
-        // The only way this can be in a unwelcome state is the following chain of events
-        // dispatch_fill_key -> get_image_key -> fetch_image_keys -> insert_keys_and_load_images.
-        // However, we ignore all calls for this when the state is set to processing. Returning
-        // the state to anything else enforces that we have the exclusive write access to the KeyCache.
-        self.store.lock().key_cache.cache = KeyCacheState::Processing;
-
-        let store = self.store.clone();
-        self.thread_pool.spawn(move || {
-            store.lock().insert_keys_and_load_images(image_keys);
-        });
-    }
+    /// Nobody asks for batches of keys any more.
+    fn dispatch_fill_key_cache_with_batch_of_keys(&self, _: Vec<WebRenderImageKey>) {}
 
     fn clear(&self) {
         self.store.lock().clear();
@@ -1495,7 +1341,7 @@ impl ImageCacheStore {
         self.rasterized_vector_images = Default::default();
         self.svg_rasterization_task_store = Default::default();
         self.pending_loads = Default::default();
-        self.key_cache = Default::default();
+        self.evicted_images = Default::default();
 
         let _ = self.broken_image_icon_image.take();
     }

@@ -99,17 +99,11 @@ impl FontCheckpoint {
             }
             SystemFontServiceMessage::GetFontKey(painter, answer) => {
                 rules.check_painter(process, painter)?;
-                let key =
-                    self.ask(|sender| SystemFontServiceMessage::GetFontKey(painter, sender))?;
-                rules.give_font_key(process, key)?;
-                let _ = answer.send(key);
+                let _ = answer.send(rules.new_font_key(process, painter)?);
             }
             SystemFontServiceMessage::GetFontInstanceKey(painter, answer) => {
                 rules.check_painter(process, painter)?;
-                let key = self
-                    .ask(|sender| SystemFontServiceMessage::GetFontInstanceKey(painter, sender))?;
-                rules.give_font_instance_key(process, key)?;
-                let _ = answer.send(key);
+                let _ = answer.send(rules.new_font_instance_key(process, painter)?);
             }
             SystemFontServiceMessage::Ping => {}
             SystemFontServiceMessage::CollectMemoryReport(_)
@@ -170,7 +164,7 @@ pub(crate) mod tests {
         Index, PainterId, PipelineId, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, WebViewId,
     };
     use servo_url::ServoUrl;
-    use webrender_api::{FontInstanceKey, FontKey, FontVariation};
+    use webrender_api::{FontInstanceKey, FontVariation};
 
     use super::*;
     use crate::site::Site;
@@ -197,7 +191,7 @@ pub(crate) mod tests {
         fn wake(&self) {}
     }
 
-    /// Answers with the same keys each time.
+    /// Answers with the same key each time.
     fn font_service() -> SystemFontServiceProxySender {
         let (sender, receiver) = generic_channel::channel().unwrap();
         thread::spawn(move || {
@@ -208,12 +202,6 @@ pub(crate) mod tests {
                     }
                     SystemFontServiceMessage::GetFontInstance(painter, .., answer) => {
                         let _ = answer.send(FontInstanceKey::new(painter.into(), 1));
-                    }
-                    SystemFontServiceMessage::GetFontKey(painter, answer) => {
-                        let _ = answer.send(FontKey::new(painter.into(), 2));
-                    }
-                    SystemFontServiceMessage::GetFontInstanceKey(painter, answer) => {
-                        let _ = answer.send(FontInstanceKey::new(painter.into(), 3));
                     }
                     _ => panic!("this may not come here"),
                 }
