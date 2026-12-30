@@ -1,5 +1,5 @@
-//! Asks the system whether the person wants less motion. The browser uses this file too, so it only
-//! needs the standard library on Linux.
+//! Asks the system whether the person wants less motion. The browser uses this file too, so on
+//! Linux it only needs the standard library and `libc`.
 
 /// Whether the person has switched off animations for all programs. Yes if nobody can tell.
 #[cfg(windows)]
@@ -26,6 +26,7 @@ pub use linux::wants_less_motion;
 mod linux {
     use std::fs::File;
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
 
     /// Nobody has settings as large as this. In bytes.
@@ -56,9 +57,11 @@ mod linux {
     /// Empty if there is nothing to read.
     fn read(path: &Path) -> Vec<u8> {
         let mut bytes = Vec::new();
-        // Opening a pipe could take for ever.
-        if path.metadata().is_ok_and(|about| about.is_file())
-            && let Ok(file) = File::open(path)
+        // Opening a pipe could take for ever without this, which changes nothing for files. Only what
+        // is open can't be exchanged any more, so that is what has to be a file.
+        let file = (File::options().read(true).custom_flags(libc::O_NONBLOCK)).open(path);
+        if let Ok(file) = file
+            && file.metadata().is_ok_and(|about| about.is_file())
         {
             let _ = file.take(LARGEST).read_to_end(&mut bytes);
         }
@@ -109,7 +112,12 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
-        use std::fs;
+        use std::collections::BTreeSet;
+        use std::io::Write;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+        use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+        use std::{fs, thread};
 
         use super::*;
 
@@ -209,6 +217,43 @@ mod linux {
             }
             fs::remove_dir_all(&folder).unwrap();
             assert!(!is_still_in(&folder));
+        }
+
+        /// Whoever opens a pipe in the ordinary way waits for the other end, and then reads from it.
+        #[test]
+        fn only_a_file_is_ever_read_whatever_takes_its_place() {
+            let folder = format!("less-motion-pipe-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            fs::create_dir_all(&folder).unwrap();
+            let [file, pipe, link, path] =
+                ["file", "pipe", "link", "path"].map(|it| folder.join(it));
+            fs::write(&file, "file").unwrap();
+            let name = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+            // SAFETY: the name ends with a zero, and lives until after the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let put = |target: &Path| {
+                symlink(target, &link).unwrap();
+                fs::rename(&link, &path).unwrap();
+            };
+            put(&file);
+            let is_over = AtomicBool::new(false);
+            let found = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut other_end = File::options();
+                    other_end.write(true).custom_flags(libc::O_NONBLOCK);
+                    while !is_over.load(Relaxed) {
+                        put(&pipe);
+                        // Fails unless somebody has the pipe open.
+                        let _ = other_end.open(&pipe).and_then(|mut it| it.write(b"pipe"));
+                        put(&file);
+                    }
+                });
+                let found: BTreeSet<_> = (0..20_000).map(|_| read(&path)).collect();
+                is_over.store(true, Relaxed);
+                found
+            });
+            fs::remove_dir_all(&folder).unwrap();
+            assert!(!found.contains(&b"pipe"[..]));
         }
     }
 }

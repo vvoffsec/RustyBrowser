@@ -461,6 +461,18 @@ fn a_shown_password_vanishes_at_once_behind_a_question() {
 }
 
 #[test]
+fn nothing_stays_readable_once_the_vault_is_locked() {
+    let mut stage = with_password_shown("made up");
+    assert!(stage.view.secrets() > 0);
+    stage.overview.borrow_mut().items = None;
+    stage.hear(Message::Locked);
+    // The session answers from another thread.
+    stage.pass(100);
+    assert_eq!(stage.view.secrets(), 0);
+    assert!(stage.shows("Your vault is locked") && !stage.shows("shop.example"));
+}
+
+#[test]
 fn different_passwords_never_look_the_same() {
     let in_the_list = |password: &str| right_side(&mut with_password_shown(password));
     let in_a_field = |password: &str| {
@@ -2188,6 +2200,77 @@ fn nothing_is_saved_while_a_field_waits_for_the_clipboard() {
     }
 }
 
+/// The Tab key goes on to the buttons before anybody could read that something is missing.
+#[test]
+fn keys_press_no_button_before_a_lost_paste_could_be_read() {
+    let ways: [fn(&mut Stage); 2] = [
+        |stage| stage.hit(Key::Tab),
+        |stage| {
+            stage.activate("Save");
+            stage.act("Save", Action::Focus);
+        },
+    ];
+    let keys = [&[Key::Enter][..], &[Key::Space], &[Key::Enter; 2]];
+    let cases = keys.map(|keys| ["Save", "Cancel"].map(|button| (keys, button)));
+    for (keys, button) in cases.into_iter().flatten() {
+        for (place, to_save) in ways.into_iter().enumerate() {
+            let case = format!("{keys:?}, {button}, {place}");
+            let mut stage = replacing();
+            stage.resize([980, 1000]);
+            stage.act("Note", Action::Focus);
+            stage.pass(ABOVE_TIME_TO_READ);
+            ask_for_paste(&mut stage).unwrap();
+            to_save(&mut stage);
+            if button == "Cancel" {
+                stage.hit(Key::Tab);
+            }
+            for key in keys {
+                stage.hit(*key);
+                stage.pass(100);
+            }
+            assert!(!stage.has_command(), "{case}: saved");
+            assert!(stage.shows("pasted is missing"), "{case}: not told");
+            assert_eq!(stage.focused().label(), Some(button), "{case}");
+            // Then it's what they want.
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.hit(keys[0]);
+            stage.pass(100);
+            assert_eq!(stage.has_command(), button == "Save", "{case}");
+            assert_eq!(stage.shows("Where to use it"), button == "Save", "{case}");
+        }
+    }
+}
+
+#[test]
+fn keys_press_no_button_before_anybody_could_read_that_a_secret_is_incomplete() {
+    let losses: [fn(&mut Stage); 3] = [
+        |stage| stage.input(Input::Accent { is_waiting: true }),
+        |stage| stage.input(Input::Composing("n")),
+        |stage| assert!(ask_for_paste(stage).is_some()),
+    ];
+    for (place, lose) in losses.into_iter().enumerate() {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Change…");
+        stage.pass(ABOVE_TIME_TO_READ);
+        for text in ["the one from now", GOOD_PASSWORD] {
+            stage.write(text);
+            stage.hit(Key::Enter);
+        }
+        stage.write(GOOD_PASSWORD);
+        lose(&mut stage);
+        stage.act("Continue", Action::Focus);
+        stage.hit(Key::Enter);
+        stage.pass(100);
+        assert!(!stage.has_command(), "{place}: sent");
+        assert!(stage.shows(MISSING), "{place}: not told");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.hit(Key::Enter);
+        assert!(stage.has_command(), "{place}");
+    }
+}
+
 /// A question, or a clipboard that has nothing to paste.
 #[test]
 fn a_paste_that_brings_nothing_is_missed_in_each_field() {
@@ -2571,6 +2654,7 @@ fn a_key_that_was_pressed_too_early_does_nothing_until_it_is_pressed_again() {
         stage.input(down(Key::Enter, true));
         assert!(!stage.has_command());
         stage.key(Key::Enter, false);
+        stage.pass(ABOVE_TIME_TO_READ);
         stage.input(down(Key::Enter, false));
         assert!(stage.has_command());
     }

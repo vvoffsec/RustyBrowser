@@ -488,9 +488,12 @@ impl ApplicationHandler<Wake> for All {
             WindowEvent::Moved(_) => view.moved(now),
             WindowEvent::ThemeChanged(theme) => view.set_dark(theme == Theme::Dark, now),
             WindowEvent::Focused(is_focused) => {
-                // The person may come back from the system's settings.
-                view.set_still(wants_less_motion(), now);
                 view.focus(is_focused, now);
+                // The person may come back from the system's settings. Nothing is read when they
+                // leave, as a slow disk would keep what was shown on the screen.
+                if is_focused {
+                    view.set_still(wants_less_motion(), now);
+                }
             }
             WindowEvent::Occluded(is_covered) => view.cover(is_covered, now),
             WindowEvent::CloseRequested => view.close_button(now),

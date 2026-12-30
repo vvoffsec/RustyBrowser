@@ -22,6 +22,8 @@ pub enum Message {
     /// Nobody waits for the answer to the last question any more.
     Close,
     Backups(Result<Notices>),
+    /// The vault has locked itself, or the browser did it.
+    Locked,
     /// Open the window with everything that is in the vault, or bring it to the front.
     Show,
     /// What was in the clipboard, if it was text, with the number of the request.
@@ -218,6 +220,10 @@ impl Surroundings for Person {
         self.0.send(Message::Backups(found));
     }
 
+    fn hears_about_lock(&mut self) {
+        self.0.send(Message::Locked);
+    }
+
     fn show_window(&mut self) {
         self.0.send(Message::Show);
     }
@@ -272,6 +278,13 @@ mod tests {
         assert!(matches!(ask(), Some(Answer::Yes)));
         window.join().unwrap();
         assert!(ask().is_none());
+    }
+
+    #[test]
+    fn a_lock_wakes_the_window() {
+        let (mut person, messages) = person();
+        person.hears_about_lock();
+        assert!(matches!(messages.try_recv(), Ok(Message::Locked)));
     }
 
     #[test]

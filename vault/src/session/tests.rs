@@ -37,6 +37,8 @@ struct Person {
     prompts: RefCell<Vec<Question>>,
     /// How often the window was brought to the front.
     shown: Cell<usize>,
+    /// How often the window heard of a lock.
+    locks: Cell<usize>,
 }
 
 /// What comes back from the system's prompt.
@@ -117,6 +119,10 @@ impl Surroundings for Rc<Person> {
         }
     }
 
+    fn hears_about_lock(&mut self) {
+        self.locks.set(self.locks.get() + 1);
+    }
+
     fn show_window(&mut self) {
         self.shown.set(self.shown.get() + 1);
     }
@@ -169,6 +175,7 @@ fn setup() -> Setup {
         sealed: RefCell::default(),
         prompts: RefCell::default(),
         shown: Cell::new(0),
+        locks: Cell::new(0),
     });
     let mut session = Session::new(places.clone(), same_device(&device), person.clone());
     // Whatever the screen of this computer does.
@@ -432,6 +439,34 @@ fn locks_with_the_screen_while_a_question_is_open() {
     setup.session.is_screen_locked = Arc::new(move || std::thread::current().id() != own);
     assert_eq!(setup.session.answer_in_time(|_, _| Some(1)), Some(1));
     assert!(setup.session.items.is_none());
+}
+
+#[test]
+fn the_window_hears_of_each_lock_once() {
+    let locks: [fn(&mut Setup); 4] = [
+        |setup| assert_eq!(setup.session.handle(Request::Lock), Answer::Done),
+        |setup| assert!(matches!(setup.session.obey(Command::Lock), Reply::Done)),
+        |setup| {
+            setup.wait(OPEN_FOR);
+            setup.session.look_after();
+        },
+        |setup| {
+            // Only for the thread that has the key while a question is open.
+            let own = std::thread::current().id();
+            setup.session.is_screen_locked = Arc::new(move || std::thread::current().id() != own);
+            setup.session.answer_in_time(|_, _| Some(1));
+        },
+    ];
+    for (place, lock) in locks.into_iter().enumerate() {
+        let mut setup = setup();
+        setup.save(SITE, "someone", "hunter2");
+        setup.session.answer_in_time(|_, _| Some(1));
+        assert_eq!(setup.person.locks.get(), 0, "{place}");
+        for _ in 0..2 {
+            lock(&mut setup);
+            assert_eq!(setup.person.locks.get(), 1, "{place}");
+        }
+    }
 }
 
 #[test]

@@ -209,6 +209,8 @@ pub trait Surroundings {
     /// there is no new backup. The browser isn't trusted to pass this on, so the window has to show
     /// it, without waiting for an answer.
     fn hears_about_backups(&mut self, found: crate::Result<Notices>);
+    /// The vault has just been locked, so nothing in it may stay readable. Doesn't wait for anything.
+    fn hears_about_lock(&mut self) {}
     /// The person wants to see the vault's window, or so the browser says. Never comes while a
     /// question is open, and doesn't wait for anything.
     fn show_window(&mut self) {}
@@ -1341,10 +1343,13 @@ impl<S: Surroundings> Session<S> {
             (answered, std::thread::Builder::new().spawn(keeper))
         });
         let answer = ask(&mut self.surroundings, &limit);
-        self.items = items.and_then(|(answered, keeper)| {
+        if let Some((answered, keeper)) = items {
             drop(answered);
-            keeper.ok()?.join().ok()?
-        });
+            self.items = keeper.ok().and_then(|keeper| keeper.join().ok()?);
+            if self.items.is_none() {
+                self.surroundings.hears_about_lock();
+            }
+        }
         self.lock_if_due();
         let now = self.surroundings.time();
         self.window_used = Some(now.steady);
@@ -1421,7 +1426,9 @@ impl<S: Surroundings> Session<S> {
     }
 
     fn lock(&mut self) {
-        self.items = None;
+        if self.items.take().is_some() {
+            self.surroundings.hears_about_lock();
+        }
     }
 
     fn open_for(&self) -> Duration {

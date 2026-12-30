@@ -243,7 +243,7 @@ struct Top {
 enum Waits {
     Nothing,
     /// The window has changed around something that the person was using already. What they type goes
-    /// on to the field that had it.
+    /// on to the field that had it. Without a field, only the Tab key does.
     Clicks,
     /// Everything but text for a field, keys that only work inside it, and the Tab key: the person
     /// has just gone to another page here or clicked on the field, and may type on without looking.
@@ -446,6 +446,7 @@ impl View {
                 // Everything below the news moves down.
                 self.guard();
             }
+            Message::Locked => self.app.look_now(),
             // Nothing changes, or a browser that asks all the time could keep the person from typing.
             Message::Show if self.app.is_open && self.gate.is_in_front() => {}
             Message::Show => {
@@ -706,7 +707,8 @@ impl View {
         }
         let is_free = match self.waits {
             Waits::Nothing => true,
-            Waits::Clicks => matches!(what, Pressed::Key(_)),
+            // Without a field, keys press buttons as clicks do.
+            Waits::Clicks => is_typing || matches!(what, Pressed::Key(_)) && self.takes_text(),
             Waits::ButTyping => is_typing,
             Waits::Everything => false,
         };

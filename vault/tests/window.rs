@@ -51,6 +51,8 @@ fn start_as_the_browser(test: &str, display: Option<&str>) {
     for name in [BROWSER, "HOME", "XDG_DATA_HOME", "LOCALAPPDATA"] {
         command.env(name, folder.path());
     }
+    // So that the settings are in the folder too.
+    command.env_remove("XDG_CONFIG_HOME");
     let output = command.output().unwrap();
     println!("{}", String::from_utf8_lossy(&output.stdout));
     println!("{}", String::from_utf8_lossy(&output.stderr));
@@ -132,6 +134,16 @@ fn a_secret_that_has_left_the_screen_is_nowhere_in_the_compositor() {
     person::has_a_display(
         "a_secret_that_has_left_the_screen_is_nowhere_in_the_compositor",
         person::leaves_secrets_behind,
+    );
+}
+
+/// What is shown has to vanish first, however long it takes to read a file.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_settings_are_read_again_only_in_front() {
+    person::has_a_display(
+        "the_settings_are_read_again_only_in_front",
+        person::goes_to_another_window,
     );
 }
 
@@ -382,6 +394,44 @@ mod person {
         wait_for("the same letter as before, which had no accent", || {
             replace_with(&[E]) == after_accent
         });
+        drop(vault.connection);
+        assert!(vault.child.wait(PLENTY).unwrap());
+    }
+
+    pub fn goes_to_another_window(folder: &Path) {
+        use std::io::{ErrorKind, Read};
+        use std::os::fd::FromRawFd;
+
+        let settings = folder.join(".config");
+        fs::create_dir(&settings).unwrap();
+        fs::write(settings.join("kdeglobals"), "").unwrap();
+        let mut vault = launch::start(&folder.join("vault.exe")).unwrap();
+        show(&vault);
+        let mut person = Person::new();
+        person.find(TITLE);
+        person.focus(person.window);
+        person.begin_new_vault();
+        let in_front = person.still_picture();
+
+        let name = std::ffi::CString::new(settings.to_str().unwrap()).unwrap();
+        // SAFETY: the name ends with a zero, and nothing else has what the first call returns.
+        let opened = unsafe {
+            let watch = libc::inotify_init1(libc::IN_NONBLOCK);
+            assert!(libc::inotify_add_watch(watch, name.as_ptr(), libc::IN_OPEN) >= 0);
+            fs::File::from_raw_fd(watch)
+        };
+        let were_read = || match (&opened).read(&mut [0; 4096]) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::WouldBlock);
+                false
+            }
+        };
+        person.focus(NONE);
+        wait_for("the window behind", || person.picture() != in_front);
+        assert!(!were_read());
+        person.focus(person.window);
+        wait_for("the settings", were_read);
         drop(vault.connection);
         assert!(vault.child.wait(PLENTY).unwrap());
     }

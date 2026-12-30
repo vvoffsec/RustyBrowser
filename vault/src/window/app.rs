@@ -35,7 +35,7 @@ const SHOW_WORK_AFTER: Duration = Duration::from_millis(250);
 const QUICK: Duration = Duration::from_millis(15);
 const SLOW: Duration = Duration::from_millis(80);
 const QUICK_FOR: Duration = Duration::from_secs(1);
-/// The vault locks itself without telling the window, so this is how long it can take until the
+/// Nobody tells the window what the browser has changed, so this is how long it can take until the
 /// window shows that.
 const LOOK_AGAIN: Duration = Duration::from_secs(5);
 const TOAST_FOR: Duration = Duration::from_secs(4);
@@ -463,7 +463,8 @@ impl App {
         self.look_now();
     }
 
-    fn look_now(&mut self) {
+    /// The next [`App::wake`] asks the session what there is.
+    pub fn look_now(&mut self) {
         // An answer that is on its way may be from before the change.
         self.look = None;
         self.look_at = self.desk.now;

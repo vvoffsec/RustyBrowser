@@ -35,7 +35,8 @@ pub struct Typed {
     pub is_cut: bool,
     /// The same for what was pasted into another field, until the page has said so.
     pub has_lost_paste: bool,
-    /// A field is higher or lower than before, so everything below it is somewhere else now.
+    /// A field is higher or lower than before, or says something new, so everything below it is
+    /// somewhere else now.
     pub has_moved: bool,
     /// A field for secrets has the focus, so text comes here and not to egui.
     pub is_wanted: bool,
@@ -227,6 +228,9 @@ impl SecretField {
         let look = Look::of(ui);
         let id = ui.make_persistent_id(name);
         if typed.missed.take_if(|field| *field == id).is_some() {
+            // The line that says so moves what is below it, but a click that has begun goes on.
+            let is_clicking = ui.input(|input| input.pointer.any_down());
+            typed.has_moved |= !self.misses_letters && !is_clicking;
             self.misses_letters = true;
             // Or the next letter would be a new beginning, and nobody would know.
             self.is_all_selected = false;
