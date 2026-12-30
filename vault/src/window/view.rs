@@ -9,6 +9,7 @@ use egui::epaint::{ClippedPrimitive, Primitive};
 use egui::{
     Color32, Event, Id, ImeEvent, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Ui, Vec2,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 use super::app::{self, App, Effect};
 use super::field::Typed;
@@ -30,6 +31,8 @@ const FOOTER: f32 = 48.0;
 const MOST_PASSES: usize = 4;
 /// How long it takes in seconds until everything behind a question is dark.
 const COVERING: f64 = 0.22;
+/// Below twice this many, another thread costs more than it helps.
+const PIXELS_PER_THREAD: usize = 500_000;
 /// Where a pointer goes that isn't allowed to touch anything any more.
 const AWAY: Pos2 = Pos2::new(-1e6, -1e6);
 
@@ -219,6 +222,21 @@ struct Top {
     since: f64,
 }
 
+/// What has to wait until what is on the screen could be read.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Waits {
+    Nothing,
+    /// The window has changed around something that the person was using already. What they type goes
+    /// on to the field that had it.
+    Clicks,
+    /// Everything but text for a field, keys that only work inside it, and the Tab key: the person
+    /// has just gone to another page here or clicked on the field, and may type on without looking.
+    /// Nothing else can happen.
+    ButTyping,
+    /// Also what comes after something that was left out, as it would do something else then.
+    Everything,
+}
+
 pub struct View {
     pub app: App,
     main: Option<Layer>,
@@ -226,22 +244,28 @@ pub struct View {
     /// The window stays until then, in case there's another question.
     lingers_until: Option<Instant>,
     gate: Gate,
-    /// Input goes through the gate. Always for questions, and after one for what was below it.
-    is_guarded: bool,
-    /// The person has just gone to another page here, and may type on without looking. So letters
-    /// for its field for secrets, and correcting them, don't have to wait.
-    takes_letters: bool,
+    /// For the gate. Never nothing while there's a question.
+    waits: Waits,
+    /// Buttons of the mouse that are down don't count any more, and what an input method hasn't
+    /// finished is as good as typed, unless it goes on. egui has to know.
+    lets_go: bool,
     /// The person has asked for what is in the clipboard, and has done nothing else since then. So it
     /// goes where they wanted it, however long another program takes to hand it out. This is its
     /// number, because an older one may come first.
     awaits_paste: Option<u64>,
     /// How often the person has asked for that.
     pastes: u64,
-    /// Something was left out that may have been meant for the main window. Its field for secrets
-    /// says so, as soon as it has the keyboard again.
-    has_missed: bool,
-    /// Whether what the input method is working on began in time.
+    /// What has the keyboard in the main window, or had it before something came on top.
+    field: Option<Id>,
+    /// Something was left out that may have been meant for this one. If it's for secrets, it says so
+    /// as soon as it's on the screen.
+    missed: Option<Id>,
+    /// Whether what the input method is working on counts.
     composing: Option<bool>,
+    /// The input method has emptied it. Now it either finishes it or begins something else.
+    is_emptied: bool,
+    /// What it hasn't finished, as a field that isn't for secrets shows it.
+    unfinished: Zeroizing<String>,
     typed: Typed,
     screen: Screen,
     start: Instant,
@@ -264,12 +288,15 @@ impl View {
             top: None,
             lingers_until: None,
             gate: Gate::default(),
-            is_guarded: false,
-            takes_letters: false,
+            waits: Waits::Nothing,
+            lets_go: false,
             awaits_paste: None,
             pastes: 0,
-            has_missed: false,
+            field: None,
+            missed: None,
             composing: None,
+            is_emptied: false,
+            unfinished: Zeroizing::default(),
             typed: Typed::default(),
             screen: Screen {
                 // A question is laid out once before there is a window.
@@ -327,9 +354,10 @@ impl View {
         self.typed.is_wanted
     }
 
-    /// Where text goes, in points, if that's a field for ordinary text.
+    /// Where text goes, in points, if that's a field for ordinary text. Nowhere behind another window,
+    /// so that an input method doesn't go on later with a word that the field has already.
     pub fn text_at(&self) -> Option<Rect> {
-        self.layer().and_then(|layer| layer.text_at)
+        (self.layer().filter(|_| self.screen.is_focused)).and_then(|layer| layer.text_at)
     }
 
     pub fn cursor(&self) -> egui::CursorIcon {
@@ -441,7 +469,8 @@ impl View {
         self.typed.wipe();
         self.typed.is_wanted = false;
         self.composing = None;
-        self.is_guarded = false;
+        self.unfinished.zeroize();
+        self.waits = Waits::Nothing;
         self.gate = Gate::default();
         self.screen.is_focused = false;
         self.app.desk.is_in_front = false;
@@ -457,6 +486,7 @@ impl View {
             self.close_question(false, now);
             self.lingers_until = None;
         } else if self.app.is_open {
+            self.stop_typing();
             self.app.close();
             // There may be news left to show, without what was on the screen until now.
             self.main = None;
@@ -472,6 +502,8 @@ impl View {
             return;
         };
         if self.app.is_open {
+            // While it's still the question's.
+            self.stop_typing();
             self.top = None;
         } else {
             // A new context, because the last one knows what was asked and typed.
@@ -489,39 +521,47 @@ impl View {
         self.guard();
     }
 
-    /// Everything that is pressed now is for something else that was there.
-    fn guard(&mut self) {
+    /// What is pressed now began before the gate closed, so nobody will hear when it ends.
+    fn close_gate(&mut self) {
         self.gate.close();
-        self.is_guarded = true;
-        self.takes_letters = false;
-        self.drop_paste();
+        self.lets_go = true;
         // The time starts when it's painted, also if it looks the same.
         self.is_changed = true;
-        self.composing = self.composing.map(|_| false);
+    }
+
+    /// Everything that is pressed now is for something else that was there.
+    fn guard(&mut self) {
+        self.close_gate();
+        self.gate.end_all();
+        self.waits = Waits::Everything;
+        self.stop_typing();
         self.typed.wipe();
+    }
+
+    /// The same is in the window, but may have moved, or something else was above it. Questions
+    /// without a field start again.
+    fn change_around(&mut self, is_covered: bool) {
+        let goes_on = self.is_open() && (self.top.is_none() || self.takes_text());
+        self.gate.cover(is_covered);
+        self.waits = match self.waits {
+            _ if is_covered => return self.guard(),
+            _ if goes_on => Waits::Clicks,
+            Waits::ButTyping => Waits::ButTyping,
+            _ => return self.guard(),
+        };
+        self.close_gate();
     }
 
     /// Lets go of everything in the main window, which gets no input for a while.
     fn leave_main(&mut self, now: Instant) {
         if self.main.is_some() && self.top.is_none() {
-            self.drop_paste();
-            let release = |button| Event::PointerButton {
-                pos: AWAY,
-                button,
-                pressed: false,
-                modifiers: Modifiers::default(),
-            };
-            let events = vec![
-                Event::PointerMoved(AWAY),
-                release(PointerButton::Primary),
-                release(PointerButton::Secondary),
+            self.stop_typing();
+            let mut events = release().to_vec();
+            events.extend([
                 Event::PointerGone,
-                Event::Ime(ImeEvent::Preedit {
-                    text: String::new(),
-                    active_range_chars: None,
-                }),
+                self.finish_text(),
                 Event::WindowFocused(false),
-            ];
+            ]);
             self.run_main(events, now);
         }
     }
@@ -530,11 +570,21 @@ impl View {
         if pixels[0] == 0 || pixels[1] == 0 {
             return self.cover(true, now);
         }
-        self.settle();
-        self.gate.cover(false);
+        if scale != self.screen.scale {
+            self.pointer = AWAY;
+        }
+        self.change_around(false);
         self.screen.pixels = pixels;
         self.screen.scale = scale;
-        self.is_changed = true;
+        self.refresh(now);
+    }
+
+    /// The window is at another place. Some systems don't say where the mouse is in it now, not even
+    /// with a click.
+    pub fn moved(&mut self, now: Instant) {
+        self.pointer = AWAY;
+        // Minimizing moves it too.
+        self.change_around(self.gate.is_covered());
         self.refresh(now);
     }
 
@@ -557,10 +607,14 @@ impl View {
         self.app.desk.now = now;
         self.screen.is_focused = is_focused;
         self.gate.focus(is_focused);
-        self.takes_letters = false;
-        self.drop_paste();
-        self.is_changed = true;
-        self.composing = self.composing.map(|_| false);
+        // Some systems tell about the click that brings the window back before this.
+        let goes_on = is_focused && self.waits == Waits::ButTyping;
+        self.guard();
+        if goes_on {
+            self.waits = Waits::ButTyping;
+        }
+        // An input method starts again with the window.
+        self.composing = None;
         self.app.set_in_front(is_focused);
         if !is_focused {
             self.modifiers = Modifiers::default();
@@ -572,9 +626,8 @@ impl View {
     /// Whether other windows hide this one, or it's minimized.
     pub fn cover(&mut self, is_covered: bool, now: Instant) {
         self.app.desk.now = now;
-        self.gate.cover(is_covered);
+        self.change_around(is_covered);
         self.app.set_in_front(self.screen.is_focused && !is_covered);
-        self.is_changed = true;
         self.refresh(now);
     }
 
@@ -590,15 +643,25 @@ impl View {
         }
     }
 
-    fn counts(&mut self, what: Pressed, is_pressed: bool, is_repeated: bool) -> bool {
+    fn counts(
+        &mut self,
+        what: Pressed,
+        is_pressed: bool,
+        is_repeated: bool,
+        is_typing: bool,
+    ) -> bool {
         // A key that is still held down began before, however long that takes.
         if !is_repeated {
             self.settle();
         }
-        if !self.is_guarded {
-            true
-        } else if is_pressed {
-            self.gate.press(what, is_repeated)
+        let is_free = match self.waits {
+            Waits::Nothing => true,
+            Waits::Clicks => matches!(what, Pressed::Key(_)),
+            Waits::ButTyping => is_typing,
+            Waits::Everything => false,
+        };
+        if is_pressed {
+            self.gate.press(what, is_repeated, is_free)
         } else {
             self.gate.release(what)
         }
@@ -606,14 +669,14 @@ impl View {
 
     /// What was below a question can be used as always, once the person had time to see it.
     fn settle(&mut self) {
-        if self.is_guarded && !self.has_question() && self.gate.is_open() {
-            self.is_guarded = false;
+        if !self.has_question() && self.gate.is_open() {
+            self.waits = Waits::Nothing;
         }
     }
 
     fn is_open(&mut self) -> bool {
         self.settle();
-        !self.is_guarded || self.gate.is_open()
+        matches!(self.waits, Waits::Nothing | Waits::Clicks) || self.gate.is_open()
     }
 
     pub fn input(&mut self, input: Input<'_>, now: Instant) {
@@ -632,10 +695,28 @@ impl View {
                 | Input::Access(_)
                 | Input::Dropped(_)
         );
-        if does_something && self.awaits_paste.is_some() {
+        if does_something {
             self.drop_paste();
-            // Before the focus moves.
-            self.refresh(now);
+        }
+        let chooses = matches!(
+            input,
+            Input::Button {
+                is_pressed: true,
+                ..
+            } | Input::Key {
+                key: Some(Key::Tab),
+                is_pressed: true,
+                ..
+            } | Input::Access(_)
+        );
+        if chooses && self.composing == Some(true) {
+            self.stop_composing();
+            self.lets_go = true;
+            if !self.typed.is_wanted {
+                // Its field takes it before the focus moves. One for secrets only says that it's
+                // missing, but not yet: that moves what is below it, and this may be a click there.
+                self.refresh(now);
+            }
         }
         match input {
             Input::Key {
@@ -654,16 +735,29 @@ impl View {
                 let is_command = self.modifiers.command || self.modifiers.ctrl;
                 let is_new = is_pressed && !is_repeated && (key.is_some() || text.is_some());
                 let letters = text.filter(|text| !is_command && !text.contains(is_no_letter));
-                let is_typing = letters.is_some() || key == Some(Key::Backspace);
-                let counts = self.counts(Pressed::Key(which), is_pressed, is_repeated)
-                    || self.takes_letters && self.typed.is_wanted && is_new && is_typing;
+                let is_typing =
+                    letters.is_some() || key.is_some_and(|key| is_for_fields(key, self.modifiers));
+                let is_free = is_typing && self.takes_text() || key == Some(Key::Tab);
+                let counts = self.counts(Pressed::Key(which), is_pressed, is_repeated, is_free);
                 let is_used = counts && key.is_some_and(is_for_buttons);
                 if is_new && !is_used && !self.takes_text() {
                     self.gate.wait_again(now);
+                    if self.top.is_some() {
+                        // One of its buttons has the keyboard now, and no longer its field.
+                        self.waits = Waits::Everything;
+                    }
+                }
+                // Without a field, only letters are missed in the main window.
+                let is_meant = letters.is_some() && key != Some(Key::Space)
+                    || is_typing && (self.top.is_some() || self.takes_text());
+                if is_new && is_meant && (!counts || !is_used && self.has_no_field()) {
+                    self.miss(now);
                 }
                 if !counts {
-                    if is_new && is_typing {
-                        self.miss(now);
+                    if is_new && key.is_some_and(is_for_buttons) {
+                        // Or it would press one later, if it's still down then.
+                        self.gate.hold(which);
+                        self.wait_longer(now);
                     }
                     return;
                 }
@@ -693,32 +787,42 @@ impl View {
             }
             Input::Held(which) => return self.gate.hold(which),
             Input::Composing(text) => {
+                let was_emptied = std::mem::replace(&mut self.is_emptied, text.is_empty());
                 if text.is_empty() {
-                    // The text itself comes after this.
-                    if self.composing.is_none() {
+                    // The text itself comes after this, or nothing if it was canceled.
+                    if self.composing.take_if(|counts| *counts).is_none() {
                         return;
                     }
-                } else if self.composing.is_none() {
-                    self.composing = Some(self.is_open());
+                } else {
+                    if self.composing.is_none() || self.composing == Some(false) && was_emptied {
+                        self.composing = Some(self.takes_typing());
+                    }
+                    if self.composing == Some(false) {
+                        self.miss(now);
+                    }
                 }
                 if self.typed.is_wanted || self.composing == Some(false) {
                     return;
                 }
+                self.unfinished = Zeroizing::new(text.into());
                 events.push(Event::Ime(ImeEvent::Preedit {
                     text: text.into(),
                     active_range_chars: None,
                 }));
             }
             Input::Composed(text) => {
-                let is_open = self.is_open();
-                if !self.composing.take().unwrap_or(is_open) || !is_open {
+                if self.composing.take() == Some(false) {
+                    // Nobody waits for it any more, and what is missing was said then.
+                    return;
+                }
+                if !self.takes_typing() {
                     return self.miss(now);
                 }
                 let event = |text| Event::Ime(ImeEvent::Commit(text));
                 self.add_text(text, &mut events, event);
             }
             Input::Paste(text) => {
-                if !self.is_open() {
+                if !self.takes_typing() {
                     return self.miss(now);
                 }
                 self.add_text(text.reveal(), &mut events, Event::Paste);
@@ -737,7 +841,8 @@ impl View {
             }
             Input::Button { button, is_pressed } => {
                 let which = Pressed::Button(button as u32);
-                if !self.counts(which, is_pressed, false) {
+                let counts = self.counts(which, is_pressed, false, false);
+                if !counts && !is_pressed {
                     return;
                 }
                 events.push(Event::PointerButton {
@@ -746,9 +851,27 @@ impl View {
                     pressed: is_pressed,
                     modifiers: self.modifiers,
                 });
+                if !counts {
+                    self.gate.wait_again(now);
+                    if self.top.is_some() {
+                        // The person may think that this was the answer.
+                        self.waits = Waits::Everything;
+                        return;
+                    }
+                    // On a field it chooses that one, because what is typed next is meant for it.
+                    // Nothing else happens, as it's let go elsewhere.
+                    self.take_keyboard_on_presses(false);
+                    self.run(std::mem::take(&mut events), now);
+                    self.take_keyboard_on_presses(true);
+                    self.lets_go = true;
+                    if self.is_on_its_field() {
+                        self.waits = Waits::ButTyping;
+                    }
+                }
             }
             Input::Wheel(delta) => {
-                if !self.is_open() {
+                // What the person reads next to another window can be scrolled.
+                if self.top.is_some() && !self.is_open() {
                     return;
                 }
                 // egui doesn't know it yet on a new page.
@@ -778,19 +901,96 @@ impl View {
         self.run(events, now);
     }
 
-    /// Something came too soon. It may have been meant for what is behind a question.
+    /// Whether pressing the mouse beside a field takes the keyboard from it.
+    fn take_keyboard_on_presses(&self, does: bool) {
+        let on = if does {
+            egui::SurrenderFocusOn::Presses
+        } else {
+            egui::SurrenderFocusOn::Never
+        };
+        if let Some(main) = &self.main {
+            (main.context).options_mut(|options| options.input_options.surrender_focus_on = on);
+        }
+    }
+
+    /// Whether the mouse is on what has the keyboard in the main window.
+    fn is_on_its_field(&self) -> bool {
+        self.main.as_ref().is_some_and(|main| {
+            let focused = main.context.memory(|memory| memory.focused());
+            (focused.and_then(|id| main.context.read_response(id))).is_some_and(|it| it.hovered())
+        })
+    }
+
+    /// Whether text counts now, however it comes.
+    fn takes_typing(&mut self) -> bool {
+        (self.is_open() || self.waits == Waits::ButTyping) && !self.has_no_field()
+    }
+
+    /// What is still on its way is too late.
+    fn stop_typing(&mut self) {
+        self.drop_paste();
+        self.stop_composing();
+    }
+
+    /// Whatever the input method still sends is too late. What a field shows of it stays there: see
+    /// [`View::finish_text`]. A field for secrets shows none, and says that it's missing.
+    fn stop_composing(&mut self) {
+        if self.composing == Some(true) {
+            self.composing = Some(false);
+            if self.top.is_none() {
+                self.note_loss();
+            }
+        }
+    }
+
+    fn note_loss(&mut self) {
+        self.missed = self.field.or(self.missed);
+        if let Some(main) = &mut self.main {
+            // Says so soon, also if nothing else happens.
+            main.draw_again = Some(self.app.desk.now);
+        }
+    }
+
+    /// For the field that has the keyboard, before another one gets it.
+    fn finish_text(&mut self) -> Event {
+        Event::Ime(ImeEvent::Commit(std::mem::take(&mut *self.unfinished)))
+    }
+
+    /// Whether nothing here has a use for text.
+    fn has_no_field(&self) -> bool {
+        !self.takes_text() || self.has_run_out()
+    }
+
+    /// Nothing here takes this. It may have been meant for what is behind a question.
     fn miss(&mut self, now: Instant) {
-        self.has_missed |= self.app.is_open;
+        self.wait_longer(now);
+        if self.app.is_open {
+            self.note_loss();
+            if self.top.is_none() && self.has_no_field() {
+                (self.app.desk).refuse("Nothing took what you typed. Choose a field first.");
+            }
+        }
         self.refresh(now);
+    }
+
+    /// Something came too early, so what comes after it has to wait for a pause or a click.
+    fn wait_longer(&mut self, now: Instant) {
+        if !self.is_open() {
+            self.gate.wait_again(now);
+            self.waits = Waits::Everything;
+        }
     }
 
     /// If it still comes, that's too late. Questions ask again if a password is wrong.
     fn drop_paste(&mut self) {
-        self.has_missed |= self.awaits_paste.take().is_some() && self.top.is_none();
+        if self.awaits_paste.take().is_some() && self.top.is_none() {
+            self.note_loss();
+        }
     }
 
     fn takes_text(&self) -> bool {
-        self.typed.is_wanted || self.text_at().is_some()
+        // It may be scrolled away.
+        self.typed.is_wanted || (self.layer()).is_some_and(|it| it.context.text_edit_focused())
     }
 
     /// If this key asks for what is in the clipboard: the number for [`Message::Pasted`].
@@ -806,7 +1006,7 @@ impl View {
         if !is_paste {
             return None;
         }
-        if !self.is_open() {
+        if !self.takes_typing() {
             self.miss(self.app.desk.now);
             return None;
         }
@@ -847,7 +1047,7 @@ impl View {
     pub fn wake_at(&self) -> Option<Instant> {
         let main = self.main.as_ref().and_then(|layer| layer.draw_again);
         let top = self.top.as_ref().and_then(|top| top.layer.draw_again);
-        let gate = self.gate.look_at().filter(|_| self.is_guarded);
+        let gate = self.gate.look_at().filter(|_| self.waits != Waits::Nothing);
         [self.app.wake_at(), self.lingers_until, main, top, gate]
             .into_iter()
             .flatten()
@@ -874,6 +1074,17 @@ impl View {
     fn run(&mut self, mut events: Vec<Event>, now: Instant) {
         self.screen.time = self.seconds(now);
         self.app.desk.now = now;
+        if std::mem::take(&mut self.lets_go) {
+            let pointer = if self.pointer == AWAY {
+                Event::PointerGone
+            } else {
+                Event::PointerMoved(self.pointer)
+            };
+            events.splice(0..0, release().into_iter().chain([pointer]));
+            if self.composing != Some(true) {
+                events.insert(0, self.finish_text());
+            }
+        }
         // Something may close the question, or show news, and then there's another layer to show.
         for _ in 0..MOST_PASSES {
             let is_done = if self.app.is_open && self.top.is_none() {
@@ -905,12 +1116,15 @@ impl View {
             &mut nothing
         };
         typed.is_wanted = false;
-        // No field has the focus while the window doesn't.
-        typed.has_missed = screen.is_focused && std::mem::take(&mut self.has_missed);
+        typed.missed = self.missed;
+        typed.has_moved = false;
         let is_by_person = events.iter().any(is_press);
         let app = &mut self.app;
         let (is_changed, access, copied) =
             layer.pass(screen, now, events, |ui| app.show(ui, typed));
+        let mut has_moved = typed.has_moved;
+        // The field may be put away, or gone.
+        self.missed = typed.missed.take().filter(|_| app.has_draft());
         if let Some(text) = copied {
             app.desk.copy(SecretString::new(text));
         }
@@ -921,11 +1135,13 @@ impl View {
         let mut is_done = layer.draw_again.is_none_or(|again| again > now);
         let effects = &mut app.desk.effects;
         let is_guarded = effects.iter().any(|it| matches!(it, Effect::Guard));
-        let has_moved = effects.iter().any(|it| matches!(it, Effect::Wait));
-        effects.retain(|effect| !matches!(effect, Effect::Wait));
+        let must_wait = effects.iter().any(|it| matches!(it, Effect::Wait));
+        has_moved |= effects.iter().any(|it| matches!(it, Effect::Moved));
+        effects.retain(|effect| !matches!(effect, Effect::Wait | Effect::Moved));
         let count = effects.len();
         effects.retain(|effect| !matches!(effect, Effect::Forget | Effect::Guard));
-        if effects.len() < count {
+        let is_new = effects.len() < count;
+        if is_new {
             let focused = layer.context.memory(|memory| memory.focused());
             *layer = Layer::new(self.screen.is_dark);
             if let Some(id) = focused {
@@ -937,10 +1153,23 @@ impl View {
             layer.draw_again = now.checked_add(FRAME);
         }
         let is_over = is_done || !app.is_open;
-        if (is_guarded || has_moved) && is_in_front {
-            self.guard();
-            self.takes_letters = is_by_person && !has_moved;
+        if is_in_front {
+            if is_new {
+                // The text has it already, and the new layer would add it once more.
+                self.stop_composing();
+                self.unfinished.zeroize();
+            }
+            if is_guarded || must_wait {
+                self.guard();
+                if is_by_person && !must_wait {
+                    self.waits = Waits::ButTyping;
+                }
+            } else if has_moved {
+                self.change_around(self.gate.is_covered());
+            }
         }
+        let main = self.main.as_ref();
+        self.field = main.and_then(|main| main.context.memory(|memory| memory.focused()));
         is_over
     }
 
@@ -973,6 +1202,7 @@ impl View {
         let (card, typed, handle) = (&mut top.card, &mut self.typed, self.handle);
         // What is typed now may be the rest of a password, and is only wiped.
         typed.is_wanted = top.has_run_out;
+        typed.has_moved = false;
         let mut outcome = None;
         let mut is_closed = false;
         let mut height = top.height;
@@ -1045,44 +1275,94 @@ impl View {
                 self.guard();
                 false
             }
-            None => is_done,
+            None => {
+                if self.typed.has_moved {
+                    self.change_around(self.gate.is_covered());
+                }
+                is_done
+            }
         }
     }
 
     /// Draws everything that is in the window.
-    pub fn draw(&mut self, pixels: &mut [u32]) {
-        self.is_changed = false;
-        let [width, height] = self.screen.pixels.map(|side| side as usize);
-        let mut canvas = Canvas {
-            pixels,
-            width,
-            height,
-        };
-        canvas.fill(Look::when(self.screen.is_dark).page);
+    pub fn draw(&self, pixels: &mut [u32]) {
+        let width = self.screen.pixels[0].max(1) as usize;
+        let page = Look::when(self.screen.is_dark).page;
         let main = self.main.as_ref().filter(|_| self.app.is_open);
-        if let Some(layer) = main {
-            canvas.draw(&layer.primitives, layer.pixels_per_point, &layer.textures);
-            if let Some(top) = &self.top {
-                let part = if self.screen.is_still {
-                    1.0
-                } else {
-                    motion::ease(((self.screen.time - top.since) / COVERING) as f32)
-                };
-                canvas.cover(Color32::from_black_alpha((120.0 * part) as u8));
+        let covering = self.top.as_ref().map(|top| {
+            let part = if self.screen.is_still {
+                1.0
+            } else {
+                motion::ease(((self.screen.time - top.since) / COVERING) as f32)
+            };
+            Color32::from_black_alpha((120.0 * part) as u8)
+        });
+        let top = self.top.as_ref().map(|top| &top.layer);
+        let draw = |(place, pixels): (usize, &mut [u32]), rows: usize| {
+            let first = place * rows;
+            let mut canvas = Canvas {
+                width,
+                rows: first..first + pixels.len() / width,
+                pixels,
+            };
+            canvas.fill(page);
+            if let Some(main) = main {
+                canvas.draw(&main.primitives, main.pixels_per_point, &main.textures);
+                if let Some(color) = covering {
+                    canvas.cover(color);
+                }
             }
-        }
-        if let Some(Top { layer, .. }) = &self.top {
-            canvas.draw(&layer.primitives, layer.pixels_per_point, &layer.textures);
+            if let Some(top) = top {
+                canvas.draw(&top.primitives, top.pixels_per_point, &top.textures);
+            }
+        };
+        // Fast displays leave little time for a big window, so several threads share the work.
+        let most = std::thread::available_parallelism().map_or(1, usize::from);
+        let threads = (pixels.len() / PIXELS_PER_THREAD).clamp(1, most.min(4));
+        let rows = (pixels.len() / width).div_ceil(threads).max(1);
+        let is_whole = std::thread::scope(|scope| {
+            let mut parts = pixels.chunks_mut(rows * width).enumerate();
+            let own = parts.next();
+            let mut is_whole = true;
+            for part in parts {
+                let thread = std::thread::Builder::new();
+                let thread = thread.spawn_scoped(scope, move || draw(part, rows));
+                is_whole &= thread.is_ok();
+            }
+            if let Some(own) = own {
+                draw(own, rows);
+            }
+            is_whole
+        });
+        if !is_whole {
+            // The system has no threads left.
+            draw((0, pixels), rows);
         }
     }
 }
 
+/// Lets go of the mouse where nothing is, so that it's no click.
+fn release() -> [Event; 3] {
+    let release = |button| Event::PointerButton {
+        pos: AWAY,
+        button,
+        pressed: false,
+        modifiers: Modifiers::default(),
+    };
+    [
+        Event::PointerMoved(AWAY),
+        release(PointerButton::Primary),
+        release(PointerButton::Secondary),
+    ]
+}
+
 /// Whether the person has used a button with this, or a program that helps them has.
 fn is_press(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Key { .. } | Event::PointerButton { .. } | Event::AccessKitActionRequest(_)
-    )
+    match event {
+        Event::PointerButton { pos, .. } => *pos != AWAY,
+        Event::Key { .. } | Event::AccessKitActionRequest(_) => true,
+        _ => false,
+    }
 }
 
 /// Keys that have a meaning where there are only buttons.
@@ -1097,17 +1377,21 @@ fn is_for_buttons(key: Key) -> bool {
 /// Keys that have a meaning in a field for secrets. egui remembers all the others for a moment, and
 /// they would tell it what is typed.
 fn is_for_secrets(key: Key, modifiers: Modifiers) -> bool {
+    matches!(key, Key::Tab | Key::Enter | Key::Escape) || is_for_fields(key, modifiers)
+}
+
+/// Keys that change what the next letter does, and do nothing outside a field with text.
+fn is_for_fields(key: Key, modifiers: Modifiers) -> bool {
     match key {
-        Key::Tab
-        | Key::Enter
-        | Key::Escape
-        | Key::Backspace
+        Key::Backspace
         | Key::Delete
         | Key::ArrowLeft
         | Key::ArrowRight
+        | Key::ArrowUp
+        | Key::ArrowDown
         | Key::Home
         | Key::End => true,
-        Key::A => modifiers.command,
+        Key::A | Key::X | Key::Y | Key::Z => modifiers.command,
         _ => false,
     }
 }

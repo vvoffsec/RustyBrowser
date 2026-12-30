@@ -15,20 +15,27 @@
 //! of the files, so looking at all of them is quick.
 
 use std::cmp::Reverse;
+use std::collections::HashMap;
 use std::fs::{self, FileType};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::crypto::OVERHEAD;
-use crate::model::{Contents, History};
+use crate::model::{Contents, Entry, History, Item, ItemId};
 use crate::recovery::RecoveryCode;
 use crate::secret::{self, KEY_SIZE, Key};
+use crate::setup::lacks;
 use crate::store::take_array;
 use crate::{Error, Result, crypto, files};
 
 /// How many backups are kept in any case, and for how many days the last one of the day.
 const KEEP: usize = 5;
 const KEEP_DAYS: usize = 7;
+/// Nobody has made this many recovery codes. For each one, the vault looks at all backups.
+pub const MOST_CODES: usize = 1000;
+/// Numbers start at the time in seconds, so real ones stay far below this. The next backup always needs
+/// a higher one, so no impossible one may count.
+const MOST_NUMBER: u64 = u64::MAX / 2;
 const MARK: &[u8; 8] = b"RBBACKUP";
 const VERSION: u8 = 2;
 const CONTEXT: &[u8] = b"backup 2: contents\0";
@@ -38,9 +45,10 @@ const STAMP_SIZE: usize = 8 + 8 + 16 + OVERHEAD;
 const HEADER_SIZE: usize = MARK.len() + 1 + SALT_SIZE + KEY_SIZE + STAMP_SIZE;
 const CHECKSUM_SIZE: usize = 32;
 const CUT_OFF: Error = Error::Damaged("the backup was cut off");
-/// The size of a file only says how many of these it fills, which is one for nearly everyone.
-const PADDING_STEP: usize = 1024 * 1024;
-const MOST_CONTENTS: usize = 64 * PADDING_STEP;
+/// The size of a file only says how many of these it fills, which is one for nearly everyone. Tests make many
+/// small backups, and wiping them is slow there.
+const PADDING_STEP: usize = if cfg!(test) { 64 * 1024 } else { 1024 * 1024 };
+const MOST_CONTENTS: usize = 64 * 1024 * 1024;
 const LARGEST_FILE: u64 = (MOST_CONTENTS + 2 * PADDING_STEP) as u64;
 
 const NAME_START: &str = "backup-";
@@ -245,6 +253,28 @@ pub fn open(path: &Path, code: &RecoveryCode) -> Result<Contents> {
     open_with_key(path, &code.backup_key())
 }
 
+/// Gives items from a file other ids if they lack something that a backup has under the same one.
+/// Otherwise they would count as newer versions of that, whoever wrote the file.
+pub fn renew_ids(folder: &Path, backup_key: &Key, entries: &mut [Entry]) {
+    let Ok(found) = look(folder, backup_key, &[]) else {
+        // Nobody can tell which ones the backups have.
+        entries.iter_mut().for_each(|it| it.id = it.id.renewed());
+        return;
+    };
+    let mut newest: HashMap<ItemId, Item> = HashMap::new();
+    for backup in found.own {
+        let contents = open_with_key(&backup.path, backup_key);
+        for entry in contents.into_iter().flat_map(|it| it.items) {
+            newest.entry(entry.id).or_insert(entry.item);
+        }
+    }
+    for entry in entries {
+        if (newest.get(&entry.id)).is_some_and(|it| lacks(&entry.item, it)) {
+            entry.id = entry.id.renewed();
+        }
+    }
+}
+
 /// Whether this backup, the newest one, has exactly these items, and knows what the person has
 /// confirmed.
 pub fn is_current(newest: Option<&Backup>, backup_key: &Key, contents: &Contents) -> bool {
@@ -338,11 +368,15 @@ pub fn add(folder: &Path, backup_key: &Key, contents: &Contents) -> Result<PathB
     files::make_private_folder(folder)?;
     let own = look(folder, backup_key, &[])?.own;
     // Goes up even if the clock goes back, or was wrong on another computer.
-    let last = own.first().map(|it| it.number);
-    let number = last.map_or(0, |last| last.saturating_add(1));
-    let number = number.max(contents.made);
+    let next = own.first().map_or(0, |it| it.number + 1);
+    let number = next.max(contents.made);
+    if number > MOST_NUMBER {
+        return Err(Error::Refused(
+            "no backup can have a higher number than the newest one, so move that one away",
+        ));
+    }
     let salt = crypto::random_array();
-    let data = encode(backup_key, contents, number, &salt, PADDING_STEP)?;
+    let data = encode(backup_key, contents, number, &salt)?;
     let path = folder.join(new_name(number, contents.made, &salt));
     files::replace(&path, &data)?;
     let result = open_with_key(&path, backup_key).and_then(|written| {
@@ -502,6 +536,9 @@ impl Header<'_> {
         let mut rest = stamp.reveal();
         let number = u64::from_le_bytes(take_array(&mut rest)?);
         let made = u64::from_le_bytes(take_array(&mut rest)?);
+        if number > MOST_NUMBER {
+            return Err(Error::Damaged("the number of the backup"));
+        }
         Ok(Backup {
             is_renamed: name_of(&path) != new_name(number, made, self.salt),
             path,
@@ -535,17 +572,15 @@ fn contents_key(backup_key: &Key, salt: &[u8]) -> Key {
     backup_key.combine(salt, "backup: contents")
 }
 
-/// Each backup needs a new random `salt`. The size is rounded up to a multiple of `step`, which is
-/// smaller only in tests.
+/// Each backup needs a new random `salt`.
 pub(crate) fn encode(
     backup_key: &Key,
     contents: &Contents,
     number: u64,
     salt: &[u8; SALT_SIZE],
-    step: usize,
 ) -> Result<Vec<u8>> {
-    let plain =
-        secret::encode(contents, MOST_CONTENTS).ok_or(Error::Refused("too much for a backup"))?;
+    let plain = secret::encode(contents, files::limit(MOST_CONTENTS))
+        .ok_or(Error::Refused("too much for a backup"))?;
 
     let numbers = [number.to_le_bytes(), contents.made.to_le_bytes()].concat();
     let stamp = [&numbers[..], &contents.history.line].concat();
@@ -554,7 +589,7 @@ pub(crate) fn encode(
         &contents_key(backup_key, salt),
         &[CONTEXT, &stamp].concat(),
         &plain,
-        step,
+        PADDING_STEP,
     );
     let mut data = [
         MARK,
@@ -579,7 +614,12 @@ fn decode(backup_key: &Key, data: &[u8]) -> Result<Contents> {
     let key = contents_key(backup_key, header.salt);
     let plain = crypto::open_padded(&key, &[CONTEXT, header.stamp].concat(), sealed)
         .map_err(|_| Error::Damaged("the contents of the backup"))?;
-    secret::decode(plain.reveal()).ok_or(Error::Damaged("the contents of the backup"))
+    let contents: Contents =
+        secret::decode(plain.reveal()).ok_or(Error::Damaged("the contents of the backup"))?;
+    if contents.replaced_backup_keys.len() > MOST_CODES {
+        return Err(Error::Damaged("the earlier recovery codes in the backup"));
+    }
+    Ok(contents)
 }
 
 /// Makes sure that a backup is whole and fits the key. Returns the encrypted contents too.
@@ -619,7 +659,7 @@ mod tests {
 
     use super::*;
     use crate::crypto::{PasswordCost, password_key};
-    use crate::model::{Entry, Item, Login};
+    use crate::model::Login;
 
     fn contents(items: usize) -> Contents {
         let item = |number| {
@@ -637,6 +677,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn every_backup_that_is_made_can_be_restored() {
+        let key = Key::random();
+        for number in [MOST_NUMBER - 1, MOST_NUMBER, MOST_NUMBER + 1, u64::MAX] {
+            let folder = tempfile::tempdir().unwrap();
+            let data = super::encode(&key, &made_at(1), number, &[1; SALT_SIZE]).unwrap();
+            let there = folder.path().join("there");
+            fs::write(&there, data).unwrap();
+            assert_eq!(describe(&there, &key).is_ok(), number <= MOST_NUMBER);
+            let new = write(folder.path(), &key, &made_at(2));
+            // Only the last possible number leaves none for others. Impossible ones don't count.
+            assert_eq!(new.is_err(), number == MOST_NUMBER);
+            if let Ok(new) = new {
+                assert!(describe(&new, &key).is_ok());
+            }
+            assert!(there.exists());
+        }
+    }
+
+    #[test]
+    fn a_list_of_countless_codes_is_not_read() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = Key::random();
+        let with = |count| Contents {
+            replaced_backup_keys: vec![[1; 32][..].into(); count],
+            ..made_at(1)
+        };
+        write(folder.path(), &key, &with(MOST_CODES)).unwrap();
+        let result = write(folder.path(), &key, &with(MOST_CODES + 1));
+        assert!(matches!(result, Err(Error::Damaged(_))));
+    }
+
     fn made_at(made: u64) -> Contents {
         Contents {
             made,
@@ -645,7 +717,7 @@ mod tests {
     }
 
     fn encode(key: &Key, contents: &Contents) -> Result<Vec<u8>> {
-        super::encode(key, contents, 1, &crypto::random_array(), PADDING_STEP)
+        super::encode(key, contents, 1, &crypto::random_array())
     }
 
     fn some_name() -> String {
@@ -687,7 +759,7 @@ mod tests {
     fn files_say_nothing_about_the_contents() {
         let key = Key::random();
         let empty = encode(&key, &contents(0)).unwrap();
-        let full = encode(&key, &contents(1000)).unwrap();
+        let full = encode(&key, &contents(500)).unwrap();
         assert_eq!(empty.len(), full.len());
         let start = MARK.len() + 1;
         assert_eq!(empty[..start], full[..start]);
@@ -757,8 +829,7 @@ mod tests {
             fs::copy(&paths[0], folder.path().join(some_name())).unwrap();
             // Damaged ones have a stamp that opens, and the name that belongs to it.
             let salt = crypto::random_array();
-            let mut data =
-                super::encode(&key, &made_at(1), 90 + number as u64, &salt, 256).unwrap();
+            let mut data = super::encode(&key, &made_at(1), 90 + number as u64, &salt).unwrap();
             data.truncate(HEADER_SIZE + 100);
             fs::write(
                 folder.path().join(new_name(90 + number as u64, 1, &salt)),

@@ -2,6 +2,7 @@
 //! constant time.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::hkdf;
@@ -105,6 +106,13 @@ macro_rules! secret {
         }
 
         impl Eq for $name {}
+
+        /// For maps in memory. Those use a random key for this.
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                self.reveal().hash(state);
+            }
+        }
 
         impl fmt::Debug for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -33,6 +33,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::backup::MOST_CODES;
 use crate::crypto::{self, OVERHEAD, PasswordCost};
 use crate::model::{About, Contents, Entry, History, Item, ItemId, Summary, now};
 use crate::secret::{self, KEY_SIZE, Key, SecretString};
@@ -50,6 +51,15 @@ const STEP: usize = 256;
 const MOST_IN_ITEM: usize = 1024 * 1024;
 /// Room for tens of thousands of items.
 pub(crate) const MOST_IN_FILE: usize = 64 * 1024 * 1024;
+/// Where saving stops, unless the file gets no larger. The rest is for what a restored vault or a new
+/// recovery code needs, as those must always work, and it all has to fit into a file for another
+/// computer.
+pub(crate) const MOST_SAVED: usize = MOST_IN_FILE - 1024 * 1024;
+/// No more fit into a file, however small they are.
+const MOST_ITEMS: usize = MOST_IN_FILE / (WRAPPED_KEY + STEP + OVERHEAD);
+const FULL: Error = Error::Refused("the vault is full");
+/// Otherwise no backup of the vault could be read.
+const TOO_MANY_CODES: Error = Error::Refused("there were too many recovery codes before this one");
 
 const ROOT_KEY: &[u8] = b"rustybrowser vault: root key\0";
 const LIST: &[u8] = b"rustybrowser vault: list\0";
@@ -125,6 +135,12 @@ pub fn create(
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
+    if contents.items.len() > MOST_ITEMS {
+        return Err(FULL);
+    }
+    if contents.replaced_backup_keys.len() > MOST_CODES {
+        return Err(TOO_MANY_CODES);
+    }
     let root = Key::random();
     let keys = Keys::new(&root);
     let mut store = Store {
@@ -145,9 +161,9 @@ pub fn create(
         on_disk: [0; 32],
     };
     for entry in &contents.items {
-        store.set(entry.id, &entry.item, entry.changed, &keys.items)?;
+        store.set(None, entry.id, &entry.item, entry.changed, &keys.items)?;
     }
-    store.write(&keys.items, |written| {
+    store.write(&keys.items, files::limit(MOST_IN_FILE), |written| {
         check_new(written, password, device, &keys, backup_key, contents)
     })?;
     Ok((store, keys))
@@ -248,7 +264,7 @@ pub fn change_password(
     for (place, entry) in contents.items.iter().enumerate() {
         store.seal_item(place, &entry.item, &new_keys.items)?;
     }
-    store.write(&new_keys.items, |written| {
+    store.write(&new_keys.items, files::limit(MOST_IN_FILE), |written| {
         check_new(written, new, device, &new_keys, new_backup_key, &contents)
     })?;
     Ok(new_keys)
@@ -312,16 +328,21 @@ impl Store {
 
     /// Adds an item, or replaces the one with this id.
     pub fn put(&mut self, id: Option<ItemId>, item: &Item, key: &Key) -> Result<ItemId> {
-        if id.is_some_and(|id| self.place(id).is_none()) {
-            return Err(Error::NotFound);
-        }
+        let place = id.map(|id| self.place(id).ok_or(Error::NotFound));
+        let place = place.transpose()?;
         let id = id.unwrap_or_else(ItemId::random);
-        self.change(key, |next| next.set(id, item, now(), key))?;
+        // The clock may have been ahead when an older passkey was made, and the newest one counts.
+        let older = self.list().iter().filter(|it| match (&it.about, item) {
+            (About::Passkey { rp_id, .. }, Item::Passkey(new)) => *rp_id == new.rp_id,
+            _ => false,
+        });
+        let changed = older.map(|it| it.changed).fold(now(), u64::max);
+        self.change(key, |next| next.set(place, id, item, changed, key))?;
         Ok(id)
     }
 
     /// Adds many items in one write, such as those from another computer. Nothing here is ever
-    /// replaced: an item with an id that is taken gets a new one, and the times of the last change
+    /// replaced: an item with an id that is taken gets a renewed one, and the times of the last change
     /// tell the person which is newer. Items that are here already, under any id, are left out.
     /// Either all others are saved, or none.
     pub fn add_all(&mut self, entries: &[Entry], key: &Key) -> Result<()> {
@@ -338,20 +359,35 @@ impl Store {
                 new.push(entry);
             }
         }
-        let mut others: Vec<Item> = there.into_values().collect();
-        new.retain(|entry| {
-            let same = others.iter().position(|item| *item == entry.item);
-            same.map(|place| others.swap_remove(place)).is_none()
+        let mut others: HashMap<&Item, usize> = HashMap::new();
+        for item in there.values() {
+            *others.entry(item).or_default() += 1;
+        }
+        new.retain(|entry| match others.get_mut(&entry.item) {
+            Some(left) if *left > 0 => {
+                *left -= 1;
+                false
+            }
+            _ => true,
         });
         if new.is_empty() {
             return Ok(());
         }
+        // Before the work of encrypting them.
+        if self.items.len() + new.len() > MOST_ITEMS {
+            return Err(FULL);
+        }
+        let mut taken: HashSet<ItemId> = self.list().iter().map(|it| it.id).collect();
         self.change(key, |next| {
             for entry in new {
-                let is_taken = next.place(entry.id).is_some();
-                let id = if is_taken { ItemId::random() } else { entry.id };
+                let is_free = taken.insert(entry.id);
+                let id = if is_free {
+                    entry.id
+                } else {
+                    entry.id.renewed()
+                };
                 // The clock of the other computer may be wrong, and nothing is newer than now.
-                next.set(id, &entry.item, entry.changed.min(now()), key)?;
+                next.set(None, id, &entry.item, entry.changed.min(now()), key)?;
             }
             Ok(())
         })
@@ -418,6 +454,9 @@ impl Store {
         if is_used {
             return Err(Error::Refused("this recovery code was used before"));
         }
+        if self.list.replaced_backup_keys.len() >= MOST_CODES {
+            return Err(TOO_MANY_CODES);
+        }
         let sealed = crypto::seal(key, BACKUP_KEY, backup_key.bytes());
         let old = std::mem::replace(&mut self.list.backup_key, sealed);
         self.list.replaced_backup_keys.push(old);
@@ -455,17 +494,24 @@ impl Store {
         edit(&mut next)?;
         // Otherwise this could bring back an old password, or lose what another vault saved.
         self.check_file()?;
-        next.write(key, |_| Ok(()))?;
+        // A restored vault may have more already. What makes it no larger must always work.
+        let size = fs::metadata(&self.path)?.len() as usize;
+        next.write(key, files::limit(MOST_SAVED).max(size), |_| Ok(()))?;
         *self = next;
         Ok(())
     }
 
     /// `check` gets what was written, before it takes the place of the old file.
-    fn write(&mut self, key: &Key, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<()> {
+    fn write(
+        &mut self,
+        key: &Key,
+        most: usize,
+        check: impl FnOnce(&[u8]) -> Result<()>,
+    ) -> Result<()> {
         let mut file = seal_start(&self.header, &self.list, key)?;
         let size = file.len() + self.items.iter().map(Vec::len).sum::<usize>();
-        if size > MOST_IN_FILE {
-            return Err(Error::Refused("the vault is full"));
+        if size > most {
+            return Err(FULL);
         }
         file.reserve_exact(size - file.len());
         (self.items.iter()).for_each(|item| file.extend_from_slice(item));
@@ -474,13 +520,21 @@ impl Store {
         Ok(())
     }
 
-    fn set(&mut self, id: ItemId, item: &Item, changed: u64, key: &Key) -> Result<()> {
+    /// Without a place, the item is a new one.
+    fn set(
+        &mut self,
+        place: Option<usize>,
+        id: ItemId,
+        item: &Item,
+        changed: u64,
+        key: &Key,
+    ) -> Result<()> {
         let summary = Summary {
             id,
             about: item.about(),
             changed,
         };
-        let place = if let Some(place) = self.place(id) {
+        let place = if let Some(place) = place {
             self.list.summaries[place] = summary;
             place
         } else {
@@ -680,6 +734,8 @@ mod saved_files;
 mod tests {
     use proptest::prelude::*;
     use tempfile::TempDir;
+
+    use std::time::{Duration, Instant};
 
     use super::*;
     use crate::model::{Algorithm, Login, Passkey};
@@ -1079,11 +1135,74 @@ mod tests {
     }
 
     #[test]
+    fn has_no_more_codes_than_a_backup_may_have() {
+        let mut vault = vault();
+        let key = &vault.keys.items;
+        let sealed = crypto::seal(key, BACKUP_KEY, Key::random().bytes());
+        let mut with = |count| {
+            vault.store.list.replaced_backup_keys = vec![sealed.clone(); count];
+            vault.store.write(key, MOST_IN_FILE, |_| Ok(())).unwrap();
+            let before = fs::read(&vault.path).unwrap();
+            let (old, new, code) = ("right".into(), "new".into(), Key::random());
+            let result = change_password(&vault.path, &old, &new, &vault.device, COST, Some(&code));
+            (result.is_ok(), fs::read(&vault.path).unwrap() == before)
+        };
+        assert_eq!(with(MOST_CODES), (false, true));
+        assert_eq!(with(MOST_CODES - 1), (true, false));
+
+        let contents = Contents {
+            replaced_backup_keys: vec![Key::random().bytes().into(); MOST_CODES + 1],
+            ..Contents::default()
+        };
+        let path = vault.folder.path().join("other");
+        let (device, code) = (&vault.device, Key::random());
+        let result = create(&path, &"right".into(), device, COST, &code, &contents);
+        assert!(matches!(result, Err(Error::Refused(_))) && !path.exists());
+    }
+
+    #[test]
+    fn many_items_are_added_in_time() {
+        let mut vault = vault();
+        let key = &vault.keys.items;
+        let many = |what: &str, count| -> Vec<_> {
+            (0..count)
+                .map(|number| Entry::new(login(&format!("{what}{number}"), "")))
+                .collect()
+        };
+        let start = Instant::now();
+        let first = many("one", 40_000);
+        vault.store.add_all(&first, key).unwrap();
+        // With other ids, so that the contents have to be compared.
+        vault.store.add_all(&many("one", 40_000), key).unwrap();
+        assert_eq!(vault.store.list().len(), 40_000);
+        vault.store.add_all(&many("other", 40_000), key).unwrap();
+        // More than fit into the file, so none of it has to be encrypted first.
+        let result = vault.store.add_all(&many("", MOST_ITEMS), key);
+        assert!(matches!(result, Err(Error::Refused(_))));
+        // Far below this, even on a slow computer, unless each one is compared with each other one.
+        assert!(start.elapsed() < Duration::from_secs(60));
+    }
+
+    /// The clock may have been wrong when the older one was made.
+    #[test]
+    fn a_new_passkey_is_the_newest_of_its_site() {
+        let mut vault = vault();
+        let key = &vault.keys.items;
+        vault.store.put(None, &passkey(), key).unwrap();
+        let later = now() + 1000;
+        vault.store.list.summaries[0].changed = later;
+        vault.store.put(None, &passkey(), key).unwrap();
+        vault.store.put(None, &login("one", "a"), key).unwrap();
+        let changed: Vec<_> = vault.store.list().iter().map(|it| it.changed).collect();
+        assert!(changed[1] >= later && changed[2] < later);
+    }
+
+    #[test]
     fn more_than_a_file_may_have_is_not_saved() {
         let mut vault = vault();
         let before = fs::read(&vault.path).unwrap();
         vault.store.items.push(vec![0; MOST_IN_FILE]);
-        let result = vault.store.write(&vault.keys.items, |_| Ok(()));
+        let result = (vault.store).write(&vault.keys.items, MOST_IN_FILE, |_| Ok(()));
         assert!(matches!(result, Err(Error::Refused(_))));
         assert_eq!(fs::read(&vault.path).unwrap(), before);
     }

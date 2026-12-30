@@ -186,6 +186,8 @@ fn first_start(album: &mut Album) {
     stage.write("wrong");
     stage.hit(Key::Enter);
     album.add("recovery-check", &mut stage);
+    stage.step("Back");
+    album.add("recovery-code-again", &mut stage);
 }
 
 fn main_window(album: &mut Album) {
@@ -349,8 +351,8 @@ fn export(album: &mut Album) {
     stage.hit(Key::Enter);
     stage.reply(Reply::TransferStored {
         report: Report {
-            same_id: 9,
-            new_id: 1,
+            items: 10,
+            two_versions: 1,
             unreadable_addresses: 0,
         },
         file: FileId::default(),

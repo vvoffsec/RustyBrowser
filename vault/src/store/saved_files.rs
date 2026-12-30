@@ -167,7 +167,7 @@ fn make_the_saved_files() {
     };
     store.change(&keys.items, change).unwrap();
 
-    let backup = backup::encode(&code, &contents(), 7, &[9; 32], STEP).unwrap();
+    let backup = backup::encode(&code, &contents(), 7, &[9; 32]).unwrap();
     fs::write(path(BACKUP), backup).unwrap();
 
     let mut sign_ins = SignIns::open(&path("sign-ins"), &keys.sign_ins, &device()).unwrap();

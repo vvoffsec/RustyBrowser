@@ -2,13 +2,15 @@
 
 use std::borrow::Cow;
 
+use egui::emath::GuiRounding;
+use egui::epaint::RectShape;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame,
-    Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit,
-    TextStyle, Ui, Vec2, pos2, vec2,
+    Layout, Margin, Painter, Pos2, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
+    TextEdit, TextStyle, Ui, Vec2, pos2, vec2,
 };
 
-use super::motion;
+use super::motion::{self, Glide};
 
 /// Space between things that belong together, between parts of a card, and between cards.
 pub const NEAR: f32 = 8.0;
@@ -186,7 +188,8 @@ impl Look {
             visuals.extreme_bg_color = self.quiet;
             visuals.selection.bg_fill = self.selection;
             visuals.selection.stroke = Stroke::new(1.0, self.text);
-            visuals.text_cursor.stroke = Stroke::new(1.5, self.accent_text);
+            // It would jump. See [`caret`].
+            visuals.text_cursor.stroke = Stroke::NONE;
             visuals.text_cursor.blink = false;
             let widgets = &mut visuals.widgets;
             for (state, fill, edge) in [
@@ -643,7 +646,7 @@ pub fn text_field(ui: &mut Ui, name: &str, text: &mut String, hint: &str) -> Res
 
 /// `left` is where the text begins.
 pub fn edit_field(ui: &mut Ui, name: &str, edit: TextEdit<'_>, left: i8) -> Response {
-    let below = ui.painter().add(egui::Shape::Noop);
+    let below = ui.painter().add(Shape::Noop);
     let look = Look::of(ui);
     let edit = edit
         .id(ui.make_persistent_id(name))
@@ -654,12 +657,47 @@ pub fn edit_field(ui: &mut Ui, name: &str, edit: TextEdit<'_>, left: i8) -> Resp
             bottom: 11,
         }))
         .desired_width(ui.available_width());
-    let response = ui.add(edit);
+    let output = edit.show(ui);
+    let response = output.response.response;
     keep_in_view(ui, &response);
     let has_focus = response.has_focus();
+    let id = response.id.with("caret");
+    let mut glide = ui
+        .data_mut(|data| data.remove_temp::<Option<Glide>>(id))
+        .flatten();
+    let is_in_front = ui.input(|input| input.focused);
+    if let Some(range) = output.cursor_range.filter(|_| has_focus && is_in_front) {
+        let at = output.galley.pos_from_cursor(range.primary).center();
+        let at = output.galley_pos + (at - output.galley.rect.left_top());
+        // Not only where the text is: it comes from further right after deleting.
+        let painter = ui.painter_at(response.rect.shrink(2.0));
+        caret(ui, &painter, response.rect.min, at, &mut glide);
+        ui.data_mut(|data| data.insert_temp(id, glide));
+    }
     ui.painter()
         .set(below, field_shape(look, response.rect, has_focus, false));
     response.accessible_name(name)
+}
+
+/// Shows where the next letter goes, in a field that begins at `field`. It glides there within the
+/// field, and moves along with it at once.
+pub fn caret(ui: &Ui, painter: &Painter, field: Pos2, at: Pos2, glide: &mut Option<Glide>) {
+    let to = at - field;
+    let to = glide.get_or_insert(Glide::resting(to)).follow(ui, to);
+    let scale = painter.pixels_per_point();
+    let size = vec2((1.5 * scale).round().max(1.0) / scale, 20.0);
+    let rect = Rect::from_center_size(at, size).round_to_pixels(scale);
+    // Fits the pixels in its place, and goes smoothly between them on its way. egui would move a thin
+    // rectangle from pixel to pixel.
+    let rect = rect.translate(field + to - at);
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.right_bottom(),
+        rect.left_bottom(),
+    ];
+    let color = Look::of(ui).accent_text;
+    painter.add(Shape::convex_polygon(corners.into(), color, Stroke::NONE));
 }
 
 pub fn field_frame(ui: &Ui, rect: Rect, has_focus: bool, has_problem: bool) {
@@ -667,7 +705,7 @@ pub fn field_frame(ui: &Ui, rect: Rect, has_focus: bool, has_problem: bool) {
     ui.painter().add(shape);
 }
 
-fn field_shape(look: &Look, rect: Rect, has_focus: bool, has_problem: bool) -> egui::Shape {
+fn field_shape(look: &Look, rect: Rect, has_focus: bool, has_problem: bool) -> Shape {
     let stroke = if has_problem {
         Stroke::new(1.5, look.danger_text)
     } else if has_focus {
@@ -676,7 +714,7 @@ fn field_shape(look: &Look, rect: Rect, has_focus: bool, has_problem: bool) -> e
         Stroke::new(1.0, look.line)
     };
     let round = CornerRadius::same(ROUND);
-    egui::epaint::RectShape::new(rect, round, look.quiet, stroke, StrokeKind::Inside).into()
+    RectShape::new(rect, round, look.quiet, stroke, StrokeKind::Inside).into()
 }
 
 /// How far apart the letters of a secret are.
@@ -764,6 +802,9 @@ pub fn secret_letter(painter: &Painter, at: Pos2, letter: char, look: &Look) {
     painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, color);
 }
 
+/// How high a line of a shown secret is.
+pub const SECRET_LINE: f32 = 24.0;
+
 /// How far apart the pins are that stand for a hidden secret.
 pub const PIN: f32 = 10.0;
 
@@ -771,9 +812,12 @@ pub const PIN: f32 = 10.0;
 /// and 1 if it's still far above it and can't be seen.
 pub fn pin(painter: &Painter, center: Pos2, down: f32, color: Color32) {
     if down < 1.0 {
-        let center = center - vec2(0.0, 9.0 * down);
         let rect = Rect::from_center_size(center, vec2(4.0, 13.0));
-        painter.rect_filled(rect, 2.0, color.gamma_multiply(1.0 - down));
+        let rect = rect.round_to_pixels(painter.pixels_per_point());
+        // From here on it goes smoothly between the pixels.
+        let rect = rect.translate(vec2(0.0, -9.0 * down));
+        let shape = RectShape::filled(rect, 2, color.gamma_multiply(1.0 - down));
+        painter.add(shape.with_round_to_pixels(false));
     }
 }
 
@@ -797,7 +841,7 @@ pub fn secret_text(ui: &mut Ui, name: &str, secret: Option<&str>, has_lines: boo
             column += 1;
         }
     }
-    let height = (row + 1) as f32 * 24.0;
+    let height = (row + 1) as f32 * SECRET_LINE;
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let painter = ui.painter();
     // Always the same number of pins, so that nobody learns the length. They leave upwards, one after
@@ -815,7 +859,7 @@ pub fn secret_text(ui: &mut Ui, name: &str, secret: Option<&str>, has_lines: boo
     for (column, row, sign) in places {
         let start = 0.15 + 0.45 * (column as f32 / columns.min(40) as f32).min(1.0);
         let shown = motion::ease(motion::step(part, start, start + 0.4));
-        let at = rect.min + vec2(column as f32 * step, (row as f32 + 0.5) * 24.0);
+        let at = rect.min + vec2(column as f32 * step, (row as f32 + 0.5) * SECRET_LINE);
         let mut painter = painter.clone();
         painter.multiply_opacity(shown);
         secret_sign(&painter, at + vec2(0.0, 7.0 * (1.0 - shown)), sign, look);
@@ -940,7 +984,7 @@ pub fn icon(painter: &Painter, icon: Icon, center: Pos2, size: f32, color: Color
         Icon::Back => line(&[(0.3, -0.65), (-0.35, 0.0), (0.3, 0.65)]),
         Icon::Nut => {
             let corners = hexagon(center, size * 0.46).collect();
-            painter.add(egui::Shape::closed_line(corners, stroke));
+            painter.add(Shape::closed_line(corners, stroke));
             painter.circle_stroke(center, size * 0.17, stroke);
         }
         Icon::File => {
@@ -1151,11 +1195,7 @@ pub fn cutaway(ui: &mut Ui, part: f32) {
     painter.line(top.collect(), Stroke::new(1.0, look.accent));
     let bow = pos2(body.left() - 74.0 + away, blade_top + 14.0);
     let corners = hexagon(bow, 42.0).collect();
-    painter.add(egui::Shape::convex_polygon(
-        corners,
-        look.accent,
-        Stroke::NONE,
-    ));
+    painter.add(Shape::convex_polygon(corners, look.accent, Stroke::NONE));
     painter.circle_filled(bow, 15.0, look.side);
 
     for (place, cut) in CUTS.iter().enumerate() {

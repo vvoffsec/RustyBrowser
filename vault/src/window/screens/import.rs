@@ -540,7 +540,7 @@ impl MoveIn {
                 look::big_icon(ui, Icon::Check);
                 ui.add_space(look::NEAR);
                 look::heading(ui, "Everything has arrived");
-                let count = report.same_id + report.new_id;
+                let count = report.items;
                 look::body(
                     ui,
                     &format!(
@@ -548,8 +548,8 @@ impl MoveIn {
                          compared one by one."
                     ),
                 );
-                if report.new_id > 0 {
-                    let count = report.new_id;
+                if report.two_versions > 0 {
+                    let count = report.two_versions;
                     let were = if count == 1 { "was" } else { "were" };
                     let text = format!(
                         "{count} of them {were} changed on both computers. Your vault has both \

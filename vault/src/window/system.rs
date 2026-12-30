@@ -16,6 +16,7 @@ use winit::platform::run_on_demand::EventLoopExtRunOnDemand;
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, ImePurpose, Theme, UserAttentionType, Window, WindowId};
 
+use super::beat::Beat;
 use super::person::{Message, Opener};
 use super::view::{Input, Size, View};
 use super::{All, clipboard};
@@ -112,6 +113,9 @@ pub struct Shell {
     cursor: egui::CursorIcon,
     text_at: Option<TextAt>,
     secure_input: Option<SecureInput>,
+    beat: Beat,
+    /// The display shows no other picture before this.
+    next_picture: Instant,
 }
 
 /// Where an input method shows what it does.
@@ -158,6 +162,8 @@ impl Shell {
         Some(Self {
             adapter,
             surface,
+            beat: Beat::of(&window),
+            next_picture: Instant::now(),
             window,
             size,
             has_question: false,
@@ -176,6 +182,9 @@ impl Shell {
 
     /// `draw` gets all pixels of the window, unless it's minimized. Nothing if the window is broken.
     fn paint(&mut self, draw: impl FnOnce(&mut [u32])) -> Option<()> {
+        let now = Instant::now();
+        self.beat.follow(&self.window, now);
+        self.next_picture = self.beat.next(now);
         let PhysicalSize { width, height } = self.window.inner_size();
         let sides = NonZeroU32::new(width).zip(NonZeroU32::new(height));
         let Some((wide, high)) = sides else {
@@ -200,6 +209,8 @@ impl Shell {
 impl All {
     fn draw(&mut self) -> Option<()> {
         (self.shell.as_mut()?).paint(|pixels| self.view.draw(pixels))?;
+        // Also if it's minimized. It comes back with a new size, and is drawn then.
+        self.view.is_changed = false;
         self.view.painted(Instant::now());
         Some(())
     }
@@ -317,7 +328,7 @@ impl All {
         if is_needed != shell.secure_input.is_some() {
             shell.secure_input = is_needed.then(SecureInput::new);
         }
-        if self.view.is_changed {
+        if self.view.is_changed && Instant::now() >= shell.next_picture {
             shell.window.request_redraw();
         }
     }
@@ -360,6 +371,7 @@ impl ApplicationHandler<Wake> for All {
                 let size = shell.window.inner_size();
                 view.resize(size.into(), scale_factor as f32, now);
             }
+            WindowEvent::Moved(_) => view.moved(now),
             WindowEvent::ThemeChanged(theme) => view.set_dark(theme == Theme::Dark, now),
             WindowEvent::Focused(is_focused) => {
                 // The person may come back from the system's settings.
@@ -448,11 +460,15 @@ impl ApplicationHandler<Wake> for All {
             events.set_control_flow(ControlFlow::Poll);
             return;
         }
-        events.set_control_flow(match self.view.wake_at() {
-            // Never at once, so that a mistake can't keep the processor busy.
-            Some(at) => ControlFlow::WaitUntil(at.max(now + Duration::from_millis(5))),
-            None => ControlFlow::Wait,
-        });
+        let later = self.view.wake_at();
+        let wake_at = match &self.shell {
+            Some(shell) => {
+                let picture = self.view.is_changed.then_some(shell.next_picture);
+                shell.beat.wake_at(now, picture, later)
+            }
+            None => later.map(|at| at.max(now + Duration::from_millis(5))),
+        };
+        events.set_control_flow(wake_at.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 }
 

@@ -2,7 +2,7 @@
 //! be asked, and whether the page may have what it wants.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, channel, sync_channel};
@@ -968,10 +968,12 @@ impl<S: Surroundings> Session<S> {
             .filter(|passkey| allowed.is_empty() || is_allowed(passkey))
             .collect();
         let chosen = if fitting.len() > 1 {
-            let choices: Vec<Choice> = (fitting.iter().enumerate())
-                .map(|(place, passkey)| Choice {
+            let mut accounts = HashSet::new();
+            let choices: Vec<Choice> = (fitting.iter())
+                .map(|passkey| Choice {
                     user_name: passkey.user_name.clone(),
-                    replaced: (fitting.iter().take(place)).any(|newer| newer.same_account(passkey)),
+                    // The newest of each account comes first.
+                    replaced: !accounts.insert(&passkey.user_handle),
                 })
                 .collect();
             self.may_ask(&page)?;
@@ -1412,12 +1414,6 @@ struct StoredPasskey {
     credential_id: Vec<u8>,
     user_handle: Vec<u8>,
     user_name: Name,
-}
-
-impl StoredPasskey {
-    fn same_account(&self, other: &Self) -> bool {
-        self.user_handle == other.user_handle
-    }
 }
 
 fn parse(page: &Origins) -> Outcome<Page> {

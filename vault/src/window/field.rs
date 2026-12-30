@@ -9,11 +9,11 @@
 
 use std::time::Duration;
 
-use egui::{Align2, Event, FontId, Id, Key, Rect, Sense, Ui, pos2, vec2};
+use egui::{Align2, Event, FontId, Id, Key, Pos2, Rect, Sense, Ui, pos2, vec2};
 use zeroize::{Zeroize, Zeroizing};
 
 use super::look::{self, Look};
-use super::motion;
+use super::motion::{Glide, Tween};
 use crate::secret::SecretString;
 
 /// In bytes. More than anybody types.
@@ -27,8 +27,11 @@ const HEIGHT: f32 = 42.0;
 pub struct Typed {
     text: Zeroizing<String>,
     is_too_long: bool,
-    /// Something came too soon or too late to be taken. In a row of pins, nobody would notice.
-    pub has_missed: bool,
+    /// Something came too soon or too late to be taken by this field. In a row of pins, nobody would
+    /// notice.
+    pub missed: Option<Id>,
+    /// A field is higher or lower than before, so everything below it is somewhere else now.
+    pub has_moved: bool,
     /// A field for secrets has the focus, so text comes here and not to egui.
     pub is_wanted: bool,
 }
@@ -38,7 +41,8 @@ impl Default for Typed {
         Self {
             text: Zeroizing::new(String::with_capacity(LONGEST)),
             is_too_long: false,
-            has_missed: false,
+            missed: None,
+            has_moved: false,
             is_wanted: false,
         }
     }
@@ -57,7 +61,6 @@ impl Typed {
     pub fn wipe(&mut self) {
         self.text.zeroize();
         self.is_too_long = false;
-        self.has_missed = false;
     }
 }
 
@@ -78,11 +81,13 @@ pub struct SecretField {
     wants_focus: bool,
     /// Since when nobody has used it while it's shown, in the seconds that egui counts.
     shown_at: f64,
-    /// When the last letter came.
-    typed_at: Option<f64>,
+    /// The pins that can be seen, and those that could be: 1 if it's there, and 0 if not.
+    pins: Vec<Tween>,
+    caret: Option<Glide>,
     problem: Option<&'static str>,
     /// Until the person starts from the beginning.
     misses_letters: bool,
+    height: f32,
 }
 
 /// What happened in a [`SecretField`].
@@ -111,9 +116,11 @@ impl SecretField {
             is_all_selected: false,
             wants_focus: false,
             shown_at: 0.0,
-            typed_at: None,
+            pins: Vec::new(),
+            caret: None,
             problem: None,
             misses_letters: false,
+            height: 0.0,
         }
     }
 
@@ -141,7 +148,14 @@ impl SecretField {
         self.reveal().into()
     }
 
+    /// Also nothing of it moves away: the field may have left the screen long ago.
     pub fn clear(&mut self) {
+        self.empty();
+        self.pins.clear();
+        self.caret = None;
+    }
+
+    fn empty(&mut self) {
         self.text.zeroize();
         self.is_all_selected = false;
         self.problem = None;
@@ -150,7 +164,7 @@ impl SecretField {
 
     /// Replaces everything.
     pub fn set(&mut self, text: &str) {
-        self.clear();
+        self.empty();
         self.add(text);
     }
 
@@ -162,7 +176,7 @@ impl SecretField {
             return;
         }
         if self.is_all_selected {
-            self.clear();
+            self.empty();
         }
         self.problem = None;
         if self.text.len() + text.len() > LONGEST {
@@ -180,7 +194,7 @@ impl SecretField {
     fn remove_last(&mut self, whole_word: bool) {
         self.problem = None;
         if self.is_all_selected {
-            return self.clear();
+            return self.empty();
         }
         if whole_word {
             let kept = self.text.trim_end().rfind(' ').map_or(0, |space| space + 1);
@@ -198,39 +212,38 @@ impl SecretField {
     pub fn show(&mut self, ui: &mut Ui, name: &str, typed: &mut Typed) -> Changes {
         let look = Look::of(ui);
         let id = ui.make_persistent_id(name);
+        if typed.missed.take_if(|field| *field == id).is_some() {
+            self.misses_letters = true;
+            // Or the next letter would be a new beginning, and nobody would know.
+            self.is_all_selected = false;
+        }
         let (time, is_in_front) = ui.input(|input| (input.time, input.focused));
         // Nobody reads it while another window is in front.
         if !is_in_front || time - self.shown_at >= SHOW_FOR.as_secs_f64() {
             self.hide();
         }
-        ui.horizontal(|ui| {
-            look::label(ui, name);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let text = if self.is_shown { "Hide" } else { "Show" };
-                if look::link(ui, text)
-                    .accessible_name(format!("{text}: {name}"))
-                    .clicked()
-                {
-                    self.is_shown = !self.is_shown;
-                    self.shown_at = time;
-                }
-            });
-        });
-        let rows = match self.kind {
-            Kind::Password => 1,
-            Kind::Words(count) => count.div_ceil(3),
+        let width = ui.available_width();
+        let above = ui.horizontal(|ui| look::label(ui, name)).response.rect;
+        let height = match self.kind {
+            Kind::Password => {
+                let (count, _, room) = self.signs(ui.painter(), width);
+                let more = count.saturating_sub(1) / room;
+                HEIGHT + more as f32 * look::SECRET_LINE
+            }
+            Kind::Words(count) if count > 3 => count.div_ceil(3) as f32 * 30.0 + 16.0,
+            _ => HEIGHT,
         };
-        let height = if rows == 1 {
-            HEIGHT
-        } else {
-            rows as f32 * 30.0 + 16.0
-        };
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        let last = std::mem::replace(&mut self.height, height);
+        typed.has_moved |= last > 0.0 && last != height;
+        let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let response = ui.interact(rect, id, Sense::click());
         let is_next = std::mem::take(&mut self.wants_focus);
-        if response.clicked() || is_next {
+        // As soon as the mouse is pressed, like other fields.
+        let is_pressed = response.hovered() && ui.input(|input| input.pointer.any_pressed());
+        if is_pressed || response.clicked() || is_next {
             response.request_focus();
-            self.is_all_selected = false;
+            // The Enter key is a click for egui too.
+            self.is_all_selected &= !is_pressed;
         }
         look::keep_in_view(ui, &response);
         let has_focus = response.has_focus();
@@ -241,15 +254,30 @@ impl SecretField {
             changes.entered &= !is_next;
             changes
         } else {
-            self.is_all_selected = false;
+            // Not if another window or a question has the keyboard for a while.
+            self.is_all_selected &= ui.memory(|memory| memory.has_focus(id));
             Changes::default()
         };
         if changes.changed {
             self.shown_at = time;
         }
         if self.is_shown && self.kind == Kind::Password {
+            if changes.changed {
+                // It may take more lines now, or fewer.
+                ui.request_repaint();
+            }
             let left = SHOW_FOR.as_secs_f64() - (time - self.shown_at);
             ui.request_repaint_after(Duration::from_secs_f64(left.max(0.0)));
+        }
+        // After the field, or the Tab key would come here first.
+        let above = Rect::from_min_size(above.min, vec2(width, above.height()));
+        let right = egui::Layout::right_to_left(egui::Align::Center);
+        let mut above = ui.new_child(egui::UiBuilder::new().max_rect(above).layout(right));
+        let text = if self.is_shown { "Hide" } else { "Show" };
+        let link = look::link(&mut above, text).accessible_name(format!("{text}: {name}"));
+        if link.clicked() {
+            self.is_shown = !self.is_shown;
+            self.shown_at = time;
         }
         // Says what it is, and never what is in it.
         response.widget_info(|| {
@@ -263,15 +291,18 @@ impl SecretField {
         if self.is_all_selected && !self.is_empty() {
             painter.rect_filled(rect.shrink(6.0), 4.0, look.selection);
         }
-        match self.kind {
-            Kind::Password => {
-                let falling = 1.0 - motion::ease(motion::part_since(ui, self.typed_at, 0.18));
-                self.draw_line(&painter, rect, look, has_focus, falling);
-            }
-            Kind::Words(count) => self.draw_words(&painter, rect, look, has_focus, count),
+        let end = match self.kind {
+            Kind::Password => Some(self.draw_password(ui, &painter, rect, look)),
+            Kind::Words(count) => self.draw_words(&painter, rect, look, count),
+        };
+        match end.filter(|_| has_focus && !self.is_all_selected) {
+            Some(end) => look::caret(ui, &painter, rect.min, end, &mut self.caret),
+            None => self.caret = None,
         }
-        if let Some(problem) = problem {
-            look::problem(ui, problem);
+        match problem {
+            Some(problem) => look::problem(ui, problem),
+            // Or egui gives what is below other numbers, and a click there that has begun is lost.
+            None => ui.skip_ahead_auto_ids(1),
         }
         changes
     }
@@ -289,10 +320,8 @@ impl SecretField {
         if typed.is_too_long {
             self.problem = Some("That's too long. Nothing was added.");
         }
-        self.misses_letters |= typed.has_missed;
         if !typed.text.is_empty() {
             self.add(&typed.text);
-            self.typed_at = Some(ui.input(|input| input.time));
             changes.changed = true;
         }
         typed.wipe();
@@ -310,12 +339,11 @@ impl SecretField {
                 match key {
                     Key::Backspace => {
                         self.remove_last(modifiers.command || modifiers.alt);
-                        self.typed_at = None;
                         changes.changed = true;
                     }
                     Key::A if modifiers.command => self.is_all_selected = !self.is_empty(),
                     Key::Delete if self.is_all_selected => {
-                        self.clear();
+                        self.empty();
                         changes.changed = true;
                     }
                     Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End => {
@@ -326,59 +354,68 @@ impl SecretField {
                 }
             }
         });
+        // There's no room for more pins, so the last one shows that something has happened.
+        if changes.changed
+            && self.text.chars().count() >= self.pins.len()
+            && let Some(last) = self.pins.last_mut()
+        {
+            last.come_again();
+        }
         changes
     }
 
-    fn draw_line(
-        &self,
-        painter: &egui::Painter,
-        rect: Rect,
-        look: &Look,
-        has_focus: bool,
-        falling: f32,
-    ) {
-        let step = if self.is_shown {
-            look::secret_width(painter)
-        } else {
-            look::PIN
-        };
-        let left = rect.left() + 14.0;
-        let count = if self.is_shown {
-            look::secret_signs(painter, &self.text, false).count()
-        } else {
-            self.text.chars().count()
-        };
-        // The end stays visible, because that's where the next letter goes.
-        let room = ((rect.width() - 32.0) / step) as usize;
-        let hidden = count.saturating_sub(room);
-        let at = |place: usize| pos2(left + place as f32 * step, rect.center().y);
+    /// How many letters or pins to draw, how far apart, and how many of them fit on a line. Letters
+    /// get as many lines as they need, and pins only one.
+    fn signs(&self, painter: &egui::Painter, width: f32) -> (usize, f32, usize) {
+        let room = |step| (((width - 32.0) / step) as usize).max(1);
         if self.is_shown {
-            let signs = look::secret_signs(painter, &self.text, false).skip(hidden);
-            for (place, sign) in signs.enumerate() {
-                look::secret_sign(painter, at(place), sign, look);
-            }
+            let step = look::secret_width(painter);
+            let signs = look::secret_signs(painter, &self.text, false);
+            (signs.count(), step, room(step))
         } else {
-            for place in 0..count - hidden {
-                // The last one has just come.
-                let is_last = place + hidden + 1 == count;
-                let down = if is_last { falling } else { 0.0 };
-                look::pin(painter, at(place) + vec2(3.0, 0.0), down, look.text);
-            }
-        }
-        if has_focus && !self.is_all_selected {
-            let end = at(count - hidden);
-            caret(painter, end.x + 1.0, end.y, look);
+            let room = room(look::PIN);
+            (self.text.chars().count().min(room), look::PIN, room)
         }
     }
 
+    /// Returns where the next letter goes.
+    fn draw_password(&mut self, ui: &Ui, painter: &egui::Painter, rect: Rect, look: &Look) -> Pos2 {
+        let (count, step, room) = self.signs(painter, rect.width());
+        let at = |place: usize| {
+            let (row, column) = (place / room, place % room);
+            rect.left_top()
+                + vec2(14.0, HEIGHT / 2.0)
+                + vec2(column as f32 * step, row as f32 * look::SECRET_LINE)
+        };
+        if self.is_shown {
+            self.pins.clear();
+            for (place, sign) in look::secret_signs(painter, &self.text, false).enumerate() {
+                look::secret_sign(painter, at(place), sign, look);
+            }
+        } else {
+            let is_there = |place| f32::from(u8::from(place < count));
+            self.pins.truncate(room);
+            let new = (self.pins.len()..room).map(|place| Tween::resting(is_there(place)));
+            self.pins.extend(new);
+            // They fall in where a letter comes, and go up again where one is removed.
+            for (place, pin) in self.pins.iter_mut().enumerate() {
+                let up = 1.0 - pin.follow(ui, is_there(place), 0.18);
+                look::pin(painter, at(place) + vec2(3.0, 0.0), up, look.text);
+            }
+        }
+        // Behind the last one, also at the end of a line.
+        let last = count.checked_sub(1);
+        last.map_or(at(0), |last| at(last) + vec2(step, 0.0)) + vec2(1.0, 0.0)
+    }
+
+    /// Returns where the next letter goes, if there is room for it.
     fn draw_words(
         &self,
         painter: &egui::Painter,
         rect: Rect,
         look: &Look,
-        has_focus: bool,
         count: usize,
-    ) {
+    ) -> Option<Pos2> {
         let rows = count.div_ceil(3);
         let cell = |place: usize| {
             let column = (rect.width() - 24.0) / 3.0;
@@ -411,10 +448,8 @@ impl SecretField {
             }
             letters += 1;
         }
-        if has_focus && !self.is_all_selected && place < count {
-            let at = cell(place) + vec2(indent + letters.min(12) as f32 * step + 1.0, 0.0);
-            caret(painter, at.x, at.y, look);
-        }
+        let next = vec2(indent + letters.min(12) as f32 * step + 1.0, 0.0);
+        (place < count).then(|| cell(place) + next)
     }
 
     /// How many words there are so far.
@@ -423,10 +458,6 @@ impl SecretField {
             .filter(|word| !word.is_empty())
             .count()
     }
-}
-
-fn caret(painter: &egui::Painter, x: f32, y: f32, look: &Look) {
-    painter.vline(x, y - 10.0..=y + 10.0, (1.5, look.accent_text));
 }
 
 pub fn number(painter: &egui::Painter, at: egui::Pos2, number: usize, look: &Look) {

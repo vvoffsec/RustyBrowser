@@ -179,8 +179,12 @@ impl<S: Surroundings> Session<S> {
                 Reply::CsvStored(import.logins.len())
             }
             Command::ReadTransfer { path, code } => {
-                let (contents, unreadable_addresses, file) =
+                let (mut contents, unreadable_addresses, file) =
                     transfer::read_sealed(&path, |salt| code.key(salt))?;
+                let backups = self.places.backups.clone();
+                let open = self.opened()?;
+                let key = open.store.backup_key(&open.key)?;
+                backup::renew_ids(&backups, &key, &mut contents.items);
                 let stored = self.store_all(&contents.items)?;
                 let report = Report {
                     unreadable_addresses,

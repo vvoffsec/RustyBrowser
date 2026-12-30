@@ -3,7 +3,7 @@
 #[cfg(test)]
 use std::cell::Cell;
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirEntry, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -38,6 +38,10 @@ pub fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
     const TOO_LARGE: Error = Error::Damaged("the file is too large");
 
     let mut file = open(path)?;
+    #[cfg(test)]
+    if path.extension().is_some_and(|it| it == BAD_SECTOR) {
+        return Err(std::io::Error::other("a bad sector").into());
+    }
     let size = file.metadata()?.len();
     if size > limit {
         return Err(TOO_LARGE);
@@ -49,6 +53,15 @@ pub fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
         return Err(TOO_LARGE);
     }
     Ok(data)
+}
+
+/// How much may be written. All of these fit together, and a test can lower them all at once.
+pub fn limit(most: usize) -> usize {
+    #[cfg(test)]
+    if LOW_LIMITS.get() {
+        return most - 60 * 1024 * 1024;
+    }
+    most
 }
 
 /// Makes a folder that only the person can open.
@@ -92,12 +105,39 @@ pub fn without_left_over(path: &Path) -> Result<PathBuf> {
     let new_path = path.with_file_name(name);
     // A folder can't be from a crash, and nobody knows whose it is, so it gets another name.
     if fs::remove_file(&new_path).is_err() && fs::symlink_metadata(&new_path).is_ok() {
-        let random = u64::from_le_bytes(crypto::random_array());
-        let mut aside = new_path.clone().into_os_string();
-        aside.push(format!(".in-the-way-{random:016x}"));
-        fs::rename(&new_path, aside)?;
+        move_out_of_the_way(&new_path)?;
     }
     Ok(new_path)
+}
+
+/// Comes after the old name of what was in the way, before a random number.
+pub const IN_THE_WAY: &str = ".in-the-way-";
+
+pub fn move_out_of_the_way(path: &Path) -> Result<()> {
+    let random = u64::from_le_bytes(crypto::random_array());
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!("{IN_THE_WAY}{random:016x}"));
+    rename(path, Path::new(&aside))
+}
+
+/// Renames a file or a folder. macOS wants a folder to be writable for that, and Linux only if it moves
+/// to another folder.
+fn rename(from: &Path, to: &Path) -> Result<()> {
+    let result = fs::rename(from, to);
+    #[cfg(unix)]
+    if (result.as_ref()).is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+        && let Ok(details) = fs::symlink_metadata(from)
+        && details.is_dir()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let before = details.permissions();
+        fs::set_permissions(from, PermissionsExt::from_mode(before.mode() | 0o200))?;
+        let result = fs::rename(from, to);
+        let _ = fs::set_permissions(if result.is_ok() { to } else { from }, before);
+        return Ok(result?);
+    }
+    Ok(result?)
 }
 
 /// Moves a finished file with these contents to `path`. An error means that it isn't there.
@@ -156,7 +196,7 @@ pub fn set_aside(path: &Path) -> Result<()> {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         // Some file systems can't do that. The file is also fine under the other name alone.
-        Err(_) => fs::rename(path, &old)?,
+        Err(_) => rename(path, &old)?,
     }
     // Whoever put the file there may not have done this. It's no reason to stop if it fails,
     // because a damaged file is what the recovery code is for.
@@ -180,13 +220,11 @@ pub fn remove_old(path: &Path) -> Result<()> {
         if !(entry.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes()) {
             continue;
         }
-        // Whatever was in the place of the file was set aside too.
-        let removed = if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-            fs::remove_dir_all(entry.path())
-        } else {
-            fs::remove_file(entry.path())
-        };
-        if let Err(error) = removed {
+        // Whatever was in the place of the file was set aside too. If that is a folder, it has nothing
+        // that must go.
+        if is_folder(&entry) {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if let Err(error) = fs::remove_file(entry.path()) {
             result = Err(error.into());
         }
     }
@@ -194,15 +232,21 @@ pub fn remove_old(path: &Path) -> Result<()> {
     result
 }
 
-/// Whether anything was set aside for this path.
+/// Whether a file was set aside for this path.
 pub fn has_old(path: &Path) -> Result<bool> {
     let start = old_names(path);
     for entry in fs::read_dir(path.parent().unwrap_or(path))? {
-        if (entry?.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes()) {
+        let entry = entry?;
+        let is_old = (entry.file_name().as_encoded_bytes()).starts_with(start.as_encoded_bytes());
+        if is_old && !is_folder(&entry) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn is_folder(entry: &DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_dir())
 }
 
 /// How the names of old files start.
@@ -232,10 +276,15 @@ fn write_and_read(path: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(written)
 }
 
+/// Files whose names end with this can be opened, but not read to the end.
+#[cfg(test)]
+pub const BAD_SECTOR: &str = "bad-sector";
+
 #[cfg(test)]
 thread_local! {
     static FULL_DISK: Cell<bool> = const { Cell::new(false) };
     static NO_FOLDER_SYNC: Cell<bool> = const { Cell::new(false) };
+    static LOW_LIMITS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Something is broken for this thread until this is dropped.
@@ -254,6 +303,13 @@ pub fn full_disk() -> Broken {
 pub fn no_folder_sync() -> Broken {
     NO_FOLDER_SYNC.set(true);
     Broken(&NO_FOLDER_SYNC)
+}
+
+/// Every [`limit`] is 60 MiB lower, so that a full vault is quick to write.
+#[cfg(test)]
+pub fn low_limits() -> Broken {
+    LOW_LIMITS.set(true);
+    Broken(&LOW_LIMITS)
 }
 
 #[cfg(test)]
@@ -354,10 +410,28 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"third");
     }
 
+    /// An administrator can move everything, so this only tests something for others. The folder moves
+    /// to another one, because Linux asks for more then, as macOS always does.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_nobody_may_write_in_can_be_renamed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let folder = tempfile::tempdir().unwrap();
+        let [from, to] = ["one", "two"].map(|name| folder.path().join(name).join("it"));
+        fs::create_dir_all(&from).unwrap();
+        fs::create_dir(to.parent().unwrap()).unwrap();
+        fs::set_permissions(&from, PermissionsExt::from_mode(0o500)).unwrap();
+        rename(&from, &to).unwrap();
+        assert!(!from.exists());
+        let mode = fs::metadata(&to).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o500);
+    }
+
     /// An administrator can remove everything, so this only tests something for others.
     #[cfg(unix)]
     #[test]
-    fn what_stays_is_an_error() {
+    fn a_file_that_stays_is_an_error() {
         use std::os::unix::fs::PermissionsExt;
 
         let folder = tempfile::tempdir().unwrap();
@@ -367,9 +441,15 @@ mod tests {
         fs::write(stays.join("inside"), "").unwrap();
         fs::write(folder.path().join("file.old-2"), "").unwrap();
         fs::set_permissions(&stays, PermissionsExt::from_mode(0o500)).unwrap();
+        remove_old(&path).unwrap();
+        assert!(!folder.path().join("file.old-2").exists());
+        // Only a folder may stay.
+        fs::write(folder.path().join("file.old-3"), "").unwrap();
+        fs::set_permissions(folder.path(), PermissionsExt::from_mode(0o500)).unwrap();
         let result = remove_old(&path);
+        fs::set_permissions(folder.path(), PermissionsExt::from_mode(0o700)).unwrap();
         if stays.exists() {
-            assert!(result.is_err() && !folder.path().join("file.old-2").exists());
+            assert!(result.is_err());
             fs::set_permissions(&stays, PermissionsExt::from_mode(0o700)).unwrap();
         }
     }

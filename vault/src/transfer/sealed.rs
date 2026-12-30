@@ -3,13 +3,13 @@
 //! It holds [`MAGIC`], the version of the format, a random salt, and the encrypted contents. The key
 //! comes from the salt and a code that is made for this one file.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use zeroize::Zeroizing;
 
 use super::{FileId, all_there, create, fingerprint, leave_out_unreadable, to_bytes};
-use crate::model::{Contents, Entry, Item, ItemId};
+use crate::model::{Contents, Entry, Item, ItemId, Login};
 use crate::secret::{Key, decode};
 use crate::{Error, Result, crypto, files};
 
@@ -31,7 +31,7 @@ pub fn write_sealed(
 ) -> Result<()> {
     let salt: [u8; SALT_SIZE] = crypto::random_array();
     let plain = to_bytes(contents);
-    if plain.len() > MOST_BYTES - STEP {
+    if plain.len() > files::limit(MOST_BYTES - STEP) {
         return Err(Error::Refused("there is too much to move in one file"));
     }
     let mut data = [&MAGIC[..], &[VERSION], &salt].concat();
@@ -63,17 +63,19 @@ pub fn read_sealed(
     for entry in &mut contents.items {
         if let Item::Login(login) = &mut entry.item {
             left_out += leave_out_unreadable(&mut login.addresses);
+            // Only a file that wasn't written here has more.
+            login.previous.truncate(Login::MOST_PREVIOUS);
         }
     }
     Ok((contents, left_out, FileId::of(&data)))
 }
 
-/// How the items of a file were found in the new vault.
+/// What arrived in the new vault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
-    pub same_id: usize,
-    /// Under another id, but with exactly the same contents.
-    pub new_id: usize,
+    pub items: usize,
+    /// The vault has another version of these too.
+    pub two_versions: usize,
     /// Addresses that were left out because nobody can say where they lead: see [`read_sealed`].
     pub unreadable_addresses: usize,
 }
@@ -91,8 +93,15 @@ pub fn verify(sealed: &Contents, stored: &Contents) -> Result<Report> {
     if there.len() != stored.items.len() {
         return Err(Error::Damaged("two items have the same id"));
     }
+    let mut versions: HashMap<_, HashSet<_>> = HashMap::new();
+    for Entry { id, item, .. } in &stored.items {
+        versions.entry(id.family()).or_default().insert(item);
+    }
+    let mut two_versions = 0;
     let mut moved = Zeroizing::new(Vec::with_capacity(sealed.items.len()));
     for Entry { id, item, .. } in &sealed.items {
+        let mut versions = versions.get(&id.family()).into_iter().flatten();
+        two_versions += usize::from(versions.any(|other| *other != item));
         if there.get(id) == Some(&item) {
             // So that it doesn't count for a second item too.
             there.remove(id);
@@ -100,14 +109,13 @@ pub fn verify(sealed: &Contents, stored: &Contents) -> Result<Report> {
             moved.push(fingerprint(item));
         }
     }
-    let new_id = moved.len();
     let left = there.values().map(fingerprint).collect();
     if !all_there(moved, Zeroizing::new(left)) {
         return Err(Error::Damaged("not every item arrived"));
     }
     Ok(Report {
-        same_id: sealed.items.len() - new_id,
-        new_id,
+        items: sealed.items.len(),
+        two_versions,
         unreadable_addresses: 0,
     })
 }
@@ -120,7 +128,7 @@ mod tests {
 
     use super::super::delete_file;
     use super::*;
-    use crate::model::{Address, Algorithm, Login, Matching, Passkey};
+    use crate::model::{Address, Algorithm, Matching, Passkey, Previous};
 
     fn login(name: &str, password: &str) -> Item {
         Item::Login(Login {
@@ -216,6 +224,29 @@ mod tests {
     }
 
     #[test]
+    fn keeps_no_more_older_passwords_than_the_vault_does() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("file");
+        let Item::Login(mut login) = login("a", "1") else {
+            panic!("not a login");
+        };
+        let previous = |number: u64| Previous {
+            password: number.to_string().as_str().into(),
+            replaced: number,
+        };
+        login.previous = (0..100).map(previous).collect();
+        write_sealed(
+            &path,
+            &contents(vec![Item::Login(login.clone())]),
+            key(&[1; 32]),
+        )
+        .unwrap();
+        let (read, ..) = read_sealed(&path, key(&[1; 32])).unwrap();
+        login.previous.truncate(Login::MOST_PREVIOUS);
+        assert_eq!(read.items[0].item, Item::Login(login));
+    }
+
+    #[test]
     fn never_replaces_a_file() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("file");
@@ -289,17 +320,21 @@ mod tests {
     #[test]
     fn verifies_by_id_or_contents() {
         let sealed = some();
-        let report = |same_id, new_id| Report {
-            same_id,
-            new_id,
+        let report = |two_versions| Report {
+            items: 3,
+            two_versions,
             unreadable_addresses: 0,
         };
-        assert_eq!(verify(&sealed, &sealed).unwrap(), report(3, 0));
+        assert_eq!(verify(&sealed, &sealed).unwrap(), report(0));
 
         let mut stored = sealed.clone();
         stored.items.push(Entry::new(login("other", "x")));
         stored.items[1].id = ItemId::random();
-        assert_eq!(verify(&sealed, &stored).unwrap(), report(2, 1));
+        assert_eq!(verify(&sealed, &stored).unwrap(), report(0));
+        let mut other = Entry::new(login("changed here", "x"));
+        other.id = sealed.items[1].id;
+        stored.items.push(other);
+        assert_eq!(verify(&sealed, &stored).unwrap(), report(1));
 
         for place in 0..sealed.items.len() {
             let mut stored = sealed.clone();

@@ -13,6 +13,19 @@ impl ItemId {
     pub fn random() -> Self {
         Self(crate::crypto::random_array())
     }
+
+    /// For another version of the item, if both have to be told apart.
+    pub fn renewed(self) -> Self {
+        let mut id = Self::random();
+        id.0[..8].copy_from_slice(&self.family());
+        id
+    }
+
+    /// The same in all versions of an item.
+    pub fn family(self) -> [u8; 8] {
+        let [a, b, c, d, e, f, g, h, ..] = self.0;
+        [a, b, c, d, e, f, g, h]
+    }
 }
 
 impl fmt::Debug for ItemId {
@@ -24,7 +37,7 @@ impl fmt::Debug for ItemId {
 }
 
 /// Which pages a saved address covers. These are the same choices as in 1Password.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Matching {
     /// Every page of the website, such as `login.example.com` for `example.com`.
     #[default]
@@ -34,14 +47,14 @@ pub enum Matching {
     Never,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Address {
     /// The full address, such as `https://example.com/login`.
     pub url: String,
     pub matching: Matching,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Login {
     pub name: String,
     pub addresses: Vec<Address>,
@@ -55,7 +68,7 @@ pub struct Login {
     pub previous: Vec<Previous>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Previous {
     pub password: SecretString,
     /// Seconds since 1970.
@@ -63,7 +76,7 @@ pub struct Previous {
 }
 
 impl Login {
-    const MOST_PREVIOUS: usize = 5;
+    pub const MOST_PREVIOUS: usize = 5;
 
     /// Changes the password, and keeps the old one.
     pub fn replace_password(&mut self, new: SecretString) {
@@ -79,7 +92,7 @@ impl Login {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Algorithm {
     MlDsa44,
     MlDsa65,
@@ -94,7 +107,7 @@ impl Algorithm {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Passkey {
     /// The site that the passkey belongs to, such as `example.com`.
     pub rp_id: String,
@@ -108,7 +121,7 @@ pub struct Passkey {
     pub private_key: SecretBytes,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Item {
     Login(Login),
     Passkey(Passkey),
@@ -123,7 +136,7 @@ pub struct Summary {
     pub changed: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum About {
     Login {
         name: String,
@@ -154,6 +167,18 @@ impl Item {
                 credential_id: passkey.credential_id.clone(),
                 algorithm: passkey.algorithm,
             },
+        }
+    }
+}
+
+impl About {
+    /// What it looks like in a list: whether it's a passkey, and its two names. Addresses don't count.
+    pub fn look(&self) -> (bool, &str, &str) {
+        match self {
+            Self::Login { name, username, .. } => (false, name, username),
+            Self::Passkey {
+                rp_id, user_name, ..
+            } => (true, rp_id, user_name),
         }
     }
 }

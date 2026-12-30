@@ -1,14 +1,15 @@
 //! Keeps clicks and keys away from a question that the person can't have read yet. See
 //! [`crate::session::Surroundings`] for the rules.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::session::TIME_TO_READ;
 
 /// What was pressed while the program stood still comes late, and nothing says when it was. But all
-/// that waited comes before the next [`Gate::look`]. So after this many looks that found the time
-/// over, whatever comes was pressed after the first of them.
-const LOOKS: u8 = 2;
+/// that waited comes before the next [`Gate::look`], unless that is right after the last one: a Mac
+/// may then not have asked for clicks in between. So once a look has found the time over, and
+/// another one comes this much later, whatever comes was pressed after the first of them.
+const BETWEEN_LOOKS: Duration = Duration::from_millis(5);
 
 /// A key or button, with its number on the keyboard or mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,19 +24,27 @@ pub struct Gate {
     is_covered: bool,
     /// Since when what is on the screen now can be read.
     seen: Option<Instant>,
-    looks: u8,
-    /// What was pressed after that, and is still down.
+    /// The first look that found the time over.
+    looked: Option<Instant>,
+    is_open: bool,
+    /// What counts and is still down.
     begun: Vec<Pressed>,
-    /// Keys that were down before the window came to the front, and still are. Some systems send
-    /// them again as if they were new.
+    /// Keys that were down before the window came to the front or were pressed too early, and still
+    /// are down. Some systems send them again as if they were new.
     held: Vec<u32>,
 }
 
 impl Gate {
-    /// Something else is shown now, so everything starts again.
+    /// What is shown now looks different, so the time starts again. Keys that are down go on.
     pub fn close(&mut self) {
         self.seen = None;
-        self.looks = 0;
+        self.start_again();
+        self.begun.retain(|begun| matches!(begun, Pressed::Key(_)));
+    }
+
+    /// Something else is shown now, and what is down wasn't meant for it. If a key stays down, it
+    /// only comes as a repeated one.
+    pub fn end_all(&mut self) {
         self.begun.clear();
     }
 
@@ -86,20 +95,27 @@ impl Gate {
     /// The person is still busy with something else, so the time starts again.
     pub fn wait_again(&mut self, now: Instant) {
         self.seen = self.seen.map(|_| now);
-        self.looks = 0;
+        self.start_again();
+    }
+
+    fn start_again(&mut self) {
+        self.looked = None;
+        self.is_open = false;
     }
 
     /// Call this each time that everything the system had to say was heard.
     pub fn look(&mut self, now: Instant) {
         if self.look_at().is_some_and(|at| now >= at) {
-            self.looks += 1;
+            self.is_open = self.looked.is_some();
+            self.looked = Some(now);
         }
     }
 
     /// When a look has something to find.
     pub fn look_at(&self) -> Option<Instant> {
         let seen = self.seen.filter(|_| !self.is_open());
-        seen.map(|seen| seen + TIME_TO_READ)
+        let looked = self.looked.map(|looked| looked + BETWEEN_LOOKS);
+        seen.map(|seen| looked.unwrap_or(seen + TIME_TO_READ))
     }
 
     /// Whether the person can see the question.
@@ -109,7 +125,7 @@ impl Gate {
 
     /// Whether something that begins now counts.
     pub fn is_open(&self) -> bool {
-        self.looks >= LOOKS
+        self.is_open
     }
 
     /// How much of the time to read has passed, from 0 to 1. Only for the picture, and 1 only once
@@ -124,13 +140,15 @@ impl Gate {
         })
     }
 
-    /// Whether this counts. Keys that are held down come again and again, and count only if the
-    /// first time did.
-    pub fn press(&mut self, what: Pressed, is_repeated: bool) -> bool {
-        if self.begun.contains(&what) {
-            return true;
+    /// Whether this counts, also if it doesn't have to wait. Keys that are held down come again and
+    /// again, and count only if the first time did.
+    pub fn press(&mut self, what: Pressed, is_repeated: bool, is_free: bool) -> bool {
+        if is_repeated {
+            return self.begun.contains(&what);
         }
-        let counts = !is_repeated && self.is_open();
+        // Nobody says when a key is let go while an input method is at work.
+        self.release(what);
+        let counts = is_free || self.is_open();
         if counts {
             self.begun.push(what);
         }
@@ -161,12 +179,14 @@ mod tests {
     /// Time goes by, and nothing waits.
     fn look(gate: &mut Gate, now: Instant) {
         gate.look(now);
-        gate.look(now);
+        if let Some(looked) = gate.looked {
+            gate.look(looked + BETWEEN_LOOKS);
+        }
     }
 
     fn press(gate: &mut Gate, what: Pressed, is_repeated: bool, now: Instant) -> bool {
         look(gate, now);
-        gate.press(what, is_repeated)
+        gate.press(what, is_repeated, false)
     }
 
     fn is_open(gate: &mut Gate, now: Instant) -> bool {
@@ -206,12 +226,20 @@ mod tests {
         assert!(gate.progress(nearly) < 1.0 && gate.progress(nearly) > 0.9);
         assert!(!press(&mut gate, CLICK, false, nearly));
         // What comes now may have waited.
-        gate.look(start + TIME_TO_READ);
-        assert!(gate.progress(start + TIME_TO_READ) < 1.0);
-        assert!(!gate.press(CLICK, false));
-        gate.look(start + TIME_TO_READ);
+        let first = start + TIME_TO_READ;
+        for now in [
+            first,
+            first,
+            first + BETWEEN_LOOKS - Duration::from_nanos(1),
+        ] {
+            gate.look(now);
+            assert!(gate.progress(now) < 1.0);
+            assert!(!gate.press(CLICK, false, false));
+        }
+        assert_eq!(gate.look_at(), Some(first + BETWEEN_LOOKS));
+        gate.look(first + BETWEEN_LOOKS);
         assert_eq!(gate.progress(start + TIME_TO_READ), 1.0);
-        assert!(gate.press(CLICK, false));
+        assert!(gate.press(CLICK, false, false));
         // The person typed something else, so both begin again.
         gate.wait_again(after(start, 600));
         assert_eq!(gate.progress(after(start, 600)), 0.0);
@@ -229,6 +257,9 @@ mod tests {
         assert!(!gate.release(ENTER));
         assert!(press(&mut gate, ENTER, false, after(start, 950)));
         assert!(press(&mut gate, ENTER, true, after(start, 990)));
+        // Nobody said that it was let go, and now it's pressed too early.
+        gate.close();
+        assert!(!gate.press(ENTER, false, false) && !gate.press(ENTER, true, false));
     }
 
     #[test]

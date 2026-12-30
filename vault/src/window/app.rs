@@ -71,6 +71,8 @@ pub enum Effect {
     Guard,
     /// Waits too, but nothing secret has left the screen. The page stays where it was scrolled to.
     Wait,
+    /// Something is somewhere else now, so clicks wait. The person can go on typing.
+    Moved,
     /// Find out whether Windows Hello could be set up.
     LookForMethod,
     /// Let Windows Hello make a key for the vault.
@@ -201,6 +203,10 @@ impl Desk {
     }
 
     pub fn refuse(&mut self, text: &'static str) {
+        if self.toast.as_ref().is_some_and(|toast| toast.text == text) {
+            // Or it would come in again with each letter, and never be there.
+            return;
+        }
         self.toast(text);
         if let Some(toast) = &mut self.toast {
             toast.is_good = false;
@@ -272,6 +278,11 @@ impl App {
         self.desk.toast = None;
         // The reply would have passwords in it, and nobody wants to know if it didn't work.
         (self.desk.running).take_if(|it| matches!(it.purpose, For::Showing(_) | For::Reading(_)));
+    }
+
+    /// Whether something that is being edited waits for the person to come back.
+    pub fn has_draft(&self) -> bool {
+        self.draft.is_some()
     }
 
     fn go_to(&mut self, screen: Screen) {
@@ -779,14 +790,14 @@ pub fn explain_reply(reply: &Reply) -> Option<String> {
     match reply {
         Reply::Failed(error) => Some(explain(error)),
         Reply::InForeignBackups(files) => Some(format!(
-            "It isn't deleted yet. These backups have it or its password too, are damaged or can't be \
-             read, and may come from another vault: {}. The vault never removes those. Move them out of the folder for \
-             backups or delete them yourself, and try again.",
-            names(files)
+            "It isn't deleted yet. These files or folders have it or one of its secrets too, are \
+             damaged or can't be read, and may come from another vault: {}. The vault never removes \
+             those. Move them to another folder or delete them yourself, and try again.",
+            places(files)
         )),
         Reply::LastCopies(_) => Some(
-            "It isn't deleted yet. Logins that you deleted before would be gone from all backups too. \
-             Delete it once more to see which."
+            "It isn't deleted yet. Something else would be gone from all backups too. Delete it once \
+             more to see what."
                 .into(),
         ),
         _ => None,
@@ -879,13 +890,19 @@ impl News {
                  settings that everything is there."
             ));
         }
+        if let Some(newer) = found.newer {
+            let file = dated(&[newer]);
+            self.add(format!(
+                "This backup has something that your vault doesn't: {file}. If you didn't delete or \
+                 change it yourself, somebody may have put an older vault in place of yours. Restore \
+                 that backup if you need what is in it."
+            ));
+        }
         for path in &found.unfinished_exports {
-            let folder = path.parent().unwrap_or(path).to_string_lossy();
             self.add(format!(
                 "An export was interrupted. Its file may have your passwords without any protection: \
-                 {} in the folder {}. Delete it if you don't need it.",
-                folders::file_name(path),
-                Name::new(&folder).text()
+                 {}. Delete it if you don't need it.",
+                places(std::slice::from_ref(path))
             ));
         }
     }
@@ -955,6 +972,20 @@ fn dated(backups: &[Backup]) -> String {
         format!("{} (made on {made})", folders::file_name(&backup.path))
     });
     files.collect::<Vec<_>>().join(", ")
+}
+
+/// With the folders that they are in.
+fn places(paths: &[PathBuf]) -> String {
+    let places = paths.chunk_by(|one, other| one.parent() == other.parent());
+    let places = places.map(|files| {
+        let folder = files[0].parent().unwrap_or(&files[0]).to_string_lossy();
+        format!(
+            "{} in the folder {}",
+            names(files),
+            Name::new(&folder).text()
+        )
+    });
+    places.collect::<Vec<_>>().join(", ")
 }
 
 pub fn names(paths: &[PathBuf]) -> String {

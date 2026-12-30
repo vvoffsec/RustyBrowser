@@ -60,11 +60,13 @@ impl Texture {
     }
 }
 
-/// Where to draw: one number for each pixel, as `0x00RRGGBB`.
+/// Where to draw: one number for each pixel, as `0x00RRGGBB`. These may be only some rows of the
+/// window, so that several threads can draw one picture.
 pub struct Canvas<'a> {
     pub pixels: &'a mut [u32],
     pub width: usize,
-    pub height: usize,
+    /// The first row, and the one after the last.
+    pub rows: std::ops::Range<usize>,
 }
 
 impl Canvas<'_> {
@@ -101,14 +103,15 @@ impl Canvas<'_> {
 
     fn clip(&self, rect: Rect, pixels_per_point: f32) -> Clip {
         // Numbers below zero become zero.
-        let round = |points: f32, most: usize| {
-            ((points * pixels_per_point).round() as usize).min(most) as i64
+        let round = |points: f32, least: usize, most: usize| {
+            ((points * pixels_per_point).round() as usize).clamp(least, most) as i64
         };
+        let (first, end) = (self.rows.start, self.rows.end);
         Clip {
-            left: round(rect.min.x, self.width),
-            top: round(rect.min.y, self.height),
-            right: round(rect.max.x, self.width),
-            bottom: round(rect.max.y, self.height),
+            left: round(rect.min.x, 0, self.width),
+            top: round(rect.min.y, first, end),
+            right: round(rect.max.x, 0, self.width),
+            bottom: round(rect.max.y, first, end),
         }
     }
 
@@ -158,7 +161,7 @@ impl Canvas<'_> {
                 continue;
             }
             // Both are inside the clip, and that is inside the canvas.
-            let start = row as usize * self.width;
+            let start = (row as usize - self.rows.start) * self.width;
             let range = start + left as usize..start + right as usize;
             let Some(pixels) = self.pixels.get_mut(range) else {
                 continue;
@@ -346,6 +349,7 @@ mod tests {
     use super::*;
 
     const RED: u32 = 0x00ff_0000;
+    const RED_GLASS: Color32 = Color32::from_rgba_premultiplied(120, 0, 0, 120);
 
     struct Picture {
         pixels: Vec<u32>,
@@ -369,7 +373,7 @@ mod tests {
             let mut canvas = Canvas {
                 pixels: &mut pixels,
                 width,
-                height,
+                rows: 0..height,
             };
             let primitive = Primitive::Mesh(mesh);
             let all = [ClippedPrimitive {
@@ -402,6 +406,39 @@ mod tests {
         let mut mesh = Mesh::default();
         mesh.add_colored_rect(rect, color);
         mesh
+    }
+
+    #[test]
+    fn a_picture_in_parts_is_the_same() {
+        let mut mesh = triangles(&[(1.3, 0.2), (9.7, 4.9), (2.1, 11.6)], RED_GLASS);
+        mesh.append(rectangle(
+            Rect::from_min_max(pos2(3.0, 2.5), pos2(8.0, 10.5)),
+            Color32::from_white_alpha(90),
+        ));
+        let all = [ClippedPrimitive {
+            clip_rect: Rect::from_min_max(pos2(0.0, 1.0), pos2(9.0, 11.0)),
+            primitive: Primitive::Mesh(mesh),
+        }];
+        let (width, height) = (15, 18);
+        let picture = |rows: usize| {
+            let mut pixels = vec![0; width * height];
+            for (place, pixels) in pixels.chunks_mut(width * rows).enumerate() {
+                let first = place * rows;
+                let rows = first..first + pixels.len() / width;
+                let mut canvas = Canvas {
+                    pixels,
+                    width,
+                    rows,
+                };
+                canvas.draw(&all, 1.5, &Textures::default());
+            }
+            pixels
+        };
+        let whole = picture(height);
+        assert!(whole.iter().any(|pixel| *pixel != 0));
+        for rows in [1, 5, 7] {
+            assert!(picture(rows) == whole);
+        }
     }
 
     #[test]

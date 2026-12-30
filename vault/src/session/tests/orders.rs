@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use super::*;
 use crate::backup::Named;
 use crate::desk::Overview;
-use crate::model::{Entry, History};
+use crate::model::{Address, Contents, Entry, History, Matching};
 use crate::store::Keys;
 
 const NEW: &str = "violin dust harbor nine";
@@ -903,7 +903,7 @@ fn moves_everything_to_another_computer() {
     let Reply::TransferStored { report, file } = reply else {
         panic!("not stored");
     };
-    assert_eq!((report.same_id, report.new_id), (2, 0));
+    assert_eq!((report.items, report.two_versions), (2, 0));
     assert_eq!(
         new.on_disk(PASSWORD).unwrap().0,
         old.on_disk(PASSWORD).unwrap().0
@@ -939,6 +939,80 @@ fn a_file_for_another_computer_has_no_earlier_backup_keys() {
     assert!(contents.replaced_backup_keys.is_empty());
 }
 
+impl Setup {
+    /// Takes these from a file of another RustyBrowser.
+    fn read_transfer(&mut self, items: Vec<Entry>) -> crate::transfer::Report {
+        let contents = Contents {
+            items,
+            ..Contents::default()
+        };
+        let (path, code) = (
+            self.file(&format!("{:?}", ItemId::random())),
+            crate::recovery::TransferCode::generate(),
+        );
+        crate::transfer::write_sealed(&path, &contents, |salt| code.key(salt)).unwrap();
+        let reply = self.session.obey(Command::ReadTransfer { path, code });
+        let Reply::TransferStored { report, .. } = reply else {
+            panic!("not stored");
+        };
+        report
+    }
+}
+
+#[test]
+fn an_item_from_a_file_only_has_the_id_of_a_deleted_one_if_it_is_the_same() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_again("bank", "someone", "made-up"));
+    let bank = setup.newest("bank");
+    let deleted = setup.on_disk(PASSWORD).unwrap().0;
+    setup.done(delete(bank, false));
+    let other = Entry {
+        id: bank,
+        ..Entry::new(Item::Login(*login("gift", "made-up too")))
+    };
+    setup.read_transfer(vec![other]);
+    let gift = setup.newest("gift");
+    assert_ne!(gift, bank);
+    // The file may be right that they belong together, so the person decides.
+    assert_eq!(setup.last_copies(gift), ["bank someone"]);
+    assert_eq!(setup.backups_with(bank), 1);
+    // A backup with it still belongs to it.
+    setup.read_transfer(deleted);
+    assert_eq!(setup.newest("bank"), bank);
+}
+
+#[test]
+fn a_newer_version_from_a_file_belongs_to_the_older_ones() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_again("bank", "someone", "made-up"));
+    let bank = setup.newest("bank");
+    let mut items = setup.on_disk(PASSWORD).unwrap().0;
+    setup.done(delete(bank, false));
+    let Item::Login(login) = &mut items[0].item else {
+        panic!("no login");
+    };
+    login.replace_password("made-up too".into());
+    setup.read_transfer(items);
+    assert_eq!(setup.newest("bank"), bank);
+}
+
+#[test]
+fn an_import_does_not_need_the_folder_for_backups() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_again("shop", "someone", "made-up shop"));
+    let folder = setup.places.backups.clone();
+    fs::rename(&folder, setup.file("elsewhere")).unwrap();
+    fs::write(&folder, "").unwrap();
+    let item = Entry::new(Item::Login(*login("bank", "made-up")));
+    let id = item.id;
+    setup.read_transfer(vec![item]);
+    // Nobody could look whether a deleted item had this one.
+    assert_ne!(setup.newest("bank"), id);
+}
+
 #[test]
 fn a_computer_with_a_wrong_clock_changes_no_order() {
     let mut setup = setup();
@@ -953,17 +1027,7 @@ fn a_computer_with_a_wrong_clock_changes_no_order() {
             Item::Passkey(passkey) => passkey.user_name = "older".into(),
         }
     }
-    let contents = crate::model::Contents {
-        items: entries,
-        ..Default::default()
-    };
-    let (path, code) = (
-        setup.file("move"),
-        crate::recovery::TransferCode::generate(),
-    );
-    crate::transfer::write_sealed(&path, &contents, |salt| code.key(salt)).unwrap();
-    let reply = setup.session.obey(Command::ReadTransfer { path, code });
-    assert!(matches!(reply, Reply::TransferStored { .. }));
+    setup.read_transfer(entries);
     let items = setup.overview().items.unwrap();
     assert!(items.iter().all(|item| item.changed <= now()));
 
@@ -1163,11 +1227,14 @@ impl Setup {
         let Reply::LastCopies(lost) = self.session.obey(delete(id, true)) else {
             panic!("another reply");
         };
-        let name = |about| match about {
+        let name = |about: &About| match about {
             About::Login { name, username, .. } => format!("{name} {username}"),
-            About::Passkey { rp_id, .. } => rp_id,
+            About::Passkey { rp_id, .. } => rp_id.clone(),
         };
-        lost.into_iter().map(name).collect()
+        let version = |it: &setup::LastCopy| if it.other_stays { ", a version" } else { "" };
+        let all = lost.into_iter();
+        all.map(|it| format!("{}{}", name(&it.about), version(&it)))
+            .collect()
     }
 }
 
@@ -1190,7 +1257,12 @@ fn deleting_for_good_also_finds_the_same_password_in_another_item() {
         (1, 0)
     );
 
-    setup.done(delete(other, true));
+    assert_eq!(setup.last_copies(other), ["bank someone"]);
+    setup.done(Command::Delete {
+        id: other,
+        also_from_backups: true,
+        although_last_copies: true,
+    });
     assert_eq!(setup.backups_with_password("made-up"), 0);
 
     // The same goes for one that isn't ours to remove.
@@ -1205,6 +1277,278 @@ fn deleting_for_good_also_finds_the_same_password_in_another_item() {
     let shop = setup.newest("shop");
     let reply = setup.session.obey(delete(shop, true));
     assert!(matches!(reply, Reply::InForeignBackups(files) if files == [copy]));
+}
+
+fn save_note(name: &str, password: &str, note: &str) -> Command {
+    let login = Login {
+        note: note.into(),
+        ..*login(name, password)
+    };
+    Command::Save {
+        id: None,
+        before: Box::default(),
+        login: Box::new(login),
+    }
+}
+
+fn delete_anyway(id: ItemId) -> Command {
+    Command::Delete {
+        id,
+        also_from_backups: true,
+        although_last_copies: true,
+    }
+}
+
+#[test]
+fn deleting_for_good_also_finds_the_same_note_in_another_item() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_note("door", "", "1234"));
+    let first = setup.newest("door");
+    setup.done(delete(first, false));
+    setup.done(save_note("front door", "", "1234"));
+    let second = setup.newest("front door");
+    assert_eq!(setup.last_copies(second), ["door "]);
+    setup.done(delete_anyway(second));
+    assert_eq!(setup.backups_with(first), 0);
+}
+
+#[test]
+fn deleting_for_good_names_an_older_version_with_another_id() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    for name in ["door", "front door"] {
+        setup.done(save_note("door", "", "1234"));
+        let first = setup.newest("door");
+        let mut items = setup.on_disk(PASSWORD).unwrap().0;
+        setup.done(delete(first, false));
+        // Changed on another computer.
+        let Item::Login(login) = &mut items.last_mut().unwrap().item else {
+            panic!("no login");
+        };
+        login.name = name.into();
+        login.note = "5678".into();
+        setup.read_transfer(items);
+        let second = setup.newest(name);
+        assert_ne!(first, second);
+        assert_eq!(setup.last_copies(second), ["door "]);
+        setup.done(delete_anyway(second));
+        assert_eq!(setup.backups_with(first), 0);
+    }
+    // Typed again by hand.
+    setup.done(save_note("door", "made-up", "1234"));
+    let first = setup.newest("door");
+    setup.done(delete(first, false));
+    setup.done(save_note("door", "made-up too", "5678"));
+    let second = setup.newest("door");
+    assert_eq!(setup.last_copies(second), ["door "]);
+}
+
+#[test]
+fn a_version_with_another_id_stays_too() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_new("other"));
+    setup.done(save_note("door", "", "1234"));
+    let first = setup.newest("door");
+    let mut items = setup.on_disk(PASSWORD).unwrap().0;
+    // Changed on another computer.
+    let Item::Login(login) = &mut items[1].item else {
+        panic!("no login");
+    };
+    login.note = "5678".into();
+    setup.read_transfer(items);
+    assert_ne!(setup.newest("door"), first);
+    setup.done(delete(first, false));
+    let other = setup.newest("other");
+    assert_eq!(setup.last_copies(other), ["door , a version"]);
+}
+
+#[test]
+fn a_note_of_many_logins_removes_no_backup() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_note("mail", "made-up mail", "work"));
+    let mail = setup.newest("mail");
+    setup.done(delete(mail, false));
+    setup.done(save_note("shop", "made-up shop", "work"));
+    let shop = setup.newest("shop");
+    setup.done(delete(shop, true));
+    assert_eq!((setup.backups_with(mail), setup.backups_with(shop)), (1, 0));
+    // The same without a password, as long as the vault has it elsewhere.
+    setup.done(save_note("one", "", "work"));
+    setup.done(save_note("two", "", "work"));
+    let one = setup.newest("one");
+    setup.done(delete(one, true));
+    assert_eq!((setup.backups_with(mail), setup.backups_with(one)), (1, 0));
+}
+
+#[test]
+fn deleting_for_good_leaves_older_versions_of_what_stays() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_note("door", "", "1234"));
+    let first = setup.newest("door");
+    let before = setup.show(first);
+    setup.done(Command::Save {
+        id: Some(first),
+        login: Box::new(Login {
+            note: "5678".into(),
+            ..before.clone()
+        }),
+        before: Box::new(before),
+    });
+    setup.done(save_note("door", "", "of another door"));
+    let second = setup.newest("door");
+    setup.done(delete(second, true));
+    // Two older ones and the new one.
+    assert_eq!(
+        (setup.backups_with(first), setup.backups_with(second)),
+        (3, 0)
+    );
+}
+
+/// Each item has a host of its own, which all its versions keep, and each secret starts with it.
+#[test]
+fn nothing_is_left_after_deleting_for_good() {
+    fn host(item: &Item) -> &str {
+        let Item::Login(login) = item else {
+            panic!("no login");
+        };
+        &login.addresses[0].url
+    }
+    fn secrets_of(item: &Item) -> Vec<&str> {
+        let Item::Login(login) = item else {
+            panic!("no login");
+        };
+        let older = login.previous.iter().map(|it| &it.password);
+        let all = older.chain([&login.password, &login.note]);
+        all.map(SecretString::reveal)
+            .filter(|it| !it.is_empty())
+            .collect()
+    }
+    fn change(login: &mut Login, number: u64) {
+        let secret = |what| format!("{} {what} {number}", login.addresses[0].url);
+        match number % 4 {
+            0 => login.name = secret("name"),
+            1 => login.replace_password(secret("password").as_str().into()),
+            _ => login.note = secret("note").as_str().into(),
+        }
+    }
+
+    let mut deleted = 0;
+    // Hundreds of others were fine too, but take minutes.
+    for seed in [3, 4] {
+        let mut state: u64 = seed;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            (state >> 33) as usize % below
+        };
+        let mut setup = setup();
+        setup.done(Command::Unlock);
+        // What another computer has.
+        let mut others: Vec<Entry> = Vec::new();
+        for number in 0..40 {
+            let items = setup.overview().items.unwrap();
+            let step = random(9);
+            if items.is_empty() || step == 0 {
+                let mut login = *login("door", "");
+                login.addresses = vec![Address {
+                    url: format!("https://a{number}.test/"),
+                    matching: Matching::WholeSite,
+                }];
+                change(&mut login, 2 + random(2) as u64);
+                setup.done(Command::Save {
+                    id: None,
+                    before: Box::default(),
+                    login: Box::new(login),
+                });
+                continue;
+            }
+            let id = items[random(items.len())].id;
+            match step {
+                1 | 2 => {
+                    let before = setup.show(id);
+                    let mut login = before.clone();
+                    change(&mut login, number);
+                    setup.done(Command::Save {
+                        id: Some(id),
+                        before: Box::new(before),
+                        login: Box::new(login),
+                    });
+                }
+                3 => setup.done(delete(id, false)),
+                4 => {
+                    let password = setup.person.password.borrow().unwrap();
+                    others = setup.on_disk(password).unwrap().0;
+                }
+                5 | 6 => {
+                    for entry in &mut others {
+                        if let Item::Login(login) = &mut entry.item {
+                            change(login, 100 + number + random(4) as u64);
+                        }
+                    }
+                    setup.read_transfer(others.clone());
+                }
+                7 => {
+                    let backups = setup.backups();
+                    let chosen = backups[random(backups.len())].path.clone();
+                    let reply = setup.session.obey(setup.restore(chosen, false));
+                    assert!(matches!(reply, Reply::Restored { .. }));
+                    setup.person.password.replace(Some(NEW));
+                    setup.done(Command::ConfirmRestore);
+                }
+                _ => {
+                    let password = setup.person.password.borrow().unwrap();
+                    let before = setup.on_disk(password).unwrap().0;
+                    let gone = before.iter().find(|it| it.id == id).unwrap();
+                    if !matches!(setup.session.obey(delete(id, true)), Reply::Done) {
+                        setup.done(delete_anyway(id));
+                    }
+                    deleted += 1;
+                    let left = setup.on_disk(password).unwrap().0;
+                    let known: Vec<_> = left.iter().flat_map(|it| secrets_of(&it.item)).collect();
+                    for backup in setup.backups() {
+                        let contents = backup::open(&backup.path, &setup.code).unwrap();
+                        for entry in &contents.items {
+                            // Another version that the person still has.
+                            let stays = left.iter().any(|it| it.id == entry.id);
+                            let is_left = host(&entry.item) == host(&gone.item)
+                                && secrets_of(&entry.item).iter().any(|it| !known.contains(it));
+                            assert!(stays || !is_left, "seed {seed}, step {number}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(deleted > 5, "only {deleted}");
+}
+
+#[test]
+fn a_file_that_is_read_twice_changed_nothing_on_both_computers() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_note("door", "", "1234"));
+    let door = setup.newest("door");
+    let older = setup.on_disk(PASSWORD).unwrap().0;
+    let before = setup.show(door);
+    setup.done(Command::Save {
+        id: Some(door),
+        login: Box::new(Login {
+            note: "5678".into(),
+            ..before.clone()
+        }),
+        before: Box::new(before),
+    });
+    let newer = setup.on_disk(PASSWORD).unwrap().0;
+    setup.done(delete(door, false));
+    for _ in 0..2 {
+        assert_eq!(setup.read_transfer(older.clone()).two_versions, 0);
+    }
+    assert_eq!(setup.overview().items.unwrap().len(), 1);
+    // Now it was.
+    assert_eq!(setup.read_transfer(newer).two_versions, 1);
 }
 
 #[test]
@@ -1391,7 +1735,87 @@ fn only_what_is_really_lost_is_named() {
     // More than one backup has it.
     setup.done(save_again("other", "someone", "made-up other"));
     setup.done(delete(mail, false));
-    assert_eq!(setup.last_copies(bank), ["mail someone"]);
+    // The vault still has the changed one, but not with this user name.
+    assert_eq!(
+        setup.last_copies(bank),
+        ["mail someone", "changed someone, a version"]
+    );
+}
+
+#[test]
+fn an_older_version_that_stays_is_no_copy() {
+    let changes = [("someone", "made-up 2"), ("else", "made-up 3")];
+    // Without a change, the backup that stays has all of it.
+    for changes in [&[][..], &changes[..1], &changes] {
+        let mut setup = setup();
+        setup.done(Command::Unlock);
+        setup.done(save_again("bank", "someone", "made-up 1"));
+        let bank = setup.newest("bank");
+        setup.done(save_again("shop", "someone", "made-up shop"));
+        let shop = setup.newest("shop");
+        for (username, password) in changes {
+            let before = Box::new(setup.show(bank));
+            let login = Box::new(Login {
+                username: (*username).into(),
+                password: (*password).into(),
+                ..*before.clone()
+            });
+            let id = Some(bank);
+            setup.done(Command::Save { id, before, login });
+        }
+        setup.done(delete(bank, false));
+        if let Some((username, _)) = changes.last() {
+            let newest = format!("bank {username}, a version");
+            assert_eq!(setup.last_copies(shop), [newest]);
+        } else {
+            setup.done(delete(shop, true));
+        }
+    }
+}
+
+#[test]
+fn another_login_with_the_same_details_is_no_copy() {
+    // What the deleted login shares with the bank, which is in the vault or goes itself.
+    for (username, password) in [("someone", ""), ("", "made-up"), ("someone", "made-up")] {
+        for deleted in ["shop", "bank"] {
+            let mut setup = setup();
+            setup.done(Command::Unlock);
+            setup.done(save_again("bank", "someone", "made-up"));
+            setup.done(save_again("shop", "someone", "made-up shop"));
+            setup.done(save_again("mail", username, password));
+            let (mail, id) = (setup.newest("mail"), setup.newest(deleted));
+            setup.done(delete(mail, false));
+            assert_eq!(setup.last_copies(id), [format!("mail {username}")]);
+        }
+    }
+}
+
+#[test]
+fn what_was_only_added_to_a_login_is_no_loss() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_again("shop", "someone", "made-up shop"));
+    let shop = setup.newest("shop");
+    let address = |url: &str| Address {
+        url: url.into(),
+        matching: Matching::ExactHost,
+    };
+    let mut first = login("bank", "");
+    first.addresses.push(address(SITE));
+    setup.done(Command::Save {
+        id: None,
+        before: Box::default(),
+        login: first,
+    });
+    let bank = setup.newest("bank");
+    let before = Box::new(setup.show(bank));
+    let mut login = login("bank", "made-up bank");
+    login.username = "someone".into();
+    login.note = "made-up".into();
+    login.addresses = vec![address("https://example.org"), address(SITE)];
+    let id = Some(bank);
+    setup.done(Command::Save { id, before, login });
+    setup.done(delete(shop, true));
 }
 
 #[test]

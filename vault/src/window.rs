@@ -9,6 +9,7 @@
 //! - `view` puts everything together and takes the input. Below it are `app` with the `screens`, and
 //!   `question`. None of these know the system's windows, so tests use them without any.
 //! - `field` takes secrets from the keyboard, and `gate` protects questions from quick clicks.
+//! - `beat` knows when the display shows its next picture.
 //! - `raster` draws. No graphics driver is loaded: they are big, and Windows would have to let code
 //!   into the vault that Microsoft didn't sign.
 //!
@@ -22,6 +23,7 @@
 //! read what is in the window, except secrets, and press its buttons.
 
 mod app;
+mod beat;
 mod clipboard;
 mod date;
 mod field;
@@ -139,7 +141,7 @@ impl All {
                     }
                 }
                 // The view does this.
-                Effect::Forget | Effect::Guard | Effect::Wait => {}
+                Effect::Forget | Effect::Guard | Effect::Wait | Effect::Moved => {}
                 Effect::LookForMethod => {
                     self.apart(|| Message::CanSetUp(presence::can_set_up()));
                 }

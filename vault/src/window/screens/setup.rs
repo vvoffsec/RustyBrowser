@@ -12,7 +12,7 @@ use crate::secret::SecretString;
 use crate::strength::{Strength, judge, suggest};
 use crate::window::app::{self, Desk, For, Next};
 use crate::window::field::{self, SecretField, Typed};
-use crate::window::look::{self, Icon, Kind, Look, button};
+use crate::window::look::{self, Icon, Kind, Look, Tone, button};
 use crate::window::motion;
 
 const WIDTH: f32 = 560.0;
@@ -251,9 +251,12 @@ impl NewPassword {
     }
 }
 
-/// Shows a new recovery code, and makes sure that the person has written it down.
+/// Shows a new recovery code, and makes sure that the person has written it down. Until then it's no
+/// more than a proposal: whenever the words come to the screen again, they are other ones.
 pub struct NewCode {
     pub code: RecoveryCode,
+    /// The person has seen other words before.
+    is_another: bool,
     /// The numbers of the words to type, once the person has written them down.
     asked: Option<[usize; 3]>,
     fields: [SecretField; 3],
@@ -271,6 +274,7 @@ impl Default for NewCode {
     fn default() -> Self {
         Self {
             code: RecoveryCode::generate(),
+            is_another: false,
             asked: None,
             fields: std::array::from_fn(|_| SecretField::words(1)),
             problem: None,
@@ -279,12 +283,19 @@ impl Default for NewCode {
 }
 
 impl NewCode {
+    fn another() -> Self {
+        Self {
+            is_another: true,
+            ..Self::default()
+        }
+    }
+
     pub fn show(&mut self, ui: &mut Ui, typed: &mut Typed) -> Option<CodeStep> {
         let Some(asked) = self.asked else {
             return self.words(ui);
         };
         if app::header(ui, "Check your paper") {
-            self.asked = None;
+            *self = Self::another();
             return Some(CodeStep::Changed);
         }
         look::quiet(
@@ -317,7 +328,8 @@ impl NewCode {
         if let Some((number, field)) = wrong {
             field.focus();
             self.problem = Some(format!(
-                "Word {number} isn't right. Look at your paper, or go back and compare all words."
+                "Word {number} isn't right. Please look at your paper again. If the words on it are \
+                 wrong, go back, and you get new ones to write down."
             ));
             return None;
         }
@@ -326,6 +338,12 @@ impl NewCode {
 
     fn words(&mut self, ui: &mut Ui) -> Option<CodeStep> {
         let wants_back = app::header(ui, "Write down your recovery code");
+        if self.is_another {
+            let text =
+                "These are new words. If you have written down others, throw that paper away.";
+            look::note(ui, Tone::Warning, text);
+            ui.add_space(look::NEAR);
+        }
         look::quiet(
             ui,
             "Write these 24 words on paper, with their numbers, and keep the paper in a safe place. \
@@ -341,14 +359,14 @@ impl NewCode {
             button(ui, Kind::Main, "I have written them down").clicked()
         }) {
             self.asked = Some(three_of(24));
-            for field in &mut self.fields {
-                field.clear();
-            }
             self.fields[0].focus();
-            self.problem = None;
             return Some(CodeStep::Changed);
         }
-        wants_back.then_some(CodeStep::Back)
+        if !wants_back {
+            return None;
+        }
+        *self = Self::another();
+        Some(CodeStep::Back)
     }
 }
 

@@ -11,6 +11,7 @@ use egui::{Key, Modifiers, PointerButton, Pos2, Rect};
 
 use super::app::App;
 use super::folders::Folders;
+use super::look::Look;
 use super::person::{Answer, Ask, Message, What};
 use super::view::{Input, Size, View};
 use crate::desk::{Command, Overview, Reply};
@@ -19,6 +20,7 @@ use crate::model::{About, Address, ItemId, Login, Matching, Previous, Summary};
 use crate::presence::Method;
 use crate::secret::SecretString;
 use crate::session::{Choice, Question, TIME_TO_READ};
+use crate::setup::LastCopy;
 use crate::sites::{Name, Shown};
 use crate::transfer::import_csv;
 
@@ -328,7 +330,7 @@ fn a_click_counts_only_after_the_time_to_read() {
     stage.click("Sign in");
     // Begins too early, and ends in time.
     stage.button(true);
-    stage.pass(200);
+    stage.pass(ABOVE_TIME_TO_READ);
     stage.button(false);
     assert!(answers.try_recv().is_err());
     assert!(stage.view.has_question());
@@ -351,7 +353,7 @@ fn a_click_that_waited_while_the_program_stood_still_answers_nothing() {
     stage.click("Sign in");
     assert!(answers.try_recv().is_err());
     assert!(stage.view.has_question());
-    stage.pass(40);
+    stage.pass(ABOVE_TIME_TO_READ);
     stage.click("Sign in");
     assert!(matches!(answers.try_recv(), Ok(Answer::Yes)));
 
@@ -361,7 +363,7 @@ fn a_click_that_waited_while_the_program_stood_still_answers_nothing() {
     stage.now += Duration::from_secs(3);
     stage.click("Unlock");
     assert!(!stage.has_command());
-    stage.pass(40);
+    stage.pass(ABOVE_TIME_TO_READ);
     stage.click("Unlock");
     assert!(stage.has_command());
 }
@@ -495,6 +497,30 @@ fn different_passwords_never_look_the_same() {
 }
 
 #[test]
+fn a_shown_password_in_a_field_has_all_its_letters() {
+    let picture = |password: &str| {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.activate("Show: Password");
+        stage.act("Password", Action::Focus);
+        stage.write(password);
+        // Only the caret moves, and it isn't here any more. The last letter has its place at once.
+        stage.act("User name", Action::Focus);
+        let pixels = right_side(&mut stage);
+        stage.pass(300);
+        assert!(pixels == right_side(&mut stage), "{password}");
+        pixels
+    };
+    let end = "0123456789".repeat(6);
+    assert!(picture(&format!("ab{end}")) != picture(&format!("cd{end}")));
+    assert!(picture(&end) != picture(&format!("ab{end}")));
+    for count in 45..65 {
+        let start = "a".repeat(count);
+        assert!(picture(&format!("{start}b")) != picture(&format!("{start}c")));
+    }
+}
+
+#[test]
 fn text_fields_say_which_letters_they_cannot_draw() {
     let mut stage = Stage::opened(overview(Some(Vec::new())));
     stage.activate("New login");
@@ -591,43 +617,81 @@ fn a_password_field_says_when_letters_are_missing() {
 }
 
 #[test]
-fn a_paste_goes_only_where_the_person_wanted_it() {
-    // As the system's side does it.
-    let ask = |stage: &mut Stage| {
-        let modifiers = Modifiers::COMMAND | Modifiers::CTRL;
-        stage.input(Input::Modifiers(modifiers));
-        stage.key(Key::V, true);
-        let wants = stage.view.wants_paste(Key::V as u32, Some(Key::V));
-        stage.key(Key::V, false);
-        stage.input(Input::Modifiers(Modifiers::default()));
-        wants
+fn what_a_question_has_no_use_for_is_missing_however_slowly_it_comes() {
+    let after = |typed: fn(&mut Stage)| {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.act("Password", Action::Focus);
+        stage.write("a");
+        let _answers = stage.ask(sign_in());
+        stage.pass(ABOVE_TIME_TO_READ);
+        typed(&mut stage);
+        stage
     };
+    let types: [fn(&mut Stage); 3] = [
+        |stage| stage.write("b"),
+        |stage| stage.input(Input::Composed("b")),
+        |stage| stage.input(Input::Paste("b".into())),
+    ];
+    for typed in types {
+        let mut stage = after(typed);
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("No");
+        assert!(stage.shows(MISSING));
+        // Nobody waits for the answer any more.
+        let mut stage = after(|stage| stage.hear(Message::Close));
+        stage.pass(ABOVE_TIME_TO_READ);
+        typed(&mut stage);
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Close");
+        assert!(stage.shows(MISSING));
+    }
+    // The space bar is for the button here.
+    let mut stage = after(|stage| stage.act("No", Action::Focus));
+    stage.write(" ");
+    assert!(!stage.view.has_question() && !stage.shows(MISSING));
+}
+
+/// As the system's side does it.
+fn ask_for_paste(stage: &mut Stage) -> Option<u64> {
+    let modifiers = Modifiers::COMMAND | Modifiers::CTRL;
+    stage.input(Input::Modifiers(modifiers));
+    stage.key(Key::V, true);
+    let number = stage.view.wants_paste(Key::V as u32, Some(Key::V));
+    stage.key(Key::V, false);
+    stage.input(Input::Modifiers(Modifiers::default()));
+    number
+}
+
+#[test]
+fn a_paste_goes_only_where_the_person_wanted_it() {
     let pasted = |number, text: &str| Message::Pasted(number, Some(text.into()));
     let mut stage = Stage::new(overview(Some(Vec::new())));
     stage.hear(Message::Show);
-    assert!(ask(&mut stage).is_none());
+    assert!(ask_for_paste(&mut stage).is_none());
     stage.pass(ABOVE_TIME_TO_READ);
     stage.activate("New login");
     stage.pass(ABOVE_TIME_TO_READ);
     stage.act("User name", Action::Focus);
-    let number = ask(&mut stage).unwrap();
+    let number = ask_for_paste(&mut stage).unwrap();
     // Another program can take its time.
     stage.pass(3_000);
     stage.hear(pasted(number, "someone"));
     assert!(stage.shows("someone"));
     // The person has gone on, and the field that they are in now has everything.
-    let number = ask(&mut stage).unwrap();
+    let number = ask_for_paste(&mut stage).unwrap();
     stage.act("Password", Action::Focus);
     stage.write("a");
     stage.hear(pasted(number, "late"));
     assert!(!stage.shows("late"));
     assert!(!stage.shows(MISSING));
     // Here it's the field with the password that gets nothing, and says so at once.
-    let old = ask(&mut stage).unwrap();
+    let old = ask_for_paste(&mut stage).unwrap();
     stage.act("User name", Action::Focus);
     assert!(stage.shows(MISSING));
     // An old one doesn't come instead of the one that was asked for last.
-    let number = ask(&mut stage).unwrap();
+    let number = ask_for_paste(&mut stage).unwrap();
     stage.hear(pasted(old, "secret"));
     assert!(!stage.shows("secret"));
     stage.hear(Message::Pasted(old, None));
@@ -637,7 +701,7 @@ fn a_paste_goes_only_where_the_person_wanted_it() {
     stage.act("Password", Action::Focus);
     stage.hit(Key::Backspace);
     assert!(!stage.shows(MISSING));
-    ask(&mut stage).unwrap();
+    ask_for_paste(&mut stage).unwrap();
     stage.focus(false);
     stage.focus(true);
     assert!(stage.shows(MISSING));
@@ -646,7 +710,7 @@ fn a_paste_goes_only_where_the_person_wanted_it() {
     stage.hit(Key::Backspace);
     assert!(!stage.shows(MISSING));
     // A question has come.
-    let number = ask(&mut stage).unwrap();
+    let number = ask_for_paste(&mut stage).unwrap();
     let answers = stage.ask(unlock());
     stage.pass(ABOVE_TIME_TO_READ);
     stage.hear(pasted(number, "late"));
@@ -776,20 +840,25 @@ fn a_question_waits_until_the_person_stops_typing() {
 }
 
 #[test]
-fn the_master_password_can_be_typed_without_a_pause() {
+fn a_part_of_the_master_password_never_counts() {
     let mut stage = Stage::new(overview(None));
     let answers = stage.ask(unlock());
-    // The first letters come too early.
-    for letter in "12345678".chars() {
-        stage.write(&letter.to_string());
-        stage.pass(120);
-    }
-    stage.hit(Key::Tab);
-    stage.hit(Key::Enter);
+    // Too early, so what comes after it would be a part of the password.
+    let write = |stage: &mut Stage| {
+        for letter in "12345678".chars() {
+            stage.write(&letter.to_string());
+            stage.pass(120);
+        }
+        stage.hit(Key::Enter);
+    };
+    write(&mut stage);
+    assert!(answers.try_recv().is_err());
+    stage.pass(ABOVE_TIME_TO_READ);
+    write(&mut stage);
     let Ok(Answer::Password(password)) = answers.try_recv() else {
         panic!("no password");
     };
-    assert_eq!(password.reveal(), "678");
+    assert_eq!(password.reveal(), "12345678");
 }
 
 /// Uses the Tab key this often, and then Enter.
@@ -986,6 +1055,1133 @@ fn the_time_starts_again_when_the_window_comes_back() {
 }
 
 #[test]
+fn what_comes_to_the_front_takes_no_clicks_at_first() {
+    let comes_back: [fn(&mut Stage); 4] = [
+        |stage| {
+            stage.focus(false);
+            stage.pass(ABOVE_TIME_TO_READ);
+            // Some systems tell about the click first.
+            stage.click("Copy: Password");
+            stage.focus(true);
+        },
+        |stage| {
+            stage.view.cover(true, stage.now);
+            stage.view.cover(false, stage.now);
+        },
+        STILL_IN_FRONT[0],
+        STILL_IN_FRONT[1],
+    ];
+    for come_back in comes_back {
+        let (summary, _) = login("shop.example", "someone");
+        let mut stage = Stage::opened(overview(Some(vec![summary])));
+        stage.activate("shop.example, someone");
+        stage.pass(ABOVE_TIME_TO_READ);
+        come_back(&mut stage);
+        stage.point_at("Copy: Password");
+        stage.button(true);
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.button(false);
+        assert!(!stage.has_command());
+        come_back(&mut stage);
+        // The person clicks on something else that has just been there.
+        for _ in 0..5 {
+            stage.click("Copy: Password");
+            assert!(!stage.has_command());
+            stage.pass(200);
+        }
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Copy: Password");
+        assert!(stage.has_command());
+    }
+}
+
+/// The person still has the same window in front of them, but it looks a bit different.
+const STILL_IN_FRONT: [fn(&mut Stage); 2] = [
+    |stage| stage.resize([960, stage.size[1]]),
+    // Something small was over a corner of it, or still is.
+    |stage| stage.view.cover(false, stage.now),
+];
+
+#[test]
+fn a_question_takes_the_rest_of_a_password_while_the_window_changes() {
+    for change in STILL_IN_FRONT {
+        let mut stage = Stage::new(overview(None));
+        let answers = stage.ask(unlock());
+        // Too early.
+        change(&mut stage);
+        stage.write("ab");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.activate("Show: Master password");
+        stage.act("Master password", Action::Focus);
+        for letter in ["c", "d", "e"] {
+            stage.write(letter);
+            change(&mut stage);
+        }
+        stage.click("Cancel");
+        stage.hit(Key::Enter);
+        assert!(answers.try_recv().is_err());
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.write("f");
+        change(&mut stage);
+        stage.hit(Key::Enter);
+        let Ok(Answer::Password(password)) = answers.try_recv() else {
+            panic!("no password");
+        };
+        assert_eq!(password.reveal(), "cdef");
+
+        // The person doesn't see that a button has the keyboard.
+        let answers = stage.ask(unlock());
+        stage.pass(ABOVE_TIME_TO_READ);
+        change(&mut stage);
+        stage.act("Cancel", Action::Focus);
+        stage.write("a");
+        stage.hit(Key::Enter);
+        assert!(answers.try_recv().is_err());
+
+        // Without a field, keys can only be for the buttons.
+        let answers = stage.ask(sign_in());
+        stage.pass(ABOVE_TIME_TO_READ);
+        change(&mut stage);
+        stage.hit(Key::Escape);
+        assert!(answers.try_recv().is_err());
+    }
+}
+
+#[test]
+fn fields_take_everything_while_the_window_changes() {
+    for change in STILL_IN_FRONT {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.pass(ABOVE_TIME_TO_READ);
+        for name in ["Name", "User name", "Password", "Note"] {
+            stage.act(name, Action::Focus);
+            stage.write("a");
+            change(&mut stage);
+            stage.write("bc");
+            stage.hit(Key::Backspace);
+            stage.input(Input::Composing("n"));
+            change(&mut stage);
+            stage.input(Input::Composing(""));
+            stage.input(Input::Composed("你"));
+            let number = ask_for_paste(&mut stage).unwrap();
+            change(&mut stage);
+            stage.hear(Message::Pasted(number, Some("d".into())));
+            stage.pass(200);
+        }
+        stage.hit(Key::Enter);
+        stage.write("e");
+        assert!(!stage.shows(MISSING));
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.activate("Save");
+        let (Command::Save { login, .. }, _) = stage.command() else {
+            panic!("another command");
+        };
+        assert_eq!([&login.name, &login.username], ["ab你d", "ab你d"]);
+        assert_eq!(login.password.reveal(), "ab你d");
+        assert_eq!(login.note.reveal(), "ab你d\ne");
+    }
+}
+
+#[test]
+fn a_click_that_presses_nothing_still_chooses_a_field() {
+    let changes: [fn(&mut Stage); 5] = [
+        STILL_IN_FRONT[0],
+        STILL_IN_FRONT[1],
+        |stage| {
+            stage.view.cover(true, stage.now);
+            stage.view.cover(false, stage.now);
+        },
+        |stage| {
+            stage.focus(false);
+            stage.focus(true);
+        },
+        // Some systems tell about the click first.
+        |stage| stage.focus(false),
+    ];
+    let names = ["Name", "User name", "Password", "Address 1", "Note"];
+    let pairs = names.map(|old| names.map(|new| (old, new)));
+    for (old, new) in pairs.into_iter().flatten().filter(|(old, new)| old != new) {
+        for (place, change) in changes.into_iter().enumerate() {
+            for wait in [0, ABOVE_TIME_TO_READ] {
+                let case = format!("{old}, {new}, {place}, {wait}");
+                let mut stage = Stage::opened(overview(Some(Vec::new())));
+                stage.resize([980, 1200]);
+                stage.activate("New login");
+                stage.pass(ABOVE_TIME_TO_READ);
+                if ![old, new].contains(&"Name") {
+                    stage.act("Name", Action::Focus);
+                    stage.write("Mine");
+                }
+                stage.act(old, Action::Focus);
+                stage.write("old.test");
+                change(&mut stage);
+                stage.click(new);
+                if place == 4 {
+                    stage.focus(true);
+                }
+                stage.pass(wait);
+                stage.write("new");
+                stage.input(Input::Composed(".te"));
+                if let Some(number) = ask_for_paste(&mut stage) {
+                    stage.hear(Message::Pasted(number, Some("st".into())));
+                }
+                assert!(!stage.shows(MISSING), "{case}");
+                stage.pass(ABOVE_TIME_TO_READ);
+                stage.activate("Save");
+                let (Command::Save { login, .. }, _) = stage.command() else {
+                    panic!("{case}: another command");
+                };
+                for name in names {
+                    let text = match name {
+                        "Name" => &login.name,
+                        "User name" => &login.username,
+                        "Password" => login.password.reveal(),
+                        "Note" => login.note.reveal(),
+                        _ => login.addresses.first().map_or("", |it| {
+                            it.url.trim_start_matches("https://").trim_end_matches('/')
+                        }),
+                    };
+                    let wanted = match name {
+                        _ if name == old => "old.test",
+                        _ if name == new => "new.test",
+                        "Name" => "Mine",
+                        _ => "",
+                    };
+                    assert!(text == wanted, "{case}: {name} is {text}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_field_has_the_keyboard_from_when_the_mouse_is_pressed() {
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("New login");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.act("Name", Action::Focus);
+    stage.write("a");
+    stage.point_at("Password");
+    stage.button(true);
+    stage.point_at("User name");
+    stage.button(false);
+    stage.write("made up");
+    // Beside a field nothing has it, but only if the click comes in time.
+    stage.view.cover(false, stage.now);
+    stage.click("Where to use it");
+    stage.write("!");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Where to use it");
+    stage.write("?");
+    stage.activate("Save");
+    let (Command::Save { login, .. }, _) = stage.command() else {
+        panic!("another command");
+    };
+    assert_eq!(login.password.reveal(), "made up!");
+}
+
+/// A key that stays down for now.
+fn down(key: Key, is_repeated: bool) -> Input<'static> {
+    Input::Key {
+        which: key as u32,
+        key: Some(key),
+        text: None,
+        is_pressed: true,
+        is_repeated,
+    }
+}
+
+/// With the letters of a new name in it, and one that the input method hasn't finished.
+fn composing(field: &str) -> Stage {
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("New login");
+    stage.pass(ABOVE_TIME_TO_READ);
+    if field != "Name" {
+        stage.act("Name", Action::Focus);
+        stage.write("Mine");
+    }
+    stage.act(field, Action::Focus);
+    stage.input(Input::Composing("ㅇ"));
+    stage.input(Input::Composing("안"));
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("안"));
+    stage.input(Input::Composing("녕"));
+    stage
+}
+
+fn saved(stage: &mut Stage) -> Box<Login> {
+    stage.activate("Save");
+    let (Command::Save { login, .. }, _) = stage.command() else {
+        panic!("another command");
+    };
+    login
+}
+
+#[test]
+fn unfinished_text_of_an_input_method_stays_in_its_field() {
+    let moves: [fn(&mut Stage); 9] = [
+        |stage| stage.click("User name"),
+        |stage| stage.act("Password", Action::Focus),
+        |stage| stage.act("User name", Action::Focus),
+        |stage| stage.click("Where to use it"),
+        |stage| {
+            STILL_IN_FRONT[0](stage);
+            stage.click("User name");
+        },
+        |stage| {
+            STILL_IN_FRONT[0](stage);
+            stage.click("Where to use it");
+        },
+        |stage| {
+            stage.focus(false);
+            stage.focus(true);
+        },
+        |stage| stage.hear(Message::Backups(Err(crate::Error::Refused("full")))),
+        |stage| {
+            let _answers = stage.ask(sign_in());
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("No");
+        },
+    ];
+    for (place, go_on) in moves.into_iter().enumerate() {
+        for field in ["Name", "Password"] {
+            let mut stage = composing(field);
+            go_on(&mut stage);
+            // The input method doesn't know that this is done.
+            stage.input(Input::Composing(""));
+            stage.input(Input::Composed("녕"));
+            stage.pass(ABOVE_TIME_TO_READ);
+            // Nobody has seen it in a row of pins.
+            stage.act("Password", Action::Focus);
+            assert_eq!(stage.shows(MISSING), field == "Password", "{place}");
+            stage.act(field, Action::Focus);
+            stage.write("!");
+            stage.act("User name", Action::Focus);
+            stage.input(Input::Composed("b"));
+            let login = saved(&mut stage);
+            assert_eq!(login.username, "b", "{place}");
+            if field == "Name" {
+                assert_eq!(login.name, "안녕!", "{place}");
+            } else {
+                assert_eq!(login.password.reveal(), "안!", "{place}");
+            }
+        }
+    }
+    let mut stage = composing("Name");
+    stage.resize([980, 1200]);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Save");
+    let (Command::Save { login, .. }, _) = stage.command() else {
+        panic!("another command");
+    };
+    assert_eq!(login.name, "안녕");
+}
+
+#[test]
+fn unfinished_text_of_an_input_method_never_comes_twice() {
+    // The vault locks itself.
+    let mut stage = composing("Name");
+    stage.overview.borrow_mut().items = None;
+    stage.pass(6000);
+    assert!(stage.shows("Your vault is locked"));
+    stage.overview.borrow_mut().items = Some(Vec::new());
+    stage.activate("Unlock");
+    stage.reply(Reply::Done);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.input(Input::Composed("녕"));
+    assert_eq!(saved(&mut stage).name, "안녕");
+
+    // A shown password goes away while the person is searching.
+    let (summary, login) = login("example.com", "someone");
+    let mut stage = Stage::opened(overview(Some(vec![summary])));
+    stage.activate("example.com, someone");
+    stage.activate("Show: Password");
+    stage.reply(Reply::Login(Box::new(login)));
+    stage.act("Search", Action::Focus);
+    stage.input(Input::Composing("안"));
+    stage.pass(31_000);
+    assert!(stage.shows("Password: hidden"));
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("안"));
+    stage.write("!");
+    stage.focus(false);
+    stage.focus(true);
+    assert_eq!(stage.focused().value(), Some("안!"));
+}
+
+#[test]
+fn an_input_method_can_go_on_with_the_window() {
+    let mut stage = composing("Name");
+    stage.focus(false);
+    // It's told to stop, or it would go on with the same word later.
+    assert!(stage.view.text_at().is_none());
+    stage.focus(true);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.input(Input::Composing("ㄱ"));
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("가"));
+    // Too early for a password, which says so.
+    stage.act("Password", Action::Focus);
+    stage.focus(false);
+    stage.focus(true);
+    assert!(!stage.shows(MISSING));
+    stage.input(Input::Composing("ㄴ"));
+    assert!(stage.shows(MISSING));
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert_eq!(saved(&mut stage).name, "안녕가");
+
+    // What was for a question isn't missing here.
+    let mut stage = composing("Name");
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("녕"));
+    stage.act("Password", Action::Focus);
+    let _answers = stage.ask(unlock());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.input(Input::Composing("ㄴ"));
+    stage.click("Cancel");
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(!stage.shows(MISSING));
+
+    // It goes on in the same field after a question, without what was for that one.
+    let mut stage = composing("Name");
+    let _answers = stage.ask(unlock());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composing("ㄴ"));
+    stage.hit(Key::Tab);
+    stage.input(Input::Composing("니"));
+    stage.click("Cancel");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.write("!");
+    assert_eq!(stage.focused().value(), Some("안녕!"));
+}
+
+#[test]
+fn a_password_says_so_if_an_input_method_goes_on_with_a_word_from_elsewhere() {
+    let mut stage = composing("Name");
+    stage.click("Password");
+    stage.write("abc");
+    assert!(!stage.shows(MISSING));
+    stage.input(Input::Composing("니"));
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("니"));
+    assert!(stage.shows(MISSING));
+    let login = saved(&mut stage);
+    assert_eq!([&login.name, login.password.reveal()], ["안녕", "abc"]);
+}
+
+#[test]
+fn a_key_that_nobody_says_was_let_go_counts_when_it_is_pressed_again() {
+    let mut stage = composing("Name");
+    stage.act("Password", Action::Focus);
+    stage.pass(ABOVE_TIME_TO_READ);
+    let letter = Input::Key {
+        which: 'a' as u32 | 0x100_0000,
+        key: Some(Key::A),
+        text: Some("a"),
+        is_pressed: true,
+        is_repeated: false,
+    };
+    stage.input(letter);
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composing("é"));
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("é"));
+    stage.hear(Message::Backups(Err(crate::Error::Refused("full"))));
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.write("banana");
+    assert_eq!(saved(&mut stage).password.reveal(), "aébanana");
+}
+
+#[test]
+fn a_password_says_later_too_that_something_is_missing() {
+    let lock = |stage: &mut Stage| {
+        stage.overview.borrow_mut().items = None;
+        stage.pass(6000);
+        assert!(stage.shows("Your vault is locked"));
+        // For nothing.
+        stage.focus(false);
+        stage.focus(true);
+        stage.write("x");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.overview.borrow_mut().items = Some(Vec::new());
+        stage.activate("Unlock");
+        stage.reply(Reply::Done);
+    };
+    let close = |stage: &mut Stage| {
+        stage.view.close_button(stage.now);
+        stage.view.close_all();
+        stage.focus(true);
+        stage.hear(Message::Show);
+    };
+    let goes: [fn(&mut Stage); 4] = [
+        lock,
+        |stage| {
+            stage.focus(false);
+            stage.click("Name");
+            stage.focus(true);
+        },
+        |stage| {
+            stage.activate("Settings");
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.activate("Back");
+        },
+        close,
+    ];
+    for field in ["Name", "Password"] {
+        for (place, go) in goes.into_iter().enumerate() {
+            let mut stage = composing(field);
+            go(&mut stage);
+            stage.pass(ABOVE_TIME_TO_READ);
+            assert!(stage.shows("Show: Password"));
+            assert_eq!(stage.shows(MISSING), field == "Password", "{place}");
+        }
+    }
+
+    // What was to be pasted never comes.
+    let mut stage = composing("Password");
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("녕"));
+    let number = ask_for_paste(&mut stage).unwrap();
+    stage.view.close_button(stage.now);
+    stage.view.close_all();
+    stage.hear(Message::Pasted(number, Some("too late".into())));
+    stage.focus(true);
+    stage.hear(Message::Show);
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(stage.shows(MISSING));
+    assert_eq!(saved(&mut stage).password.reveal(), "안녕");
+
+    // Not what was for a question, whether the window is behind it or closed.
+    let mut stage = composing("Password");
+    stage.input(Input::Composing(""));
+    stage.input(Input::Composed("녕"));
+    let _answers = stage.ask(unlock());
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(ask_for_paste(&mut stage).is_some());
+    stage.view.close_button(stage.now);
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(stage.shows("Show: Password") && !stage.shows(MISSING));
+    stage.view.close_button(stage.now);
+    stage.view.close_all();
+    stage.focus(true);
+    let _answers = stage.ask(sign_in());
+    stage.write("x");
+    stage.hear(Message::Show);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("No");
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(stage.shows("Show: Password") && !stage.shows(MISSING));
+
+    // Not in another field with the same name.
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    let change = |stage: &mut Stage| {
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Change…");
+        stage.pass(ABOVE_TIME_TO_READ);
+    };
+    change(&mut stage);
+    stage.input(Input::Composing("ㄴ"));
+    close(&mut stage);
+    stage.pass(ABOVE_TIME_TO_READ);
+    change(&mut stage);
+    assert!(!stage.shows(MISSING));
+}
+
+/// With a saved password in the field, which has the keyboard.
+fn replacing() -> Stage {
+    let mut stage = composing("Password");
+    stage.input(Input::Composing(""));
+    stage.write("old");
+    stage
+}
+
+fn hit_with(stage: &mut Stage, modifiers: Modifiers, key: Key) {
+    stage.input(Input::Modifiers(modifiers));
+    stage.hit(key);
+    stage.input(Input::Modifiers(Modifiers::default()));
+}
+
+fn select_all(stage: &mut Stage) {
+    hit_with(stage, Modifiers::COMMAND | Modifiers::CTRL, Key::A);
+}
+
+fn paste(stage: &mut Stage, text: &str) {
+    if let Some(number) = ask_for_paste(stage) {
+        stage.hear(Message::Pasted(number, Some(text.into())));
+    }
+}
+
+#[test]
+fn a_new_password_never_ends_up_behind_the_old_one() {
+    // Another window, with the field clicked on or not, a question,
+    // something that moves, and a key that does nothing here.
+    let goes: [fn(&mut Stage); 6] = [
+        |stage| {
+            stage.focus(false);
+            stage.focus(true);
+        },
+        |stage| {
+            stage.focus(false);
+            stage.click("Password");
+            stage.focus(true);
+        },
+        |stage| {
+            let _answers = stage.ask(sign_in());
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("No");
+        },
+        STILL_IN_FRONT[0],
+        |stage| stage.hear(Message::Backups(Err(crate::Error::Refused("full")))),
+        |stage| stage.hit(Key::Enter),
+    ];
+    for (place, go) in goes.into_iter().enumerate() {
+        for wait in [0, 200, 400, 1000] {
+            for is_selected_before in [true, false] {
+                if place == 1 && is_selected_before {
+                    // The click takes the selection back, as everywhere.
+                    continue;
+                }
+                let case = format!("{place}, {wait}, {is_selected_before}");
+                let mut stage = replacing();
+                if is_selected_before {
+                    select_all(&mut stage);
+                }
+                go(&mut stage);
+                stage.pass(wait);
+                if !is_selected_before {
+                    select_all(&mut stage);
+                    stage.pass(200);
+                }
+                paste(&mut stage, "new");
+                stage.pass(ABOVE_TIME_TO_READ);
+                let says_so = stage.shows(MISSING);
+                let login = saved(&mut stage);
+                let password = login.password.reveal();
+                assert!(
+                    password == "new" || says_so && password == "안old",
+                    "{case}: {password}"
+                );
+                assert!(!says_so || ![1, 3, 5].contains(&place), "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_field_that_was_just_chosen_takes_all_of_its_keys() {
+    for name in ["User name", "Password"] {
+        let mut stage = replacing();
+        stage.act("User name", Action::Focus);
+        stage.write("old");
+        stage.focus(false);
+        stage.click(name);
+        stage.focus(true);
+        select_all(&mut stage);
+        stage.hit(Key::Delete);
+        stage.write("new");
+        stage.pass(ABOVE_TIME_TO_READ);
+        let login = saved(&mut stage);
+        let both = [login.username.as_str(), login.password.reveal()];
+        let is_name = name == "User name";
+        assert_eq!(
+            both,
+            if is_name {
+                ["new", "안old"]
+            } else {
+                ["old", "new"]
+            }
+        );
+    }
+
+    // What was to take the place of it all never came.
+    let mut stage = replacing();
+    select_all(&mut stage);
+    assert!(ask_for_paste(&mut stage).is_some());
+    stage.write("!");
+    assert!(stage.shows(MISSING));
+
+    // A question got what was to correct it.
+    let mut stage = replacing();
+    let _answers = stage.ask(sign_in());
+    stage.hit(Key::Backspace);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("No");
+    assert!(stage.shows(MISSING));
+
+    // A click or going elsewhere takes the selection back.
+    let elsewhere: [fn(&mut Stage); 2] = [
+        |stage| stage.click("Password"),
+        |stage| {
+            stage.act("User name", Action::Focus);
+            stage.act("Password", Action::Focus);
+        },
+    ];
+    for go in elsewhere {
+        let mut stage = replacing();
+        select_all(&mut stage);
+        go(&mut stage);
+        stage.write("!");
+        assert_eq!(saved(&mut stage).password.reveal(), "안old!");
+    }
+}
+
+#[test]
+fn the_tab_key_counts_at_once_but_nothing_that_it_leads_to() {
+    let mut stage = composing("Name");
+    stage.input(Input::Composing(""));
+    stage.focus(false);
+    stage.click("User name");
+    stage.focus(true);
+    paste(&mut stage, "someone");
+    stage.hit(Key::Tab);
+    stage.write("made up");
+    // From the password to its link, which waits.
+    stage.hit(Key::Tab);
+    stage.hit(Key::Space);
+    stage.hit(Key::Enter);
+    assert!(stage.shows("Show: Password"));
+    stage.pass(ABOVE_TIME_TO_READ);
+    let login = saved(&mut stage);
+    let both = [login.username.as_str(), login.password.reveal()];
+    assert_eq!(both, ["someone", "made up"]);
+}
+
+#[test]
+fn nothing_goes_on_after_a_key_that_came_too_early() {
+    let mut stage = replacing();
+    stage.focus(false);
+    stage.click("Password");
+    stage.focus(true);
+    stage.hit(Key::Enter);
+    for _ in 0..4 {
+        stage.pass(200);
+        paste(&mut stage, "for what comes next");
+    }
+    assert!(stage.shows(MISSING));
+    stage.pass(ABOVE_TIME_TO_READ);
+    paste(&mut stage, "!");
+    assert_eq!(saved(&mut stage).password.reveal(), "안old!");
+}
+
+#[test]
+fn the_window_says_so_if_no_field_takes_what_is_typed() {
+    const NOWHERE: &str = "Nothing took what you typed";
+    let mut stage = replacing();
+    stage.write("a");
+    stage.act("User name", Action::Focus);
+    stage.write("b");
+    // Also if the field was scrolled away.
+    stage.scroll_down();
+    stage.write("c");
+    assert!(!stage.shows(NOWHERE));
+    for key in [Key::Home, Key::ArrowUp, Key::Space] {
+        let hit = |stage: &mut Stage| {
+            stage.act("Longer", Action::Focus);
+            stage.input(Input::Key {
+                which: key as u32,
+                key: Some(key),
+                text: (key == Key::Space).then_some(" "),
+                is_pressed: true,
+                is_repeated: false,
+            });
+            stage.key(key, false);
+            assert!(!stage.shows(NOWHERE), "{key:?}");
+        };
+        hit(&mut stage);
+        // Too early.
+        stage.focus(false);
+        stage.focus(true);
+        hit(&mut stage);
+        stage.pass(ABOVE_TIME_TO_READ);
+    }
+    stage.act("Show: Password", Action::Focus);
+    stage.write("d");
+    assert!(stage.shows(NOWHERE));
+    // It comes in only once.
+    stage.pass(1000);
+    stage.write("e");
+    stage.pass(3100);
+    assert!(!stage.shows(NOWHERE));
+    let login = saved(&mut stage);
+    let both = [login.username.as_str(), login.password.reveal()];
+    assert_eq!(both, ["bc", "안olda"]);
+
+    for how in [
+        |stage: &mut Stage| stage.input(Input::Composing("ㄴ")),
+        |stage: &mut Stage| stage.input(Input::Composed("니")),
+        |stage: &mut Stage| paste(stage, "x"),
+    ] {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.act("Cancel", Action::Focus);
+        how(&mut stage);
+        assert!(stage.shows(NOWHERE));
+    }
+}
+
+#[test]
+fn a_click_counts_nowhere_until_the_mouse_moves_in_a_window_that_has_moved() {
+    let mut stage = Stage::new(overview(None));
+    let answers = stage.ask(sign_in());
+    stage.pass(ABOVE_TIME_TO_READ);
+    let moves: [fn(&mut Stage); 2] = [
+        |stage| stage.view.moved(stage.now),
+        |stage| stage.view.resize(stage.size, 1.01, stage.now),
+    ];
+    for go in moves {
+        stage.point_at("Sign in");
+        go(&mut stage);
+        stage.look();
+        stage.pass(1200);
+        stage.button(true);
+        stage.button(false);
+        assert!(answers.try_recv().is_err());
+    }
+    stage.view.moved(stage.now);
+    stage.look();
+    stage.click("Sign in");
+    assert!(answers.try_recv().is_err());
+    stage.pass(ABOVE_TIME_TO_READ);
+    // It isn't there again if it's moved out of sight.
+    stage.view.cover(true, stage.now);
+    stage.view.moved(stage.now);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Sign in");
+    assert!(answers.try_recv().is_err());
+    stage.view.cover(false, stage.now);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Sign in");
+    assert!(answers.try_recv().is_ok());
+}
+
+#[test]
+fn what_moves_up_when_a_password_hides_itself_takes_no_clicks_at_first() {
+    let long = "made up ".repeat(12);
+    let mut stage = composing("Name");
+    stage.input(Input::Composing(""));
+    stage.act("Password", Action::Focus);
+    paste(&mut stage, &long);
+    let before = stage.place("Make a random one");
+    stage.activate("Show: Password");
+    assert!(stage.shows("Hide: Password"));
+    stage.pass(29_500);
+    assert!(stage.shows("Hide: Password"));
+    let below = stage.place("Make a random one");
+    assert!(below.top() > before.top());
+    while !stage.shows("Show: Password") {
+        stage.pass(20);
+    }
+    // What is typed goes on.
+    stage.act("Name", Action::Focus);
+    stage.write("!");
+    stage.pass(100);
+    stage.click("Make a random one");
+    stage.pass(ABOVE_TIME_TO_READ);
+    let edited = saved(&mut stage);
+    assert_eq!([&edited.name, edited.password.reveal()], ["안!", &long]);
+
+    // Nothing has moved on a new page.
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("New login");
+    stage.click("Show: Password");
+    assert!(stage.shows("Hide: Password"));
+
+    // The same where it's only read.
+    let (summary, mut login) = login("example.com", "someone");
+    login.password = long.as_str().into();
+    let mut stage = Stage::opened(overview(Some(vec![summary])));
+    stage.activate("example.com, someone");
+    stage.activate("Show: Password");
+    stage.reply(Reply::Login(Box::new(login)));
+    while !stage.shows("Password: hidden") {
+        stage.pass(20);
+    }
+    stage.click("Delete…");
+    assert!(!stage.shows("Keep it"));
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Delete…");
+    assert!(stage.shows("Keep it"));
+}
+
+#[test]
+fn a_question_takes_no_clicks_at_first_when_its_password_hides_itself() {
+    let mut stage = Stage::new(overview(None));
+    let answers = stage.ask(unlock());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.activate("Show: Master password");
+    stage.act("Master password", Action::Focus);
+    stage.write(&"made up ".repeat(20));
+    stage.pass(ABOVE_TIME_TO_READ);
+    let before = stage.place("Cancel");
+    while !stage.shows("Show: Master password") {
+        stage.pass(20);
+    }
+    assert!(stage.place("Cancel").top() < before.top());
+    stage.click("Cancel");
+    assert!(answers.try_recv().is_err());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Cancel");
+    assert!(matches!(answers.try_recv(), Ok(Answer::No)));
+}
+
+#[test]
+fn a_covered_window_stays_covered_when_a_password_hides_itself() {
+    let mut stage = replacing();
+    stage.write(&"made up ".repeat(12));
+    stage.activate("Show: Password");
+    stage.pass(ABOVE_TIME_TO_READ);
+    // It may still have the keyboard.
+    stage.view.cover(true, stage.now);
+    stage.pass(31_000);
+    assert!(stage.shows("Show: Password"));
+    stage.view.wants_front = false;
+    stage.hear(Message::Show);
+    assert!(stage.view.wants_front);
+}
+
+#[test]
+fn a_click_reaches_what_was_there_when_something_is_missing() {
+    let waits: [fn(&mut Stage); 2] = [
+        |stage| assert!(ask_for_paste(stage).is_some()),
+        |stage| stage.input(Input::Composing("n")),
+    ];
+    for wait in waits {
+        for name in ["Make a random one", "+ Add another address", "Address 1"] {
+            let mut stage = replacing();
+            stage.pass(ABOVE_TIME_TO_READ);
+            wait(&mut stage);
+            // At its upper edge.
+            let at = stage.place(name).center_top() + egui::vec2(0.0, 2.0);
+            stage.input(Input::PointerMoved(at));
+            stage.button(true);
+            stage.pass(100);
+            stage.button(false);
+            stage.write("example.com");
+            stage.pass(ABOVE_TIME_TO_READ);
+            match name {
+                "Make a random one" => assert!(!stage.shows(MISSING)),
+                "Address 1" => {
+                    assert!(stage.shows(MISSING));
+                    let login = saved(&mut stage);
+                    assert_eq!(login.password.reveal(), "안old");
+                    assert_eq!(login.addresses[0].url, "https://example.com");
+                }
+                _ => assert!(stage.shows("Address 2") && stage.shows(MISSING)),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_paste_that_never_comes_is_missed_whatever_ended_it() {
+    let mut stage = replacing();
+    stage.focus(false);
+    stage.click("Password");
+    stage.focus(true);
+    // Nothing moves, which would draw it by chance.
+    stage.view.set_still(true, stage.now);
+    stage.pass(200);
+    assert!(ask_for_paste(&mut stage).is_some());
+    // Too early to do anything else.
+    stage.hit(Key::Enter);
+    stage.pass(20);
+    assert!(stage.shows(MISSING));
+}
+
+#[test]
+fn after_a_click_on_a_field_text_counts_at_once() {
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("New login");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.act("User name", Action::Focus);
+    stage.write("a");
+    stage.focus(false);
+    // Also on the field that had the keyboard before.
+    for name in ["User name", "Name"] {
+        stage.click(name);
+        stage.focus(true);
+        stage.write("my shox");
+        stage.hit(Key::Backspace);
+        stage.write("p");
+        stage.focus(false);
+    }
+    // Beside a field nothing was chosen.
+    stage.click("Where to use it");
+    stage.focus(true);
+    stage.write("too early");
+    stage.pass(ABOVE_TIME_TO_READ);
+    let login = saved(&mut stage);
+    assert_eq!([&login.name, &login.username], ["my shop", "amy shop"]);
+}
+
+#[test]
+fn a_word_that_was_canceled_takes_nothing_along() {
+    let cancel = |stage: &mut Stage| stage.input(Input::Composing(""));
+    let click = |stage: &mut Stage| stage.click("User name");
+    for is_canceled_first in [true, false] {
+        let mut stage = composing("Name");
+        if is_canceled_first {
+            cancel(&mut stage);
+            click(&mut stage);
+        } else {
+            click(&mut stage);
+            cancel(&mut stage);
+        }
+        stage.input(Input::Composing("h"));
+        stage.input(Input::Composing(""));
+        stage.input(Input::Composed("好"));
+        let login = saved(&mut stage);
+        let name = if is_canceled_first { "안" } else { "안녕" };
+        assert_eq!([&login.name, &login.username], [name, "好"]);
+    }
+    let mut stage = composing("Password");
+    cancel(&mut stage);
+    stage.focus(false);
+    stage.focus(true);
+    assert!(!stage.shows(MISSING));
+}
+
+#[test]
+fn a_held_key_never_answers_the_next_question() {
+    let holds_on: [fn(&mut Stage); 3] = [STILL_IN_FRONT[0], STILL_IN_FRONT[1], |stage| {
+        stage.key(Key::X, false)
+    }];
+    for hold_on in holds_on {
+        let mut stage = importing();
+        stage.act("Yes, use it there too", Action::Focus);
+        stage.input(down(Key::Enter, false));
+        assert!(stage.shows("Question 2 of 3"));
+        stage.act("Yes, use it there too", Action::Focus);
+        stage.pass(ABOVE_TIME_TO_READ);
+        hold_on(&mut stage);
+        stage.input(down(Key::Enter, true));
+        assert!(stage.shows("Question 2 of 3"));
+
+        // The same with questions of the browser.
+        let mut stage = Stage::new(overview(None));
+        let first = stage.ask(unlock());
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.write("a");
+        hold_on(&mut stage);
+        stage.input(down(Key::Enter, false));
+        assert!(first.try_recv().is_ok());
+        let second = stage.ask(unlock());
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.write("b");
+        hold_on(&mut stage);
+        stage.input(down(Key::Enter, true));
+        assert!(second.try_recv().is_err());
+        stage.key(Key::Enter, false);
+        stage.hit(Key::Enter);
+        assert!(second.try_recv().is_ok());
+    }
+}
+
+#[test]
+fn a_held_key_goes_on_with_what_it_began() {
+    for change in STILL_IN_FRONT {
+        let mut stage = composing("Name");
+        stage.act("User name", Action::Focus);
+        stage.write("abc");
+        stage.input(down(Key::Backspace, false));
+        change(&mut stage);
+        stage.input(down(Key::Backspace, true));
+        assert_eq!(stage.focused().value(), Some("a"));
+        // It was let go over another window, which nobody says.
+        stage.focus(false);
+        stage.focus(true);
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.input(down(Key::Backspace, false));
+        assert_ne!(stage.focused().value(), Some("a"));
+    }
+}
+
+#[test]
+fn a_key_that_was_pressed_too_early_does_nothing_until_it_is_pressed_again() {
+    for change in STILL_IN_FRONT {
+        let (summary, _) = login("example.com", "someone");
+        let mut stage = Stage::opened(overview(Some(vec![summary])));
+        stage.activate("example.com, someone");
+        stage.activate("Delete…");
+        stage.act("Delete", Action::Focus);
+        stage.input(down(Key::Enter, false));
+        stage.pass(ABOVE_TIME_TO_READ);
+        change(&mut stage);
+        stage.input(down(Key::Enter, true));
+        assert!(!stage.has_command());
+        stage.key(Key::Enter, false);
+        stage.input(down(Key::Enter, false));
+        assert!(stage.has_command());
+    }
+}
+
+#[test]
+fn letting_go_of_the_mouse_is_never_missed() {
+    let changes: [fn(&mut Stage); 4] = [
+        |stage| {
+            stage.focus(false);
+            stage.focus(true);
+        },
+        STILL_IN_FRONT[0],
+        STILL_IN_FRONT[1],
+        |stage| stage.hear(Message::Backups(Err(crate::Error::Refused("full")))),
+    ];
+    for change in changes {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.act("Name", Action::Focus);
+        stage.write("abcdefghijklmnop");
+        let place = stage.place("Name");
+        stage.input(Input::PointerMoved(
+            place.left_center() + egui::vec2(20.0, 0.0),
+        ));
+        stage.button(true);
+        change(&mut stage);
+        stage.button(false);
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.point_at("Name");
+        stage.write("Z");
+        stage.activate("Save");
+        let (Command::Save { login, .. }, _) = stage.command() else {
+            panic!("another command");
+        };
+        assert_eq!(login.name.len(), 17, "{}", login.name);
+    }
+}
+
+#[test]
+fn a_window_behind_another_one_can_be_scrolled() {
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("Settings");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.point_at("Import");
+    let before = stage.place("Import").top();
+    stage.focus(false);
+    stage.scroll_down();
+    assert!(stage.place("Import").top() < before);
+}
+
+#[test]
+fn clicks_that_come_too_soon_start_the_time_again() {
+    let mut stage = Stage::new(overview(None));
+    let answers = stage.ask(sign_in());
+    stage.point_at("Sign in");
+    for _ in 0..10 {
+        stage.pass(200);
+        stage.button(true);
+        stage.button(false);
+    }
+    assert!(answers.try_recv().is_err());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Sign in");
+    assert!(matches!(answers.try_recv(), Ok(Answer::Yes)));
+}
+
+#[test]
 fn a_click_for_one_question_never_answers_the_next() {
     let mut stage = Stage::new(overview(None));
     let first = stage.ask(sign_in());
@@ -1005,6 +2201,8 @@ fn a_question_gives_the_screen_back() {
     stage.activate("New login");
     stage.act("User name", Action::Focus);
     stage.write("a new user");
+    // The caret is still on its way.
+    stage.pass(300);
     let before = stage.pixels();
 
     let answers = stage.ask(sign_in());
@@ -1136,6 +2334,14 @@ fn files_that_need_a_decision_are_named() {
             salt: [0; 32],
             line: [0; 16],
         }],
+        newer: Some(crate::backup::Backup {
+            path: "/somewhere/newest".into(),
+            made: 0,
+            number: 1,
+            is_renamed: false,
+            salt: [0; 32],
+            line: [0; 16],
+        }),
         unfinished_exports: one("passwords.csv"),
         ..Default::default()
     })));
@@ -1145,6 +2351,7 @@ fn files_that_need_a_decision_are_named() {
         "an older recovery code of yours, but don't seem to be from this vault: older.",
         "can't be read, so nobody can tell whether an older recovery code opens them: notes.txt.",
         "these other backups have something that is missing in it: newer (made on",
+        "has something that your vault doesn't: newest (made on",
         "passwords.csv in the folder /somewhere.",
     ] {
         assert!(stage.shows(text), "{text}");
@@ -1157,7 +2364,10 @@ fn files_that_need_a_decision_are_named() {
     stage.pass(ABOVE_TIME_TO_READ);
     stage.activate("Delete");
     stage.reply(Reply::InForeignBackups(one("phone")));
-    assert!(stage.shows("It isn't deleted yet.") && stage.shows("another vault: phone."));
+    assert!(
+        stage.shows("It isn't deleted yet.")
+            && stage.shows("another vault: phone in the folder /somewhere.")
+    );
 }
 
 #[test]
@@ -1169,15 +2379,19 @@ fn logins_that_would_be_lost_with_another_are_named_first() {
     stage.pass(ABOVE_TIME_TO_READ);
     stage.activate("Also remove it from all backups");
     stage.activate("Delete");
-    let lost = ["old bank", "old shop"].map(|name| login(name, "sam").0.about);
+    let lost = [("old bank", false), ("old shop", true)].map(|(name, other_stays)| LastCopy {
+        about: login(name, "sam").0.about,
+        other_stays,
+    });
     let is_first = |command: &Command| {
         matches!(command, Command::Delete { also_from_backups, although_last_copies, .. }
             if *also_from_backups && !although_last_copies)
     };
     assert!(is_first(&stage.reply(Reply::LastCopies(lost.into()))));
-    assert!(stage.shows("old bank, sam") && stage.shows("old shop, sam"));
+    assert!(stage.shows("old bank, sam"));
+    assert!(stage.shows("old shop, sam: another version of it stays"));
     // Not with a double click on the button that was there before.
-    stage.activate("Delete all of them");
+    stage.activate("Delete anyway");
     assert!(!stage.has_command());
     // Only while those backups would go.
     stage.pass(ABOVE_TIME_TO_READ);
@@ -1185,7 +2399,7 @@ fn logins_that_would_be_lost_with_another_are_named_first() {
     assert!(!stage.shows("old bank, sam"));
     stage.activate("Also remove it from all backups");
     assert!(stage.shows("old bank, sam"));
-    stage.activate("Delete all of them");
+    stage.activate("Delete anyway");
     let command = stage.reply(Reply::Done);
     let knows = |command: &Command| matches!(command, Command::Delete { although_last_copies, .. } if *although_last_copies);
     assert!(knows(&command) && stage.shows("Deleted."));
@@ -1655,6 +2869,32 @@ fn checking_the_paper() -> Stage {
 }
 
 #[test]
+fn words_for_the_paper_are_new_each_time_they_are_shown() {
+    let mut stage = checking_the_paper();
+    let mut last = Vec::new();
+    for steps in [
+        &["Back"][..],
+        &["I have written them down", "Back"],
+        &["Back", "Continue"],
+    ] {
+        for step in steps {
+            stage.activate(step);
+            stage.pass(ABOVE_TIME_TO_READ);
+        }
+        assert!(stage.shows("These are new words."));
+        let words = stage.pixels();
+        assert!(words != last, "{steps:?}");
+        // But they stay while the person writes them down.
+        stage.focus(false);
+        stage.pass(60_000);
+        stage.focus(true);
+        stage.pass(60_000);
+        last = stage.pixels();
+        assert!(words == last, "{steps:?}");
+    }
+}
+
+#[test]
 fn words_that_were_hidden_stay_hidden() {
     let mut stage = checking_the_paper();
     let [hide, show] = (1..=24)
@@ -1721,6 +2961,7 @@ fn the_page_stays_where_it_is_when_a_secret_comes_or_goes() {
     assert!((stage.place(&show).top() - before).abs() < 24.0);
     // Another login begins at its top, also if not all of it fits.
     stage.resize([760, 300]);
+    stage.pass(ABOVE_TIME_TO_READ);
     assert!(stage.place("Edit").top() < 0.0);
     stage.activate("example.org, someone");
     stage.pass(ABOVE_TIME_TO_READ);
@@ -1767,6 +3008,7 @@ fn whatever_gets_the_keyboard_can_be_seen() {
     ] {
         let mut stage = Stage::opened(overview(Some(Vec::new())));
         stage.resize(Size::Full.smallest().map(|side| side as u32));
+        stage.pass(ABOVE_TIME_TO_READ);
         if page == "Change…" {
             stage.activate("Settings");
             stage.pass(ABOVE_TIME_TO_READ);
@@ -1870,6 +3112,25 @@ fn letters_count_at_once_on_the_next_page() {
     };
     assert_eq!(old.reveal(), "the one from now");
 
+    // Also while the window changes.
+    for change in STILL_IN_FRONT {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Change…");
+        change(&mut stage);
+        stage.write("the one from now");
+        stage.pass(ABOVE_TIME_TO_READ);
+        for text in ["", GOOD_PASSWORD, GOOD_PASSWORD] {
+            stage.write(text);
+            stage.hit(Key::Enter);
+        }
+        let (Command::ChangePassword { old, .. }, _) = stage.command() else {
+            panic!("another command");
+        };
+        assert_eq!(old.reveal(), "the one from now");
+    }
+
     // Not if the vault has changed the page.
     assert!(stage.shows("That isn't your master password."));
     stage.write("letters");
@@ -1886,6 +3147,19 @@ fn letters_count_at_once_on_the_next_page() {
 
 #[test]
 fn only_letters_count_at_once_on_the_next_page() {
+    // A space is one only in a field.
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("Settings");
+    stage.act("Change…", Action::Focus);
+    stage.input(Input::Key {
+        which: Key::Space as u32,
+        key: Some(Key::Space),
+        text: Some(" "),
+        is_pressed: true,
+        is_repeated: false,
+    });
+    assert!(stage.shows("Change…"));
+
     let mut stage = after_the_words();
     stage.click("Back");
     stage.click("Show: New master password");
@@ -1910,7 +3184,7 @@ fn only_letters_count_at_once_on_the_next_page() {
 
 #[test]
 fn letters_for_something_else_get_into_no_field() {
-    let changes: [fn(&mut Stage); 5] = [
+    let changes: [fn(&mut Stage); 6] = [
         |stage| {
             stage.focus(false);
             stage.hear(Message::Show);
@@ -1930,6 +3204,10 @@ fn letters_for_something_else_get_into_no_field() {
         |stage| {
             stage.focus(false);
             stage.focus(true);
+        },
+        |stage| {
+            stage.view.cover(true, stage.now);
+            stage.view.cover(false, stage.now);
         },
     ];
     for (place, change) in changes.into_iter().enumerate() {
@@ -2070,6 +3348,7 @@ fn everything_fits_into_the_smallest_window() {
     let mut stage = Stage::opened(overview(Some(vec![summary])));
     let [width, height] = Size::Full.smallest();
     stage.resize([width as u32, height as u32]);
+    stage.pass(ABOVE_TIME_TO_READ);
     stage.activate("accounts.example.com, someone@mail.example");
     stage.pass(ABOVE_TIME_TO_READ);
     let list = stage.place("Search").right();
@@ -2150,20 +3429,146 @@ fn long_news_can_always_be_closed() {
     }
 }
 
+/// How often the window is drawn within a second, if everything is looked at 50 times.
+fn draws(stage: &mut Stage) -> usize {
+    let mut count = 0;
+    for _ in 0..50 {
+        stage.now += Duration::from_millis(20);
+        stage.view.wake(stage.now);
+        count += usize::from(std::mem::take(&mut stage.view.is_changed));
+    }
+    count
+}
+
+#[test]
+fn typing_and_deleting_move_only_for_a_moment() {
+    for field in ["User name", "Password", "Note"] {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.act(field, Action::Focus);
+        stage.write("ab");
+        assert!((8..15).contains(&draws(&mut stage)), "{field}");
+        assert_eq!(draws(&mut stage), 0, "{field}");
+        let before = stage.pixels();
+        stage.write("c");
+        assert!((8..15).contains(&draws(&mut stage)), "{field}");
+        assert!(stage.pixels() != before, "{field}");
+        stage.hit(Key::Backspace);
+        assert!(stage.pixels() != before, "{field}");
+        assert!((8..15).contains(&draws(&mut stage)), "{field}");
+        assert!(stage.pixels() == before, "{field}");
+        // Everything is in its place at once if the person wants that.
+        stage.view.set_still(true, stage.now);
+        assert_eq!(draws(&mut stage), 0, "{field}");
+        stage.write("c");
+        assert_eq!(draws(&mut stage), 0, "{field}");
+        stage.hit(Key::Backspace);
+        assert!(stage.pixels() == before, "{field}");
+        assert_eq!(draws(&mut stage), 0, "{field}");
+    }
+}
+
+#[test]
+fn a_full_row_of_pins_still_shows_that_something_was_typed() {
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("New login");
+    stage.act("Password", Action::Focus);
+    stage.write(&"x".repeat(100));
+    stage.pass(400);
+    let before = stage.pixels();
+    for key in ["x", ""] {
+        stage.write(key);
+        if key.is_empty() {
+            stage.hit(Key::Backspace);
+        }
+        assert!((8..15).contains(&draws(&mut stage)), "{key}");
+        assert!(stage.pixels() == before, "{key}");
+    }
+}
+
+#[test]
+fn nothing_of_a_wrong_password_comes_back() {
+    let field = |wrong: &str| {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Change…");
+        for text in [wrong, GOOD_PASSWORD, GOOD_PASSWORD] {
+            stage.write(text);
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.hit(Key::Enter);
+        }
+        stage.pass(2_000);
+        stage.reply(Reply::Failed(crate::Error::WrongKey));
+        // The page still comes in.
+        stage.pass(60);
+        let rows = stage.place("Your master password now").y_range();
+        let width = stage.size[0] as usize;
+        stage.pixels()[rows.min as usize * width..rows.max as usize * width].to_vec()
+    };
+    assert!(field("made-up") == field("something much longer"));
+}
+
+#[test]
+fn the_caret_is_where_egui_types() {
+    let [r, g, b, _] = Look::when(false).accent_text.to_array();
+    let color = u32::from_be_bytes([0, r, g, b]);
+    let long = "wide words here ".repeat(30);
+    for (name, text) in [
+        ("User name", ""),
+        ("User name", "hello "),
+        ("User name", &long),
+        ("Note", "a\nb\n\n"),
+        ("Note", &long),
+    ] {
+        for key in [None, Some(Key::Home), Some(Key::ArrowLeft)] {
+            let mut stage = Stage::opened(overview(Some(Vec::new())));
+            stage.resize([980, 1200]);
+            stage.activate("New login");
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.act(name, Action::Focus);
+            stage.input(Input::Paste(text.into()));
+            key.into_iter().for_each(|key| stage.hit(key));
+            stage.pass(400);
+            // Not the frame of the field, which has the same color.
+            let inside = stage.place(name).shrink2(egui::vec2(8.0, 6.0));
+            let places = (stage.pixels().into_iter().zip(0..)).filter(|(pixel, _)| *pixel == color);
+            let places = places.map(|(_, at)| Pos2::new((at % 980) as f32, (at / 980) as f32));
+            let caret =
+                Rect::from_points(&places.filter(|at| inside.contains(*at)).collect::<Vec<_>>());
+            let away = caret.center() - stage.view.text_at().unwrap().center();
+            assert!(away.abs().max_elem() < 2.0, "{name} {key:?} {away:?}");
+        }
+    }
+}
+
+#[test]
+fn a_letter_that_is_removed_from_a_shown_password_is_gone_at_once() {
+    let picture = |text: &str, removed: usize| {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("New login");
+        stage.activate("Show: Password");
+        stage.act("Password", Action::Focus);
+        stage.write(text);
+        stage.pass(300);
+        for _ in 0..removed {
+            stage.hit(Key::Backspace);
+        }
+        // Without the caret, which still moves.
+        stage.act("User name", Action::Focus);
+        right_side(&mut stage)
+    };
+    assert!(picture("abW", 0) != picture("ab", 0));
+    assert!(picture("abW", 1) == picture("ab", 0));
+    assert!(picture("abWWW", 3) == picture("ab", 0));
+}
+
 #[test]
 fn nothing_moves_while_nobody_can_see_it() {
     let mut stage = Stage::opened(overview(None));
     stage.click("Unlock");
     stage.pass(400);
-    let draws = |stage: &mut Stage| {
-        let mut count = 0;
-        for _ in 0..50 {
-            stage.now += Duration::from_millis(20);
-            stage.view.wake(stage.now);
-            count += usize::from(std::mem::take(&mut stage.view.is_changed));
-        }
-        count
-    };
     assert!(draws(&mut stage) > 40);
     stage.view.cover(true, stage.now);
     stage.view.is_changed = false;
@@ -2279,4 +3684,193 @@ fn a_copy_that_failed_isnt_shown_as_done() {
     stage.view.refresh(stage.now);
     stage.look();
     assert!(stage.place(text).width() > refused);
+}
+
+/// Every letter is another one, so that the end shows where each of them went.
+#[test]
+fn letters_and_answers_go_where_they_belong_in_any_order() {
+    for seed in 1..=25_u64 {
+        let mut random = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(seed);
+        let mut pick = |count: usize| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            (random >> 32) as usize % count
+        };
+        let mut stage = composing("Name");
+        stage.input(Input::Composing(""));
+        // Each letter, and what had the keyboard then.
+        let mut typed: Vec<(String, String)> = Vec::new();
+        let (mut word, mut paste, mut question) = (None, None, None);
+        let mut can_answer_from = stage.now;
+        let mut enter_since = None;
+        // All of the password is chosen, so what comes next takes the place of what is before this.
+        let mut chosen: Option<String> = None;
+        let (mut replaced, mut may_be_gone) = (Vec::new(), String::new());
+        let mut events = Vec::new();
+        for _ in 0..60 {
+            let event = pick(20);
+            let place = ["Name", "User name", "Password", "Where to use it"][pick(4)];
+            events.push((event, place));
+            let letter = char::from_u32(0x4e00 + events.len() as u32).unwrap();
+            let letter = letter.to_string();
+            let field = stage.focused().label().unwrap_or_default().to_string();
+            let is_field = ["Name", "User name", "Password"].contains(&field.as_str());
+            let mut began = stage.now;
+            if matches!(event, 0..=4 | 6) && field == "Password" {
+                replaced.extend(chosen.take().map(|before| (before, letter.clone())));
+            }
+            match event {
+                0..3 => {
+                    stage.write(&letter);
+                    typed.push((letter, field));
+                }
+                3 | 4 => {
+                    stage.input(Input::Composing(&letter));
+                    // It takes the place of what the word was until now.
+                    typed.retain(|(old, _)| Some(old) != word.as_ref());
+                    word = Some(letter.clone());
+                    typed.push((letter, field));
+                }
+                5 => {
+                    stage.input(Input::Composing(""));
+                    if let Some(word) = word.take() {
+                        if pick(3) > 0 {
+                            stage.input(Input::Composed(&word));
+                        } else {
+                            typed.retain(|(old, _)| *old != word);
+                        }
+                    }
+                }
+                6 => {
+                    if let Some(number) = ask_for_paste(&mut stage) {
+                        paste = Some(Message::Pasted(number, Some(letter.as_str().into())));
+                    }
+                    typed.push((letter, field));
+                }
+                7 => {
+                    if let Some(paste) = paste.take() {
+                        stage.hear(paste);
+                    }
+                }
+                8 | 9 if question.is_none() => {
+                    chosen = None;
+                    stage.click(place);
+                }
+                10 => {
+                    stage.focus(false);
+                    stage.pass(pick(700) as u64);
+                    if pick(2) == 0 && question.is_none() {
+                        chosen = None;
+                        stage.click(place);
+                    }
+                    stage.focus(true);
+                    can_answer_from = stage.now + TIME_TO_READ;
+                    enter_since = None;
+                    // It ends with the window.
+                    word = None;
+                }
+                11 => STILL_IN_FRONT[0](&mut stage),
+                12 if question.is_none() => {
+                    question = Some(stage.ask(if pick(2) == 0 { unlock() } else { sign_in() }));
+                    can_answer_from = stage.now + TIME_TO_READ;
+                }
+                12 => {
+                    let mut yes = ["Continue", "Sign in"].into_iter();
+                    let yes = yes.find(|yes| stage.find(yes).is_some());
+                    stage.click(yes.expect("a question"));
+                }
+                // Or it would press what the Tab key has led to.
+                13 if question.is_some() || is_field => {
+                    began = *enter_since.get_or_insert(stage.now);
+                    stage.input(down(Key::Enter, began < stage.now));
+                }
+                14 => {
+                    // Not every system says so each time.
+                    enter_since = None;
+                    if pick(3) > 0 {
+                        stage.key(Key::Enter, false);
+                    }
+                }
+                // An input method takes these keys while it works on a word.
+                15 if field == "Password" && word.is_none() => {
+                    select_all(&mut stage);
+                    chosen = Some(letter.clone());
+                    may_be_gone = letter;
+                }
+                16 if word.is_none() => {
+                    chosen = None;
+                    stage.hit([Key::Delete, Key::ArrowLeft, Key::End][pick(3)]);
+                }
+                17 => {
+                    chosen = None;
+                    let modifiers = [Modifiers::default(), Modifiers::SHIFT][pick(2)];
+                    hit_with(&mut stage, modifiers, Key::Tab);
+                }
+                18 => {
+                    stage.view.moved(stage.now);
+                    stage.look();
+                }
+                _ => stage.pass(pick(700) as u64),
+            }
+            if let Some(Ok(_)) = question.as_ref().map(Receiver::try_recv) {
+                assert!(began >= can_answer_from, "{seed}: {events:?}");
+                question = None;
+            }
+        }
+        stage.focus(false);
+        stage.focus(true);
+        if question.is_some() {
+            stage.view.close_button(stage.now);
+        }
+        stage.pass(ABOVE_TIME_TO_READ);
+        let says_so = stage.shows(MISSING);
+        // It may have none any more.
+        stage.act("Name", Action::Focus);
+        stage.hit(Key::End);
+        stage.write("!");
+        let login = saved(&mut stage);
+        let password = login.password.reveal();
+        for (before, letter) in &replaced {
+            let is_behind = password.chars().any(|old| old.to_string() < *before);
+            let is_mixed = is_behind && password.contains(letter);
+            assert!(
+                !is_mixed || says_so,
+                "{seed}: {letter} in {password}, {events:?}"
+            );
+        }
+        for (letter, field) in &typed {
+            for (own, text) in [
+                ("Name", login.name.as_str()),
+                ("User name", &login.username),
+                ("Password", login.password.reveal()),
+            ] {
+                let count = text.matches(letter.as_str()).count();
+                let case = format!("{seed}: {letter} for {field} in {own}, {events:?}");
+                assert!(count <= usize::from(own == field), "{case}");
+                let is_lost = own == field && count == 0 && *letter > may_be_gone;
+                assert!(!is_lost || own != "Password" || says_so, "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_big_window_is_drawn_in_parts_that_fit() {
+    let mut stage = Stage::opened(overview(Some(vec![login("shop.example", "someone").0])));
+    let (width, height) = (1500, 2000);
+    stage.resize([width, height]);
+    stage.activate("shop.example, someone");
+    stage.pass(1_000);
+    let whole = stage.pixels();
+    // So few rows are drawn in one part.
+    for rows in [100, 600] {
+        let mut top = vec![0; (width * rows) as usize];
+        stage.view.draw(&mut top);
+        assert!(whole.starts_with(&top));
+    }
+    // The line at the bottom belongs to the last part.
+    let page = whole[0];
+    let last = &whole[(width * (height - 100)) as usize..];
+    assert!(last.iter().filter(|pixel| **pixel != page).count() > 500);
 }

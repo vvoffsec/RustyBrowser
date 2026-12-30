@@ -8,10 +8,11 @@ use std::path::PathBuf;
 
 use crate::backup::{Backup, Named};
 use crate::device::Protection;
-use crate::model::{About, ItemId, Login, Summary};
+use crate::model::{ItemId, Login, Summary};
 use crate::presence::Method;
 use crate::recovery::{RecoveryCode, TransferCode};
 use crate::secret::SecretString;
+use crate::setup::LastCopy;
 use crate::transfer::{Export, FileId, Import, Report};
 use crate::{Error, setup};
 
@@ -109,9 +110,8 @@ pub enum Reply {
     /// The item isn't deleted, because these backups have it, are damaged or can't be read, and the
     /// vault never removes them: see [`setup::Notices::foreign`].
     InForeignBackups(Vec<PathBuf>),
-    /// The item isn't deleted, because these were deleted before, and only backups that would go with
-    /// it still have them.
-    LastCopies(Vec<About>),
+    /// The item isn't deleted, because only backups that would go with it still have these.
+    LastCopies(Vec<LastCopy>),
     /// It worked, but something that belongs to it didn't, and the next unlock tries again.
     Unfinished(Error),
     Failed(Error),

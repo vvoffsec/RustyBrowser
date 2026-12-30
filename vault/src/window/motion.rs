@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 
 /// Like [`ease`], but for something heavy, which takes longer to get going and to stop.
 pub use egui::emath::easing::cubic_in_out as heavy;
-use egui::{Id, Rect, Ui};
+use egui::{Id, Rect, Ui, Vec2};
 
-/// How often to draw while something moves.
-pub const FRAME: Duration = Duration::from_millis(16);
+/// When to draw again while something moves. The system's side then waits for the next picture of the
+/// display, so this only has to be shorter than any display takes for one.
+pub const FRAME: Duration = Duration::from_millis(1);
 
 pub const HOVER: f32 = 0.14;
 pub const CHANGE: f32 = 0.26;
@@ -47,7 +48,8 @@ pub fn go_on(ui: &Ui) {
     ui.request_repaint_after(FRAME);
 }
 
-/// Starts gently and ends gently. Everything that moves goes through this or [`heavy`].
+/// Starts gently and ends gently. Everything that moves goes through this or [`heavy`], or is a
+/// [`Glide`].
 pub fn ease(part: f32) -> f32 {
     let part = part.clamp(0.0, 1.0);
     part * part * (3.0 - 2.0 * part)
@@ -62,16 +64,6 @@ pub fn step(whole: f32, start: f32, end: f32) -> f32 {
 /// picture until it's over.
 pub fn part(ui: &Ui, now: Instant, start: Option<Instant>, seconds: f32) -> f32 {
     let passed = start.map(|start| now.saturating_duration_since(start).as_secs_f32());
-    part_of(ui, passed, seconds)
-}
-
-/// The same with the seconds that egui counts, for what doesn't know the time otherwise.
-pub fn part_since(ui: &Ui, start: Option<f64>, seconds: f32) -> f32 {
-    let passed = start.map(|start| (ui.input(|input| input.time) - start) as f32);
-    part_of(ui, passed, seconds)
-}
-
-fn part_of(ui: &Ui, passed: Option<f32>, seconds: f32) -> f32 {
     let Some(passed) = passed.filter(|_| !is_still(ui)) else {
         return 1.0;
     };
@@ -82,43 +74,126 @@ fn part_of(ui: &Ui, passed: Option<f32>, seconds: f32) -> f32 {
     part
 }
 
+/// Something that goes from one place to another, and may turn back on the way.
 #[derive(Clone, Copy)]
-struct Tween {
+pub struct Tween {
     from: f32,
     to: f32,
     start: f64,
 }
 
+impl Tween {
+    /// It's at `place` and stays there.
+    pub const fn resting(place: f32) -> Self {
+        Self {
+            from: place,
+            to: place,
+            start: f64::NEG_INFINITY,
+        }
+    }
+
+    /// If it's at 1 or on its way there, it starts from 0 again.
+    pub fn come_again(&mut self) {
+        if self.to == 1.0 {
+            *self = Self::resting(0.0);
+        }
+    }
+
+    /// Where it is now on its way to `target`.
+    pub fn follow(&mut self, ui: &Ui, target: f32, seconds: f32) -> f32 {
+        let time = ui.input(|input| input.time);
+        let part = |start| ((time - start) as f32 / seconds).clamp(0.0, 1.0);
+        let at = |it: &Self| it.from + (it.to - it.from) * ease(part(it.start));
+        if is_still(ui) {
+            *self = Self::resting(target);
+        } else if self.to != target {
+            *self = Self {
+                from: at(self),
+                to: target,
+                start: time,
+            };
+        }
+        if part(self.start) < 1.0 {
+            go_on(ui);
+        }
+        at(self)
+    }
+}
+
 /// Follows `target` with a delay, such as when the pointer comes and goes. For small things only:
 /// egui forgets where it was whenever a secret leaves the screen, and then it's at its end.
 pub fn follow(ui: &Ui, id: Id, target: f32, seconds: f32) -> f32 {
-    let time = ui.input(|input| input.time);
     let id = id.with("motion");
-    let at = |it: &Tween| {
-        let part = ((time - it.start) as f32 / seconds).clamp(0.0, 1.0);
-        (it.from + (it.to - it.from) * ease(part), part)
-    };
-    let before = ui.data(|data| data.get_temp::<Tween>(id));
-    let still = Tween {
-        from: target,
-        to: target,
-        start: time - f64::from(seconds),
-    };
-    let tween = match before {
-        Some(tween) if tween.to == target => tween,
-        Some(tween) if !is_still(ui) => Tween {
-            from: at(&tween).0,
-            to: target,
-            start: time,
-        },
-        _ => still,
-    };
+    let before = ui.data(|data| data.get_temp(id));
+    let mut tween = before.unwrap_or(Tween::resting(target));
+    let value = tween.follow(ui, target, seconds);
     ui.data_mut(|data| data.insert_temp(id, tween));
-    let (value, part) = at(&tween);
-    if part < 1.0 {
-        go_on(ui);
-    }
     value
+}
+
+/// Follows a place that jumps again and again, such as where the next letter goes. It starts and ends
+/// gently, but doesn't stop at each letter as a [`Tween`] would: it keeps its speed when the place
+/// jumps on the way. That's how a spring moves that is damped just enough not to swing.
+#[derive(Clone, Copy)]
+pub struct Glide {
+    to: Vec2,
+    /// How far it was from there at `start`, and how fast it went.
+    away: Vec2,
+    speed: Vec2,
+    start: f64,
+}
+
+/// How hard the spring pulls. One jump takes about a tenth of a second.
+const PULL: f32 = 45.0;
+/// When nobody can see that it's still moving, in seconds.
+const GLIDES_FOR: f64 = 0.2;
+
+impl Glide {
+    pub const fn resting(place: Vec2) -> Self {
+        Self {
+            to: place,
+            away: Vec2::ZERO,
+            speed: Vec2::ZERO,
+            start: f64::NEG_INFINITY,
+        }
+    }
+
+    /// How far away it is, and how fast it goes.
+    fn at(&self, time: f64) -> (Vec2, Vec2) {
+        let passed = time - self.start;
+        if passed >= GLIDES_FOR {
+            return (Vec2::ZERO, Vec2::ZERO);
+        }
+        let passed = passed as f32;
+        let push = self.speed + self.away * PULL;
+        let left = (-PULL * passed).exp();
+        let away = (self.away + push * passed) * left;
+        (away, push * left - away * PULL)
+    }
+
+    fn go(&mut self, time: f64, target: Vec2) {
+        let (away, speed) = self.at(time);
+        *self = Self {
+            to: target,
+            away: away + self.to - target,
+            speed,
+            start: time,
+        };
+    }
+
+    /// Where it is now on its way to `target`.
+    pub fn follow(&mut self, ui: &Ui, target: Vec2) -> Vec2 {
+        let time = ui.input(|input| input.time);
+        if is_still(ui) {
+            *self = Self::resting(target);
+        } else if self.to != target {
+            self.go(time, target);
+        }
+        if time - self.start < GLIDES_FOR {
+            go_on(ui);
+        }
+        self.to + self.at(time).0
+    }
 }
 
 /// Room for something big that comes in: it gets clearer and moves up to `place`.
@@ -146,5 +221,26 @@ mod tests {
         assert_eq!(step(0.2, 0.4, 0.8), 0.0);
         assert!((step(0.6, 0.4, 0.8) - 0.5).abs() < 0.001);
         assert_eq!(step(0.9, 0.4, 0.8), 1.0);
+    }
+    #[test]
+    fn a_glide_never_jerks() {
+        let step = 0.001;
+        let mut glide = Glide::resting(Vec2::ZERO);
+        let (mut time, mut place, mut speed) = (0.0, 0.0, 0.0_f32);
+        // Somebody types and then deletes quickly, faster than it can follow.
+        for letter in [1, 2, 3, 4, 5, 4, 3, 2, 1, 1, 1, 1] {
+            glide.go(time, Vec2::new(letter as f32 * 10.0, 0.0));
+            for _ in 0..60 {
+                time += step;
+                let (away, _) = glide.at(time);
+                let now = glide.to.x + away.x;
+                let new = (now - place) / step as f32;
+                // Neither a jump, nor a sudden stop.
+                assert!((now - place).abs() < 0.5, "{place} to {now}");
+                assert!((new - speed).abs() < 60.0, "{speed} to {new}");
+                (place, speed) = (now, new);
+            }
+        }
+        assert!((place - 10.0).abs() < 0.01);
     }
 }

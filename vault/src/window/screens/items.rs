@@ -8,6 +8,7 @@ use crate::crypto;
 use crate::desk::{Command, Reply};
 use crate::model::{About, Address, Algorithm, ItemId, Login, Matching, Summary};
 use crate::secret::SecretString;
+use crate::setup::LastCopy;
 use crate::sites::Name;
 use crate::window::app::{self, Desk, Effect, For, Next, Text};
 use crate::window::date::date;
@@ -114,7 +115,7 @@ enum Wish {
 struct Deleting {
     also_from_backups: bool,
     /// What would go with it: see [`Reply::LastCopies`].
-    last_copies: Vec<About>,
+    last_copies: Vec<LastCopy>,
 }
 
 struct Edit {
@@ -219,6 +220,8 @@ impl Items {
         let is_due = self.hide_at().is_some_and(|until| desk.now >= until);
         if is_due {
             self.hide(desk);
+            // It may have taken several lines.
+            desk.effects.push(Effect::Moved);
         }
         is_due
     }
@@ -613,18 +616,23 @@ impl Items {
             let loses_others = deleting.also_from_backups && !deleting.last_copies.is_empty();
             if loses_others {
                 look::note_with(ui, Tone::Warning, |ui, color| {
-                    let text = "Those backups are also the last ones with these, which you deleted \
-                                before. Afterwards nothing brings them back:";
+                    let text = "Those backups are also the last ones with these. Afterwards nothing \
+                                brings them back:";
                     look::colored(ui, color, text);
-                    for about in &deleting.last_copies {
-                        let (name, user, _) = titles(ui, about);
-                        look::colored(ui, color, &format!("•  {name}, {user}"));
+                    for lost in &deleting.last_copies {
+                        let (name, user, _) = titles(ui, &lost.about);
+                        let version = if lost.other_stays {
+                            ": another version of it stays, but without everything from this one"
+                        } else {
+                            ""
+                        };
+                        look::colored(ui, color, &format!("•  {name}, {user}{version}"));
                     }
                 });
             }
             look::buttons(ui, |ui| {
                 let text = if loses_others {
-                    "Delete all of them"
+                    "Delete anyway"
                 } else {
                     "Delete"
                 };
