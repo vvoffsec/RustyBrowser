@@ -14,8 +14,8 @@ use zeroize::{Zeroize, Zeroizing};
 use super::app::{self, App, Effect};
 use super::field::Typed;
 use super::gate::{Gate, Pressed};
-use super::look::Secrets;
 use super::look::{self, IsFirstTab, Look};
+use super::look::{HasLostSecrets, Secrets};
 use super::motion::{self, FRAME, IsStill, Ready};
 use super::person::Message;
 use super::question::{self, Card, Outcome};
@@ -99,6 +99,7 @@ struct Layer {
     draw_again: Option<Instant>,
     /// How many letters of secrets it shows.
     secrets: usize,
+    has_lost_secrets: bool,
     cursor: egui::CursorIcon,
     /// Where text goes in a field that isn't secret.
     text_at: Option<Rect>,
@@ -140,6 +141,7 @@ impl Layer {
             pixels_per_point: 1.0,
             draw_again: None,
             secrets: 0,
+            has_lost_secrets: false,
             cursor: egui::CursorIcon::Default,
             text_at: None,
         }
@@ -182,6 +184,8 @@ impl Layer {
         let mut output = self.context.run_ui(input, show);
         self.secrets =
             (self.context).data(|data| data.get_temp(Id::NULL).map_or(0, |Secrets(it)| it));
+        let lost = (self.context).data_mut(|data| data.remove_temp::<HasLostSecrets>(Id::NULL));
+        self.has_lost_secrets = lost.is_some();
         let mut changed = !output.textures_delta.is_empty();
         self.textures.apply(&mut output.textures_delta);
         self.pixels_per_point = output.pixels_per_point;
@@ -729,8 +733,9 @@ impl View {
         );
         if does_something {
             let is_unfinished = self.has_accent || self.composing == Some(true);
-            self.typed.is_cut = (is_unfinished || self.awaits_paste.is_some())
-                && self.typed.is_wanted
+            // Other fields show what an input method is working on, and keep it.
+            self.typed.is_cut = (is_unfinished && self.typed.is_wanted
+                || self.awaits_paste.is_some())
                 && self.top.is_none();
             self.drop_paste();
         }
@@ -1185,6 +1190,7 @@ impl View {
         let app = &mut self.app;
         let (is_changed, access, copied) =
             layer.pass(screen, now, events, |ui| app.show(ui, typed));
+        self.is_other |= layer.has_lost_secrets;
         let mut has_moved = typed.has_moved;
         // The field may be put away, or gone.
         self.missed = typed.missed.take().filter(|_| app.has_draft());
@@ -1304,6 +1310,7 @@ impl View {
         });
         // Nothing here can be copied.
         drop(copied);
+        self.is_other |= top.layer.has_lost_secrets;
         self.is_changed |= is_changed;
         let is_covering =
             !is_alone && !screen.is_still && screen.time - top.since < COVERING + 0.05;

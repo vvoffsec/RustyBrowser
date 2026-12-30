@@ -707,7 +707,9 @@ impl Items {
         look::card(ui, |ui| {
             look::label(ui, "Note");
             let note = TextEdit::multiline(&mut *edit.note).desired_rows(3);
-            look::edit_field(ui, "Note", note, 14);
+            if look::edit_field(ui, "Note", note, 14).changed() {
+                look::lose_secrets(ui.ctx());
+            }
             look::add_secrets(ui.ctx(), edit.note.chars().count());
         });
         if let Some(problem) = &edit.problem {

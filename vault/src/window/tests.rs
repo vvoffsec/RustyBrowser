@@ -2146,6 +2146,24 @@ fn nothing_incomplete_is_saved_before_the_person_can_see_that() {
     }
 }
 
+/// Other fields show what is there, but not in time for a click that comes right after.
+#[test]
+fn nothing_is_saved_while_a_field_waits_for_the_clipboard() {
+    for field in ["Name", "User name", "Address 1", "Note"] {
+        let mut stage = replacing();
+        stage.resize([980, 1000]);
+        stage.act(field, Action::Focus);
+        stage.pass(ABOVE_TIME_TO_READ);
+        let number = ask_for_paste(&mut stage).unwrap();
+        stage.click("Save");
+        stage.hear(Message::Pasted(number, Some("late".into())));
+        assert!(!stage.has_command() && stage.shows(MISSING), "{field}");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Save");
+        assert!(stage.has_command(), "{field}");
+    }
+}
+
 #[test]
 fn an_early_click_chooses_the_next_field_whatever_the_last_one_waits_for() {
     let unfinished: [fn(&mut Stage); 3] = [
@@ -2230,6 +2248,41 @@ fn the_view_says_when_a_secret_has_left_the_picture() {
     stage.act("Note", Action::Focus);
     stage.write("made up");
     assert_eq!(stage.view.secrets(), 7);
+}
+
+#[test]
+fn a_shown_secret_that_is_replaced_by_a_longer_one_is_gone_too() {
+    let replaces: [fn(&mut Stage); 5] = [
+        |stage| stage.activate("Make a random one"),
+        |stage| {
+            select_all(stage);
+            paste(stage, "a longer one");
+        },
+        |stage| {
+            // Maybe before there is another picture.
+            stage.hit(Key::Backspace);
+            stage.write("x");
+        },
+        |stage| {
+            stage.act("Note", Action::Focus);
+            stage.write("old");
+            stage.view.is_other = false;
+            select_all(stage);
+            paste(stage, "a longer one");
+        },
+        |stage| stage.write("er"),
+    ];
+    for (place, replace) in replaces.into_iter().enumerate() {
+        let mut stage = replacing();
+        stage.activate("Show: Password");
+        stage.pass(ABOVE_TIME_TO_READ);
+        let before = stage.view.secrets();
+        stage.view.is_other = false;
+        replace(&mut stage);
+        assert!(stage.view.secrets() >= before, "{place}");
+        // The last one only adds something.
+        assert_eq!(stage.view.is_other, place < 4, "{place}");
+    }
 }
 
 #[test]

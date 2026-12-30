@@ -118,11 +118,36 @@ pub struct Shell {
     beat: Beat,
     /// The display shows no other picture before this.
     next_picture: Instant,
-    /// The last number for [`Message::Shown`]. A Wayland compositor asks for the next picture once it
-    /// shows the last one.
-    sent: Option<u64>,
+    /// The last number for [`Message::Shown`].
+    asked: Option<u64>,
+    answers: Answers,
     /// [`View::secrets`] of the last picture.
     secrets: usize,
+}
+
+/// A Wayland compositor asks for the next picture once it shows the last one. But winit doesn't ask it
+/// about a picture while it still has to answer for one before that.
+#[derive(Default)]
+struct Answers {
+    is_awaited: bool,
+    /// The number for [`Message::Shown`] of the picture that the next answer is for.
+    number: Option<u64>,
+}
+
+impl Answers {
+    /// A picture was sent. It may have a number that nobody has seen yet.
+    fn sent(&mut self, number: Option<u64>) {
+        let is_for_this = !std::mem::replace(&mut self.is_awaited, true);
+        if is_for_this || self.number != number {
+            self.number = number.filter(|_| is_for_this);
+        }
+    }
+
+    /// Returns what the person can see now.
+    fn came(&mut self) -> Option<u64> {
+        self.is_awaited = false;
+        self.number.take()
+    }
 }
 
 /// Where an input method shows what it does.
@@ -172,7 +197,8 @@ impl Shell {
             context,
             beat: Beat::of(&window),
             next_picture: Instant::now(),
-            sent: None,
+            asked: None,
+            answers: Answers::default(),
             secrets: 0,
             window,
             size,
@@ -244,23 +270,26 @@ impl All {
         shell.paint(|pixels| self.view.draw(pixels))?;
         // Also if it's minimized. It comes back with a new size, and is drawn then.
         self.view.is_changed = false;
-        if let Some(number) = self.view.unseen() {
+        let number = self.view.unseen();
+        if shell.is_wayland() {
+            shell.answers.sent(number);
+            if number.is_some() {
+                shell.window.request_redraw();
+            }
+        } else if let Some(number) = number {
             self.wait_until_shown(number);
         }
         Some(())
     }
 
-    /// The display may hang, and then the picture was only sent. The time to read it begins later.
+    /// The display may hang, and then the picture was only sent. The time to read it begins later. For
+    /// Wayland, see [`Answers`].
     fn wait_until_shown(&mut self, number: u64) {
         let Some(shell) = &mut self.shell else {
             return;
         };
         // Only once, or on Windows a thread would wait for each picture of something that moves.
-        if shell.sent.replace(number) == Some(number) {
-            return;
-        }
-        if shell.is_wayland() {
-            shell.window.request_redraw();
+        if shell.asked.replace(number) == Some(number) {
             return;
         }
         // Apart, because nobody knows how long this takes if something is wrong.
@@ -443,7 +472,7 @@ impl ApplicationHandler<Wake> for All {
         let scale = shell.window.scale_factor();
         match event {
             WindowEvent::RedrawRequested => {
-                if let Some(number) = shell.sent.take() {
+                if let Some(number) = shell.answers.came() {
                     view.hear(Message::Shown(number), now);
                 }
                 if self.draw().is_none() {
@@ -714,5 +743,30 @@ impl Drop for SecureInput {
         unsafe {
             DisableSecureEventInput();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_only_counts_for_the_picture_it_was_asked_for() {
+        let mut answers = Answers::default();
+        answers.sent(None);
+        // A question comes before the display has shown the last picture.
+        answers.sent(Some(1));
+        assert_eq!(answers.came(), None);
+        answers.sent(Some(1));
+        // Drawn once more, which changes nothing about the first one.
+        answers.sent(Some(1));
+        assert_eq!(answers.came(), Some(1));
+        // Another question takes its place.
+        answers.sent(Some(2));
+        answers.sent(Some(3));
+        assert_eq!(answers.came(), None);
+        answers.sent(Some(3));
+        assert_eq!(answers.came(), Some(3));
+        assert_eq!(answers.came(), None);
     }
 }

@@ -811,6 +811,14 @@ pub fn add_secrets(context: &egui::Context, count: usize) {
     context.data_mut(|data| data.get_temp_mut_or_default::<Secrets>(egui::Id::NULL).0 += count);
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct HasLostSecrets;
+
+/// Something secret isn't in the picture any more, even if there are as many letters as before.
+pub fn lose_secrets(context: &egui::Context) {
+    context.data_mut(|data| data.insert_temp(egui::Id::NULL, HasLostSecrets));
+}
+
 /// How high a line of a shown secret is.
 pub const SECRET_LINE: f32 = 24.0;
 

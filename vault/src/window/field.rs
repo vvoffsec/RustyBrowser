@@ -30,8 +30,8 @@ pub struct Typed {
     /// Something came too soon or too late to be taken by this field. In a row of pins, nobody would
     /// notice.
     pub missed: Option<Id>,
-    /// Something was still on its way to a field for secrets when the person did this, such as an
-    /// accent. They haven't seen yet that it's missing, so nothing may be saved or sent now.
+    /// Something was still on its way when the person did this, such as an accent to a field for
+    /// secrets, or what is in the clipboard. They haven't seen yet that it's missing, so nothing may be saved or sent now.
     pub is_cut: bool,
     /// A field is higher or lower than before, so everything below it is somewhere else now.
     pub has_moved: bool,
@@ -81,6 +81,8 @@ pub struct SecretField {
     text: Zeroizing<String>,
     kind: Kind,
     is_shown: bool,
+    /// Something of it was removed while it was shown.
+    has_lost: bool,
     is_all_selected: bool,
     wants_focus: bool,
     /// Since when nobody has used it while it's shown, in the seconds that egui counts.
@@ -119,6 +121,7 @@ impl SecretField {
             text: Zeroizing::new(String::with_capacity(LONGEST)),
             kind,
             is_shown: kind != Kind::Password,
+            has_lost: false,
             is_all_selected: false,
             wants_focus: false,
             shown_at: 0.0,
@@ -162,6 +165,7 @@ impl SecretField {
     }
 
     fn empty(&mut self) {
+        self.has_lost |= self.is_shown && !self.is_empty();
         self.text.zeroize();
         self.is_all_selected = false;
         self.problem = None;
@@ -202,6 +206,7 @@ impl SecretField {
         if self.is_all_selected {
             return self.empty();
         }
+        self.has_lost |= self.is_shown && !self.is_empty();
         if whole_word {
             let kept = self.text.trim_end().rfind(' ').map_or(0, |space| space + 1);
             self.text.truncate(kept);
@@ -264,6 +269,9 @@ impl SecretField {
             self.is_all_selected &= ui.memory(|memory| memory.has_focus(id));
             Changes::default()
         };
+        if std::mem::take(&mut self.has_lost) {
+            look::lose_secrets(ui.ctx());
+        }
         if changes.changed {
             self.shown_at = time;
         }
