@@ -22,9 +22,9 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConnectionExt,
-    CreateWindowAux, EventMask, GetPropertyReply, ImageFormat, InputFocus, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, WindowClass,
+    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply, ImageFormat, InputFocus,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -440,6 +440,7 @@ onmessage = ({ ports: [port] }) => setTimeout(() => {
     for (const end = Date.now() + TIME; Date.now() < end;);
     frame.postMessage("second", "*", [port]);
     channel.port1.postMessage("arrived");
+    if ("HOW" === "late") channel.port1.close();
 }, 300);
 </script>
 "#;
@@ -5641,8 +5642,8 @@ fn pictures_go_when_nothing_shows_them() {
     assert!(megabytes < 1000, "{megabytes} MB");
 }
 
-/// Each of these boxes needs a picture of its own, as large as the window, and all sites share that
-/// memory. So many aren't drawn, but a normal number is, also afterwards.
+/// Each of these boxes needs large textures of its own, and all sites share the memory for them.
+/// So many aren't drawn, but a normal number is, also afterwards.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
@@ -5658,6 +5659,8 @@ fn effects_have_a_limit_for_memory() {
                 const box = document.createElement("div");
                 box.className = kind;
                 box.style.setProperty("--i", i);
+                box.style.setProperty("--c", `rgb(${i % 256} ${i >> 8} 0 / .1)`);
+                if (kind === "many") box.textContent = "text";
                 return box;
             });
             document.body.replaceChildren(...boxes);
@@ -5671,6 +5674,8 @@ fn effects_have_a_limit_for_memory() {
         "background: rgb(255 0 0 / .01); opacity: .9",
         "background: rgb(255 0 0 / .01); filter: blur(1px)",
         "background: linear-gradient(45deg, #f001, #0f01); clip-path: circle(calc(300px + var(--i) * .1px))",
+        "border: 9px dashed var(--c); border-radius: 300px",
+        "font-size: 90px; text-decoration: underline wavy calc(1px + var(--i) * 1px) var(--c)",
     ] {
         let page: &str = page.replace("STYLE", style).leak();
         let pages = vec![("/", "Content-Type: text/html", page)].leak();
@@ -5685,6 +5690,46 @@ fn effects_have_a_limit_for_memory() {
         println!("{style}: {megabytes} MB");
         assert!(megabytes < 1500, "{style}: {megabytes} MB");
     }
+}
+
+/// The boxes at the bottom need more than the limit, so the one above isn't drawn. Later the page
+/// only takes the first ones away. WebRender draws the page in tiles that are 512 pixels high, and
+/// the box above is in another one, so the window has to be larger than that.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn what_was_left_out_comes_back() {
+    const PAGE: &str = r#"<style>
+        div { position: absolute; left: 0; width: 100% }
+        #many { top: 550px; height: 100px }
+        #many div { top: 0; height: 100px; background: #00f1; opacity: .5 }
+        #above { top: 0; height: 400px; background: red; opacity: .999 }
+        </style><body style="margin: 0"><div id="many"></div><script>SAY
+        onresize = () => {
+            many.innerHTML = "<div></div>".repeat(3000);
+            const above = document.createElement("div");
+            above.id = "above";
+            document.body.append(above);
+            onclick = () => many.replaceChildren();
+        };
+        onload = () => say("end");</script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let (_, before) = say_and_look("left-out", pages, |browser| {
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let size = ConfigureWindowAux::new().height(900);
+        display
+            .configure_window(window, &size)
+            .unwrap()
+            .check()
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let before = color(browser);
+        click(browser, 300, 300);
+        wait_for_color(browser, RED);
+        before
+    });
+    assert_eq!(before, [255; 3]);
 }
 
 /// Together they are larger than what the page keeps without a use for it.

@@ -551,7 +551,7 @@ impl Gate {
         // Another process can hear of the origin in these.
         let origin = match &message {
             ScriptToConstellationMessage::PostMessage { source_origin, .. } => Some(source_origin),
-            ScriptToConstellationMessage::RerouteMessagePort(_, task) => Some(&task.origin),
+            ScriptToConstellationMessage::RerouteMessagePort(_, task, _) => Some(&task.origin),
             ScriptToConstellationMessage::LoadUrl(load, ..) => origin_of(load),
             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load)
             | ScriptToConstellationMessage::ScriptNewIFrame(load) => origin_of(&load.load_data),

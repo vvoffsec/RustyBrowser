@@ -232,7 +232,7 @@ impl MessageListener {
                 let context = self.context.clone();
                 self.task_source.queue(task!(process_new_task: move |cx| {
                     let global = context.root();
-                    global.route_task_to_port(cx, port_id, task);
+                    global.route_task_to_port(cx, port_id, task, true);
                 }));
             },
         }

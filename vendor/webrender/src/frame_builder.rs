@@ -404,7 +404,11 @@ impl FrameBuilder {
                 global_screen_world_rect,
                 debug_flags,
                 scene_properties,
-                config: scene.config,
+                config: FrameBuilderConfig {
+                    // What wasn't drawn is missing in tiles that otherwise count as valid.
+                    force_invalidation: scene.config.force_invalidation || rg_builder.skipped_before,
+                    ..scene.config
+                },
                 root_spatial_node_index,
             };
 

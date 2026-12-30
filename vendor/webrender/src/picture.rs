@@ -819,7 +819,7 @@ impl PictureInstance {
                     None => return None,
                 };
 
-                if frame_state.rg_builder.is_full() {
+                if frame_state.rg_builder.must_skip() {
                     return None;
                 }
 

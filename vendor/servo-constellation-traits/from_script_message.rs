@@ -688,7 +688,12 @@ pub enum ScriptToConstellationMessage {
     /// A global has stopped managing message-ports
     RemoveMessagePortRouter(MessagePortRouterId),
     /// A task requires re-routing to an already shipped message-port.
-    RerouteMessagePort(MessagePortId, PortMessageTask),
+    RerouteMessagePort(
+        MessagePortId,
+        PortMessageTask,
+        /* Whether it arrived here after the port was shipped, instead of being posted here */
+        bool,
+    ),
     /// A message-port was shipped, let the entangled port know.
     MessagePortShipped(MessagePortId),
     /// Entangle two message-ports.

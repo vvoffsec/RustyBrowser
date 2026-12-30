@@ -261,12 +261,20 @@ fn prepare_prim_for_render(
             .is_none();
     }
 
-    if frame_state.rg_builder.is_full()
-        && scratch.frame.draws[prim_instance_index].clip_chain.needs_mask {
+    let prim_instance = &mut prim_instances[prim_instance_index];
+    let needs_texture = scratch.frame.draws[prim_instance_index].clip_chain.needs_mask
+        || !matches!(
+            prim_instance.kind,
+            PrimitiveKind::Picture { .. }
+            | PrimitiveKind::TextRun { .. }
+            | PrimitiveKind::Rectangle { .. }
+            | PrimitiveKind::Image { .. }
+            | PrimitiveKind::YuvImage { .. }
+        );
+    if needs_texture && frame_state.rg_builder.must_skip() {
         return;
     }
 
-    let prim_instance = &mut prim_instances[prim_instance_index];
     let mut use_legacy_path = true;
     if !is_passthrough {
         match &prim_instance.kind {

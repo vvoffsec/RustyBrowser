@@ -200,7 +200,7 @@ use crate::pipeline::Pipeline;
 use crate::page_loads::{
     change_address, is_sandboxed, keep_what_fits, may_have_address, shorten_referrer,
 };
-use crate::ports::{Ports, TransferState, without_senders};
+use crate::ports::{Ports, Queue, TransferState};
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{
     ClosedPage, NeedsToReload, SessionHistoryChange, SessionHistoryDiff,
@@ -1866,8 +1866,8 @@ where
                 self.handle_message_port_transfer_completed(router_id, succeeded);
                 self.handle_message_port_transfer_failed(router_id, failed);
             },
-            ScriptToConstellationMessage::RerouteMessagePort(port_id, task) => {
-                self.handle_reroute_messageport(port_id, task);
+            ScriptToConstellationMessage::RerouteMessagePort(port_id, task, comes_back) => {
+                self.handle_reroute_messageport(port_id, task, comes_back);
             },
             ScriptToConstellationMessage::MessagePortShipped(port_id) => {
                 self.handle_messageport_shipped(port_id);
@@ -2564,7 +2564,7 @@ where
                     response.insert(
                         port_id,
                         PortTransferInfo {
-                            port_message_queue: without_senders(std::mem::take(queue)),
+                            port_message_queue: queue.take(),
                             disentangled: info.entangled_with.is_none(),
                         },
                     );
@@ -2615,7 +2615,12 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn handle_reroute_messageport(&mut self, port_id: MessagePortId, mut task: PortMessageTask) {
+    fn handle_reroute_messageport(
+        &mut self,
+        port_id: MessagePortId,
+        mut task: PortMessageTask,
+        comes_back: bool,
+    ) {
         let Some(info) = self.message_ports.get_mut(&port_id) else {
             return warn!(
                 "Constellation asked to re-route msg to unknown messageport {:?}",
@@ -2642,10 +2647,11 @@ where
             error!("Refused a message to a port from a page process: {reason}");
             return;
         }
+        let sender = self.port_rules.sender;
         if let Some(info) = self.message_ports.get_mut(&port_id) &&
             let Some(queue) = info.state.queue()
         {
-            self.port_rules.add_waiting(port_id, queue, task);
+            queue.add((sender, task), comes_back);
         }
     }
 
@@ -2655,7 +2661,7 @@ where
             if let Some(info) = self.message_ports.get_mut(&port_id) &&
                 let Some(queue) = info.state.queue()
             {
-                queue.retain(|(sender, _)| *sender != Some(process));
+                queue.drop_from(process);
             }
         }
     }
@@ -2667,14 +2673,14 @@ where
             match &mut info.state {
                 TransferState::Managed(_) => {
                     // If shipped while managed, note the start of a transfer.
-                    info.state = TransferState::TransferInProgress(VecDeque::new());
+                    info.state = TransferState::TransferInProgress(Queue::default());
                 },
                 TransferState::CompletionInProgress(router_id) => {
                     // If shipped while completion of a transfer was in progress,
                     // the completion failed.
                     // This will be followed by a MessagePortTransferFailed message,
                     // containing the buffer we previously sent.
-                    info.state = TransferState::CompletionFailed(*router_id, VecDeque::new());
+                    info.state = TransferState::CompletionFailed(*router_id, Queue::default());
                 },
                 TransferState::CompletionRequested { failed, queue, .. } => {
                     // The global that asked has sent it on before it got an answer.

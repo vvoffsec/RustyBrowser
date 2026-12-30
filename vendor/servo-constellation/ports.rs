@@ -76,8 +76,43 @@ pub(crate) struct Process {
     pub(crate) site: Site,
 }
 
-/// The messages that wait for a port, and which process each one counts for.
-type Queue = VecDeque<(Option<ScriptEventLoopId>, PortMessageTask)>;
+/// A message that waits for a port, and which process it counts for.
+type WaitingMessage = (Option<ScriptEventLoopId>, PortMessageTask);
+
+/// The messages that wait for a port.
+#[derive(Debug, Default)]
+pub(crate) struct Queue {
+    /// These were already sent to a page that didn't have the port any more, so they are older
+    /// than the others.
+    returned: VecDeque<WaitingMessage>,
+    others: VecDeque<WaitingMessage>,
+}
+
+impl Queue {
+    pub(crate) fn add(&mut self, message: WaitingMessage, comes_back: bool) {
+        let queue = if comes_back {
+            &mut self.returned
+        } else {
+            &mut self.others
+        };
+        queue.push_back(message);
+    }
+
+    pub(crate) fn drop_from(&mut self, process: ScriptEventLoopId) {
+        for queue in [&mut self.returned, &mut self.others] {
+            queue.retain(|(sender, _)| *sender != Some(process));
+        }
+    }
+
+    pub(crate) fn take(&mut self) -> VecDeque<PortMessageTask> {
+        let Self { returned, others } = std::mem::take(self);
+        returned
+            .into_iter()
+            .chain(others)
+            .map(|(_, task)| task)
+            .collect()
+    }
+}
 
 #[derive(Debug)]
 /// The state used by MessagePortInfo to represent the various states the port can be in.
@@ -134,13 +169,14 @@ impl TransferState {
     pub(crate) fn take_back(
         &mut self,
         from: MessagePortRouterId,
-        mut returned: Queue,
+        mut returned: VecDeque<WaitingMessage>,
     ) -> Option<(MessagePortRouterId, VecDeque<PortMessageTask>)> {
         match self {
             Self::CompletionFailed(failed, queue) if *failed == from => {
                 // The returned ones are older.
-                returned.append(queue);
-                *self = Self::TransferInProgress(returned);
+                returned.append(&mut queue.returned);
+                queue.returned = returned;
+                *self = Self::TransferInProgress(std::mem::take(queue));
                 None
             }
             Self::CompletionRequested {
@@ -149,9 +185,11 @@ impl TransferState {
                 queue,
             } if *failed == from => {
                 let next = *next;
-                returned.append(queue);
+                returned.append(&mut queue.returned);
+                queue.returned = returned;
+                let messages = queue.take();
                 *self = Self::CompletionInProgress(next);
-                Some((next, without_senders(returned)))
+                Some((next, messages))
             }
             // Another page can have the port by now, so it stays.
             _ => {
@@ -160,10 +198,6 @@ impl TransferState {
             }
         }
     }
-}
-
-pub(crate) fn without_senders(queue: Queue) -> VecDeque<PortMessageTask> {
-    queue.into_iter().map(|(_, task)| task).collect()
 }
 
 #[derive(Default)]
@@ -454,20 +488,6 @@ impl Ports {
         Ok(())
     }
 
-    /// Adds the message that was checked last to those that wait for the port. If it comes back from
-    /// a page that has sent the port on, it's older than the ones from others.
-    pub(crate) fn add_waiting(&self, id: MessagePortId, queue: &mut Queue, task: PortMessageTask) {
-        let sender = self.sender;
-        let partner = self.ports.get(&id).and_then(|port| port.partner);
-        let comes_back = partner
-            .and_then(|partner| self.ports.get(&partner))
-            .and_then(|partner| partner.holders.last())
-            .is_some_and(|(holder, _)| Some(*holder) != sender);
-        let mut others = queue.iter().map(|(other, _)| *other != sender);
-        let place = others.position(|is_other| comes_back && is_other);
-        queue.insert(place.unwrap_or(queue.len()), (sender, task));
-    }
-
     /// Makes room for the message that was checked last, which goes to the port `id`. Gives up
     /// messages from the same process that have waited for other ports for longer, because those
     /// may never arrive. If that isn't enough, it gives up none.
@@ -621,7 +641,7 @@ impl Ports {
                 }
                 Ok(())
             }
-            ScriptToConstellationMessage::RerouteMessagePort(port, task) => {
+            ScriptToConstellationMessage::RerouteMessagePort(port, task, _) => {
                 self.check_task(from, *port, task, 0)
             }
             ScriptToConstellationMessage::PostMessage { data, .. } => {
@@ -1132,7 +1152,7 @@ mod tests {
         ) -> Result<(), Refused> {
             self.send(
                 from,
-                ScriptToConstellationMessage::RerouteMessagePort(to, task),
+                ScriptToConstellationMessage::RerouteMessagePort(to, task, false),
             )
         }
 
@@ -1491,9 +1511,10 @@ mod tests {
                 origin: origin(A),
                 data,
             },
+            false,
         );
         ports.check(from, None, &mut message)?;
-        let ScriptToConstellationMessage::RerouteMessagePort(_, mut task) = message else {
+        let ScriptToConstellationMessage::RerouteMessagePort(_, mut task, _) = message else {
             unreachable!();
         };
         ports.count_waiting(to, posted_data::heap_size(&mut task.data))
@@ -1849,10 +1870,10 @@ mod tests {
     fn a_page_cant_take_a_port_from_the_next_one() {
         let b = process(1, B);
         let (router, next): (MessagePortRouterId, MessagePortRouterId) = (id(&b, 1), id(&b, 2));
-        let sent = |count| {
-            (0..count)
-                .map(|_| (None, task(A, vec![])))
-                .collect::<Queue>()
+        let messages = |count| (0..count).map(|_| (None, task(A, vec![]))).collect();
+        let sent = |count| Queue {
+            others: messages(count),
+            ..Default::default()
         };
         // Nothing was asked back in these, or not from this page.
         for mut state in [
@@ -1867,19 +1888,23 @@ mod tests {
             },
         ] {
             let before = format!("{state:?}");
-            assert!(state.take_back(router, sent(2)).is_none());
+            assert!(state.take_back(router, messages(2)).is_none());
             assert_eq!(format!("{state:?}"), before);
         }
 
         let mut state = TransferState::CompletionFailed(router, sent(1));
-        assert!(state.take_back(router, sent(2)).is_none());
-        assert!(matches!(state, TransferState::TransferInProgress(all) if all.len() == 3));
+        assert!(state.take_back(router, messages(2)).is_none());
+        assert!(matches!(state, TransferState::TransferInProgress(_)));
+        assert_eq!(state.queue().unwrap().take().len(), 3);
 
         // The returned messages are older.
         let mut state = TransferState::CompletionRequested {
             failed: router,
             next,
-            queue: [(None, task(A, vec![])), (None, task(B, vec![]))].into(),
+            queue: Queue {
+                returned: [(None, task(A, vec![]))].into(),
+                others: [(None, task(B, vec![]))].into(),
+            },
         };
         let returned = [(None, task(C, vec![]))].into();
         let (receiver, all) = state.take_back(router, returned).unwrap();

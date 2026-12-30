@@ -64,8 +64,8 @@ pub struct MessagePortImpl {
     /// <https://html.spec.whatwg.org/multipage/#port-message-queue>
     message_buffer: Option<VecDeque<PortMessageTask>>,
 
-    /// How many messages were in the buffer when the port was shipped. They are older than those
-    /// that waited in the constellation.
+    /// How many messages at the start of the buffer were shipped with the port, or have waited in
+    /// the constellation. They are older than those that come from there later.
     shipped_messages: usize,
 
     /// The UUID of this port.
@@ -135,14 +135,11 @@ impl MessagePortImpl {
         // hence they need to execute before those that came here directly.
         // The global will call `start` if we are enabled,
         // which will add tasks on the event-loop to dispatch incoming messages.
-        match self.message_buffer {
-            Some(ref mut incoming_buffer) => {
-                let shipped = self.shipped_messages.min(incoming_buffer.len());
-                tasks.append(&mut incoming_buffer.split_off(shipped));
-                incoming_buffer.append(&mut tasks);
-            },
-            None => self.message_buffer = Some(tasks),
-        }
+        let incoming_buffer = self.message_buffer.get_or_insert_default();
+        let shipped = self.shipped_messages.min(incoming_buffer.len());
+        self.shipped_messages = shipped + tasks.len();
+        tasks.append(&mut incoming_buffer.split_off(shipped));
+        incoming_buffer.append(&mut tasks);
     }
 
     /// A message was received from our entangled port,

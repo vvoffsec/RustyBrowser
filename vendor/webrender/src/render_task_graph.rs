@@ -299,6 +299,10 @@ pub struct RenderTaskGraphBuilder {
     /// How many pixels this frame's tasks draw together
     pixels: i64,
 
+    /// Whether something wasn't drawn because of that, in this frame and in the one before
+    skipped: bool,
+    pub skipped_before: bool,
+
     /// A list of texture surfaces that can be freed at the end of a pass. Retained
     /// here to reduce heap allocations.
     textures_to_free: FastHashSet<CacheTextureId>,
@@ -324,6 +328,8 @@ impl RenderTaskGraphBuilder {
             roots: FastHashSet::default(),
             frame_id: FrameId::INVALID,
             pixels: 0,
+            skipped: false,
+            skipped_before: false,
             textures_to_free: FastHashSet::default(),
             freed_tasks: FastHashSet::default(),
             active_surfaces: FastHashMap::default(),
@@ -339,11 +345,14 @@ impl RenderTaskGraphBuilder {
         self.frame_id = frame_id;
         self.roots.clear();
         self.pixels = 0;
+        self.skipped_before = std::mem::take(&mut self.skipped);
     }
 
-    /// Whether this frame has to do without further effects
-    pub fn is_full(&self) -> bool {
-        self.pixels >= MOST_PIXELS
+    /// Whether to leave out something that needs a texture, because this frame has too many
+    pub fn must_skip(&mut self) -> bool {
+        let is_full = self.pixels >= MOST_PIXELS;
+        self.skipped |= is_full;
+        is_full
     }
 
     /// Get immutable access to a task

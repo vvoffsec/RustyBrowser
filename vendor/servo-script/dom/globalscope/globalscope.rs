@@ -944,7 +944,7 @@ impl GlobalScope {
         };
         if let Some(message_buffer) = message_buffer {
             for task in message_buffer {
-                self.route_task_to_port(cx, *port_id, task);
+                self.route_task_to_port(cx, *port_id, task, false);
             }
             if dom_port.disentangled() {
                 // <https://html.spec.whatwg.org/multipage/#disentangle>
@@ -1003,7 +1003,7 @@ impl GlobalScope {
                         let global = this.root();
                         // Note: we do this in a task, as this will ensure the global and constellation
                         // are aware of any transfer that might still take place in the current task.
-                        global.route_task_to_port(cx, entangled_id, task);
+                        global.route_task_to_port(cx, entangled_id, task, false);
                     }));
             }
         } else {
@@ -1013,9 +1013,9 @@ impl GlobalScope {
 
     /// If we don't know about the port,
     /// send the message to the constellation for routing.
-    fn re_route_port_task(&self, port_id: MessagePortId, task: PortMessageTask) {
+    fn re_route_port_task(&self, port_id: MessagePortId, task: PortMessageTask, comes_back: bool) {
         let _ = self.script_to_constellation_chan().send(
-            ScriptToConstellationMessage::RerouteMessagePort(port_id, task),
+            ScriptToConstellationMessage::RerouteMessagePort(port_id, task, comes_back),
         );
     }
 
@@ -1194,6 +1194,9 @@ impl GlobalScope {
         ));
     }
 
+    /// `from_constellation` says that the message was sent here because the port was here, so if it
+    /// has moved on, the message comes back to the constellation.
+    ///
     /// Custom routing logic, followed by the task steps of
     /// <https://html.spec.whatwg.org/multipage/#message-port-post-message-steps>
     pub(super) fn route_task_to_port(
@@ -1201,6 +1204,7 @@ impl GlobalScope {
         cx: &mut JSContext,
         port_id: MessagePortId,
         task: PortMessageTask,
+        from_constellation: bool,
     ) {
         rooted!(&in(cx) let mut cross_realm_transform = None);
 
@@ -1208,7 +1212,7 @@ impl GlobalScope {
             &mut *self.message_port_state.borrow_mut()
         {
             if !message_ports.contains_key(&port_id) {
-                self.re_route_port_task(port_id, task);
+                self.re_route_port_task(port_id, task, from_constellation);
                 return;
             }
             match message_ports.get_mut(&port_id) {
@@ -1228,7 +1232,7 @@ impl GlobalScope {
                 },
             }
         } else {
-            self.re_route_port_task(port_id, task);
+            self.re_route_port_task(port_id, task, from_constellation);
             return;
         };
 
