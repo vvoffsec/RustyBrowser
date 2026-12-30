@@ -1,5 +1,6 @@
 //! Uses the bar as a person does, without a window.
 
+use constellation::connections::Connection;
 use egui::epaint::Shape;
 use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 use url::Url;
@@ -7,7 +8,7 @@ use url::Url;
 // Brings the list of domains that are shared by several people.
 use servo as _;
 
-use super::view::{Order, Shown, Tab, View};
+use super::view::{HEIGHT, Order, Shown, Tab, View};
 use super::{SOON, difference, rows};
 
 const FIELD: Pos2 = pos2(500.0, 60.0);
@@ -166,6 +167,103 @@ fn the_site_can_always_be_read() {
             let warns = texts.iter().any(|text| text.text == "Not secure");
             assert_eq!(warns, address.starts_with("http:"));
         }
+    }
+}
+
+const LOCK: Pos2 = pos2(134.0, 60.0);
+
+fn encrypted(address: &str, connection: Connection) -> Stage {
+    let mut stage = Stage::new(address);
+    stage.shown.connection = Some(connection);
+    stage.settle();
+    stage
+}
+
+/// What the drawer says that opens under the lock.
+fn answer(stage: &mut Stage) -> Option<String> {
+    let texts = stage.settle();
+    let [height, end] = stage.view.heights();
+    assert_eq!(height, end);
+    let below = texts.into_iter().find(|text| text.rect.top() > HEIGHT)?;
+    assert!(below.rect.bottom() < end);
+    Some(below.text)
+}
+
+#[test]
+fn the_lock_says_how_the_page_was_encrypted() {
+    for (connection, words) in [
+        (Connection::Encrypted, "uses normal encryption"),
+        (Connection::PostQuantum, "uses post-quantum encryption"),
+    ] {
+        for width in [400.0, 1000.0] {
+            let mut stage = encrypted("https://example.com/", connection);
+            stage.width = width;
+            assert_eq!(answer(&mut stage), None);
+            stage.click(LOCK, PointerButton::Primary);
+            assert!(answer(&mut stage).is_some_and(|text| text.contains(words)));
+            assert!(stage.view.has_keyboard());
+            stage.click(LOCK, PointerButton::Primary);
+            assert_eq!(answer(&mut stage), None);
+            assert!(!stage.view.has_keyboard());
+            stage.click(LOCK, PointerButton::Primary);
+            assert!(answer(&mut stage).is_some());
+            stage.press(Key::Escape);
+            assert_eq!(answer(&mut stage), None);
+            stage.click(LOCK, PointerButton::Primary);
+            // As after a click on the page.
+            stage.view.leave();
+            assert_eq!(answer(&mut stage), None);
+            stage.click(LOCK, PointerButton::Primary);
+            stage.click(FIELD.min(pos2(300.0, 60.0)), PointerButton::Primary);
+            assert_eq!(answer(&mut stage), None);
+            find(&stage.settle(), "https://example.com/");
+        }
+    }
+}
+
+#[test]
+fn the_lock_can_be_used_with_keys() {
+    let mut stage = encrypted("https://example.com/", Connection::Encrypted);
+    // Both tabs with their crosses, the button for a new one, and the one to load it again.
+    for _ in 0..7 {
+        stage.press(Key::Tab);
+        assert_eq!(answer(&mut stage), None);
+    }
+    stage.press(Key::Enter);
+    assert!(answer(&mut stage).is_some());
+}
+
+#[test]
+fn an_answer_about_another_page_is_gone_at_once() {
+    let changes: [fn(&mut Shown); 4] = [
+        |shown| shown.address = Url::parse("https://example.org/").ok(),
+        |shown| shown.address = None,
+        |shown| shown.connection = Some(Connection::PostQuantum),
+        |shown| shown.connection = None,
+    ];
+    for change in changes {
+        let mut stage = encrypted("https://example.com/", Connection::Encrypted);
+        stage.click(LOCK, PointerButton::Primary);
+        assert!(answer(&mut stage).is_some());
+        change(&mut stage.shown);
+        stage.input(Vec::new());
+        assert_eq!(stage.view.heights(), [HEIGHT; 2]);
+    }
+    // A page can change the rest of its address all the time.
+    let mut stage = encrypted("https://example.com/", Connection::Encrypted);
+    stage.click(LOCK, PointerButton::Primary);
+    stage.shown.address = Url::parse("https://example.com/#2").ok();
+    assert!(answer(&mut stage).is_some());
+}
+
+#[test]
+fn only_an_encrypted_page_has_a_lock_to_click() {
+    let without = Stage::new("https://example.com/");
+    // Not even if something went wrong elsewhere.
+    let plain = encrypted("http://example.com/", Connection::PostQuantum);
+    for mut stage in [without, plain] {
+        stage.click(LOCK, PointerButton::Primary);
+        assert_eq!(answer(&mut stage), None);
     }
 }
 

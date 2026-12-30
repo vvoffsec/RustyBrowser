@@ -101,10 +101,10 @@ impl Picture {
         }
     }
 
-    /// Copies it to the top of the window, which has to be ready for drawing. If there is a color,
-    /// that fills the rest.
-    pub fn draw(&self, window: PhysicalSize<u32>, rest: Option<Color32>) {
-        let (width, height) = (self.size.width as i32, self.size.height as i32);
+    /// Copies the rows above `end` to the top of the window, which has to be ready for drawing. If
+    /// there is a color, that fills the rest.
+    pub fn draw(&self, window: PhysicalSize<u32>, end: u32, rest: Option<Color32>) {
+        let (width, height) = (self.size.width as i32, end as i32);
         let top = window.height as i32;
         // SAFETY: as in `new`.
         unsafe {

@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use constellation::connections::{self, Connection};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use servo::{
     Cursor, DevicePoint, EventLoopWaker, InputEvent, LoadStatus, MouseButtonAction,
@@ -516,6 +517,7 @@ impl Browser {
             tabs: tabs.iter().map(shown_tab).collect(),
             front: front.number,
             address: address(front),
+            connection: connection(front),
             can_go_back: page.is_some_and(WebView::can_go_back),
             can_go_forward: page.is_some_and(WebView::can_go_forward),
             has_vault: self.vault.is_there(),
@@ -527,8 +529,7 @@ impl Browser {
         self.pointer.set(to);
         let last = self.part.get();
         if self.buttons_down.get() == 0 {
-            let is_bar = to.y < self.bar.borrow().height() as f32;
-            self.part.set(if is_bar { Part::Bar } else { Part::Page });
+            self.part.set(self.part_under_pointer());
         }
         let part = self.part.get();
         let page = self.page();
@@ -552,6 +553,14 @@ impl Browser {
                     page.notify_input_event(InputEvent::MouseMove(event));
                 }
             }
+        }
+    }
+
+    fn part_under_pointer(&self) -> Part {
+        if self.pointer.get().y < self.bar.borrow().end() as f32 {
+            Part::Bar
+        } else {
+            Part::Page
         }
     }
 
@@ -597,13 +606,15 @@ impl Browser {
         window.prepare_for_rendering();
         let size = window.size();
         let mut bar = self.bar.borrow_mut();
-        bar.draw(size, copy.is_none());
+        let is_empty = copy.is_none();
         if let Some(copy) = copy {
             // OpenGL counts rows from the bottom.
             let height = size.height.saturating_sub(bar.height());
             let below = Size2D::new(size.width, height).to_i32();
             copy(&window.glow_gl_api(), Rect::new(Point2D::zero(), below));
         }
+        // After the page, because a part of it can be over the page.
+        bar.draw(size, is_empty);
         window.present();
     }
 
@@ -655,6 +666,15 @@ fn page_size(window: PhysicalSize<u32>, bar: u32) -> PhysicalSize<u32> {
 fn address(tab: &Tab<WebView>) -> Option<Url> {
     let page = tab.page.as_ref()?;
     page.url().or_else(|| tab.opened.clone())
+}
+
+/// How the page in a tab was encrypted. The engine can already know of the next page, so this has to
+/// be about the site that the address says.
+fn connection(tab: &Tab<WebView>) -> Option<Connection> {
+    let page = tab.page.as_ref()?;
+    let shown = page.url().filter(|url| url.scheme() == "https")?;
+    let (answered, connection) = connections::of(page.id())?;
+    (answered.as_url().origin() == shown.origin()).then_some(connection)
 }
 
 fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
@@ -848,6 +868,10 @@ impl ApplicationHandler<Wake> for App {
                 let down = browser.buttons_down.get();
                 let action = match state {
                     ElementState::Pressed => {
+                        // The bar may have come or gone under a pointer that stands still.
+                        if down == 0 {
+                            browser.part.set(browser.part_under_pointer());
+                        }
                         browser.buttons_down.set(down + 1);
                         MouseButtonAction::Down
                     }

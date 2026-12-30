@@ -73,9 +73,19 @@ impl Bar {
         })
     }
 
-    /// In pixels.
+    /// In pixels. Pages are only drawn below that.
     pub fn height(&self) -> u32 {
-        height(self.window.scale_factor())
+        self.pixels(view::HEIGHT)
+    }
+
+    /// Where the bar ends now, which can be further down, over the page.
+    pub fn end(&self) -> u32 {
+        let [_, end] = self.view.heights();
+        self.pixels(end)
+    }
+
+    fn pixels(&self, points: f32) -> u32 {
+        (f64::from(points) * self.window.scale_factor()).round() as u32
     }
 
     pub fn has_keyboard(&self) -> bool {
@@ -124,9 +134,12 @@ impl Bar {
         (orders, moves)
     }
 
-    /// Draws the bar, and the empty page below it if `is_empty`. The window has to be ready for that.
+    /// Draws the bar over the page, or the empty page too if `is_empty`. The window has to be ready
+    /// for that.
     pub fn draw(&mut self, window: PhysicalSize<u32>, is_empty: bool) {
-        let size = PhysicalSize::new(window.width, self.height().min(window.height));
+        let [height, _] = self.view.heights();
+        let height = self.pixels(height).min(window.height);
+        let size = PhysicalSize::new(window.width, height);
         if self.size != size {
             self.size = size;
             self.picture.resize(size);
@@ -146,12 +159,8 @@ impl Bar {
         }
         self.changed = Rangef::NOTHING;
         let rest = is_empty.then(|| look::Look::when(self.view.is_dark).page);
-        self.picture.draw(window, rest);
+        self.picture.draw(window, self.end().min(height), rest);
     }
-}
-
-fn height(scale: f64) -> u32 {
-    (f64::from(view::HEIGHT) * scale).round() as u32
 }
 
 /// The rows of pixels that this part from top to bottom touches.

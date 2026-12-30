@@ -7,7 +7,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 ## What works
 
 - Tabs, and pages with mouse, scrolling and keyboard input
-- An address bar that always shows which site you are on, and warns if the connection isn't secure. Words that aren't an address are searched for with DuckDuckGo.
+- An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
 - When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
 

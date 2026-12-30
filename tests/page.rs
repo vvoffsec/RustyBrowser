@@ -15,6 +15,10 @@ use std::time::{Duration, Instant};
 use headers::{HeaderMapExt, SecWebsocketAccept, SecWebsocketKey};
 use http::HeaderMap;
 #[cfg(target_os = "linux")]
+use rustls::pki_types::pem::PemObject;
+#[cfg(target_os = "linux")]
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+#[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
@@ -6505,6 +6509,151 @@ fn a_crash_in_a_tab_leaves_the_others_alone() {
         let seen = titles.wait_for(|title| title.contains("first got ()"));
         assert!(seen.last().unwrap().contains("first got ()"), "{seen:?}");
     });
+}
+
+/// Shows an empty page in this color over TLS, with one way to exchange keys. A key that goes down
+/// there leads to `next`, and a click changes the color.
+#[cfg(target_os = "linux")]
+fn serve_securely(
+    exchange: &'static dyn rustls::crypto::SupportedKxGroup,
+    color: &str,
+    next: &str,
+) -> String {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![exchange];
+    // An Ed25519 key that is no secret.
+    let mut key = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
+    key.extend([1; 32]);
+    let certificate = CertificateDer::from_pem_slice(include_bytes!("tls.crt")).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], PrivatePkcs8KeyDer::from(key).into())
+        .unwrap();
+    let config = Arc::new(config);
+    let page = format!(
+        r#"<body style="background: {color}"><script>
+        onkeydown = () => location = "{next}";
+        onmousedown = () => document.body.style.background = "magenta";</script>"#
+    );
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
+    );
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("https://{}/", server.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for connection in server.incoming().map_while(Result::ok) {
+            let (config, answer) = (config.clone(), answer.clone());
+            std::thread::spawn(move || {
+                let tls = rustls::ServerConnection::new(config).unwrap();
+                let mut connection = BufReader::new(rustls::StreamOwned::new(tls, connection));
+                let mut line = String::new();
+                // The browser may also connect without asking for anything.
+                while connection
+                    .read_line(&mut line)
+                    .is_ok_and(|length| length > 2)
+                {
+                    line.clear();
+                }
+                let _ = connection.get_mut().write_all(answer.as_bytes());
+                connection.get_mut().conn.send_close_notify();
+                let _ = connection.get_mut().flush();
+            });
+        }
+    });
+    address
+}
+
+/// The color of the page in the middle of the window, how high the bar is there, and the colors of
+/// the lock.
+#[cfg(target_os = "linux")]
+fn page_and_lock(
+    display: &impl Connection,
+    root: u32,
+    process: u32,
+) -> ([u8; 3], usize, Vec<[u8; 3]>) {
+    const WIDTH: usize = 400;
+    let Some(window) = window_of(display, root, process) else {
+        return Default::default();
+    };
+    // All in one picture, because the next one can show another page.
+    let format = ImageFormat::Z_PIXMAP;
+    let picture = display.get_image(format, window, 124, 0, WIDTH as u16, 300, !0);
+    let Ok(picture) = picture.unwrap().reply() else {
+        return Default::default();
+    };
+    let picture = picture.data;
+    let color = |x: usize, y: usize| {
+        // Blue, green, red and an unused byte.
+        let pixel = &picture[(y * WIDTH + x) * 4..];
+        [pixel[2], pixel[1], pixel[0]]
+    };
+    let page = color(WIDTH - 1, 299);
+    let bar = (0..299).rfind(|y| color(WIDTH - 1, *y) != page);
+    let lock = (50..70).flat_map(|y| (0..20).map(move |x| (x, y)));
+    let lock = lock.map(|(x, y)| color(x, y)).collect();
+    (page, bar.map_or(0, |row| row + 1), lock)
+}
+
+/// The lock is about the page that is shown, also after going back, and a click on it opens the
+/// drawer.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_lock_shows_how_a_page_was_encrypted() {
+    use rustls::crypto::aws_lc_rs::kx_group::{X25519, X25519MLKEM768};
+    const GREEN: [u8; 3] = [0x1b, 0x6a, 0x43];
+    const BLUE: [u8; 3] = [0x1f, 0x3b, 0x82];
+    let post_quantum = serve_securely(X25519MLKEM768, "yellow", "about:blank");
+    let classic = serve_securely(X25519, "lime", &post_quantum);
+    let temporary = temporary_folder("lock");
+    let certificate = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/tls.crt");
+    let mut command = Browser::command(&classic, &temporary);
+    let mut browser = Browser::start(command.env("SSL_CERT_FILE", certificate));
+    let _ = browser.crashes();
+    // The server would start again whenever the last one leaves.
+    let (display, root) = browser.1.connect();
+    let look = || page_and_lock(&display, root, browser.0.id());
+    // Never the lock of one page over the other one.
+    let wait_for = |page: [u8; 3], lock: [u8; 3], other: [u8; 3]| {
+        let start = Instant::now();
+        loop {
+            let (now, bar, mut colors) = look();
+            colors.dedup();
+            if now == page {
+                assert!(!colors.contains(&other), "the wrong lock");
+                if colors.contains(&lock) && bar == BAR as usize {
+                    return;
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{now:?} {bar} {colors:?}"
+            );
+        }
+    };
+    const YELLOW: [u8; 3] = [255, 255, 0];
+    const MAGENTA: [u8; 3] = [255, 0, 255];
+    wait_for(LIME, GREEN, BLUE);
+    write(&browser, &[], "1");
+    wait_for(YELLOW, BLUE, GREEN);
+    // Clicks in the drawer and below it both close it, and only the second one is for the page.
+    for (y, page) in [(BAR + 15, YELLOW), (400, MAGENTA)] {
+        click(&browser, 134, 60);
+        let start = Instant::now();
+        while look().1 < BAR as usize + 30 {
+            assert!(start.elapsed() < Duration::from_secs(60), "no drawer");
+        }
+        click(&browser, 500, y);
+        wait_for(page, BLUE, GREEN);
+    }
+    // Back.
+    click(&browser, 24, 60);
+    wait_for(LIME, GREEN, BLUE);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
 }
 
 /// Looks at the window for this long. Returns each new pair of a site, as a picture of its name, and

@@ -43,6 +43,7 @@ use rustls::crypto::SupportedKxGroup;
 use rustls::crypto::aws_lc_rs::kx_group::{
     SECP256R1, SECP256R1MLKEM768, SECP384R1, SECP384R1MLKEM1024, X25519, X25519MLKEM768,
 };
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 // Brings the list of domains that are shared by several people.
@@ -814,7 +815,7 @@ fn serve_securely_with(
     // An Ed25519 key that is no secret.
     let mut key = b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20".to_vec();
     key.extend([1; 32]);
-    let certificate = CertificateDer::from_slice(include_bytes!("tls.der"));
+    let certificate = CertificateDer::from_pem_slice(include_bytes!("tls.crt")).unwrap();
     let acceptor = |key_exchanges: &&[&'static dyn SupportedKxGroup]| {
         let mut provider = rustls::crypto::aws_lc_rs::default_provider();
         provider.kx_groups = key_exchanges.to_vec();

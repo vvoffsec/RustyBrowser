@@ -5370,6 +5370,7 @@ dependencies = [
  "servo",
  "servo-base",
  "servo-config",
+ "servo-constellation",
  "servo-constellation-traits",
  "servo-embedder-traits",
  "servo-fonts",

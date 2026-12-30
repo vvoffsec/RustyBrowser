@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 
+use constellation::connections::Connection;
 use egui::accesskit::Role;
 use egui::text_selection::CCursorRange;
 use egui::widgets::text_edit::TextEditState;
 use egui::{
     Align2, Color32, CornerRadius, Event, FontId, Frame, FullOutput, Id, Key, Margin, Painter,
-    PointerButton, Pos2, RawInput, Rect, Response, Sense, Stroke, TextEdit, Ui, UiBuilder, Vec2,
-    WidgetInfo, pos2, vec2,
+    PointerButton, Pos2, RawInput, Rect, Response, Sense, Shape, Stroke, TextEdit, Ui, UiBuilder,
+    Vec2, WidgetInfo, pos2, vec2,
 };
 use url::Url;
 
@@ -22,6 +23,7 @@ const TABS: f32 = 38.0;
 const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
 const BUTTON: f32 = 32.0;
+const HIGHEST_DRAWER: f32 = 200.0;
 /// In letters. Laying out much more would take long, and a page can have an address of any length.
 const LONGEST: usize = 4096;
 const FONT: FontId = FontId::proportional(15.0);
@@ -48,6 +50,8 @@ pub struct Shown {
     /// Of the page in front. Only the browser process knows this for sure, so it never comes from
     /// what a page says about itself.
     pub address: Option<Url>,
+    /// Of the connection that this page came through. Nothing if it isn't known.
+    pub connection: Option<Connection>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub has_vault: bool,
@@ -80,6 +84,14 @@ pub struct View {
     /// How far the line has come that shows that a page is loading, and how well it can be seen.
     line: Tween,
     line_ink: Tween,
+    /// What the person asked about by clicking the lock: the site, and how its page was encrypted.
+    asked: Option<(String, Connection)>,
+    /// How far the answer has come out from behind the bar.
+    drawer: Tween,
+    /// How high it is when it's open. Zero while there is none.
+    drawer_height: f32,
+    /// How far down the bar can be seen, with the drawer.
+    reach: f32,
 }
 
 impl View {
@@ -104,6 +116,10 @@ impl View {
             caret: None,
             line: Tween::resting(1.0),
             line_ink: Tween::resting(0.0),
+            asked: None,
+            drawer: Tween::resting(0.0),
+            drawer_height: 0.0,
+            reach: HEIGHT,
         }
     }
 
@@ -119,6 +135,12 @@ impl View {
     /// Whether keys go to the bar. A page can never change that.
     pub fn has_keyboard(&self) -> bool {
         self.typed.is_some() || self.context.memory(|memory| memory.focused().is_some())
+    }
+
+    /// How high the picture is, in points, and how much of it can be seen. The rest is still behind
+    /// the bar.
+    pub fn heights(&self) -> [f32; 2] {
+        [HEIGHT + self.drawer_height, self.reach]
     }
 
     /// Lets the person type an address, with `text` selected, so that it's replaced.
@@ -156,7 +178,7 @@ impl View {
     pub fn show(&mut self, mut input: RawInput, shown: &Shown) -> (FullOutput, Vec<Order>) {
         let width = input.screen_rect.map_or(0.0, |rect| rect.width());
         let all = Rect::from_min_size(Pos2::ZERO, vec2(width, HEIGHT));
-        input.screen_rect = Some(all);
+        input.screen_rect = Some(all.with_max_y(HEIGHT + HIGHEST_DRAWER));
         // The picture with all letters starts small, and grows when it's needed.
         input.max_texture_side = Some(2048);
         self.context
@@ -173,6 +195,7 @@ impl View {
             let edge = Stroke::new(1.0, look.line);
             ui.painter().hline(all.x_range(), all.bottom() - 0.5, edge);
             self.show_line(ui, all, shown);
+            self.show_drawer(ui, all, shown);
         });
         self.front = shown.front;
         self.width = width;
@@ -286,12 +309,15 @@ impl View {
         let look = Look::of(ui);
         let address = shown.address.as_ref();
         let id = ui.make_persistent_id("address");
+        look::field_frame(ui, rect, false, false);
+        let lock = self.show_lock(ui, rect, shown);
         let response = ui
             .interact(rect, id, Sense::focusable_noninteractive())
             .on_hover_cursor(egui::CursorIcon::Text);
-        look::field_frame(ui, rect, false, false);
         // Not a click, because its end would take the selection from the field that comes here.
+        let is_on_lock = lock.is_some_and(|lock| ui.rect_contains_pointer(lock));
         let is_pressed = response.contains_pointer()
+            && !is_on_lock
             && ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
         if is_pressed || response.gained_focus() {
             self.edit(address.map_or("", Url::as_str));
@@ -305,27 +331,34 @@ impl View {
         };
         let text = format!("{}{}{}", address.before, address.site, address.after);
         response.widget_info(|| {
-            let warning = if address.is_secure {
-                ""
-            } else {
-                ", not secure"
-            };
-            let name = format!("Address: {text}{warning}");
+            let mut name = format!("Address: {text}");
+            if !address.is_secure {
+                name += ", not secure";
+            }
             WidgetInfo::labeled(Role::Button, true, name)
         });
+        // The site comes first in a narrow window.
+        let has_room = rect.width() > 320.0;
         if !address.is_secure {
             let galley = painter.layout_no_wrap(
                 "Not secure".into(),
                 FontId::proportional(13.0),
                 look.warning_text,
             );
-            let size = galley.size() + vec2(14.0, 6.0);
+            let before = if has_room { 23.0 } else { 7.0 };
+            let size = galley.size() + vec2(before + 7.0, 6.0);
             let left = rect.left_center() + vec2(6.0, -size.y / 2.0);
             let tile = Rect::from_min_size(left, size);
             ui.painter().rect_filled(tile, 5, look.warning_fill);
+            if has_room {
+                let lock = tile.left_center() + vec2(13.0, 0.0);
+                open_lock(ui.painter(), lock, look.warning_text);
+            }
             ui.painter()
-                .galley(tile.min + vec2(7.0, 3.0), galley, look.warning_text);
+                .galley(tile.min + vec2(before, 3.0), galley, look.warning_text);
             inside.min.x = tile.right() + 8.0;
+        } else if let Some(lock) = lock {
+            inside.min.x = lock.right() + 5.0;
         }
         let lay_out = |text: String, color| painter.layout_no_wrap(text, FONT, color);
         let before = lay_out(address.before, look.muted);
@@ -400,6 +433,78 @@ impl View {
         }
     }
 
+    /// Returns where the lock is, if the page was encrypted.
+    fn show_lock(&mut self, ui: &Ui, field: Rect, shown: &Shown) -> Option<Rect> {
+        let connection = shown.connection?;
+        let address = shown.address.as_ref().map(Address::of)?;
+        if !address.is_secure {
+            return None;
+        }
+        let center = field.left_center() + vec2(18.0, 0.0);
+        let look = Look::of(ui);
+        let blue = post_quantum(ui.visuals().dark_mode);
+        let name = name(connection);
+        let sign = |painter: &Painter, at, _| match connection {
+            Connection::Encrypted => look::icon(painter, Icon::Lock, at, 14.0, look.good_text),
+            Connection::PostQuantum => lattice_lock(painter, at, blue),
+        };
+        let response = small_sign_button(ui, lock(), center, 26.0, name, true, sign);
+        if response.clicked() {
+            if self.asked.is_some() && response.has_focus() {
+                response.surrender_focus();
+            } else {
+                self.asked = Some((address.site, connection));
+                response.request_focus();
+            }
+        }
+        Some(response.rect)
+    }
+
+    /// Says below the bar what the lock means, over the page. It goes away with the keyboard, such
+    /// as after a click somewhere else.
+    fn show_drawer(&mut self, ui: &Ui, all: Rect, shown: &Shown) {
+        let is_same = |(site, connection): &(String, Connection)| {
+            shown.connection == Some(*connection)
+                && (shown.address.as_ref()).is_some_and(|it| Address::of(it).site == *site)
+        };
+        // An answer about another page would be a wrong one.
+        if !self.asked.as_ref().is_some_and(is_same) {
+            self.asked = None;
+            self.drawer = Tween::resting(0.0);
+        }
+        let has_focus = ui.memory(|memory| memory.has_focus(lock()));
+        let is_open = self.asked.is_some() && has_focus;
+        let open = f32::from(u8::from(is_open));
+        let open = self.drawer.follow(ui, open, motion::CHANGE);
+        if open == 0.0 && !is_open {
+            self.asked = None;
+        }
+        let Some((_, connection)) = self.asked else {
+            (self.drawer_height, self.reach) = (0.0, HEIGHT);
+            return;
+        };
+        let look = Look::of(ui);
+        let left = 126.0;
+        let painter = ui.painter();
+        let text = painter.layout(
+            blurb(connection).into(),
+            FontId::proportional(14.0),
+            look.text,
+            (all.width() - left - 16.0).clamp(100.0, 860.0),
+        );
+        self.drawer_height = (text.size().y + 24.0).min(HIGHEST_DRAWER).ceil();
+        let size = vec2(all.width(), self.drawer_height);
+        let drawer = Rect::from_min_size(all.left_bottom(), size);
+        ui.interact(drawer, lock().with("answer"), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Label, true, blurb(connection)));
+        painter.rect_filled(drawer, 0, look.page);
+        painter.galley(drawer.min + vec2(left, 12.0), text, look.text);
+        // The rest of it is still behind the bar.
+        self.reach = HEIGHT + self.drawer_height * open;
+        let edge = Stroke::new(1.0, look.line);
+        painter.hline(all.x_range(), self.reach - 0.5, edge);
+    }
+
     /// The line at the bottom goes most of the way while a page loads, and the rest once it's there.
     fn show_line(&mut self, ui: &Ui, all: Rect, shown: &Shown) {
         let is_loading = (shown.tabs.iter()).any(|tab| tab.number == shown.front && tab.is_loading);
@@ -431,9 +536,34 @@ impl View {
     }
 }
 
+/// A certificate still has an older signature, so this only speaks for the encryption.
+fn name(connection: Connection) -> &'static str {
+    match connection {
+        Connection::Encrypted => "Normal encryption",
+        Connection::PostQuantum => "Post-quantum encryption",
+    }
+}
+
+fn blurb(connection: Connection) -> &'static str {
+    match connection {
+        Connection::Encrypted => {
+            "This website uses normal encryption. Nobody on the way can read or change what you \
+             send and receive."
+        }
+        Connection::PostQuantum => {
+            "This website uses post-quantum encryption. Not even a future quantum computer should \
+             be able to read what you send and receive."
+        }
+    }
+}
+
 /// The text field with the address.
 fn field() -> Id {
     Id::unique("typed address")
+}
+
+fn lock() -> Id {
+    Id::unique("lock")
 }
 
 fn draw_hint(ui: &Ui, painter: &Painter, inside: Rect) {
@@ -532,7 +662,7 @@ fn small_sign_button(
     size: f32,
     name: &str,
     is_enabled: bool,
-    sign: Sign,
+    sign: impl FnOnce(&Painter, Pos2, Color32),
 ) -> Response {
     let look = Look::of(ui);
     let rect = Rect::from_center_size(center, Vec2::splat(size));
@@ -589,4 +719,54 @@ fn reload(painter: &Painter, center: Pos2, ink: Color32) {
         .collect();
     let corner = [(5.8, -6.4), (5.8, -2.1), (1.5, -2.1)];
     draw_lines(painter, center, ink, &[&round, &corner]);
+}
+
+/// For a page that anybody on the way can read. The shackle has come out on one side.
+fn open_lock(painter: &Painter, center: Pos2, ink: Color32) {
+    let body = Rect::from_center_size(center + vec2(-1.0, 2.5), vec2(9.0, 7.0));
+    painter.rect_filled(body, 1.3, ink);
+    let shackle = [
+        (0.6, -1.0),
+        (0.6, -4.0),
+        (1.4, -5.6),
+        (3.2, -6.3),
+        (5.0, -5.6),
+        (5.8, -4.0),
+        (5.8, -2.0),
+    ];
+    draw_lines(painter, center, ink, &[&shackle]);
+}
+
+/// The new ways to exchange keys hide them in a lattice, so this lock is one of its cells.
+fn lattice_lock(painter: &Painter, center: Pos2, ink: Color32) {
+    let middle = center + vec2(0.0, 2.2);
+    let corners = [
+        (4.4, 0.0),
+        (2.2, 3.8),
+        (-2.2, 3.8),
+        (-4.4, 0.0),
+        (-2.2, -3.8),
+        (2.2, -3.8),
+    ];
+    let corners = corners.map(|(x, y)| middle + vec2(x, y)).to_vec();
+    painter.add(Shape::closed_line(corners, Stroke::new(3.4, ink)));
+    let shackle = [
+        (-2.7, -3.0),
+        (-2.7, -5.2),
+        (-1.8, -6.9),
+        (0.0, -7.6),
+        (1.8, -6.9),
+        (2.7, -5.2),
+        (2.7, -3.0),
+    ];
+    draw_lines(painter, center, ink, &[&shackle]);
+}
+
+/// Dark blue, or as close to it as can be seen on a dark ground.
+fn post_quantum(is_dark: bool) -> Color32 {
+    if is_dark {
+        Color32::from_rgb(0x8c, 0xae, 0xf5)
+    } else {
+        Color32::from_rgb(0x1f, 0x3b, 0x82)
+    }
 }
