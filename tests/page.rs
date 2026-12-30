@@ -1497,6 +1497,78 @@ fn nothing_holds_up_the_way_back() {
         |browser| [LEFT, RIGHT].map(|arrow| press(browser, arrow, 1)),
     );
     assert_eq!(shown, [GREEN, RED]);
+
+    // The frame covers the page, and its first page isn't kept.
+    const FRAME: (&str, &str, &str) = (
+        "/slow",
+        "Content-Type: text/html",
+        r#"<body style="background: lime"><script>
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => {
+            if (!sessionStorage.frame) {
+                sessionStorage.frame = "yes";
+                location = "/next";
+            }
+        }, 200);</script>"#,
+    );
+    const NEXT: (&str, &str, &str) = (
+        "/next",
+        "Content-Type: text/html",
+        r#"<body style="background: red"><script>SAY onload = () => say("end");</script>"#,
+    );
+    const AROUND: (&str, &str, &str) = (
+        "/",
+        "Content-Type: text/html",
+        r#"<style>iframe { position: fixed; inset: 0; border: 0; width: 100%; height: 100% }
+        </style><iframe src="/slow"></iframe>"#,
+    );
+    let (_, shown) = say_and_look("back-in-a-frame", &[AROUND, FRAME, NEXT], |browser| {
+        press(browser, LEFT, 1)
+    });
+    assert_eq!(shown, GREEN, "the page before in the frame");
+
+    // The step back also changes the frame of the page that is left, and that never answers.
+    let (_, shown) = say_and_look(
+        "back-with-a-frame",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body style="background: lime"><script>
+                onpageshow = ({ persisted }) => setTimeout(() => {
+                    if (persisted) {
+                        history.forward();
+                    } else {
+                        location = "/around";
+                    }
+                }, 500);</script>"#,
+            ),
+            (
+                "/around",
+                "Content-Type: text/html",
+                r#"<body style="background: red"><iframe src="/only-once"></iframe><script>
+                onmessage = () => history.go(-2);</script>"#,
+            ),
+            (
+                "/only-once",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                onbeforeunload = () => {};
+                onload = () => setTimeout(() => {
+                    say("only-once").then(() => location = "/inner");
+                }, 200);</script>"#,
+            ),
+            (
+                "/inner",
+                "Content-Type: text/html",
+                r#"<script>SAY onload = () => {
+                    say("end").then(() => parent.postMessage("", "*"));
+                };</script>"#,
+            ),
+        ],
+        |browser| press(browser, LEFT, 0),
+    );
+    assert_eq!(shown, RED, "a frame held up the next step");
 }
 
 #[test]

@@ -4779,6 +4779,8 @@ where
         // If replace is true, the current entry is replaced instead of a new entry being added.
         let (browsing_context_id, opener) = match self.pipelines.get(&source_id) {
             Some(pipeline) => (pipeline.browsing_context_id, pipeline.opener),
+            // The page may have crashed. The person can go somewhere else all the same.
+            None if starter == LoadStarter::Embedder => (BrowsingContextId::from(webview_id), None),
             None => {
                 warn!("{}: Loaded after closure", source_id);
                 return None;
@@ -4811,7 +4813,9 @@ where
             },
         };
 
-        if self.get_activity(source_id) != DocumentActivity::FullyActive {
+        if starter == LoadStarter::Page &&
+            self.get_activity(source_id) != DocumentActivity::FullyActive
+        {
             // Disregard this load if the navigating pipeline is not actually
             // active. This could be caused by a delayed navigation (eg. from
             // a timer) or a race between multiple navigations (such as an
@@ -4861,17 +4865,17 @@ where
                         webview.remove_pending_changes_for_browsing_context_id(browsing_context_id)
                     })
                     .unwrap_or_default();
+                let mut replace = (history_handling == NavigationHistoryBehavior::Replace)
+                    .then_some(NeedsToReload::No(pipeline_id));
                 for change in superseded_pending_changes {
                     self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+                    // Without the crash page, this load takes the place of the page that crashed.
+                    if !self.pipelines.contains_key(&pipeline_id) {
+                        replace = change.replace;
+                    }
                 }
 
                 // Create the new pipeline
-
-                let replace = if history_handling == NavigationHistoryBehavior::Replace {
-                    Some(NeedsToReload::No(pipeline_id))
-                } else {
-                    None
-                };
 
                 let new_pipeline_id = PipelineId::new();
                 // Report the navigation before creating the pipeline.
@@ -5216,8 +5220,8 @@ where
 
         // A load that is still on its way must not undo this step. A page only ends loads that a
         // page asked for.
+        let whole_tab = BrowsingContextId::from(webview_id);
         if let Some(webview) = self.webviews.get(&webview_id) {
-            let whole_tab = BrowsingContextId::from(webview_id);
             let is_left = browsing_context_changes.contains_key(&whole_tab);
             let mut loads_to_end = vec![];
             for change in &webview.pending_changes {
@@ -5227,7 +5231,13 @@ where
                     .as_ref()
                     .filter(|entry| entry.alive_pipeline_id().is_none());
                 let ends = match traversal_request.source {
-                    HistoryTraversalSource::Embedder => is_whole_tab || entry.is_some(),
+                    HistoryTraversalSource::Embedder => {
+                        is_whole_tab ||
+                            matches!(entry, Some(NeedsToReload::Yes(id, _)) if
+                                url_to_load.contains_key(id) ||
+                                    browsing_context_changes
+                                        .contains_key(&change.browsing_context_id))
+                    },
                     HistoryTraversalSource::Script => {
                         is_whole_tab &&
                             is_left &&
@@ -5251,6 +5261,8 @@ where
             }
         }
 
+        // If the whole tab goes to another page, nobody waits for the frames of the one before.
+        let is_left = browsing_context_changes.contains_key(&whole_tab);
         let pipelines_awaiting_activation: FxHashSet<_> = browsing_context_changes
             .drain()
             .filter_map(|(browsing_context_id, mut pipeline_reloader)| {
@@ -5263,6 +5275,7 @@ where
                     browsing_context_id,
                     pipeline_reloader,
                 )
+                .filter(|_| !is_left || browsing_context_id == whole_tab)
             })
             .collect();
 
@@ -6511,7 +6524,11 @@ where
                 change.browsing_context_id,
                 webview_id,
                 pipeline_id,
-                UpdatePipelineIdReason::Navigation,
+                // The page around it doesn't know about loads that the history started.
+                match change.replace {
+                    Some(NeedsToReload::Yes(..)) => UpdatePipelineIdReason::Traversal,
+                    _ => UpdatePipelineIdReason::Navigation,
+                },
             );
             let _ = parent_pipeline.event_loop.send(msg);
         }
