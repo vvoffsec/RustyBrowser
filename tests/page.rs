@@ -2124,6 +2124,10 @@ enum Step {
     Sandboxed(&'static str),
     /// Sends the browser on to another address.
     Moved(&'static str),
+    /// Says that there is nothing to show, so the page before stays.
+    Nothing,
+    /// A page that comes after ten seconds.
+    Late(&'static str),
 }
 
 /// Opens `/page/first` and gives each page that the browser asks for the next step, whatever its
@@ -2182,8 +2186,12 @@ fn follow_steps(
                         if let Step::Sandboxed(_) = step {
                             status += "\r\nContent-Security-Policy: sandbox allow-scripts";
                         }
+                        if let Step::Late(_) = step {
+                            std::thread::sleep(Duration::from_secs(10));
+                        }
                         match step {
-                            Step::Page(script) | Step::Sandboxed(script) => {
+                            Step::Nothing => status = "204 No Content".into(),
+                            Step::Page(script) | Step::Sandboxed(script) | Step::Late(script) => {
                                 body = STEP
                                     .replace("NUMBER", &number.to_string())
                                     .replace("SCRIPT", script)
@@ -2318,6 +2326,49 @@ fn a_page_that_moved_does_not_pass_its_history_on() {
         "5,FIRST/page/first,3,null",
     ];
     check_steps("back", &steps, &expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_step_that_leads_nowhere_keeps_the_history() {
+    // The first page has nothing to show when someone goes back to it, so the third one stays.
+    let steps = [
+        Step::Page("onbeforeunload = () => {}; location = '/page/second'"),
+        Step::Page("location = '/page/third'"),
+        Step::Page("history.go(-2); await wait(3000); location = '/page/fourth'"),
+        Step::Nothing,
+        SAY,
+    ];
+    let said = follow_steps("nowhere", "localhost", false, &steps, 1);
+    assert_eq!(said, ["5,FIRST/page/fourth,4,null"]);
+
+    // The page that someone leaves crashes before the other one comes.
+    let steps = [
+        Step::Page("onbeforeunload = () => {}; location = 'OTHER/page/second'"),
+        Step::Page("await wait(1000); history.back(); await wait(500); CRASH"),
+        Step::Late("say()"),
+    ];
+    let said = follow_steps("crash-on-leaving", "127.0.0.1", false, &steps, 1);
+    assert_eq!(said, ["3,FIRST/page/first,2,null"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_that_is_not_kept_opens_again_after_a_quick_return() {
+    // It's still busy with its end when someone is back already.
+    let first = "onbeforeunload = () => {};
+         onpagehide = () => { const end = Date.now() + 2000; while (Date.now() < end); };
+         location = 'OTHER/page/second';";
+    let steps = [
+        Step::Page(first),
+        Step::Page("onpageshow = say; history.back()"),
+        Step::Page("await say(); history.forward()"),
+    ];
+    let expected = ["3,FIRST/page/first,2,null", "2,OTHER/page/second,2,null"];
+    for in_frame in [false, true] {
+        let said = follow_steps("quick-return", "127.0.0.1", in_frame, &steps, 2);
+        assert_eq!(said, expected, "in a frame: {in_frame}");
+    }
 }
 
 #[test]

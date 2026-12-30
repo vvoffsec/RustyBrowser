@@ -10,7 +10,7 @@ use std::sync::Arc;
 use embedder_traits::ViewportDetails;
 use log::debug;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId};
-use servo_constellation_traits::LoadData;
+use servo_constellation_traits::{LoadData, TraversalDirection};
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::NewBrowsingContextInfo;
@@ -44,6 +44,40 @@ impl JointSessionHistory {
         debug!("pushing a past entry; removing future");
         self.past.push(diff);
         std::mem::take(&mut self.future)
+    }
+
+    /// The way back to the page that the browsing context still shows, if a step has moved the
+    /// history away from it.
+    pub fn way_to(
+        &self,
+        context_id: BrowsingContextId,
+        shown: PipelineId,
+    ) -> Option<TraversalDirection> {
+        let leads_to_shown = |diff: &SessionHistoryDiff, is_forward| match diff {
+            SessionHistoryDiff::BrowsingContext {
+                browsing_context_id,
+                old_reloader,
+                new_reloader,
+            } => {
+                let entry = if is_forward {
+                    new_reloader
+                } else {
+                    old_reloader
+                };
+                *browsing_context_id == context_id && entry.pipeline_id() == shown
+            }
+            _ => false,
+        };
+        let steps = |diffs: &[SessionHistoryDiff], is_forward| {
+            let before = diffs
+                .iter()
+                .rev()
+                .position(|diff| leads_to_shown(diff, is_forward))?;
+            Some(before + 1)
+        };
+        steps(&self.future, true)
+            .map(TraversalDirection::Forward)
+            .or_else(|| steps(&self.past, false).map(TraversalDirection::Back))
     }
 
     /// Drops the oldest entries if there are more than `most`.
@@ -236,6 +270,12 @@ impl fmt::Display for NeedsToReload {
 }
 
 impl NeedsToReload {
+    pub fn pipeline_id(&self) -> PipelineId {
+        match *self {
+            NeedsToReload::No(pipeline_id) | NeedsToReload::Yes(pipeline_id, _) => pipeline_id,
+        }
+    }
+
     pub fn alive_pipeline_id(&self) -> Option<PipelineId> {
         match *self {
             NeedsToReload::No(pipeline_id) => Some(pipeline_id),
@@ -459,6 +499,27 @@ mod tests {
                 ),
             })
             .collect()
+    }
+
+    #[test]
+    fn the_way_back_to_the_shown_page_is_known() {
+        PipelineNamespace::install(PipelineNamespaceId(6));
+        let [first, second, third, in_frame] = [(); 4].map(|()| PipelineId::new());
+        let tab = TEST_BROWSING_CONTEXT_ID;
+        let mut history = JointSessionHistory::new();
+        history.past = vec![open(tab, first, second)];
+        history.future = vec![
+            open(tab, second, third),
+            hash(BrowsingContextId::new(), in_frame),
+        ];
+        let way_to = |shown| history.way_to(tab, shown);
+        assert!(matches!(way_to(first), Some(TraversalDirection::Back(1))));
+        assert!(way_to(second).is_none());
+        assert!(matches!(
+            way_to(third),
+            Some(TraversalDirection::Forward(2))
+        ));
+        assert!(way_to(in_frame).is_none());
     }
 
     #[test]

@@ -1534,8 +1534,19 @@ where
                 let ctx_id = BrowsingContextId::from(webview_id);
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
+                    // The first page of the tab is still loading.
                     None => {
-                        return warn!("{}: LoadUrl for unknown browsing context", webview_id);
+                        let change = self.webviews.get_mut(&webview_id).and_then(|webview| {
+                            webview
+                                .remove_pending_changes_for_browsing_context_id(ctx_id)
+                                .pop()
+                        });
+                        return match change {
+                            Some(change) => self.open_other_first_page(change, load_data),
+                            None => {
+                                warn!("{}: LoadUrl for unknown browsing context", webview_id)
+                            },
+                        };
                     },
                 };
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
@@ -3438,6 +3449,12 @@ where
                 continue;
             };
             let webview_id = self.pipelines[&pipeline_id].webview_id;
+            let browsing_context_id = self.pipelines[&pipeline_id].browsing_context_id;
+            if let Some(context) = self.browsing_contexts.get_mut(&browsing_context_id) &&
+                context.pipeline_id == pipeline_id
+            {
+                context.closed = Some(closed.clone());
+            }
             self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
             // The pipeline is now unreachable, so we should consider it gone. We should
             // not try to send any subsequent messages to this pipeline. all() here ensures
@@ -3573,7 +3590,11 @@ where
             );
         }
 
-        // Another page that was loading would block a reload if it never opens.
+        // The person is about to see the page that they asked for.
+        if self.is_loading_for_person(webview_id) {
+            return;
+        }
+        // The page that crashed doesn't go anywhere else any more.
         let superseded_pending_changes = self
             .webviews
             .get_mut(&webview_id)
@@ -3795,7 +3816,9 @@ where
         });
         let target = target
             .filter(|page| self.get_activity(*page) == DocumentActivity::FullyActive)
-            .and_then(|page| self.pipelines.get(&page));
+            .and_then(|page| self.pipelines.get(&page))
+            // Right after a change of tabs, the page before can still be the one under the mouse.
+            .filter(|page| page.webview_id == webview_id);
         let Some((webview, pipeline)) = self.webviews.get_mut(&webview_id).zip(target) else {
             warn!("Got input event that is for no page in {webview_id:?}");
             self.constellation_to_embedder_proxy.send(
@@ -3876,6 +3899,40 @@ where
 
         self.system_font_service
             .prefetch_font_keys_for_painter(PainterId::from(webview_id));
+    }
+
+    /// Opens a page in a new tab instead of the first one, which `change` stands for.
+    fn open_other_first_page(&mut self, change: SessionHistoryChange, load_data: LoadData) {
+        let opener = self
+            .pipelines
+            .get(&change.new_pipeline_id)
+            .and_then(|pipeline| pipeline.opener);
+        self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+
+        let change = SessionHistoryChange {
+            new_pipeline_id: PipelineId::new(),
+            replace: None,
+            ..change
+        };
+        let is_private = change
+            .new_browsing_context_info
+            .as_ref()
+            .is_some_and(|info| info.is_private);
+        self.new_pipeline(
+            change.new_pipeline_id,
+            change.browsing_context_id,
+            change.webview_id,
+            None,
+            opener,
+            change.viewport_details,
+            load_data,
+            is_private,
+            TargetSnapshotParams::default(),
+            None,
+        );
+        if let Some(webview) = self.webviews.get_mut(&change.webview_id) {
+            webview.add_pending_change(change);
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -4846,18 +4903,11 @@ where
             },
             None => {
                 // The newest load wins, but a page can't stop one that it didn't ask for, such as
-                // when the person wants to leave it. A page whose process couldn't be started
-                // isn't in the list of pages.
-                if let Some(webview) = self.webviews.get(&webview_id) &&
-                    starter == LoadStarter::Page &&
-                    webview.pending_changes.iter().any(|pending_change| {
-                        pending_change.browsing_context_id == browsing_context_id &&
-                            webview.load_by_page != Some(pending_change.new_pipeline_id) &&
-                            self.pipelines.contains_key(&pending_change.new_pipeline_id)
-                    })
-                {
+                // when the person wants to leave it.
+                if starter == LoadStarter::Page && self.is_loading_for_person(webview_id) {
                     return None;
                 }
+                self.return_to_shown_page(webview_id);
                 let superseded_pending_changes = self
                     .webviews
                     .get_mut(&webview_id)
@@ -4865,17 +4915,17 @@ where
                         webview.remove_pending_changes_for_browsing_context_id(browsing_context_id)
                     })
                     .unwrap_or_default();
-                let mut replace = (history_handling == NavigationHistoryBehavior::Replace)
-                    .then_some(NeedsToReload::No(pipeline_id));
                 for change in superseded_pending_changes {
                     self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
-                    // Without the crash page, this load takes the place of the page that crashed.
-                    if !self.pipelines.contains_key(&pipeline_id) {
-                        replace = change.replace;
-                    }
                 }
 
                 // Create the new pipeline
+
+                let replace = if history_handling == NavigationHistoryBehavior::Replace {
+                    Some(NeedsToReload::No(pipeline_id))
+                } else {
+                    None
+                };
 
                 let new_pipeline_id = PipelineId::new();
                 // Report the navigation before creating the pipeline.
@@ -4913,6 +4963,45 @@ where
         }
     }
 
+    /// Whether the whole tab loads something that no page asked for.
+    fn is_loading_for_person(&self, webview_id: WebViewId) -> bool {
+        self.webviews.get(&webview_id).is_some_and(|webview| {
+            webview.pending_changes.iter().any(|change| {
+                change.browsing_context_id == webview_id &&
+                    webview.load_by_page != Some(change.new_pipeline_id) &&
+                    // A page whose process couldn't be started isn't in this list.
+                    self.pipelines.contains_key(&change.new_pipeline_id)
+            })
+        })
+    }
+
+    /// Takes back a history step whose page doesn't open in the whole tab, so that the history is
+    /// where the tab is.
+    fn return_to_shown_page(&mut self, webview_id: WebViewId) {
+        let whole_tab = BrowsingContextId::from(webview_id);
+        let Some(shown) = self
+            .browsing_contexts
+            .get(&whole_tab)
+            .map(|context| context.pipeline_id)
+        else {
+            return;
+        };
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
+        if let Some(direction) = webview.session_history.way_to(whole_tab, shown) &&
+            let Some(ongoing) = webview.ongoing_history_traversal_request.take() &&
+            let Some(request) =
+                self.apply_session_history_traversal_request(SessionHistoryTraversalRequest {
+                    direction,
+                    source: HistoryTraversalSource::Embedder,
+                    ..ongoing.traversal_request
+                })
+        {
+            self.notify_embedder_of_completed_session_history_traversal_request(&request);
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_abort_load_url_msg(&mut self, webview_id: WebViewId, new_pipeline_id: PipelineId) {
         let Some(change) = self
@@ -4923,7 +5012,17 @@ where
             return;
         };
 
+        if change.browsing_context_id == webview_id &&
+            change.new_browsing_context_info.is_some() &&
+            let Ok(blank) = ServoUrl::parse("about:blank")
+        {
+            // A new tab without any page couldn't open another one.
+            return self
+                .open_other_first_page(change, LoadData::new_for_new_unrelated_webview(blank));
+        }
+
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
+        self.return_to_shown_page(webview_id);
 
         if change.browsing_context_id == BrowsingContextId::from(webview_id) &&
             !self.webview_is_navigating(webview_id)
@@ -5257,6 +5356,10 @@ where
                 }
             }
             for pipeline_id in loads_to_end {
+                // A page whose process couldn't be started is only in this list.
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.remove_pending_change_for_pipeline(pipeline_id);
+                }
                 self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
             }
         }
@@ -6163,14 +6266,18 @@ where
 
         self.leave_frames_of(change.browsing_context_id);
 
-        let (old_pipeline_id, webview_id) =
+        let (old_reloader, webview_id) =
             match self.browsing_contexts.get_mut(&change.browsing_context_id) {
                 Some(browsing_context) => {
                     debug!("Adding pipeline to existing browsing context.");
                     let old_pipeline_id = browsing_context.pipeline_id;
+                    let old_reloader = match browsing_context.closed.take() {
+                        Some(closed) => NeedsToReload::Yes(old_pipeline_id, closed),
+                        None => NeedsToReload::No(old_pipeline_id),
+                    };
                     browsing_context.pipelines.insert(change.new_pipeline_id);
                     browsing_context.update_current_entry(change.new_pipeline_id);
-                    (Some(old_pipeline_id), Some(browsing_context.webview_id))
+                    (Some(old_reloader), Some(browsing_context.webview_id))
                 },
                 None => {
                     debug!("Adding pipeline to new browsing context.");
@@ -6178,23 +6285,21 @@ where
                 },
             };
 
-        if let Some(old_pipeline_id) = old_pipeline_id {
-            self.unload_document(old_pipeline_id);
+        if let Some(old_reloader) = &old_reloader {
+            self.unload_document(old_reloader.pipeline_id());
         }
 
         // Nobody sees a frame of a page that is only in the history, so it gets no entry there.
         let is_shown = self.get_activity(change.new_pipeline_id) == DocumentActivity::FullyActive;
-        let replace = change.replace.or_else(|| {
-            old_pipeline_id
-                .filter(|_| !is_shown)
-                .map(NeedsToReload::No)
-        });
+        let replace = change
+            .replace
+            .or_else(|| old_reloader.clone().filter(|_| !is_shown));
 
         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
 
-        match old_pipeline_id {
+        match old_reloader {
             None => {
                 let Some(new_context_info) = change.new_browsing_context_info else {
                     return warn!(
@@ -6214,7 +6319,8 @@ where
                 );
                 self.update_activity(change.new_pipeline_id);
             },
-            Some(old_pipeline_id) => {
+            Some(old_reloader) => {
+                let old_pipeline_id = old_reloader.pipeline_id();
                 // Deactivate the old pipeline, and activate the new one.
                 let (pipelines_to_close, states_to_close) = if let Some(replace_reloader) = replace {
                     self.replace_in_history(
@@ -6232,7 +6338,7 @@ where
                     let diff = SessionHistoryDiff::BrowsingContext {
                         browsing_context_id: change.browsing_context_id,
                         new_reloader: NeedsToReload::No(change.new_pipeline_id),
-                        old_reloader: NeedsToReload::No(old_pipeline_id),
+                        old_reloader,
                     };
 
                     let mut pipelines_to_close = vec![];
@@ -6839,18 +6945,36 @@ where
         let Some(closed) = self.closed_page(pipeline_id) else {
             return warn!("{}: Discarding closed pipeline", pipeline_id);
         };
+        let entry = NeedsToReload::Yes(pipeline_id, closed.clone());
         match self.webviews.get_mut(&webview_id) {
             Some(webview) => {
-                webview.session_history.replace_reloader(
-                    NeedsToReload::No(pipeline_id),
-                    NeedsToReload::Yes(pipeline_id, closed),
-                );
+                webview
+                    .session_history
+                    .replace_reloader(NeedsToReload::No(pipeline_id), entry.clone());
             },
             None => {
                 return warn!("{pipeline_id}: Discarding after closure of {webview_id}",);
             },
         };
+        // Someone may have come back to the page before it said that it can't be kept.
+        let is_shown = self.get_activity(pipeline_id) == DocumentActivity::FullyActive;
+        let browsing_context_id = self.pipelines[&pipeline_id].browsing_context_id;
         self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
+        if !is_shown {
+            return;
+        }
+        if let Some(context) = self.browsing_contexts.get_mut(&browsing_context_id) {
+            context.closed = Some(closed);
+        }
+        let is_loading = self.webviews.get(&webview_id).is_some_and(|webview| {
+            webview
+                .pending_changes
+                .iter()
+                .any(|change| change.browsing_context_id == browsing_context_id)
+        });
+        if !is_loading {
+            self.activate_history_entry_in_browsing_context(browsing_context_id, entry);
+        }
     }
 
     /// Send a message to script requesting the document associated with this pipeline runs the 'unload' algorithm.

@@ -10,6 +10,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 
 use crate::pipeline::Pipeline;
+use crate::session_history::ClosedPage;
 
 /// Because a browsing context is only constructed once the document that's
 /// going to be in it becomes active (i.e. not when a pipeline is spawned), some
@@ -61,6 +62,9 @@ pub struct BrowsingContext {
     /// The pipeline for the current session history entry.
     pub pipeline_id: PipelineId,
 
+    /// How to load the current entry again if its page is gone, for example after a crash.
+    pub closed: Option<ClosedPage>,
+
     /// The parent pipeline that contains this browsing context. `None` if this
     /// is a top level browsing context.
     pub parent_pipeline_id: Option<PipelineId>,
@@ -94,6 +98,7 @@ impl BrowsingContext {
             inherited_secure_context,
             upgrade_insecure_navigations_set: inherited_upgrade_insecure_navigations_set,
             pipeline_id,
+            closed: None,
             parent_pipeline_id,
             pipelines,
         }
@@ -101,6 +106,7 @@ impl BrowsingContext {
 
     pub fn update_current_entry(&mut self, pipeline_id: PipelineId) {
         self.pipeline_id = pipeline_id;
+        self.closed = None;
     }
 
     /// Is this a top-level browsing context?
