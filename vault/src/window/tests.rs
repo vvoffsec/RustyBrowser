@@ -3821,7 +3821,9 @@ fn a_double_click_takes_one_step() {
     stage.pass(ABOVE_TIME_TO_READ);
     stage.input(Input::Dropped("/somewhere/a.rbmove".into()));
     stage.activate("Back");
-    assert!(stage.shows("Type the 12 words"));
+    assert!(stage.shows("Type the 24 words"));
+    // Eight rows of three words.
+    assert!(stage.place("The 24 words").height() > 8.0 * 30.0);
     stage.pass(ABOVE_TIME_TO_READ);
     double_click(&mut stage, "Back");
     assert!(stage.shows("Another file"));

@@ -343,7 +343,7 @@ fn export(album: &mut Album) {
     stage.input(super::view::Input::Dropped(path));
     stage.write("abandon ability able about");
     album.add("move-in-words", &mut stage);
-    stage.step("The 12 words");
+    stage.step("The 24 words");
     stage.input(super::view::Input::Modifiers(egui::Modifiers::COMMAND));
     stage.hit(Key::A);
     stage.input(super::view::Input::Modifiers(egui::Modifiers::NONE));

@@ -14,7 +14,7 @@ use crate::secret::{Key, decode};
 use crate::{Error, Result, crypto, files};
 
 const MAGIC: &[u8; 7] = b"RB-MOVE";
-const VERSION: u8 = b'2';
+const VERSION: u8 = b'3';
 const SALT_SIZE: usize = 32;
 const HEADER_SIZE: usize = MAGIC.len() + 1 + SALT_SIZE;
 /// The size is rounded up to this, which is thousands of items, so that it doesn't tell how many
@@ -171,7 +171,7 @@ mod tests {
         contents(vec![login("a", "1"), passkey(), login("long", &long)])
     }
 
-    /// Stands in for the code of 12 words.
+    /// Stands in for the code.
     fn key(code: &[u8; 32]) -> impl Fn(&[u8]) -> Key + use<> {
         let code = *code;
         move |salt| Key::take(&mut code.clone()).combine(salt, "test")

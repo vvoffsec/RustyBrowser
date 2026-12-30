@@ -7,7 +7,7 @@ use egui::Ui;
 use super::export::{Point, counted, show_points};
 use crate::backup::Named;
 use crate::desk::{Command, Reply};
-use crate::recovery::TransferCode;
+use crate::recovery::{self, TransferCode};
 use crate::sites::Name;
 use crate::transfer::{self, FileId, Report};
 use crate::window::app::{self, Desk, For, Next};
@@ -472,7 +472,7 @@ impl MoveIn {
         Self {
             chooser: Chooser::new(desk.folders.find(MOVE_ENDING)),
             path: None,
-            words: SecretField::words(12),
+            words: SecretField::words(recovery::COUNT),
             arrived: None,
             problem: None,
         }
@@ -559,7 +559,7 @@ impl MoveIn {
                 }
                 return stored.show(ui, desk, problem);
             }
-            let wants_back = app::header(ui, "Type the 12 words");
+            let wants_back = app::header(ui, "Type the 24 words");
             look::small(ui, &file_name(path));
             look::quiet(
                 ui,
@@ -567,9 +567,9 @@ impl MoveIn {
             );
             ui.add_space(look::NEAR);
             look::problem_note(ui, problem);
-            let changes = self.words.show(ui, "The 12 words", typed);
+            let changes = self.words.show(ui, "The 24 words", typed);
             let count = self.words.count_words();
-            look::small(ui, &format!("{count} of 12 words"));
+            look::small(ui, &format!("{count} of 24 words"));
             let clicked = look::buttons(ui, |ui| button(ui, Kind::Main, "Continue").clicked());
             if clicked || changes.entered {
                 match TransferCode::parse(self.words.reveal()) {

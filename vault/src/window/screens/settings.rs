@@ -135,7 +135,7 @@ fn weaker_protection(protection: Option<Protection>) -> Option<&'static str> {
     match protection {
         // Neither has a chip that the vault can use yet, so there is nothing to do about it.
         Some(_) if !cfg!(windows) => None,
-        Some(Protection::Chip) => None,
+        Some(Protection::Chip | Protection::ChipAlone) => None,
         Some(_) => Some(
             "This computer has no security chip that works for the vault, so somebody who copies \
              all your files only needs your master password. Even without it, they can find out \

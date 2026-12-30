@@ -18,6 +18,6 @@ pub fn unseal(protection: Protection, sealed: &[u8]) -> Result<Key> {
     match protection {
         Protection::FileOnly => exact_key(sealed),
         // The file comes from a Windows computer.
-        Protection::Chip | Protection::Account => Err(Error::WrongKey),
+        Protection::ChipAlone | Protection::Account | Protection::Chip => Err(Error::WrongKey),
     }
 }

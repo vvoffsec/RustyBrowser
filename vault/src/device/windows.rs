@@ -1,4 +1,10 @@
-//! Windows: the security chip (TPM) protects the device secret, or else the person's account.
+//! Windows: the security chip (TPM) and the person's account protect the device secret, or only the
+//! account if there is no chip.
+//!
+//! For the TPM, Microsoft documents no keys that quantum computers can't break, so the account has to
+//! open what the chip has sealed. Its encryption (DPAPI) is symmetric, and as strong as the Windows
+//! password. In some cases, such as in a company's domain or with a password reset disk, Windows also
+//! keeps a copy of its key or password locked with RSA.
 //!
 //! The chip holds an RSA key that never leaves it, and Windows keeps it apart for each person.
 //! Microsoft doesn't document which paddings its provider for the chip has. OAEP with SHA-256 is
@@ -42,45 +48,53 @@ pub fn seal(key: &Key) -> Result<(Protection, Zeroizing<Vec<u8>>)> {
     })
 }
 
-/// For a secret that only the account protects: a later start can try this, and replace the file
-/// if it works. The key stays the same, so nothing else changes. A chip can take many seconds to
+/// For a secret that has only one kind of protection: a later start can try this, and replace the
+/// file if it works. The key stays the same, so nothing else changes. A chip can take many seconds to
 /// make a key, so the person shouldn't have to wait for this.
 pub fn seal_with_chip(key: &Key) -> Result<(Protection, Zeroizing<Vec<u8>>)> {
     let sealed = seal_with(MS_PLATFORM_CRYPTO_PROVIDER, key)?;
-    Ok((Protection::Chip, Zeroizing::new(sealed)))
+    Ok((Protection::Chip, sealed))
 }
 
 pub fn unseal(protection: Protection, sealed: &[u8]) -> Result<Key> {
     match protection {
-        Protection::Chip => {
-            let (name, sealed) = sealed
-                .split_first_chunk::<NAME_SIZE>()
-                .filter(|(_, sealed)| sealed.len() == RSA_SIZE)
-                .ok_or(Error::Damaged("the size of the device secret"))?;
-            let provider = open_provider(MS_PLATFORM_CRYPTO_PROVIDER)?;
-            decrypt(&open_key(&provider, name)?, sealed)
-        }
+        Protection::Chip => unseal_with(MS_PLATFORM_CRYPTO_PROVIDER, sealed),
+        Protection::ChipAlone => unseal_alone(MS_PLATFORM_CRYPTO_PROVIDER, sealed),
         Protection::Account => exact_key(&dpapi(Direction::Unprotect, sealed)?),
         // The file comes from another system.
         Protection::FileOnly => Err(Error::WrongKey),
     }
 }
 
-fn seal_with(provider: PCWSTR, key: &Key) -> Result<Vec<u8>> {
-    let provider = open_provider(provider)?;
+/// Seals the key with a new one of the provider, and that with the account.
+fn seal_with(provider: PCWSTR, key: &Key) -> Result<Zeroizing<Vec<u8>>> {
     let name: [u8; NAME_SIZE] = random_array();
-    let sealing_key = make_key(&provider, &name)?;
+    let sealing_key = make_key(&open_provider(provider)?, &name)?;
     let result = encrypt(&sealing_key, key.bytes()).and_then(|sealed| {
+        let sealed = dpapi(Direction::Protect, &[&name[..], &sealed].concat())?;
         // Open it in the same way as at the next start.
-        if decrypt(&open_key(&provider, &name)?, &sealed)? != *key {
+        if unseal_with(provider, &sealed)? != *key {
             return Err(Error::WrongKey);
         }
-        Ok([&name[..], &sealed].concat())
+        Ok(sealed)
     });
     if result.is_err() {
         sealing_key.delete();
     }
     result
+}
+
+fn unseal_with(provider: PCWSTR, sealed: &[u8]) -> Result<Key> {
+    unseal_alone(provider, &dpapi(Direction::Unprotect, sealed)?)
+}
+
+/// Opens what only the provider has sealed.
+fn unseal_alone(provider: PCWSTR, sealed: &[u8]) -> Result<Key> {
+    let (name, sealed) = sealed
+        .split_first_chunk::<NAME_SIZE>()
+        .filter(|(_, sealed)| sealed.len() == RSA_SIZE)
+        .ok_or(Error::Damaged("the size of the device secret"))?;
+    decrypt(&open_key(&open_provider(provider)?, name)?, sealed)
 }
 
 /// A provider or a key.
@@ -338,21 +352,28 @@ mod tests {
         use windows_sys::Win32::Security::Cryptography::MS_KEY_STORAGE_PROVIDER;
 
         let key = Key::random();
-        let sealed = seal_with(MS_KEY_STORAGE_PROVIDER, &key).unwrap();
-        assert_eq!(sealed.len(), NAME_SIZE + RSA_SIZE);
-        let (name, sealed) = sealed.split_first_chunk().unwrap();
-        let provider = open_provider(MS_KEY_STORAGE_PROVIDER).unwrap();
-        let mut changed = sealed.to_vec();
-        changed[RSA_SIZE - 1] ^= 1;
-        let sealing_key = open_key(&provider, name).unwrap();
-        let (good, bad) = (
-            decrypt(&sealing_key, sealed),
-            decrypt(&sealing_key, &changed),
-        );
-        sealing_key.delete();
-        assert!(good.unwrap() == key);
-        assert!(bad.is_err());
-        assert!(matches!(open_key(&provider, name), Err(Error::WrongKey)));
+        let twice = seal_with(MS_KEY_STORAGE_PROVIDER, &key).unwrap();
+        // What the provider has sealed can only be seen with the account.
+        let once = dpapi(Direction::Unprotect, &twice).unwrap();
+        assert_eq!(once.len(), NAME_SIZE + RSA_SIZE);
+        assert!(!twice.windows(8).any(|part| part == &once[NAME_SIZE..][..8]));
+        let mut changed = once.clone();
+        *changed.last_mut().unwrap() ^= 1;
+        let opened = [
+            unseal_with(MS_KEY_STORAGE_PROVIDER, &twice),
+            unseal_alone(MS_KEY_STORAGE_PROVIDER, &once),
+        ];
+        let bad = [
+            unseal_with(MS_KEY_STORAGE_PROVIDER, &once),
+            unseal_alone(MS_KEY_STORAGE_PROVIDER, &changed),
+        ];
+        delete_key(MS_KEY_STORAGE_PROVIDER, &once);
+        assert!(opened.into_iter().all(|opened| opened.unwrap() == key));
+        assert!(bad.iter().all(Result::is_err));
+        assert!(matches!(
+            unseal_with(MS_KEY_STORAGE_PROVIDER, &twice),
+            Err(Error::WrongKey)
+        ));
     }
 
     /// Most test computers have no chip. Then the caller has to be told, so that the old file stays.
@@ -365,9 +386,10 @@ mod tests {
             Ok((protection, sealed)) => {
                 assert_eq!(protection, Protection::Chip);
                 assert!(unseal(protection, &sealed).unwrap() == key);
-                let (name, _) = sealed.split_first_chunk().unwrap();
-                let provider = open_provider(MS_PLATFORM_CRYPTO_PROVIDER).unwrap();
-                open_key(&provider, name).unwrap().delete();
+                let once = dpapi(Direction::Unprotect, &sealed).unwrap();
+                // How older vaults have it.
+                assert!(unseal(Protection::ChipAlone, &once).unwrap() == key);
+                delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once);
             }
             Err(error) => eprintln!("SKIPPED, no chip: {error}"),
         }
@@ -375,8 +397,22 @@ mod tests {
 
     #[test]
     fn a_key_that_this_chip_lacks_is_an_error() {
-        let sealed = [7; NAME_SIZE + RSA_SIZE];
-        assert!(unseal(Protection::Chip, &sealed).is_err());
-        assert!(unseal(Protection::Chip, &sealed[1..]).is_err());
+        let once = [7; NAME_SIZE + RSA_SIZE];
+        let twice = dpapi(Direction::Protect, &once).unwrap();
+        assert!(unseal(Protection::ChipAlone, &once).is_err());
+        assert!(unseal(Protection::Chip, &twice).is_err());
+        // The size is looked at before the chip, so these are certain without one too.
+        let short = &once[1..];
+        let twice = dpapi(Direction::Protect, short).unwrap();
+        let damaged = |result| matches!(result, Err(Error::Damaged(_)));
+        assert!(damaged(unseal(Protection::ChipAlone, short)));
+        assert!(damaged(unseal(Protection::Chip, &twice)));
+        assert!(!damaged(unseal(Protection::Chip, short)));
+    }
+
+    fn delete_key(provider: PCWSTR, once: &[u8]) {
+        let name = once.first_chunk().unwrap();
+        let provider = open_provider(provider).unwrap();
+        open_key(&provider, name).unwrap().delete();
     }
 }

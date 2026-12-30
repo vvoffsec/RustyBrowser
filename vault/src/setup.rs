@@ -693,7 +693,7 @@ pub struct Restored {
 }
 
 /// Makes a new vault from a backup, for when the master password is forgotten, the vault is
-/// damaged, or the security chip was replaced.
+/// damaged, or the security chip or the Windows password was reset.
 ///
 /// The backup may be older than what was here. So the old vault stays beside the new one under
 /// another name, and all backups from before stay as well, until [`confirm_restore`].

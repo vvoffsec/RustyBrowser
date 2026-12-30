@@ -23,23 +23,21 @@ macro_rules! not_on_the_list {
 const NOT_ON_THE_LIST: [&str; 24] =
     not_on_the_list!(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24);
 
-/// 24 words that open the backups. The vault never stores them.
-pub type RecoveryCode = WordCode<32>;
+/// How many random bytes a code has. Quantum computers would halve the strength of 32 bytes, which
+/// still leaves far too much to guess.
+const BYTES: usize = 32;
+pub(crate) const COUNT: usize = NOT_ON_THE_LIST.len();
 
-/// 12 words that open one transfer to another computer.
-pub type TransferCode = WordCode<16>;
+/// Opens the backups. The vault never stores it.
+pub type RecoveryCode = WordCode;
 
-/// `BYTES` random bytes, shown as words. The byte after them holds the checksum.
-pub struct WordCode<const BYTES: usize>(SecretMemory);
+/// Opens one transfer to another computer.
+pub type TransferCode = WordCode;
 
-impl<const BYTES: usize> WordCode<BYTES> {
-    const COUNT: usize = BYTES * 3 / 4;
-    const WRONG_COUNT: &str = if Self::COUNT == 24 {
-        "the code should have 24 words"
-    } else {
-        "the code should have 12 words"
-    };
+/// [`BYTES`] random bytes, shown as [`COUNT`] words. The byte after them holds the checksum.
+pub struct WordCode(SecretMemory);
 
+impl WordCode {
     pub fn generate() -> Self {
         let mut code = Self(SecretMemory::new(BYTES + 1));
         crypto::random(&mut code.0[..BYTES]);
@@ -49,8 +47,8 @@ impl<const BYTES: usize> WordCode<BYTES> {
 
     /// Reads what a person typed or pasted. Forgives capitals, spaces, line breaks and numbering.
     pub fn parse(text: &str) -> Result<Self> {
-        if split(text).count() != Self::COUNT {
-            return Err(Error::Refused(Self::WRONG_COUNT));
+        if split(text).count() != COUNT {
+            return Err(Error::Refused("the code should have 24 words"));
         }
         let mut code = Self(SecretMemory::new(BYTES + 1));
         for (place, (word, problem)) in split(text).zip(NOT_ON_THE_LIST).enumerate() {
@@ -71,8 +69,8 @@ impl<const BYTES: usize> WordCode<BYTES> {
     /// All words in order, with a space between them.
     pub fn words(&self) -> SecretString {
         // Never grows, which would leave a copy behind.
-        let mut words = String::with_capacity(Self::COUNT * (LONGEST_WORD + 1));
-        for place in 0..Self::COUNT {
+        let mut words = String::with_capacity(COUNT * (LONGEST_WORD + 1));
+        for place in 0..COUNT {
             if place > 0 {
                 words.push(' ');
             }
@@ -85,7 +83,7 @@ impl<const BYTES: usize> WordCode<BYTES> {
     pub fn confirms(&self, position: usize, word: &str) -> bool {
         let mut typed = split(word);
         match (position.checked_sub(1), typed.next(), typed.next()) {
-            (Some(place), Some(word), None) if place < Self::COUNT => {
+            (Some(place), Some(word), None) if place < COUNT => {
                 self.word(place).eq_ignore_ascii_case(word)
             }
             _ => false,
@@ -108,33 +106,26 @@ impl<const BYTES: usize> WordCode<BYTES> {
         }
     }
 
-    /// One bit for every four bytes. The rest of the byte is zero.
     fn checksum(&self) -> u8 {
-        let unused_bits = 8 - BYTES / 4;
-        crypto::sha256(&self.0[..BYTES])[0] >> unused_bits << unused_bits
+        crypto::sha256(&self.0[..BYTES])[0]
     }
 
-    /// The random bytes as a key, with zeros after them if they are fewer.
     fn as_key(&self) -> Key {
-        Key::fill(|own| own[..BYTES].copy_from_slice(&self.0[..BYTES]))
+        Key::fill(|own| own.copy_from_slice(&self.0[..BYTES]))
     }
-}
 
-impl RecoveryCode {
     /// The key for all backups made with this code. The vault keeps it, to make new ones.
     pub fn backup_key(&self) -> Key {
         self.as_key().derive("recovery code: backups")
     }
-}
 
-impl TransferCode {
     /// The key for one transfer. `salt` is random and new each time, and isn't secret.
     pub fn key(&self, salt: &[u8]) -> Key {
         self.as_key().combine(salt, "transfer code")
     }
 }
 
-impl<const BYTES: usize> fmt::Debug for WordCode<BYTES> {
+impl fmt::Debug for WordCode {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("WordCode(..)")
     }
@@ -153,8 +144,8 @@ mod tests {
 
     use super::*;
 
-    fn problem<const BYTES: usize>(text: &str) -> String {
-        WordCode::<BYTES>::parse(text).unwrap_err().to_string()
+    fn problem(text: &str) -> String {
+        WordCode::parse(text).unwrap_err().to_string()
     }
 
     #[test]
@@ -167,23 +158,18 @@ mod tests {
         assert!(WORDS.lines().all(|word| word.len() <= LONGEST_WORD));
     }
 
-    fn round_trip<const BYTES: usize>() {
+    #[test]
+    fn codes_round_trip() {
         for _ in 0..200 {
-            let code = WordCode::<BYTES>::generate();
+            let code = WordCode::generate();
             let words = code.words();
-            assert_eq!(words.reveal().split(' ').count(), BYTES * 3 / 4);
+            assert_eq!(words.reveal().split(' ').count(), COUNT);
             // The bip39 crate has to agree, so that other tools could read a code too.
             let standard = Mnemonic::from_entropy(&code.0[..BYTES]).unwrap();
             assert!(standard.words().eq(words.reveal().split(' ')));
-            let parsed = WordCode::<BYTES>::parse(words.reveal()).unwrap();
+            let parsed = WordCode::parse(words.reveal()).unwrap();
             assert_eq!(parsed.0[..], code.0[..]);
         }
-    }
-
-    #[test]
-    fn codes_round_trip() {
-        round_trip::<32>();
-        round_trip::<16>();
         assert_ne!(
             RecoveryCode::generate().words(),
             RecoveryCode::generate().words()
@@ -218,29 +204,20 @@ mod tests {
         let all_zeros = format!("{}art", "abandon ".repeat(23));
         assert!(RecoveryCode::parse(&all_zeros).is_ok());
         assert_eq!(
-            problem::<32>(&all_zeros.replace("art", "zoo")),
+            problem(&all_zeros.replace("art", "zoo")),
             "refused: all words are on the list, but one is wrong or in the wrong place"
         );
         assert_eq!(
-            problem::<32>(&all_zeros.replacen("abandon abandon", "abandon hunter", 1)),
+            problem(&all_zeros.replacen("abandon abandon", "abandon hunter", 1)),
             "refused: word 2 isn't on the word list"
         );
         assert_eq!(
-            problem::<32>(&all_zeros.replace("art", "ärt")),
+            problem(&all_zeros.replace("art", "ärt")),
             "refused: word 24 isn't on the word list"
         );
         for text in ["", "abandon", &format!("{all_zeros} art")] {
-            assert_eq!(
-                problem::<32>(text),
-                "refused: the code should have 24 words"
-            );
+            assert_eq!(problem(text), "refused: the code should have 24 words");
         }
-        // One kind of code isn't taken for the other.
-        assert_eq!(
-            problem::<16>(&all_zeros),
-            "refused: the code should have 12 words"
-        );
-        assert!(TransferCode::parse(&format!("{}about", "abandon ".repeat(11))).is_ok());
     }
 
     #[test]

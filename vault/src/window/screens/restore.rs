@@ -9,7 +9,7 @@ use super::settings;
 use super::setup::NewPassword;
 use crate::backup::{Backup, Named};
 use crate::desk::{Command, Reply};
-use crate::recovery::RecoveryCode;
+use crate::recovery::{self, RecoveryCode};
 use crate::window::app::{self, Desk, For, Next};
 use crate::window::date::date;
 use crate::window::field::{SecretField, Typed};
@@ -48,7 +48,7 @@ impl Default for Restore {
             step: Step::File,
             chooser: None,
             path: None,
-            words: SecretField::words(24),
+            words: SecretField::words(recovery::COUNT),
             password: NewPassword::default(),
             may_replace_device: false,
             problem: None,
@@ -116,13 +116,17 @@ impl Restore {
             }
             Step::Device => {
                 look::heading(ui, "This computer has changed");
-                look::body(
-                    ui,
-                    "The part of the key that stays on this computer doesn't work any more, for \
-                     example because its security chip was replaced or reset. The vault can make a \
-                     new one. The old vault can only be opened again if the old part comes back, but \
-                     your backup has everything from the time when it was made.",
+                let reason = if cfg!(windows) {
+                    ", for example because its security chip or your Windows password was reset"
+                } else {
+                    ""
+                };
+                let text = format!(
+                    "The part of the key that stays on this computer doesn't work any more{reason}. \
+                     The vault can make a new one. The old vault can only be opened again if the old \
+                     part comes back, but your backup has everything from the time when it was made."
                 );
+                look::body(ui, &text);
                 look::buttons(ui, |ui| {
                     if button(ui, Kind::Main, "Make a new one and restore").clicked() {
                         self.may_replace_device = true;

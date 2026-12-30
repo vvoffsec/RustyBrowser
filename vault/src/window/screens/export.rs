@@ -225,7 +225,7 @@ impl MoveOut {
                 );
                 look::body(
                     ui,
-                    "You get 12 words with it. The file can't be opened without them, and they are \
+                    "You get 24 words with it. The file can't be opened without them, and they are \
                      shown only once.",
                 );
                 ui.add_space(look::NEAR);
@@ -239,7 +239,7 @@ impl MoveOut {
                 }
                 return wants_back.then_some(Next::Settings);
             };
-            look::heading(ui, "Write down these 12 words");
+            look::heading(ui, "Write down these 24 words");
             look::quiet(
                 ui,
                 "You type them on the other computer. They are for this one file only, and nobody \

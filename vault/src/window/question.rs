@@ -232,7 +232,7 @@ fn explain(ui: &mut Ui, question: &Question) {
             look::title(ui, "Move everything to another RustyBrowser?");
             look::body(
                 ui,
-                "This writes all passwords and passkeys to an encrypted file. Only the 12 words \
+                "This writes all passwords and passkeys to an encrypted file. Only the 24 words \
                  that you see next can open it.",
             );
         }

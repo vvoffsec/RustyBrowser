@@ -21,7 +21,8 @@ mod system;
 /// In the folder of the vault.
 pub const FILE_NAME: &str = "device-secret";
 const MAGIC: &[u8; 8] = b"RB-DEVIC";
-const VERSION: u8 = 1;
+/// Version 1 had no [`Protection::Chip`].
+const VERSION: u8 = 2;
 const CHECKSUM_SIZE: usize = 32;
 /// Far more than any kind of protection needs.
 const LARGEST_FILE: u64 = 16 * 1024;
@@ -41,14 +42,19 @@ pub struct DeviceSecret {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Protection {
-    /// The security chip (TPM) has to unlock it. Copied files are useless on another computer.
-    Chip = 1,
+    /// The security chip (TPM) has to unlock it, with RSA. Written by older vaults: [`upgrade`]
+    /// turns it into [`Protection::Chip`].
+    ChipAlone = 1,
     /// Windows encrypts it for the person's account (DPAPI). Single copied files are useless,
     /// but a copy of everything that belongs to the account, together with its Windows password,
     /// is enough.
     Account = 2,
     /// Only the permissions of the file protect it. Whoever can copy it has it.
     FileOnly = 3,
+    /// Both the security chip and the account have to unlock it. Copied files are useless on another
+    /// computer. Quantum computers may break the RSA of the chip one day. Then the account is still
+    /// there, which is as strong as the Windows password.
+    Chip = 4,
 }
 
 /// Reads the device secret, or makes one if there is none and `vault_exists` is false.
@@ -98,11 +104,16 @@ pub fn put_in_place(new: &Path, folder: &Path) -> Result<()> {
     files::put_in_place(&new.join(FILE_NAME), &folder.join(FILE_NAME))
 }
 
-/// Seals the same secret with the security chip, if that didn't work when it was made. Can take
-/// many seconds, so call it on a thread of its own, while the folder is locked.
+/// Seals the same secret with the security chip and the account, if that didn't work when it was
+/// made, or if an older vault made it. Can take many seconds, so call it on a thread of its own,
+/// while the folder is locked.
 pub fn upgrade(folder: &Path) -> Result<()> {
     #[cfg(windows)]
-    seal_again(folder, Protection::Account, system::seal_with_chip)?;
+    seal_again(
+        folder,
+        &[Protection::Account, Protection::ChipAlone],
+        system::seal_with_chip,
+    )?;
     #[cfg(not(windows))]
     let _ = folder;
     Ok(())
@@ -112,13 +123,13 @@ pub fn upgrade(folder: &Path) -> Result<()> {
 #[cfg_attr(not(windows), allow(dead_code))]
 fn seal_again(
     folder: &Path,
-    from: Protection,
+    from: &[Protection],
     seal: impl FnOnce(&Key) -> Result<(Protection, Zeroizing<Vec<u8>>)>,
 ) -> Result<()> {
     let path = folder.join(FILE_NAME);
     let before = files::read(&path, LARGEST_FILE)?;
     let (protection, sealed) = decode(&before)?;
-    if protection != from {
+    if !from.contains(&protection) {
         return Ok(());
     }
     // Not under the lock, because nobody should have to wait for a slow chip.
@@ -180,7 +191,7 @@ fn decode(data: &[u8]) -> Result<(Protection, &[u8])> {
 
     let version = data.strip_prefix(MAGIC).and_then(|rest| rest.first());
     match version {
-        Some(&VERSION) => {}
+        Some(1..=VERSION) => {}
         // Damage could look like this as well, but both need the same care.
         Some(&version) if version > VERSION => {
             return Err(Error::Unsupported("a device secret of a newer vault"));
@@ -192,9 +203,10 @@ fn decode(data: &[u8]) -> Result<(Protection, &[u8])> {
         return Err(DAMAGED);
     }
     match contents.get(MAGIC.len() + 1..) {
-        Some([1, sealed @ ..]) => Ok((Protection::Chip, sealed)),
+        Some([1, sealed @ ..]) => Ok((Protection::ChipAlone, sealed)),
         Some([2, sealed @ ..]) => Ok((Protection::Account, sealed)),
         Some([3, sealed @ ..]) => Ok((Protection::FileOnly, sealed)),
+        Some([4, sealed @ ..]) => Ok((Protection::Chip, sealed)),
         _ => Err(DAMAGED),
     }
 }
@@ -236,12 +248,12 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
         let first = create(folder).unwrap();
-        seal_again(folder, first.protection, system::seal).unwrap();
+        seal_again(folder, &[first.protection], system::seal).unwrap();
         assert_eq!(load(folder).unwrap().key, first.key);
 
         // While the chip is busy, the person restores a backup.
         let mut second = None;
-        let result = seal_again(folder, first.protection, |key| {
+        let result = seal_again(folder, &[first.protection], |key| {
             let new = folder.join("new");
             second = Some(create(&new)?.key);
             put_in_place(&new, folder)?;
@@ -281,13 +293,27 @@ mod tests {
             for vault_exists in [false, true] {
                 assert!(matches!(
                     load_or_create(folder.path(), vault_exists),
-                    Err(Error::Damaged(_))
+                    Err(Error::Damaged(_) | Error::Unsupported(_))
                 ));
             }
             assert!(fs::read(&path).unwrap() == bad, "the file was replaced");
         }
         fs::write(&path, &good).unwrap();
         load_or_create(folder.path(), true).unwrap();
+    }
+
+    #[test]
+    fn each_kind_of_protection_stays_the_same() {
+        for (number, kind) in [
+            (1, Protection::ChipAlone),
+            (2, Protection::Account),
+            (3, Protection::FileOnly),
+            (4, Protection::Chip),
+        ] {
+            let data = encode(kind, b"x");
+            assert_eq!(data[9], number);
+            assert_eq!(decode(&data).unwrap(), (kind, &b"x"[..]));
+        }
     }
 
     #[test]
@@ -307,19 +333,22 @@ mod tests {
         // The version comes after the magic, and then the kind of protection.
         assert_eq!(MAGIC.len(), 8);
         assert!(matches!(
-            load_changed(|data| data[8] = 2),
+            load_changed(|data| data[8] = VERSION + 1),
             Err(Error::Unsupported(_))
         ));
         let changes: [fn(&mut Vec<u8>); 4] = [
             |data| data[8] = 0,
             |data| data[9] = 0,
-            |data| data[9] = 4,
+            |data| data[9] = 5,
             |data| data.truncate(9),
         ];
         for change in changes {
             assert!(matches!(load_changed(change), Err(Error::Damaged(_))));
         }
+        // Files of an older vault still open.
+        assert_eq!(load_changed(|data| data[8] = 1).is_ok(), cfg!(not(windows)));
         // From another computer, or the wrong size.
+        assert!(load_changed(|data| data[9] = Protection::ChipAlone as u8).is_err());
         assert!(load_changed(|data| data[9] = Protection::Chip as u8).is_err());
         assert!(load_changed(|data| data[9] = Protection::Account as u8).is_err());
         assert!(load_changed(|data| data.push(0)).is_err());
