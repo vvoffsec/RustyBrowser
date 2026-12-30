@@ -5048,7 +5048,9 @@ where
             .browsing_contexts
             .get(&change.browsing_context_id)
             .zip(change.replace)
-            .is_some_and(|(context, entry)| entry.pipeline_id() == context.pipeline_id);
+            .is_some_and(|(context, entry)| {
+                entry.alive_pipeline_id().is_none() && entry.pipeline_id() == context.pipeline_id
+            });
         if !is_gone_page {
             self.open_closed_page(webview_id, change.browsing_context_id);
         }
