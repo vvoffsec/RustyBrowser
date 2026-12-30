@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use egui::{Align, Id, RichText, Sense, TextEdit, Ui, pos2, vec2};
+use egui::{Align, Event, Id, RichText, Sense, TextEdit, Ui, pos2, vec2};
 
 use crate::crypto;
 use crate::desk::{Command, Reply};
@@ -191,6 +191,8 @@ impl Edit {
         Ok(login)
     }
 }
+
+const LOST_PASTE: &str = "What you pasted is missing. Please paste it again.";
 
 /// People type `example.com`. An address that was saved before stays exactly as it was.
 fn full_address(text: &str) -> Option<String> {
@@ -712,6 +714,14 @@ impl Items {
             }
             look::add_secrets(ui.ctx(), edit.note.chars().count());
         });
+        if std::mem::take(&mut typed.has_lost_paste) {
+            edit.problem = Some(LOST_PASTE.into());
+            // The buttons are below this.
+            desk.effects.push(Effect::Moved);
+        } else if edit.problem.as_deref() == Some(LOST_PASTE) && is_pasting(ui) {
+            edit.problem = None;
+            desk.effects.push(Effect::Moved);
+        }
         if let Some(problem) = &edit.problem {
             ui.add_space(look::NEAR);
             look::note(ui, Tone::Problem, problem);
@@ -742,6 +752,10 @@ impl Items {
             self.detail = Detail::Summary;
         }
     }
+}
+
+fn is_pasting(ui: &Ui) -> bool {
+    ui.input(|input| (input.events.iter()).any(|event| matches!(event, Event::Paste(_))))
 }
 
 /// What stays below the list when it scrolls.

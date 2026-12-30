@@ -33,6 +33,8 @@ pub struct Typed {
     /// Something was still on its way when the person did this, such as an accent to a field for
     /// secrets, or what is in the clipboard. They haven't seen yet that it's missing, so nothing may be saved or sent now.
     pub is_cut: bool,
+    /// The same for what was pasted into another field, until the page has said so.
+    pub has_lost_paste: bool,
     /// A field is higher or lower than before, so everything below it is somewhere else now.
     pub has_moved: bool,
     /// A field for secrets has the focus, so text comes here and not to egui.
@@ -46,6 +48,7 @@ impl Default for Typed {
             is_too_long: false,
             missed: None,
             is_cut: false,
+            has_lost_paste: false,
             has_moved: false,
             is_wanted: false,
         }

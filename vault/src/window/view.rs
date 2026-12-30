@@ -269,6 +269,9 @@ pub struct View {
     /// goes where they wanted it, however long another program takes to hand it out. This is its
     /// number, because an older one may come first.
     awaits_paste: Option<u64>,
+    /// The last one was for a field of a login that isn't for secrets, so the login has to say if it's
+    /// missing.
+    pastes_into_login: bool,
     /// How often the person has asked for that.
     pastes: u64,
     /// What has the keyboard in the main window, or had it before something came on top.
@@ -313,6 +316,7 @@ impl View {
             waits: Waits::Nothing,
             lets_go: false,
             awaits_paste: None,
+            pastes_into_login: false,
             pastes: 0,
             field: None,
             missed: None,
@@ -457,8 +461,15 @@ impl View {
             }
             Message::Pasted(number, text) => {
                 let is_awaited = self.awaits_paste.take_if(|it| *it == number).is_some();
-                if let Some(text) = text.filter(|_| is_awaited) {
-                    self.input(Input::Paste(text), now);
+                match text.filter(|_| is_awaited) {
+                    Some(text) => self.input(Input::Paste(text), now),
+                    // There was nothing, or the program that has it didn't give it.
+                    None if is_awaited => {
+                        self.lose_paste();
+                        // What says so comes in above the buttons.
+                        self.change_around(self.gate.is_covered());
+                    }
+                    None => {}
                 }
             }
             Message::Shown(number) => {
@@ -738,9 +749,10 @@ impl View {
         if does_something {
             let is_unfinished = self.has_accent || self.composing == Some(true);
             // Other fields show what an input method is working on, and keep it.
-            self.typed.is_cut = (is_unfinished && self.typed.is_wanted
-                || self.awaits_paste.is_some())
-                && self.top.is_none();
+            let is_cut = is_unfinished && self.typed.is_wanted || self.awaits_paste.is_some();
+            // A key in the middle of a click doesn't change what the click began with.
+            self.typed.is_cut =
+                (is_cut || self.typed.is_cut && self.gate.is_clicking()) && self.top.is_none();
             self.drop_paste();
         }
         let chooses = matches!(
@@ -1055,8 +1067,15 @@ impl View {
 
     /// If it still comes, that's too late. Questions ask again if a password is wrong.
     fn drop_paste(&mut self) {
-        if self.awaits_paste.take().is_some() && self.top.is_none() {
+        if self.awaits_paste.take().is_some() {
+            self.lose_paste();
+        }
+    }
+
+    fn lose_paste(&mut self) {
+        if self.top.is_none() {
             self.note_loss();
+            self.typed.has_lost_paste |= self.pastes_into_login;
         }
     }
 
@@ -1078,7 +1097,9 @@ impl View {
         if !is_paste {
             return None;
         }
+        self.pastes_into_login = !self.typed.is_wanted && self.app.is_editing();
         if !self.takes_typing() {
+            self.lose_paste();
             self.miss(self.app.desk.now);
             return None;
         }
@@ -1198,6 +1219,7 @@ impl View {
         let mut has_moved = typed.has_moved;
         // The field may be put away, or gone.
         self.missed = typed.missed.take().filter(|_| app.has_draft());
+        typed.has_lost_paste &= app.has_draft();
         if let Some(text) = copied {
             app.desk.copy(SecretString::new(text));
         }

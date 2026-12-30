@@ -164,6 +164,11 @@ impl Gate {
         counts
     }
 
+    /// Whether a click that counts isn't over yet.
+    pub fn is_clicking(&self) -> bool {
+        (self.begun.iter()).any(|begun| matches!(begun, Pressed::Button(_)))
+    }
+
     /// Whether this is the end of something that counts.
     pub fn release(&mut self, what: Pressed) -> bool {
         let count = self.begun.len();

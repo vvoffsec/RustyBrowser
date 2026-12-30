@@ -292,6 +292,11 @@ impl App {
         self.draft.is_some()
     }
 
+    /// Whether a login that is being edited is on the screen.
+    pub fn is_editing(&self) -> bool {
+        matches!(&self.screen, Screen::Items(items) if items.is_editing())
+    }
+
     fn go_to(&mut self, screen: Screen) {
         if matches!(screen, Screen::Settings) {
             self.desk.effects.push(Effect::LookForMethod);

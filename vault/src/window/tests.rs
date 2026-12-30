@@ -565,6 +565,7 @@ fn asking_for_the_window_again_and_again_takes_no_letters() {
 }
 
 const MISSING: &str = "Some of what you typed or pasted is missing";
+const LOST_PASTE: &str = "What you pasted is missing";
 
 #[test]
 fn a_password_field_says_when_letters_are_missing() {
@@ -2180,11 +2181,131 @@ fn nothing_is_saved_while_a_field_waits_for_the_clipboard() {
         let number = ask_for_paste(&mut stage).unwrap();
         stage.click("Save");
         stage.hear(Message::Pasted(number, Some("late".into())));
-        assert!(!stage.has_command() && stage.shows(MISSING), "{field}");
+        assert!(!stage.has_command() && stage.shows(LOST_PASTE), "{field}");
         stage.pass(ABOVE_TIME_TO_READ);
         stage.click("Save");
         assert!(stage.has_command(), "{field}");
     }
+}
+
+/// A question, or a clipboard that has nothing to paste.
+#[test]
+fn a_paste_that_brings_nothing_is_missed_in_each_field() {
+    let ends: [fn(&mut Stage, u64); 2] = [
+        |stage, number| stage.hear(Message::Pasted(number, None)),
+        |stage, _| {
+            let _answers = stage.ask(sign_in());
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("No");
+        },
+    ];
+    for field in ["Password", "Name", "User name", "Address 1", "Note"] {
+        for end in ends {
+            let mut stage = replacing();
+            stage.resize([980, 1000]);
+            stage.act(field, Action::Focus);
+            stage.pass(ABOVE_TIME_TO_READ);
+            select_all(&mut stage);
+            let number = ask_for_paste(&mut stage).unwrap();
+            end(&mut stage, number);
+            stage.pass(20);
+            let missing = if field == "Password" {
+                MISSING
+            } else {
+                LOST_PASTE
+            };
+            assert!(stage.shows(missing), "{field}");
+            // They haven't read that yet.
+            stage.click("Save");
+            assert!(!stage.has_command(), "{field}");
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("Save");
+            assert!(stage.has_command(), "{field}");
+        }
+    }
+}
+
+#[test]
+fn a_paste_that_comes_too_early_is_missed_too() {
+    let mut stage = replacing();
+    stage.resize([980, 1000]);
+    stage.act("Note", Action::Focus);
+    stage.focus(false);
+    stage.focus(true);
+    assert!(ask_for_paste(&mut stage).is_none());
+    assert!(stage.shows(LOST_PASTE));
+}
+
+#[test]
+fn a_login_no_longer_misses_what_was_pasted_again() {
+    let mut stage = replacing();
+    stage.act("Note", Action::Focus);
+    let number = ask_for_paste(&mut stage).unwrap();
+    stage.hear(Message::Pasted(number, None));
+    assert!(stage.shows(LOST_PASTE));
+    paste(&mut stage, "a note");
+    stage.pass(20);
+    assert!(!stage.shows(LOST_PASTE));
+}
+
+#[test]
+fn a_login_that_waits_misses_nothing_that_was_pasted_elsewhere() {
+    let mut stage = replacing();
+    stage.activate("Settings");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.activate("Import…");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.act("Another file", Action::Focus);
+    let number = ask_for_paste(&mut stage).unwrap();
+    stage.hear(Message::Pasted(number, None));
+    for _ in 0..2 {
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.activate("Back");
+    }
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(stage.shows("Where to use it"));
+    assert!(!stage.shows(LOST_PASTE));
+}
+
+/// The password says so itself, and the page does for the note.
+#[test]
+fn a_lost_paste_is_missed_once_after_a_lock() {
+    for (field, own, other) in [
+        ("Password", MISSING, LOST_PASTE),
+        ("Note", LOST_PASTE, MISSING),
+    ] {
+        let mut stage = replacing();
+        stage.act(field, Action::Focus);
+        ask_for_paste(&mut stage).unwrap();
+        stage.overview.borrow_mut().items = None;
+        stage.pass(6000);
+        assert!(stage.shows("Your vault is locked"));
+        stage.overview.borrow_mut().items = Some(Vec::new());
+        stage.activate("Unlock");
+        stage.reply(Reply::Done);
+        assert!(stage.shows(own) && !stage.shows(other), "{field}");
+    }
+}
+
+#[test]
+fn a_key_changes_nothing_about_what_a_click_would_cut_off() {
+    let mut stage = replacing();
+    stage.resize([980, 1000]);
+    stage.pass(ABOVE_TIME_TO_READ);
+    ask_for_paste(&mut stage).unwrap();
+    let button = egui::PointerButton::Primary;
+    let at = stage.place("Save").center();
+    stage.input(Input::PointerMoved(at));
+    stage.input(Input::Button {
+        button,
+        is_pressed: true,
+    });
+    stage.hit(Key::F1);
+    stage.input(Input::Button {
+        button,
+        is_pressed: false,
+    });
+    assert!(!stage.has_command());
 }
 
 #[test]
