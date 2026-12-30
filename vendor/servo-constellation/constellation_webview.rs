@@ -44,6 +44,9 @@ pub(crate) struct ConstellationWebView {
     /// we store a `SessionHistoryChange` object for the navigation in progress.
     pub pending_changes: Vec<SessionHistoryChange>,
 
+    /// The newest load of the whole tab, if a page asked for it.
+    pub load_by_page: Option<PipelineId>,
+
     /// The [`BrowsingContextGroup`] associated with this [`ConstellationWebView`]. Every
     /// `WebView` has a single [`BrowsingContextGroup`], but that group may be shared amongst
     /// multiple `WebView`s in the case of `window.open()`.
@@ -127,6 +130,7 @@ impl ConstellationWebView {
             active_top_level_pipeline_id: None,
             active_top_level_pipeline_epoch: Epoch::default(),
             pending_changes: Default::default(),
+            load_by_page: None,
             browsing_context_group,
             popup_sandboxing_flags: SandboxingFlagSet::empty(),
             focused_browsing_context_id,

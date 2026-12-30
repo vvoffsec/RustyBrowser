@@ -214,6 +214,18 @@ struct PendingApprovalNavigation {
     load_data: LoadData,
     history_behaviour: NavigationHistoryBehavior,
     target_snapshot_params: TargetSnapshotParams,
+    /// The newest one that came while the embedder was asked about this one. It's asked about that
+    /// next, because each answer only counts for one address.
+    next: Option<Box<PendingApprovalNavigation>>,
+    /// The one before, if that was allowed. It loads if this one isn't.
+    before: Option<Box<PendingApprovalNavigation>>,
+}
+
+/// Who asks for a page to be loaded in a whole tab.
+#[derive(Clone, Copy, PartialEq)]
+enum LoadStarter {
+    Embedder,
+    Page,
 }
 
 /// A page that has to be replaced with a crash page.
@@ -1511,8 +1523,7 @@ where
                 self.handle_allow_navigation_response(pipeline_id, allowed);
             },
             // Load a new page from a typed url
-            // If there is already a pending page (self.pending_changes), it will not be overridden;
-            // However, if the id is not encompassed by another change, it will be.
+            // If there is already a pending page (self.pending_changes), this one replaces it.
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
 
@@ -1535,6 +1546,7 @@ where
                     load_data,
                     NavigationHistoryBehavior::Push,
                     TargetSnapshotParams::default(),
+                    LoadStarter::Embedder,
                 );
             },
             // Create a new top level browsing context. Will use response_chan to return
@@ -4638,42 +4650,46 @@ where
         if !self.pipelines.contains_key(&source_id) {
             return warn!("{source_id}: Tried to navigate after closure");
         }
-        match self.pending_approval_navigations.entry(source_id) {
-            Entry::Occupied(_) => {
-                return warn!(
-                    "{}: Tried to schedule a navigation while one is already pending",
-                    source_id
-                );
-            },
-            Entry::Vacant(entry) => {
-                let _ = entry.insert(PendingApprovalNavigation {
-                    load_data: load_data.clone(),
-                    history_behaviour: history_handling,
-                    target_snapshot_params,
-                });
-            },
+        let navigation = PendingApprovalNavigation {
+            load_data,
+            history_behaviour: history_handling,
+            target_snapshot_params,
+            next: None,
+            before: None,
         };
+        match self.pending_approval_navigations.get_mut(&source_id) {
+            Some(pending) => pending.next = Some(Box::new(navigation)),
+            None => self.ask_for_approval(webview_id, source_id, navigation),
+        }
+    }
 
-        if load_data.is_initial_about_blank {
-            assert_eq!(load_data.url.as_str(), "about:blank");
+    fn ask_for_approval(
+        &mut self,
+        webview_id: WebViewId,
+        source_id: PipelineId,
+        navigation: PendingApprovalNavigation,
+    ) {
+        let url = navigation.load_data.url.clone();
+        let is_initial_about_blank = navigation.load_data.is_initial_about_blank;
+        self.pending_approval_navigations
+            .insert(source_id, navigation);
+
+        if is_initial_about_blank {
+            assert_eq!(url.as_str(), "about:blank");
             // The initial about:blank is not a navigation; the embedder only
             // cares about a navigation that follows it.
             self.handle_allow_navigation_response(source_id, true);
         } else {
             // Allow the embedder to handle the url itself
             self.constellation_to_embedder_proxy.send(
-                ConstellationToEmbedderMsg::AllowNavigationRequest(
-                    webview_id,
-                    source_id,
-                    load_data.url,
-                ),
+                ConstellationToEmbedderMsg::AllowNavigationRequest(webview_id, source_id, url),
             );
         }
     }
 
     /// Perform a navigation previously requested by script, if approved by the embedder.
-    /// If there is already a pending page (self.pending_changes), it will not be overridden;
-    /// However, if the id is not encompassed by another change, it will be.
+    /// If there is already a pending page (self.pending_changes), it will only be overridden
+    /// if a page asked for that one too.
     fn handle_allow_navigation_response(&mut self, pipeline_id: PipelineId, allowed: bool) {
         let pending = self.pending_approval_navigations.remove(&pipeline_id);
 
@@ -4683,14 +4699,25 @@ where
         };
 
         match pending {
-            Some(pending) => {
-                if allowed {
+            Some(mut pending) => {
+                let next = pending.next.take();
+                let before = pending.before.take();
+                let approved = if allowed {
+                    Some(Box::new(pending))
+                } else {
+                    before
+                };
+                if let Some(mut next) = next {
+                    next.before = approved;
+                    self.ask_for_approval(webview_id, pipeline_id, *next);
+                } else if let Some(approved) = approved {
                     self.load_url(
                         webview_id,
                         pipeline_id,
-                        pending.load_data,
-                        pending.history_behaviour,
-                        pending.target_snapshot_params,
+                        approved.load_data,
+                        approved.history_behaviour,
+                        approved.target_snapshot_params,
+                        LoadStarter::Page,
                     );
                 } else {
                     let pipeline_is_top_level_pipeline = self
@@ -4732,6 +4759,7 @@ where
         mut load_data: LoadData,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
+        starter: LoadStarter,
     ) -> Option<PipelineId> {
         debug!(
             "{}: Loading ({}replacing): {}",
@@ -4813,20 +4841,29 @@ where
                 None
             },
             None => {
-                // Make sure no pending page would be overridden. A page whose process couldn't be
-                // started isn't in the list of pages.
+                // The newest load wins, but a page can't stop one that it didn't ask for, such as
+                // when the person wants to leave it. A page whose process couldn't be started
+                // isn't in the list of pages.
                 if let Some(webview) = self.webviews.get(&webview_id) &&
+                    starter == LoadStarter::Page &&
                     webview.pending_changes.iter().any(|pending_change| {
                         pending_change.browsing_context_id == browsing_context_id &&
+                            webview.load_by_page != Some(pending_change.new_pipeline_id) &&
                             self.pipelines.contains_key(&pending_change.new_pipeline_id)
                     })
                 {
-                    // id that sent load msg is being changed already; abort
                     return None;
                 }
-
-                // Being here means either there are no pending changes, or none of the pending
-                // changes would be overridden by changing the subframe associated with source_id.
+                let superseded_pending_changes = self
+                    .webviews
+                    .get_mut(&webview_id)
+                    .map(|webview| {
+                        webview.remove_pending_changes_for_browsing_context_id(browsing_context_id)
+                    })
+                    .unwrap_or_default();
+                for change in superseded_pending_changes {
+                    self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+                }
 
                 // Create the new pipeline
 
@@ -4853,6 +4890,7 @@ where
                 );
 
                 if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.load_by_page = (starter == LoadStarter::Page).then_some(new_pipeline_id);
                     webview.add_pending_change(SessionHistoryChange {
                         webview_id,
                         browsing_context_id,

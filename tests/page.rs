@@ -1304,6 +1304,17 @@ fn the_last_of_two_quick_loads_in_a_frame_wins() {
     }
 }
 
+/// The second one comes while the browser still decides about the first.
+#[test]
+#[ignore = "opens a browser window"]
+fn the_last_of_two_addresses_wins_if_it_may_open() {
+    for path in ["/two_at_once", "/one_and_refused"] {
+        let results = open_and_report(path, "at-once", 1);
+        let expected = [("localhost".to_owned(), "opened".to_owned())];
+        assert_eq!(results, BTreeMap::from(expected), "{path}");
+    }
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn sandboxed_frames_and_their_frames_still_work() {
@@ -2395,6 +2406,15 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     }
     if path == "/quick" {
         body = QUICK_LOADS.to_owned();
+    }
+    for (page, first, second) in [
+        ("/two_at_once", "/first", "/opened"),
+        ("/one_and_refused", "/opened", "about:config"),
+    ] {
+        if path == page {
+            let go = format!("location = '{first}'; location = '{second}'");
+            body = format!("<body><script>onload = () => setTimeout(() => {{ {go} }})</script>");
+        }
     }
     if path == "/around_sandbox" {
         body = PAGE_AROUND_SANDBOX.replace("OTHER_SITE", &other_site);
