@@ -6021,6 +6021,11 @@ fn each_choice_of_the_person_is_good_for_one_page() {
                 fetch("/ready");
             } else if (key === "2") {
                 location = "/second";
+            } else if (key === "3") {
+                location.hash = "part";
+                location.replace("/other");
+            } else if (key === "4") {
+                history.back();
             }
         };
         fetch("/loaded");
@@ -6044,7 +6049,7 @@ fn each_choice_of_the_person_is_good_for_one_page() {
         let next = match path {
             "/link" => format!("302 Found\r\nLocation: http://127.0.0.1:{port}/on"),
             "/on" => format!("302 Found\r\nLocation: http://localhost:{port}/"),
-            "/" => "200 OK".into(),
+            "/" | "/other" => "200 OK".into(),
             // The page stays open.
             _ => "200 OK\r\nContent-Disposition: attachment".into(),
         };
@@ -6094,6 +6099,13 @@ fn each_choice_of_the_person_is_good_for_one_page() {
     // F5 loads the page again.
     type_keys(&browser, &[71]);
     assert_eq!(asked_for("/", long), Some(true));
+    asked_for("/loaded", long).unwrap();
+    // A page can go back too, so that doesn't count, although the person chose the page before.
+    type_keys(&browser, &[12]);
+    asked_for("/other", long).unwrap();
+    asked_for("/loaded", long).unwrap();
+    type_keys(&browser, &[13]);
+    assert_eq!(asked_for("/", long), Some(false));
     write(&browser, CONTROL, "l");
     let address = format!("http://localhost:{port}/written\n");
     write(&browser, &[], &address);
