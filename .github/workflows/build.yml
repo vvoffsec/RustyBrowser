@@ -9,6 +9,7 @@ on:
       - '!**.md'
       - '!vault/**'
       - 'vault/Cargo.toml'
+      - 'vault/fonts/**'
       - 'vault/src/error.rs'
       - 'vault/src/harden/**'
       - 'vault/src/launch/**'
@@ -18,6 +19,9 @@ on:
       - 'vault/src/secret.rs'
       - 'vault/src/window/beat.rs'
       - 'vault/src/window/less_motion.rs'
+      - 'vault/src/window/look.rs'
+      - 'vault/src/window/motion.rs'
+      - 'vault/src/window/raster.rs'
   pull_request:
   workflow_dispatch:
 

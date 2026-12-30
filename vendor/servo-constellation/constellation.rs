@@ -5059,6 +5059,11 @@ where
             !self.webview_is_navigating(webview_id)
         {
             self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
+            // The window may still wait for the page.
+            if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                webview.shown_history = None;
+            }
+            self.notify_history_changed(webview_id);
         }
 
         if let Some(webview) = self.webviews.get_mut(&webview_id) {

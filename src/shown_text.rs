@@ -1,19 +1,23 @@
 //! Cleans text that comes from a page before the system, the terminal or a person gets to see it.
 
 use net_traits::pub_domains::reg_suffix;
-use url::{Host, Origin, Url};
+use url::{Host, Origin, Position, Url};
 
 /// Longer titles don't fit on a screen, and some systems can't handle very long ones.
 const LONGEST_TITLE: usize = 100;
+/// Wider than any window.
+const LONGEST_PATH: usize = 1000;
 
-/// The window title: the site, since there is no address bar yet, and then the page's own title.
+/// The window title: the site, and then the page's own title.
 ///
 /// The site always comes first, and only the site is in square brackets, so that a page can't use
 /// its title to look like another site.
 pub fn window_title(url: Option<&Url>, page_title: Option<&str>) -> String {
     let mut title = String::new();
     if let Some(url) = url {
-        title += &format!("[{}] ", site(url));
+        let (site, is_secure) = site(url);
+        let warning = if is_secure { "" } else { ", not secure" };
+        title += &format!("[{site}{warning}] ");
     }
     let page_title: String = page_title
         .unwrap_or_default()
@@ -31,33 +35,70 @@ pub fn window_title(url: Option<&Url>, page_title: Option<&str>) -> String {
     title + "RustyBrowser"
 }
 
-/// The part of the address that says whose page it is. That is the registered domain: everything
-/// before it can be chosen freely by its owner, to look like another site. International names stay
-/// in the form that starts with `xn--`, because many letters look the same.
-fn site(url: &Url) -> String {
+/// An address as the bar shows it. Everything but the site is chosen freely by its owner, and may
+/// look like the address of another site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub before: String,
+    pub site: String,
+    pub after: String,
+    pub is_secure: bool,
+}
+
+impl Address {
+    pub fn of(url: &Url) -> Self {
+        let (site, is_secure) = site(url);
+        let name = url.domain().unwrap_or_default();
+        let before = name.strip_suffix(site_name(name)).unwrap_or_default();
+        // The other kinds are only text that the page made up.
+        let after = if matches!(url.scheme(), "http" | "https" | "file") {
+            clean(&url[Position::BeforePath..], LONGEST_PATH)
+        } else {
+            String::new()
+        };
+        Self {
+            before: before.into(),
+            site,
+            after: if after == "/" { String::new() } else { after },
+            is_secure,
+        }
+    }
+}
+
+/// The part of the address that says whose page it is, and whether nobody on the way can change the
+/// page. That part is the registered domain: everything before it can be chosen freely by its owner,
+/// to look like another site. International names stay in the form that starts with `xn--`, because
+/// many letters look the same.
+fn site(url: &Url) -> (String, bool) {
     // Pages with a `blob:` address belong to the site that made them.
     let Origin::Tuple(scheme, host, port) = url.origin() else {
         // Any other scheme could look like the name of a site.
-        return match url.scheme() {
+        let kind = match url.scheme() {
             known @ ("about" | "blob" | "data" | "file") => known,
             _ => "unknown page",
-        }
-        .to_owned();
+        };
+        return (kind.into(), true);
     };
     let mut site = match host {
-        // No server can have such a name, and it would take very long to look for its site.
-        Host::Domain(domain) if domain.len() > 254 => "invalid address".to_owned(),
-        Host::Domain(domain) => reg_suffix(&domain).to_owned(),
+        Host::Domain(domain) => site_name(&domain).to_owned(),
         address => address.to_string(),
     };
-    let default_port = if scheme == "https" { 443 } else { 80 };
+    let is_secure = scheme == "https";
+    let default_port = if is_secure { 443 } else { 80 };
     if port != default_port {
         site += &format!(":{port}");
     }
-    if scheme != "https" {
-        site += ", not secure";
+    (site, is_secure)
+}
+
+/// The registered domain in the name of a server.
+fn site_name(host: &str) -> &str {
+    // No server can have such a name, and it would take very long to look for its site.
+    if host.len() > 254 {
+        "invalid address"
+    } else {
+        reg_suffix(host)
     }
-    site
 }
 
 /// Puts text on one line of at most `longest` characters, without characters that can't be seen or
@@ -145,9 +186,54 @@ mod tests {
     }
 
     #[test]
+    fn the_site_stands_out_in_an_address() {
+        for (address, before, site, after, is_secure) in [
+            ("https://example.com/", "", "example.com", "", true),
+            (
+                "https://bank.test.login.example.co.uk/a?b#c",
+                "bank.test.login.",
+                "example.co.uk",
+                "/a?b#c",
+                true,
+            ),
+            (
+                "http://www.example.com:81/",
+                "www.",
+                "example.com:81",
+                "",
+                false,
+            ),
+            (
+                "https://bank.test@example.com/",
+                "",
+                "example.com",
+                "",
+                true,
+            ),
+            ("https://127.0.0.1/a", "", "127.0.0.1", "/a", true),
+            ("https://[::1]/", "", "[::1]", "", true),
+            ("blob:https://example.com/1-2", "", "example.com", "", true),
+            ("data:text/html,https://bank.test", "", "data", "", true),
+            ("about:blank", "", "about", "", true),
+            ("file:///home/a.html", "", "file", "/home/a.html", true),
+            ("bank.test:page", "", "unknown page", "", true),
+        ] {
+            let expected = Address {
+                before: before.into(),
+                site: site.into(),
+                after: after.into(),
+                is_secure,
+            };
+            assert_eq!(Address::of(&Url::parse(address).unwrap()), expected);
+        }
+    }
+
+    #[test]
     fn a_name_that_is_too_long_is_not_shown() {
         let address = format!("https://{}example.com/", "a.".repeat(1000));
         assert_eq!(title(&address, ""), "[invalid address] RustyBrowser");
+        let shown = Address::of(&Url::parse(&address).unwrap());
+        assert_eq!((&*shown.before, &*shown.site), ("", "invalid address"));
     }
 
     #[test]

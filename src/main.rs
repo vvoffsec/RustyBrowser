@@ -1,6 +1,7 @@
 //! RustyBrowser: a security-focused desktop web browser built on Servo.
 
 mod app;
+mod bar;
 mod input;
 #[path = "../vault/src/window/less_motion.rs"]
 mod less_motion;
@@ -9,6 +10,7 @@ mod pace;
 mod policy;
 mod sandbox;
 mod shown_text;
+mod tabs;
 mod vault;
 
 use std::error::Error;
@@ -16,8 +18,6 @@ use std::io::{self, Write};
 use std::sync::{Mutex, PoisonError};
 
 use winit::event_loop::EventLoop;
-
-const START_PAGE: &str = "https://servo.org/";
 
 /// In bytes, for each thread. The system only uses memory for the part that is needed.
 const STACK_SIZE: &str = "16777216";
@@ -60,7 +60,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();
-    let start_url = policy::parse_address(first.as_deref().unwrap_or(START_PAGE))?;
+    let start_url = first.as_deref().map(policy::parse_address).transpose()?;
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()

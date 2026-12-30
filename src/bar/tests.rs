@@ -1,0 +1,368 @@
+//! Uses the bar as a person does, without a window.
+
+use egui::epaint::Shape;
+use egui::{Event, FullOutput, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use url::Url;
+
+// Brings the list of domains that are shared by several people.
+use servo as _;
+
+use super::view::{Order, Shown, Tab, View};
+use super::{SOON, difference, rows};
+
+const FIELD: Pos2 = pos2(500.0, 60.0);
+
+struct Stage {
+    view: View,
+    shown: Shown,
+    width: f32,
+    has_window_focus: bool,
+    time: f64,
+}
+
+/// A text on the screen, where it is, and the part of the bar that it's cut off at.
+struct Text {
+    text: String,
+    rect: Rect,
+    clip: Rect,
+}
+
+fn tab(number: u64, name: &str) -> Tab {
+    Tab {
+        number,
+        name: name.into(),
+        is_loading: false,
+    }
+}
+
+impl Stage {
+    fn new(address: &str) -> Self {
+        let mut stage = Self {
+            view: View::new(false, false),
+            shown: Shown {
+                tabs: vec![tab(1, "First"), tab(2, "Second")],
+                front: 1,
+                address: Url::parse(address).ok(),
+                ..Shown::default()
+            },
+            width: 1000.0,
+            has_window_focus: true,
+            time: 0.0,
+        };
+        stage.settle();
+        stage
+    }
+
+    fn pass(&mut self, events: Vec<Event>) -> (FullOutput, Vec<Order>) {
+        self.time += 0.01;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(self.width, 600.0))),
+            time: Some(self.time),
+            focused: self.has_window_focus,
+            events,
+            ..RawInput::default()
+        };
+        self.view.show(input, &self.shown)
+    }
+
+    fn input(&mut self, events: Vec<Event>) -> Vec<Order> {
+        let (output, orders) = self.pass(events);
+        output.drop_without_applying_deltas();
+        for order in &orders {
+            if let Order::ShowTab(number) = order {
+                self.shown.front = *number;
+            }
+        }
+        orders
+    }
+
+    /// Goes on until nothing moves any more, which has to happen soon. Returns what can be read.
+    fn settle(&mut self) -> Vec<Text> {
+        for _ in 0..500 {
+            let (mut output, orders) = self.pass(Vec::new());
+            assert_eq!(orders, []);
+            output.textures_delta.clear();
+            if output
+                .viewport_output
+                .values()
+                .all(|it| it.repaint_delay >= SOON)
+            {
+                let shapes = output.shapes.iter();
+                return shapes
+                    .filter_map(|shape| match &shape.shape {
+                        Shape::Text(text) => Some(Text {
+                            text: text.galley.text().into(),
+                            rect: text.galley.rect.translate(text.pos.to_vec2()),
+                            clip: shape.clip_rect,
+                        }),
+                        _ => None,
+                    })
+                    .collect();
+            }
+        }
+        panic!("something never stops moving");
+    }
+
+    fn click(&mut self, at: Pos2, button: PointerButton) -> Vec<Order> {
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let mut orders = self.input(vec![Event::PointerMoved(at), press(true)]);
+        orders.extend(self.input(vec![press(false)]));
+        orders
+    }
+
+    fn press(&mut self, key: Key) -> Vec<Order> {
+        let press = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        self.input(vec![press(true), press(false)])
+    }
+
+    fn write(&mut self, text: &str) {
+        assert_eq!(self.input(vec![Event::Text(text.into())]), []);
+    }
+}
+
+fn find<'a>(texts: &'a [Text], text: &str) -> &'a Text {
+    let all: Vec<_> = texts.iter().map(|it| &it.text).collect();
+    let found = texts.iter().find(|it| it.text == text);
+    found.unwrap_or_else(|| panic!("no {text} in {all:?}"))
+}
+
+#[test]
+fn the_site_can_always_be_read() {
+    let long = "a.".repeat(100);
+    for (address, site) in [
+        ("https://example.com/", "example.com"),
+        (
+            &*format!("https://www.bank.test.{long}example.com/bank.test"),
+            "example.com",
+        ),
+        (
+            &*format!("http://{long}example.com:81/{long}"),
+            "example.com:81",
+        ),
+        (
+            &*format!("https://example.com/{}", "a".repeat(100_000)),
+            "example.com",
+        ),
+        ("https://bank.test:pass@example.com/", "example.com"),
+    ] {
+        let mut stage = Stage::new(address);
+        for width in [400.0, 1000.0, 3000.0] {
+            stage.width = width;
+            let texts = stage.settle();
+            let site = find(&texts, site);
+            assert!(site.clip.contains_rect(site.rect), "{address} at {width}");
+            assert!(site.clip.width() > 100.0);
+            let warns = texts.iter().any(|text| text.text == "Not secure");
+            assert_eq!(warns, address.starts_with("http:"));
+        }
+    }
+}
+
+#[test]
+fn a_very_long_site_is_cut_off_at_its_start() {
+    let name = "a".repeat(60);
+    let address = format!("https://{name}.co.uk/path");
+    let mut stage = Stage::new(&address);
+    stage.width = 400.0;
+    let texts = stage.settle();
+    let site = find(&texts, &address[8..address.len() - 5]);
+    assert!(site.rect.left() < site.clip.left());
+    assert!((site.rect.right() - site.clip.right()).abs() < 1.0);
+    let mark = find(&texts, "…");
+    assert!(mark.clip.contains_rect(mark.rect) && mark.rect.right() <= site.clip.left());
+    stage.width = 1000.0;
+    assert!(stage.settle().iter().all(|text| text.text != "…"));
+}
+
+#[test]
+fn an_address_is_typed_and_opened() {
+    let mut stage = Stage::new("https://example.com/path");
+    assert!(!stage.view.has_keyboard());
+    assert_eq!(stage.click(FIELD, PointerButton::Primary), []);
+    assert!(stage.view.has_keyboard());
+    // All of it, also what is left out otherwise.
+    find(&stage.settle(), "https://example.com/path");
+    stage.write("rust");
+    stage.write("-lang.org");
+    let orders = stage.press(Key::Enter);
+    assert_eq!(orders, [Order::Open("rust-lang.org".into())]);
+    assert!(!stage.view.has_keyboard());
+    // Until the new page is there, it's still the old one.
+    find(&stage.settle(), "example.com");
+}
+
+#[test]
+fn keys_go_to_the_field_right_after_the_click() {
+    let mut stage = Stage::new("https://example.com/");
+    let press = Event::PointerButton {
+        pos: FIELD,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    };
+    stage.input(vec![Event::PointerMoved(FIELD), press]);
+    assert!(stage.view.has_keyboard());
+    stage.write("a.b");
+    assert_eq!(stage.press(Key::Enter), [Order::Open("a.b".into())]);
+}
+
+#[test]
+fn an_empty_tab_waits_for_an_address() {
+    // From the start, also before the window has its size and the keyboard.
+    let mut stage = Stage::new("");
+    stage.has_window_focus = false;
+    stage.view = View::new(false, false);
+    stage.view.edit("");
+    for width in [0.0, 1000.0] {
+        stage.width = width;
+        stage.input(Vec::new());
+    }
+    stage.settle();
+    assert!(stage.view.has_keyboard());
+    stage.has_window_focus = true;
+
+    let second = find(&stage.settle(), "Second").rect.center();
+    let press = |pressed| Event::PointerButton {
+        pos: second,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    let orders = stage.input(vec![Event::PointerMoved(second), press(true)]);
+    assert_eq!(orders, [Order::ShowTab(2)]);
+    stage.view.edit("");
+    stage.input(vec![press(false)]);
+    stage.write("a.b");
+    assert_eq!(stage.press(Key::Enter), [Order::Open("a.b".into())]);
+}
+
+#[test]
+fn what_was_typed_goes_when_the_person_leaves() {
+    let mut stage = Stage::new("https://example.com/");
+    let leaves: [fn(&mut Stage); 2] = [
+        |stage| assert_eq!(stage.press(Key::Escape), []),
+        |stage| stage.view.leave(),
+    ];
+    for leave in leaves {
+        stage.view.edit("https://example.com/");
+        assert_eq!(stage.input(Vec::new()), []);
+        stage.write("bank.test");
+        find(&stage.settle(), "bank.test");
+        leave(&mut stage);
+        stage.input(Vec::new());
+        assert!(!stage.view.has_keyboard());
+        let texts = stage.settle();
+        find(&texts, "example.com");
+        assert!(texts.iter().all(|text| !text.text.contains("bank")));
+    }
+}
+
+#[test]
+fn an_address_that_is_too_long_is_not_offered_in_part() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.view.edit(&"a".repeat(5000));
+    assert!(stage.settle().iter().all(|text| !text.text.contains("aa")));
+    // Nothing to open.
+    assert_eq!(stage.press(Key::Enter), []);
+}
+
+#[test]
+fn tabs_are_shown_opened_and_closed() {
+    let mut stage = Stage::new("https://example.com/");
+    let texts = stage.settle();
+    let second = find(&texts, "Second").rect.center();
+    assert_eq!(
+        stage.click(second, PointerButton::Primary),
+        [Order::ShowTab(2)]
+    );
+    assert_eq!(
+        stage.click(second, PointerButton::Middle),
+        [Order::CloseTab(2)]
+    );
+    let cross = pos2(8.0 + 2.0 * 220.0 - 17.0, 22.0);
+    assert_eq!(
+        stage.click(cross, PointerButton::Primary),
+        [Order::CloseTab(2)]
+    );
+    let plus = pos2(8.0 + 2.0 * 220.0 + 20.0, 21.0);
+    assert_eq!(stage.click(plus, PointerButton::Primary), [Order::NewTab]);
+    // The one in front is there already.
+    assert_eq!(stage.click(second, PointerButton::Primary), []);
+}
+
+#[test]
+fn buttons_only_work_when_there_is_something_to_do() {
+    let mut stage = Stage::new("https://example.com/");
+    let all = |stage: &mut Stage| {
+        let click = |x| stage.click(pos2(x, 60.0), PointerButton::Primary);
+        [24.0, 58.0, 92.0, 976.0].map(click).concat()
+    };
+    assert_eq!(all(&mut stage), [Order::Reload]);
+    (stage.shown.can_go_back, stage.shown.can_go_forward) = (true, true);
+    stage.shown.has_vault = true;
+    stage.settle();
+    assert_eq!(
+        all(&mut stage),
+        [Order::Back, Order::Forward, Order::Reload, Order::ShowVault]
+    );
+    stage.shown = Shown {
+        tabs: vec![tab(1, "New tab")],
+        front: 1,
+        ..Shown::default()
+    };
+    stage.settle();
+    assert_eq!(all(&mut stage), []);
+}
+
+#[test]
+fn the_tab_in_front_can_be_seen_among_many() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs = (1..=60)
+        .map(|number| tab(number, &format!("T{number}")))
+        .collect();
+    for front in [1, 30, 60] {
+        stage.shown.front = front;
+        let texts = stage.settle();
+        let name = find(&texts, &format!("T{front}"));
+        assert!(name.clip.contains_rect(name.rect), "{front}");
+    }
+}
+
+#[test]
+fn nothing_moves_while_a_page_takes_long() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs[0].is_loading = true;
+    stage.settle();
+    stage.shown.tabs[0].is_loading = false;
+    stage.settle();
+}
+
+#[test]
+fn only_the_line_is_drawn_again_while_a_page_loads() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs[0].is_loading = true;
+    // The pin of the tab moves first.
+    for _ in 0..100 {
+        stage.input(Vec::new());
+    }
+    let mut picture = || {
+        let (mut output, _) = stage.pass(Vec::new());
+        output.textures_delta.clear();
+        (stage.view.context).tessellate(output.shapes, output.pixels_per_point)
+    };
+    let changed = difference(&picture(), &picture());
+    assert_eq!(rows(changed, 1.0, 84), 82..84);
+    assert_eq!(rows(changed, 1.5, 126), 123..126);
+    assert!(rows(difference(&[], &[]), 1.0, 84).is_empty());
+}

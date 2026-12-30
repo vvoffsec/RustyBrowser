@@ -104,7 +104,7 @@ Known limits:
 
 ## What the person sees
 
-The window title is the only place that shows which site a page is from, until there is an address bar. It starts with the registered domain in square brackets, and pages can't put square brackets in their own part of the title. International names stay in the form with `xn--`, because many letters look the same.
+The bar at the top of the window shows which site a page is from. The browser process draws it from what it knows itself, and pages only get the room below. The site stands out from the rest of the address, always fits, and changes together with the page. While the person types there, no key reaches a page. The window title also starts with the registered domain in square brackets, and pages can't put square brackets in their own part of the title. International names stay in the form with `xn--`, because many letters look the same.
 
 The title of the page comes from the constellation, which knows which page a tab shows, and always before a new address. So the title and the address belong to the same page.
 

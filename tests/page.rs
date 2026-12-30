@@ -18,8 +18,9 @@ use http::HeaderMap;
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply,
-    ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, WindowClass,
+    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConnectionExt,
+    CreateWindowAux, EventMask, GetPropertyReply, ImageFormat, InputFocus, KEY_PRESS_EVENT,
+    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -3220,6 +3221,8 @@ fn say_and_look<T>(
             });
             let status = if headers.contains("Location:") {
                 "302 Found"
+            } else if path.is_some_and(|path| path.starts_with("/nothing")) {
+                "204 No Content"
             } else {
                 "200 OK"
             };
@@ -5412,6 +5415,10 @@ fn the_browser_goes_on_after_it_had_no_files_left() {
     assert!(has_opened, "no page of another site opens any more");
 }
 
+/// How many rows of pixels the browser's own bar takes.
+#[cfg(target_os = "linux")]
+const BAR: i16 = 84;
+
 /// Moves its caret from the start of the text to its third word and back, each half second.
 const PAGE_WITH_A_CARET: &str = r#"<!DOCTYPE html>
 <style>body { margin: 0 } input { font: 40px monospace; caret-color: #f00; width: 500px }</style>
@@ -5535,7 +5542,7 @@ fn pictures_go_when_nothing_shows_them() {
             let kilobytes = most.unwrap().trim().trim_end_matches(" kB");
             let (display, root) = browser.1.connect();
             let window = window_of(&display, root, id).unwrap();
-            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 360, 1, !0);
+            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, BAR + 25, 360, 1, !0);
             let row = row.unwrap().reply().unwrap().data;
             let colors: Vec<_> = (0..6)
                 .map(|i| <[u8; 3]>::try_from(&row[(i * 60 + 25) * 4..][..3]).unwrap())
@@ -5593,7 +5600,7 @@ fn many_large_drawings_all_appear() {
         |browser| {
             let (display, root) = browser.1.connect();
             let window = window_of(&display, root, browser.0.id()).unwrap();
-            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 480, 1, !0);
+            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, BAR + 25, 480, 1, !0);
             let row = row.unwrap().reply().unwrap().data;
             (0..12)
                 .map(|i| <[u8; 3]>::try_from(&row[(i * 40 + 15) * 4..][..3]).unwrap())
@@ -5761,7 +5768,7 @@ fn the_only_caret_glides() {
             continue;
         };
         let _ = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-        let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 500, 1, !0);
+        let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, BAR + 25, 500, 1, !0);
         if let Ok(row) = row.unwrap().reply() {
             // Blue, green, red and an unused byte.
             let pixels = row.data.chunks(4).enumerate();
@@ -5930,4 +5937,500 @@ fn the_next_page_does_not_wait_for_old_pictures() {
     );
     assert!(old_until < Duration::from_secs(1), "{old_until:?}");
     assert!(late < Duration::from_secs(5), "{late:?}");
+}
+
+/// Presses the keys for this text on an English keyboard, while others are held down.
+#[cfg(target_os = "linux")]
+fn write(browser: &Browser, held: &[u8], text: &str) {
+    const ROWS: [(u8, &str); 6] = [
+        (9, "\x1b1234567890"),
+        (23, "\tqwertyuiop"),
+        (36, "\n"),
+        (38, "asdfghjkl;"),
+        (52, "zxcvbnm,./"),
+        (65, " "),
+    ];
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+    focus.unwrap().check().unwrap();
+    let send = |event, key| {
+        let input = display.xtest_fake_input(event, key, 0, root, 0, 0, 0);
+        input.unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    for letter in text.chars() {
+        let (base, held) = match letter {
+            ':' => (';', &[held, &[50]].concat()[..]),
+            _ => (letter, held),
+        };
+        let key = ROWS.iter().find_map(|(first, row)| {
+            let place = row.find(base)?;
+            Some(first + u8::try_from(place).unwrap())
+        });
+        let key = key.unwrap();
+        held.iter().for_each(|key| send(KEY_PRESS_EVENT, *key));
+        send(KEY_PRESS_EVENT, key);
+        send(KEY_RELEASE_EVENT, key);
+        held.iter().for_each(|key| send(KEY_RELEASE_EVENT, *key));
+    }
+}
+
+#[cfg(target_os = "linux")]
+const CONTROL: &[u8] = &[37];
+
+/// Presses the left button in this place of the screen, and lets go of it.
+#[cfg(target_os = "linux")]
+fn click(browser: &Browser, x: i16, y: i16) {
+    let (display, root) = browser.1.connect();
+    for (event, detail) in [
+        (MOTION_NOTIFY_EVENT, 0),
+        (BUTTON_PRESS_EVENT, 1),
+        (BUTTON_RELEASE_EVENT, 1),
+    ] {
+        let input = display.xtest_fake_input(event, detail, 0, root, x, y, 0);
+        input.unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Always tries to get the keyboard, and shows in its title what it got.
+#[cfg(target_os = "linux")]
+const PAGE_THAT_LISTENS: &str = r#"<input><script>SAY
+const input = document.querySelector("input");
+let keys = "";
+const show = () => { document.title = `NEAR/other NAME got (${keys})`; };
+onkeydown = onkeyup = ({ type, key }) => {
+    if (key.length > 1) return;
+    if (type === "keydown") keys += key;
+    // A key that comes up without having gone down.
+    else if (!keys.endsWith(key)) keys += `up-${key}`;
+    show();
+};
+setInterval(() => { window.focus(); input.blur(); input.focus(); }, 10);
+show();
+setTimeout(() => say("end"), 500);
+</script>"#;
+
+#[cfg(target_os = "linux")]
+fn pages_that_listen() -> Vec<(&'static str, &'static str, &'static str)> {
+    let page = |name| &*PAGE_THAT_LISTENS.replace("NAME", name).leak();
+    let html = "Content-Type: text/html";
+    vec![("/", html, page("first")), ("/other", html, page("second"))]
+}
+
+/// The address of the other page, which the first one has in its title.
+#[cfg(target_os = "linux")]
+fn other_address(titles: &Titles) -> String {
+    let seen = titles.wait_for(|title| title.contains("first got ()"));
+    let title = seen.last().expect("no page");
+    let start = title.find("http").unwrap();
+    title[start..].split(' ').next().unwrap().to_owned()
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn only_the_page_in_front_gets_keys() {
+    say_and_look("tabs-keys", pages_that_listen().leak(), |browser| {
+        let titles = Titles::new(browser);
+        let expect = |text: &str| {
+            let seen = titles.wait_for(|title| title.contains(text));
+            assert!(
+                seen.last().is_some_and(|title| title.contains(text)),
+                "{text}: {seen:?}"
+            );
+        };
+        let address = other_address(&titles);
+        let before = page_processes(browser);
+        write(browser, &[], "1");
+        expect("first got (1)");
+        // Nothing that is typed into the address field, nor the key that ends that.
+        write(browser, CONTROL, "l");
+        write(browser, &[], "abc\x1b");
+        write(browser, CONTROL, "t");
+        write(browser, &[], &format!("{address}\n"));
+        expect("second got ()");
+        write(browser, &[], "2");
+        expect("second got (2)");
+        assert_eq!(page_processes(browser).len(), before.len() + 1);
+
+        write(browser, CONTROL, "1");
+        write(browser, &[], "3");
+        write(browser, CONTROL, "2");
+        write(browser, &[], "4");
+        expect("second got (24)");
+        write(browser, CONTROL, "w");
+        write(browser, &[], "5");
+        expect("first got (135)");
+        let start = Instant::now();
+        while page_processes(browser) != before {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "the closed page goes on"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+}
+
+/// A page that fills the screen gets the clicks below the bar, counted from its own corner.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn clicks_on_the_bar_do_not_reach_the_page() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<body style="height: 3000px"><script>SAY
+        let clicks = "";
+        onmousedown = onmouseup = ({ clientX, clientY }) => {
+            clicks += `${clientX},${clientY} `;
+            document.title = `clicks: ${clicks}`;
+        };
+        setTimeout(() => say("end"), 500);</script>"#,
+    )];
+    let (_, titles) = say_and_look("tabs-clicks", pages, |browser| {
+        let titles = Titles::new(browser);
+        for y in [20, 60, BAR - 1, BAR, BAR + 100] {
+            click(browser, 300, y);
+        }
+        titles.wait_for(|title| title.matches("300,100").count() == 2)
+    });
+    let last = titles.last().unwrap();
+    assert!(
+        last.contains("clicks: 300,0 300,0 300,100 300,100"),
+        "{titles:?}"
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_crash_in_a_tab_leaves_the_others_alone() {
+    let mut pages = pages_that_listen();
+    pages[1].2 = format!("<body><script>{CRASH}</script>").leak();
+    say_and_look("tabs-crash", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let address = other_address(&titles);
+        let before = page_processes(browser);
+        write(browser, CONTROL, "t");
+        write(browser, &[], &format!("{address}\n"));
+        let wait_until = |is_it: &dyn Fn(&[String]) -> bool| {
+            let start = Instant::now();
+            while !is_it(&page_processes(browser)) {
+                assert!(start.elapsed() < Duration::from_secs(60));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        wait_until(&|now| now.len() > before.len());
+        let crashed = page_processes(browser);
+        wait_until(&|now| !crashed.iter().all(|process| now.contains(process)));
+        write(browser, CONTROL, "1");
+        write(browser, &[], "1");
+        let seen = titles.wait_for(|title| title.contains("first got (1)"));
+        assert!(seen.last().unwrap().contains("first got (1)"), "{seen:?}");
+        assert!(page_processes(browser).contains(&before[0]));
+        // And the tab with the crash takes a new address.
+        write(browser, CONTROL, "2");
+        write(browser, CONTROL, "l");
+        let address = address.replace("/other", "/");
+        write(browser, &[], &format!("{address}\n"));
+        let seen = titles.wait_for(|title| title.contains("first got ()"));
+        assert!(seen.last().unwrap().contains("first got ()"), "{seen:?}");
+    });
+}
+
+/// Looks at the window for this long. Returns each new pair of a site, as a picture of its name, and
+/// the color of the page below it. White is left out, because nothing is drawn then.
+#[cfg(target_os = "linux")]
+fn sites_and_colors(browser: &Browser, time: Duration) -> Vec<(Vec<u8>, [u8; 3])> {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let start = Instant::now();
+    let mut seen = Vec::new();
+    while start.elapsed() < time {
+        let picture = display.get_image(ImageFormat::Z_PIXMAP, window, 205, 50, 110, 100, !0);
+        let picture = picture.unwrap().reply().unwrap().data;
+        let site = picture[..110 * 4 * 20].to_vec();
+        // Blue, green, red and an unused byte.
+        let color = picture[picture.len() - 4..][..3].try_into().unwrap();
+        let pair = (site, color);
+        if color != [255; 3] && seen.last() != Some(&pair) {
+            seen.push(pair);
+        }
+    }
+    seen
+}
+
+#[cfg(target_os = "linux")]
+const LIME: [u8; 3] = [0, 255, 0];
+#[cfg(target_os = "linux")]
+const RED: [u8; 3] = [0, 0, 255];
+
+/// What the bar says is about what is below it, at every moment. The other page comes late, and is
+/// then busy before it has anything to show.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_address_changes_together_with_the_page() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<body style="background: lime"><script>SAY
+            setTimeout(() => say("end"), 1000);
+            onkeydown = () => {
+                location = "FAR/slow";
+                document.title = "FAR/slow";
+                history.pushState("", "", "/#FAR/slow");
+            };</script>"#,
+        ),
+        (
+            "/slow",
+            "Content-Type: text/html",
+            r#"<body style="background: red"><script>
+            for (const end = Date.now() + 1000; Date.now() < end;);</script>"#,
+        ),
+    ];
+    let (_, seen) = say_and_look("tabs-address", pages, |browser| {
+        write(browser, &[], "1");
+        sites_and_colors(browser, Duration::from_secs(5))
+    });
+    let colors: Vec<_> = seen.iter().map(|(_, color)| *color).collect();
+    assert_eq!(colors, [LIME, RED]);
+    assert!(seen[0].0 != seen[1].0);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_address_changes_together_with_the_tab() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<title>NEAR/other first got ()</title><body style="background: lime">
+            <script>SAY setTimeout(() => say("end"), 1000);</script>"#,
+        ),
+        (
+            "/other",
+            "Content-Type: text/html",
+            r#"<title>other</title><body style="background: red">"#,
+        ),
+    ];
+    let (_, seen) = say_and_look("tabs-change", pages, |browser| {
+        let titles = Titles::new(browser);
+        let address = other_address(&titles);
+        write(browser, CONTROL, "t");
+        write(browser, &[], &format!("{address}\n"));
+        titles.wait_for(|title| title.contains("] other"));
+        std::thread::sleep(Duration::from_secs(1));
+        std::thread::scope(|scope| {
+            let looks = scope.spawn(|| sites_and_colors(browser, Duration::from_secs(6)));
+            for _ in 0..10 {
+                write(browser, CONTROL, "1");
+                std::thread::sleep(Duration::from_millis(200));
+                write(browser, CONTROL, "2");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            looks.join().unwrap()
+        })
+    });
+    assert!(seen.len() > 10, "{}", seen.len());
+    let site_of = |color| &seen.iter().find(|pair| pair.1 == color).unwrap().0;
+    assert!(site_of(LIME) != site_of(RED));
+    let right = seen.iter().filter(|(site, color)| site == site_of(*color));
+    assert_eq!(right.count(), seen.len());
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_newest_address_opens_while_others_still_load() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>NEAR/other first got ()</title><script>SAY
+        setTimeout(() => say("end"), 500);</script>"#;
+    let always_leaves = r#"<title>leaves</title><script>
+        let count = 0;
+        onload = () => setInterval(() => { location = `/slow?${count++}`; }, 20);</script>"#;
+    let pages = vec![
+        ("/", html, first),
+        ("/other", html, "<title>other</title>"),
+        ("/leaves", html, always_leaves),
+        ("/slowend", html, "<title>end</title>"),
+        ("/nothing", html, ""),
+    ];
+    // Takes connections, and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = format!(
+        "http://127.0.0.1:{}/\n",
+        silent.local_addr().unwrap().port()
+    );
+    say_and_look("tabs-newest", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let open = |address: &str, title: &str| {
+            write(browser, CONTROL, "l");
+            write(browser, &[], address);
+            let seen = titles.wait_for(|seen| seen.contains(title));
+            let is_there = seen.last().is_some_and(|seen| seen.contains(title));
+            assert!(is_there, "{title}: {seen:?}");
+        };
+        let other = other_address(&titles);
+        let near = |path| other.replace("/other", path) + "\n";
+        // In a tab with a page, and in one without.
+        for keys in ["", "t"] {
+            for address in [&silent, &near("/nothing")] {
+                write(browser, CONTROL, keys);
+                write(browser, CONTROL, "l");
+                write(browser, &[], address);
+                std::thread::sleep(Duration::from_millis(500));
+                open(&near("/other"), "] other");
+                open(&near("/leaves"), "] leaves");
+            }
+        }
+        open(&near("/slowend"), "] end");
+    });
+}
+
+/// The bar must not wait forever for something that isn't a page, such as a file to download.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_loading_line_ends_if_there_is_nothing_to_show() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>NEAR/other first got ()</title><script>SAY
+        onload = () => say("end");</script>"#;
+    let pages = vec![
+        ("/", html, first),
+        ("/other", html, "<title>other</title>"),
+        ("/nothingslow", html, ""),
+    ];
+    say_and_look("tabs-line", pages.leak(), |browser| {
+        let address = other_address(&Titles::new(browser));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        // The line starts at the left, and only gets to the right when a page is there.
+        let wait_for_line = |is_there: bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            loop {
+                let [left, right] = [5, 700].map(|x| {
+                    let line = BAR - 2;
+                    let ink = display.get_image(ImageFormat::Z_PIXMAP, window, x, line, 1, 1, !0);
+                    ink.unwrap().reply().unwrap().data
+                });
+                if (left != right) == is_there {
+                    return;
+                }
+                assert!(Instant::now() < end, "{is_there}: {left:?} {right:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        wait_for_line(false);
+        write(browser, CONTROL, "l");
+        let nothing = address.replace("/other", "/nothingslow");
+        write(browser, &[], &format!("{nothing}\n"));
+        wait_for_line(true);
+        wait_for_line(false);
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_new_address_ends_a_step_back() {
+    // The browser keeps 20 pages of the history, so it asks for the first one again.
+    let page = r#"HTTP/1.1 200 OK
+Content-Type: text/html
+Connection: close
+
+<!DOCTYPE html><title>NAME</title><script>
+const count = Number(location.search.slice(1));
+if (location.pathname !== "/") document.title += ` of ${history.length}`;
+if (location.pathname === "/") onload = () => setTimeout(() => {
+    if (count < 22) location = `/?${count + 1}`;
+    else START.then(() => history.go(-22));
+}, 100);</script>"#;
+    // The first page never answers again, or has nothing to show once the person has typed an
+    // address. In the last case the page only goes back then.
+    let cases = [
+        (false, "Promise.resolve()"),
+        (true, "Promise.resolve()"),
+        (true, "fetch('/when-typed')"),
+    ];
+    for (answers, start) in cases {
+        let page = page.replace("START", start);
+        let (port, server) = listen();
+        let (sender, asked) = channel();
+        // How often the first page was asked for, and whether the typed one was.
+        let state = Arc::new((Mutex::new((0, false)), std::sync::Condvar::new()));
+        handle_connections(server, move |mut connection| {
+            let mut request = String::new();
+            let mut reader = BufReader::new(connection.try_clone().unwrap());
+            while reader.read_line(&mut request).unwrap_or(0) > 2 {}
+            let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+            let (state, changed) = &*state;
+            let mut now = state.lock().unwrap();
+            now.0 += usize::from(path == "/");
+            let is_back = path == "/" && now.0 > 1;
+            if is_back || path == "/when-typed" {
+                let _ = sender.send(());
+                let typed = changed.wait_while(now, |now| !answers || !now.1);
+                drop(typed);
+                let _ = connection.write_all(b"HTTP/1.1 204 No Content\r\n\r\n");
+                return;
+            }
+            now.1 |= path == "/typed";
+            changed.notify_all();
+            drop(now);
+            if path == "/typed" {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            let name = format!("page {}", path.trim_start_matches(['/', '?']));
+            let _ = connection.write_all(page.replace("NAME", &name).as_bytes());
+        });
+        let temporary = temporary_folder("tabs-steps");
+        let address = format!("http://127.0.0.1:{port}/");
+        let browser = Browser::open(&address, &temporary);
+        let titles = Titles::new(&browser);
+        let expect = |title: &str| {
+            let title = format!("] {title} -");
+            let seen = titles.wait_for(|seen| seen.contains(&title));
+            let is_there = seen.last().is_some_and(|seen| seen.contains(&title));
+            assert!(is_there, "{answers}, {start}, {title}: {seen:?}");
+        };
+        asked.recv_timeout(Duration::from_secs(120)).unwrap();
+        let open = |name: &str| {
+            write(&browser, CONTROL, "l");
+            write(&browser, &[], &format!("{address}{name}\n"));
+        };
+        open("typed");
+        // The step doesn't count, because its page never came.
+        expect("page typed of 24");
+        click(&browser, 24, 60);
+        expect("page 22");
+        open("again");
+        expect("page again of 24");
+        drop(browser);
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_closes_itself_leaves_an_empty_tab() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>NEAR/other first got ()</title><script>SAY
+        say("end"); setTimeout(close, 3000);</script>"#;
+    let pages = vec![("/", html, first), ("/other", html, "<title>other</title>")];
+    say_and_look("tabs-closes", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let address = other_address(&titles);
+        let seen = titles.wait_for(|title| title == "RustyBrowser");
+        assert!(seen.last().is_some_and(|title| title == "RustyBrowser"));
+        write(browser, &[], &format!("{address}\n"));
+        let seen = titles.wait_for(|title| title.contains("] other"));
+        assert!(seen.last().is_some_and(|title| title.contains("] other")));
+    });
 }

@@ -157,6 +157,11 @@ impl Vault {
         let _ = is_done.recv_timeout(TIME_TO_FINISH);
     }
 
+    /// Whether its program is there, or may still start.
+    pub fn is_there(&self) -> bool {
+        !self.state().is_gone
+    }
+
     /// Brings the vault's own window to the front. If it has asked the person something, that
     /// window is there already.
     pub fn show_window(&'static self) {

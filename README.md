@@ -6,22 +6,32 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 
 ## What works
 
-- One window showing one page, with mouse, scrolling and keyboard input
-- Reload (F5 or Ctrl+R, Cmd+R on macOS), back and forward (Alt+Left, Alt+Right)
-- The window title always shows which site you are on
+- Tabs, and pages with mouse, scrolling and keyboard input
+- An address bar that always shows which site you are on, and warns if the connection isn't secure. Words that aren't an address are searched for with DuckDuckGo.
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
 - When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
 
-There is no address bar, tabs, downloads or settings yet.
+| Keys (Cmd instead of Ctrl on macOS, except with Tab) | |
+| --- | --- |
+| Ctrl+T, Ctrl+W | Open and close a tab |
+| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+1 to Ctrl+8, Ctrl+9 | Go to that tab, or to the last one |
+| Ctrl+L or F6 | Type an address |
+| Ctrl+R or F5 | Reload |
+| Alt+Left, Alt+Right | Back and forward |
+| Ctrl+Shift+L | Show the vault's window |
+
+There are no downloads or settings yet.
 
 ## Security defaults
 
 - Each site runs in its own process, separate from the one that owns the window and the network.
 - Those processes are sandboxed: they can't read your personal files, start programs, connect to other apps or open network connections themselves. What a page needs from the web, the browser's own process loads for it, after checking each request.
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
-- Pages can't open local files. Only a file you name on the command line can open, and it can't load others, not even pictures from the same folder.
+- Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
 - Pop-up windows don't open.
+- Only the browser itself draws the tabs and the address, and what you type there never reaches a page.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk. Only the vault keeps sign-ins longer, encrypted.
 - Page processes end with the browser, even if it crashes.
 
@@ -55,7 +65,7 @@ cargo build --manifest-path vault/Cargo.toml --target-dir target
 
 If you have set `CARGO_TARGET_DIR`, leave out `--target-dir target`, so that both programs land in the same folder.
 
-Ctrl+Shift+L (Cmd+Shift+L on macOS) shows its window, where you make a vault first. [How the two work together](docs/sign-ins.md) and [what the vault protects against](vault/docs/vault.md) have more.
+The key at the right end of the bar shows its window, where you make a vault first. [How the two work together](docs/sign-ins.md) and [what the vault protects against](vault/docs/vault.md) have more.
 
 ## License
 
