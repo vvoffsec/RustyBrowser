@@ -29,7 +29,8 @@ pub enum Command {
     /// Asks the person with [`crate::session::Question::UnlockByPerson`].
     Unlock,
     Lock,
-    /// One login with its password. Asks who is there first, unless the person was just checked.
+    /// One login with its password. Asks who is there first, unless the person was just checked and
+    /// no other login was shown since then.
     Show(ItemId),
     /// A new login without `id`. A changed password keeps the old one, whatever `previous` says.
     /// Refused if the login isn't the same as `before` any more, such as when a website has changed

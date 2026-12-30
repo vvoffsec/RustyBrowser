@@ -385,6 +385,37 @@ fn seeing_a_password_needs_a_recent_check() {
     assert!(is_refused(&setup.error(command)));
 }
 
+/// Otherwise a program that uses the window right after the person unlocked it gets everything.
+#[test]
+fn one_check_shows_one_login() {
+    let mut setup = setup();
+    let one = setup.save(SITE, "someone", "hunter2");
+    let other = setup.save("https://example.org", "someone", "hunter3");
+    setup.done(Command::Lock);
+    setup.done(Command::Unlock);
+    setup.questions();
+    setup.show(one);
+    setup.show(one);
+    assert_eq!(setup.questions(), 0);
+    setup.person.password.replace(None);
+    assert!(setup.is_declined(Command::Show(other)));
+    // The no takes nothing away.
+    setup.show(one);
+    assert_eq!(setup.questions(), 1);
+    setup.person.password.replace(Some(PASSWORD));
+    assert_eq!(setup.show(other).password.reveal(), "hunter3");
+    setup.show(other);
+    assert_eq!(setup.questions(), 1);
+    setup.show(one);
+    assert_eq!(setup.questions(), 1);
+    // Each check is good for one, also an unlock.
+    setup.done(Command::Lock);
+    setup.done(Command::Unlock);
+    setup.questions();
+    setup.show(other);
+    assert_eq!(setup.questions(), 0);
+}
+
 #[test]
 fn the_password_of_another_vault_proves_nothing() {
     let mut setup = setup();

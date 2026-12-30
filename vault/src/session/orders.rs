@@ -326,9 +326,10 @@ impl<S: Surroundings> Session<S> {
             return Err(Error::Refused("only a login has a password").into());
         };
         let login = Name::new(name);
-        if !self.was_just_checked() {
+        if !self.was_just_checked() || self.shown.is_some_and(|shown| shown != id) {
             self.prove_person(&Question::ShowPassword { login })?;
         }
+        self.shown = Some(id);
         let open = self.opened()?;
         match open.store.get(id, &open.key)? {
             Item::Login(login) => Ok(login),

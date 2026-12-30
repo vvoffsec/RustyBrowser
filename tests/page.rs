@@ -6348,6 +6348,98 @@ fn only_the_page_in_front_gets_keys() {
     });
 }
 
+/// Otherwise a key that is held down while the window loses the keyboard for a moment would count as
+/// pressed again.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_held_key_counts_once() {
+    // The letters a and b.
+    const A: u8 = 38;
+    const B: u8 = 56;
+    let page = r#"<script>SAY
+        let keys = "";
+        let repeats = 0;
+        onkeydown = ({ key, repeat }) => {
+            if (repeat) repeats += 1;
+            else keys += key;
+            document.title = `got (${keys}) ${repeats}`;
+        };
+        document.title = "got ()";
+        say("end");
+        </script>"#;
+    let page = [("/", "Content-Type: text/html", page)];
+    let (_, titles) = say_and_look("held-key", page.to_vec().leak(), |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("got ()"));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let give_keyboard_to = |window| {
+            let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+            focus.unwrap().check().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        let input = |event| {
+            let input = display.xtest_fake_input(event, A, 0, root, 0, 0, 0);
+            input.unwrap().check().unwrap();
+        };
+        // The first one may come before the window knows that it has the keyboard.
+        for _ in 0..2 {
+            type_keys(browser, &[B]);
+            titles.wait_for(|title| title.contains("got ("));
+        }
+        input(KEY_PRESS_EVENT);
+        titles.wait_for(|title| title.contains("a) 3"));
+        give_keyboard_to(root);
+        while titles.0.recv_timeout(Duration::from_millis(500)).is_ok() {}
+        give_keyboard_to(window);
+        // It repeats again.
+        titles.wait_for(|title| title.contains("got ("));
+        input(KEY_RELEASE_EVENT);
+        type_keys(browser, &[A, B]);
+        titles.wait_for(|title| title.contains("ab)"))
+    });
+    assert!(titles.last().unwrap().contains("baab)"), "{titles:?}");
+}
+
+/// The window only hears that it has the keyboard when the keys are down already.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_shortcut_works_right_after_the_window_got_the_keyboard() {
+    const T: u8 = 28;
+    let page = r#"<title>first got ()</title><script>SAY say("end");</script>"#;
+    let page = [("/", "Content-Type: text/html", page)];
+    let (_, titles) = say_and_look("quick-key", page.to_vec().leak(), |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("first"));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let input = |event, key| {
+            let input = display.xtest_fake_input(event, key, 0, root, 0, 0, 0);
+            input.unwrap().check().unwrap();
+        };
+        let focus = display.set_input_focus(InputFocus::PARENT, root, x11rb::CURRENT_TIME);
+        focus.unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        display.grab_server().unwrap().check().unwrap();
+        let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        focus.unwrap().check().unwrap();
+        input(KEY_PRESS_EVENT, CONTROL[0]);
+        input(KEY_PRESS_EVENT, T);
+        display.ungrab_server().unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        input(KEY_RELEASE_EVENT, T);
+        input(KEY_RELEASE_EVENT, CONTROL[0]);
+        titles.wait_for(|title| !title.contains("first"))
+    });
+    let last = titles.last();
+    assert!(
+        last.is_some_and(|title| !title.contains("first")),
+        "{titles:?}"
+    );
+}
+
 /// A page that fills the screen gets the clicks below the bar, counted from its own corner.
 #[test]
 #[ignore = "opens a browser window"]

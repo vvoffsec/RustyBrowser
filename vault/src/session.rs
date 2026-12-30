@@ -429,6 +429,8 @@ pub struct Session<S> {
     sign_ins_wait: bool,
     /// When the person last proved who they are.
     checked: Option<Time>,
+    /// The login that was shown since then. Any other one needs a check of its own.
+    shown: Option<ItemId>,
     /// When the window was last brought to the front, or a question ended.
     window_used: Option<Instant>,
     /// Files whose contents are all stored, so that they may be deleted.
@@ -476,6 +478,7 @@ impl<S: Surroundings> Session<S> {
             asked: None,
             sign_ins_wait: false,
             checked: None,
+            shown: None,
             window_used: None,
             stored_files: Vec::new(),
             browser_gone: Arc::default(),
@@ -1274,6 +1277,7 @@ impl<S: Surroundings> Session<S> {
     /// one. The password of another file says nothing about who is there.
     fn person_is_here(&mut self, items: &Key, header: &Header, was_typed: bool) {
         self.checked = Some(self.surroundings.time());
+        self.shown = None;
         // So the browser isn't alone with its questions.
         self.refusals.anywhere.clear();
         // Only the master password locks the key away again.

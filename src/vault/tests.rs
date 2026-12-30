@@ -227,6 +227,36 @@ fn nobody_is_asked_because_of_a_page_that_they_did_not_choose() {
     assert_eq!(page.join().unwrap(), "cookies");
 }
 
+/// Otherwise a page could use up all websites that the vault may be asked about, and the person
+/// would have to prove who they are.
+#[test]
+fn pages_that_nobody_chose_leave_room_for_the_person() {
+    let (vault, other_end) = MadeUpVault::start();
+    let led = |domain: String| thread::spawn(move || text(&vault.load(&domain, false)));
+    // While the sign-ins are locked, the vault doesn't hear of them.
+    for number in 0..=MOST_LED {
+        let page = led(format!("{number}.example"));
+        other_end.plays(&[status(true, false)]);
+        assert_eq!(page.join().unwrap(), "locked");
+    }
+    let no = Answer::MightHaveSignIn(false);
+    for number in 0..MOST_LED {
+        let domain = format!("{number}.example");
+        let request = might(&domain);
+        let page = led(domain);
+        other_end.plays(&[status(true, true), (request, no.clone())]);
+        assert_eq!(page.join().unwrap(), "nothing");
+    }
+    let page = led("example.com".into());
+    other_end.plays(&[status(true, true)]);
+    let request = other_end.requests.recv_timeout(MOMENT);
+    assert!(request.is_err(), "the vault was asked");
+    assert_eq!(page.join().unwrap(), "locked");
+    let page = loading(vault, "example.com");
+    other_end.plays(&[status(true, true), (might("example.com"), no)]);
+    assert_eq!(page.join().unwrap(), "nothing");
+}
+
 #[test]
 fn a_vault_that_ends_holds_up_nobody() {
     let steps = [

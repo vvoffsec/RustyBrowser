@@ -154,6 +154,9 @@ struct Browser {
     /// The keys that went down for the bar or for a shortcut. A page doesn't get to see how they
     /// repeat or come up again, even if it has the keyboard by then.
     keys: RefCell<HashSet<PhysicalKey>>,
+    /// The keys that were already down when the window got the keyboard. On X11, their next repeat
+    /// looks as if they went down again, and Enter would count as a choice.
+    held: RefCell<HashSet<PhysicalKey>>,
     /// What the bar shows isn't up to date, or something in it moves.
     is_changed: Cell<bool>,
     /// Something moves in the bar, so its next picture is on its way.
@@ -247,6 +250,7 @@ impl Browser {
             is_hidden: Cell::new(false),
             has_hidden_frame: Cell::new(false),
             keys: RefCell::default(),
+            held: RefCell::default(),
             is_changed: Cell::new(true),
             moves: Cell::new(false),
             has_new_address: Cell::new(false),
@@ -442,6 +446,11 @@ impl Browser {
 
     fn hear_key(self: &Rc<Self>, whole: &WindowEvent, event: &KeyEvent) {
         let key = event.physical_key;
+        // For pages, a key in `held` only repeats. It may really be new, because winit only asks what is
+        // down a moment after the window got the keyboard, so shortcuts don't ignore it.
+        let was_held = self.held.borrow_mut().remove(&key);
+        let mut marked = event.clone();
+        marked.repeat |= was_held && event.state == ElementState::Pressed;
         if event.state == ElementState::Released {
             if self.keys.borrow_mut().remove(&key) {
                 return self.hear_bar(whole);
@@ -454,7 +463,7 @@ impl Browser {
             }
             let has_bar = bar.has_keyboard();
             drop(bar);
-            if !event.repeat {
+            if !marked.repeat {
                 self.keys.borrow_mut().remove(&key);
             }
             if is_shortcut || has_bar {
@@ -472,7 +481,7 @@ impl Browser {
             }
         }
         if let Some(page) = self.page() {
-            let event = input::keyboard_event(event, self.modifiers.get());
+            let event = input::keyboard_event(&marked, self.modifiers.get());
             page.notify_input_event(InputEvent::Keyboard(event));
         }
     }
@@ -820,12 +829,16 @@ impl ApplicationHandler<Wake> for App {
                 browser.modifiers.set(modifiers.state());
                 browser.bar.borrow_mut().hear(&event);
             }
-            // Those that were already down when the window got the keyboard were for another one.
             WindowEvent::KeyboardInput {
                 event: key,
                 is_synthetic: true,
                 ..
-            } if key.state == ElementState::Pressed => {}
+            } if key.state == ElementState::Pressed => {
+                // Windows tells which keys repeat, and gives both Enter keys the same name here.
+                if !cfg!(windows) {
+                    browser.held.borrow_mut().insert(key.physical_key);
+                }
+            }
             WindowEvent::KeyboardInput { event: key, .. } => browser.hear_key(&event, key),
             WindowEvent::CursorMoved { position, .. } => {
                 let to = DevicePoint::new(position.x as f32, position.y as f32);
@@ -868,9 +881,10 @@ impl ApplicationHandler<Wake> for App {
                     )));
                 }
             }
-            // The window may never hear that a button came up.
+            // The window may never hear that a button or a key came up.
             WindowEvent::Focused(false) => {
                 browser.buttons_down.set(0);
+                browser.held.borrow_mut().clear();
                 browser.hear_bar(&event);
             }
             WindowEvent::CursorLeft { .. }
