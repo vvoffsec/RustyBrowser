@@ -64,10 +64,11 @@ impl RefreshDriver for Pace {
 
 /// A thread that waits. The event loop can't do that itself: it stands still on Windows while
 /// somebody drags the window.
-struct Timer(Sender<(Instant, Begin)>);
+#[derive(Clone)]
+pub struct Timer(Sender<(Instant, Begin)>);
 
 impl Timer {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (timer, waiting) = channel::<(Instant, Begin)>();
         thread::spawn(move || {
             for (at, begin) in waiting {
@@ -79,7 +80,7 @@ impl Timer {
         Self(timer)
     }
 
-    fn add(&self, at: Instant, begin: Begin) {
+    pub fn add(&self, at: Instant, begin: Begin) {
         // The thread only ends after this.
         let _ = self.0.send((at, begin));
     }

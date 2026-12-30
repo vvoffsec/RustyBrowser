@@ -5318,7 +5318,7 @@ fn the_next_page_does_not_wait_for_old_pictures() {
                 for (let i = 0; i < 100; i++) {
                     around = around.appendChild(document.createElement("div"));
                 }
-                for (let i = 0; i < 1000; i++) {
+                for (let i = 0; i < 6000; i++) {
                     const part = around.appendChild(document.createElement("i"));
                     part.style.left = `${i % 200}px`;
                     part.innerHTML = "<b></b>";
@@ -5330,11 +5330,11 @@ fn the_next_page_does_not_wait_for_old_pictures() {
             (
                 "/next",
                 "Content-Type: text/html",
-                r#"<title>next</title><body style="background: #0f0">"#,
+                r#"<body style="background: #0f0">"#,
             ),
         ],
         |browser| {
-            Titles::new(browser).wait_for(|title| title.contains("next"));
+            Titles::new(browser).wait_for(|title| title.contains("127.0.0.1"));
             let start = Instant::now();
             let (display, root) = browser.1.connect();
             let mut old_until = Duration::ZERO;

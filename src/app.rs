@@ -3,7 +3,8 @@
 use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::rc::Rc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use euclid::Scale;
 use servo::{
@@ -20,15 +21,76 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
-use crate::pace::Pace;
+use crate::pace::{Pace, Timer};
 use crate::{input, lifetime, policy, shown_text};
 
 /// Sent to the window's event loop when Servo has work to do there.
 #[derive(Debug)]
 pub struct Wake;
 
+/// The longest time that is left for other things between two turns of Servo.
+const LONGEST_PAUSE: Duration = Duration::from_millis(5);
+
+/// Lets Servo work in the window's event loop. The loop doesn't draw or look at the keyboard while
+/// there is another [`Wake`], and busy pages always have more work. So there is only one at a time,
+/// and a pause after it if more work has come meanwhile, as long as the turn itself was.
 #[derive(Clone)]
-struct Waker(EventLoopProxy<Wake>);
+struct Waker {
+    state: Arc<Mutex<State>>,
+    timer: Timer,
+}
+
+struct State {
+    /// Never copied, because macOS keeps each copy until the browser ends.
+    window: EventLoopProxy<Wake>,
+    turn: Turn,
+}
+
+enum Turn {
+    Idle,
+    Asked,
+    Running,
+    /// More work came during this one.
+    AskedAgain,
+}
+
+impl State {
+    fn ask(&mut self) {
+        // This fails only when the event loop has already ended.
+        let _ = self.window.send_event(Wake);
+        self.turn = Turn::Asked;
+    }
+}
+
+impl Waker {
+    fn new(window: EventLoopProxy<Wake>) -> Self {
+        let turn = Turn::Idle;
+        Self {
+            state: Arc::new(Mutex::new(State { window, turn })),
+            timer: Timer::new(),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn run(&self, work: impl FnOnce()) {
+        self.state().turn = Turn::Running;
+        let start = Instant::now();
+        work();
+        let end = Instant::now();
+        let mut state = self.state();
+        if matches!(state.turn, Turn::AskedAgain) {
+            let pause = (end - start).min(LONGEST_PAUSE);
+            let waker = self.clone();
+            self.timer
+                .add(end + pause, Box::new(move || waker.state().ask()));
+        } else {
+            state.turn = Turn::Idle;
+        }
+    }
+}
 
 impl EventLoopWaker for Waker {
     fn clone_box(&self) -> Box<dyn EventLoopWaker> {
@@ -36,8 +98,12 @@ impl EventLoopWaker for Waker {
     }
 
     fn wake(&self) {
-        // This fails only when the event loop has already ended.
-        let _ = self.0.send_event(Wake);
+        let mut state = self.state();
+        match state.turn {
+            Turn::Idle => state.ask(),
+            Turn::Running => state.turn = Turn::AskedAgain,
+            Turn::Asked | Turn::AskedAgain => {}
+        }
     }
 }
 
@@ -68,7 +134,7 @@ impl App {
     pub fn new(event_loop: &EventLoop<Wake>, start_url: Url) -> Self {
         Self {
             start_url,
-            waker: Waker(event_loop.create_proxy()),
+            waker: Waker::new(event_loop.create_proxy()),
             browser: None,
         }
     }
@@ -181,6 +247,9 @@ impl Browser {
     /// Lets Servo handle everything that waits, and shows the result.
     fn spin_event_loop(&self) {
         self.servo.spin_event_loop();
+        if self.pace.is_due() {
+            self.draw_soon();
+        }
         // The system may not ask for a drawing of a hidden window, and each one that Servo keeps
         // needs memory.
         if self.has_hidden_frame.take()
@@ -270,10 +339,7 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
         if let Some(browser) = &self.browser {
-            if browser.pace.is_due() {
-                browser.draw_soon();
-            }
-            browser.spin_event_loop();
+            self.waker.run(|| browser.spin_event_loop());
         }
     }
 
@@ -342,7 +408,7 @@ impl ApplicationHandler<Wake> for App {
             }
             _ => {}
         }
-        browser.spin_event_loop();
+        self.waker.wake();
     }
 }
 
