@@ -311,6 +311,21 @@ impl ConstellationWebView {
         )
     }
 
+    /// Whether a history step waits for another page to load in the whole tab. The history is at
+    /// that page already, while the one before is still shown.
+    pub(crate) fn is_leaving_by_history_step(&self) -> bool {
+        self.ongoing_history_traversal_request
+            .as_ref()
+            .is_some_and(|ongoing| {
+                self.pending_changes.iter().any(|change| {
+                    change.browsing_context_id == self.webview_id &&
+                        ongoing
+                            .pipelines_awaiting_activation
+                            .contains(&change.new_pipeline_id)
+                })
+            })
+    }
+
     /// A load goes on as another pipeline after a redirect to another site.
     pub(crate) fn load_goes_on_as(&mut self, old: PipelineId, new: PipelineId) {
         if self.load_by_page == Some(old) {

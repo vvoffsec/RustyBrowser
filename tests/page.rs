@@ -1353,26 +1353,32 @@ fn the_newest_load_of_a_tab_wins() {
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
 fn nothing_holds_up_the_way_back() {
-    let look = |browser: &Browser| {
-        // Alt and the left arrow.
+    // Both with Alt.
+    const LEFT: u8 = 113;
+    const RIGHT: u8 = 114;
+    let press = |browser: &Browser, arrow, times| {
         let (display, root) = browser.1.connect();
         let window = window_of(&display, root, browser.0.id()).unwrap();
         let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
         focus.unwrap().check().unwrap();
         std::thread::sleep(Duration::from_millis(200));
-        for (event, key) in [
-            (KEY_PRESS_EVENT, 64),
-            (KEY_PRESS_EVENT, 113),
-            (KEY_RELEASE_EVENT, 113),
-            (KEY_RELEASE_EVENT, 64),
-        ] {
+        let input = |event, key| {
             let input = display.xtest_fake_input(event, key, 0, root, 0, 0, 0);
             input.unwrap().check().unwrap();
+        };
+        input(KEY_PRESS_EVENT, 64);
+        for _ in 0..times {
+            input(KEY_PRESS_EVENT, arrow);
+            input(KEY_RELEASE_EVENT, arrow);
+            std::thread::sleep(Duration::from_millis(100));
         }
+        input(KEY_RELEASE_EVENT, 64);
         std::thread::sleep(Duration::from_secs(4));
         let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 200, 200, 1, 1, !0);
         <[u8; 3]>::try_from(&pixel.unwrap().reply().unwrap().data[..3]).unwrap()
     };
+    const GREEN: [u8; 3] = [0, 255, 0];
+    const RED: [u8; 3] = [0, 0, 255];
     // The first page is green, and goes on only once.
     const FIRST: (&str, &str, &str) = (
         "/",
@@ -1401,9 +1407,9 @@ fn nothing_holds_up_the_way_back() {
                 r#"<body style="background: red">"#,
             ),
         ],
-        look,
+        |browser| press(browser, LEFT, 1),
     );
-    assert_eq!(shown, [0, 255, 0], "a load undid the step back");
+    assert_eq!(shown, GREEN, "a load undid the step back");
     let (_, shown) = say_and_look(
         "back-from-a-step",
         &[
@@ -1429,13 +1435,68 @@ fn nothing_holds_up_the_way_back() {
                 });</script>"#,
             ),
         ],
-        look,
+        |browser| press(browser, LEFT, 1),
     );
-    assert_eq!(
-        shown,
-        [0, 255, 0],
-        "a step that never ends held up the next"
+    assert_eq!(shown, GREEN, "a step that never ends held up the next");
+
+    // Has two entries, and has to load again each time, which takes a second.
+    const TWICE: (&str, &str, &str) = (
+        "/",
+        "Content-Type: text/html",
+        r#"<script>location.replace("/slow")</script>"#,
     );
+    const SLOW: (&str, &str, &str) = (
+        "/slow",
+        "Content-Type: text/html",
+        r#"<body style="background: lime"><script>
+        onbeforeunload = () => {};
+        onload = () => setTimeout(() => {
+            if (!sessionStorage.length) {
+                sessionStorage.seen = "yes";
+                history.pushState(1, "");
+                location = "/next";
+            }
+        }, 200);</script>"#,
+    );
+    // The third press is one too many.
+    for times in [2, 3] {
+        let (_, shown) = say_and_look(
+            "back-twice",
+            &[
+                TWICE,
+                SLOW,
+                (
+                    "/next",
+                    "Content-Type: text/html",
+                    r#"<body style="background: red"><script>SAY onload = () => {
+                        setInterval(() => history.forward(), 50);
+                        say("end");
+                    };</script>"#,
+                ),
+            ],
+            |browser| press(browser, LEFT, times),
+        );
+        assert_eq!(shown, GREEN, "{times} steps back");
+    }
+    let (_, shown) = say_and_look(
+        "back-and-forward",
+        &[
+            TWICE,
+            SLOW,
+            (
+                "/next",
+                "Content-Type: text/html",
+                r#"<body style="background: red"><script>SAY onload = () => {
+                    say("end").then(() => wait(700)).then(() => {
+                        history.pushState(2, "");
+                        location.hash = "3";
+                    });
+                };</script>"#,
+            ),
+        ],
+        |browser| [LEFT, RIGHT].map(|arrow| press(browser, arrow, 1)),
+    );
+    assert_eq!(shown, [GREEN, RED]);
 }
 
 #[test]

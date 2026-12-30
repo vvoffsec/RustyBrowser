@@ -5006,6 +5006,10 @@ where
                     old_url,
                 };
 
+                // The history isn't at this page any more.
+                if webview.is_leaving_by_history_step() {
+                    return;
+                }
                 webview.session_history.push_diff(diff);
                 self.trim_history(webview_id);
                 self.notify_history_changed(webview_id);
@@ -5030,16 +5034,32 @@ where
             return warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
         };
 
-        // The person doesn't have to wait for steps before, which may never finish.
         let mut given_up = vec![];
         if traversal_request.source == HistoryTraversalSource::Embedder {
+            let history = &webview.session_history;
+            let is_possible = match traversal_request.direction {
+                TraversalDirection::Forward(steps) => steps <= history.future.len(),
+                TraversalDirection::Back(steps) => steps <= history.past.len(),
+            };
+            if !is_possible {
+                return self.notify_embedder_of_completed_session_history_traversal_request(
+                    &traversal_request,
+                );
+            }
+            // The person doesn't have to wait for steps before, which may never finish.
             given_up.extend(webview.session_history_traversal_request_queue.drain(..));
             if let Some(ongoing) = webview.ongoing_history_traversal_request.take() {
                 given_up.push(ongoing.traversal_request);
-                for pipeline_id in ongoing.pipelines_awaiting_activation {
-                    self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
-                }
             }
+        } else if webview
+            .ongoing_history_traversal_request
+            .as_ref()
+            .is_some_and(|ongoing| {
+                ongoing.traversal_request.source == HistoryTraversalSource::Embedder
+            })
+        {
+            // The person is leaving the page that asks. It mustn't bring them back afterwards.
+            return;
         }
         for request in given_up {
             self.notify_embedder_of_completed_session_history_traversal_request(&request);
@@ -5198,15 +5218,34 @@ where
         // page asked for.
         if let Some(webview) = self.webviews.get(&webview_id) {
             let whole_tab = BrowsingContextId::from(webview_id);
-            let by_person = traversal_request.source == HistoryTraversalSource::Embedder;
             let is_left = browsing_context_changes.contains_key(&whole_tab);
-            let loads_to_end: Vec<_> = webview
-                .pending_changes
-                .iter()
-                .filter(|change| change.browsing_context_id == whole_tab)
-                .map(|change| change.new_pipeline_id)
-                .filter(|id| by_person || is_left && webview.load_by_page == Some(*id))
-                .collect();
+            let mut loads_to_end = vec![];
+            for change in &webview.pending_changes {
+                let is_whole_tab = change.browsing_context_id == whole_tab;
+                let entry = change
+                    .replace
+                    .as_ref()
+                    .filter(|entry| entry.alive_pipeline_id().is_none());
+                let ends = match traversal_request.source {
+                    HistoryTraversalSource::Embedder => is_whole_tab || entry.is_some(),
+                    HistoryTraversalSource::Script => {
+                        is_whole_tab &&
+                            is_left &&
+                            webview.load_by_page == Some(change.new_pipeline_id)
+                    },
+                };
+                if !ends {
+                    continue;
+                }
+                loads_to_end.push(change.new_pipeline_id);
+                // An entry of the history that was loading loads again, unless this step leads
+                // away from it.
+                if let Some(entry) = entry {
+                    browsing_context_changes
+                        .entry(change.browsing_context_id)
+                        .or_insert_with(|| entry.clone());
+                }
+            }
             for pipeline_id in loads_to_end {
                 self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
             }
@@ -5592,6 +5631,10 @@ where
             old_history_state_id: old_state_id,
             old_url,
         };
+        // The history isn't at this page any more.
+        if webview.is_leaving_by_history_step() {
+            return;
+        }
         webview.session_history.push_diff(diff);
         self.trim_history(webview_id);
         self.notify_history_changed(webview_id);
@@ -6404,6 +6447,15 @@ where
 
         let mut dead_pipelines = vec![];
         for evicted_id in pipelines_to_evict {
+            // It's still shown until the page that a step leads to has loaded.
+            let is_shown = self
+                .pipelines
+                .get(&evicted_id)
+                .and_then(|pipeline| self.browsing_contexts.get(&pipeline.browsing_context_id))
+                .is_some_and(|context| context.pipeline_id == evicted_id);
+            if is_shown {
+                continue;
+            }
             let Some(closed) = self.closed_page(evicted_id) else {
                 continue;
             };
