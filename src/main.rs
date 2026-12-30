@@ -37,6 +37,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Ok(());
     }
 
+    // SAFETY: the browser has no other threads yet.
+    unsafe {
+        // WebRender's threads need more than usual to draw things that are nested deep. Rust only
+        // looks at this when the first thread starts, and the sandbox starts one on Windows. Page
+        // processes don't get this variable.
+        std::env::set_var("RUST_MIN_STACK", STACK_SIZE);
+    }
     sandbox::check()?;
     let wants_less_motion = less_motion::wants_less_motion();
     // SAFETY: Windows allows this at any time. Elsewhere, the browser has no other threads yet, and
@@ -47,9 +54,6 @@ fn main() -> Result<(), Box<dyn Error>> {
         } else {
             std::env::set_var(sandbox::MOTION, "1");
         }
-        // WebRender's threads need more than usual to draw things that are nested deep. Page processes
-        // don't get this variable.
-        std::env::set_var("RUST_MIN_STACK", STACK_SIZE);
     }
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.

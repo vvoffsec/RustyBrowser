@@ -52,12 +52,8 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: cargo test --locked -p ipc-channel --lib
 
-      - name: Open a page on Linux
-        if: ${{ !cancelled() && runner.os == 'Linux' }}
-        run: xvfb-run -a cargo test --locked --test page -- --ignored
-
-      - name: Open a page on macOS or Windows
-        if: ${{ !cancelled() && runner.os != 'Linux' }}
+      - name: Open a page
+        if: ${{ !cancelled() }}
         run: cargo test --locked --test page -- --ignored
 
       - name: Show what the macOS sandbox refused

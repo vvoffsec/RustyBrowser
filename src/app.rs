@@ -58,6 +58,10 @@ struct Browser {
     modifiers: Cell<ModifiersState>,
     /// Whether the page's address or title changed since the window's title was set.
     title_changed: Cell<bool>,
+    /// Whether nobody can see the window, as far as the system says so.
+    is_hidden: Cell<bool>,
+    /// Whether something has to be drawn although nobody can see it.
+    has_hidden_frame: Cell<bool>,
 }
 
 impl App {
@@ -118,6 +122,8 @@ impl Browser {
             pointer: Cell::new(DevicePoint::zero()),
             modifiers: Cell::new(ModifiersState::empty()),
             title_changed: Cell::new(false),
+            is_hidden: Cell::new(false),
+            has_hidden_frame: Cell::new(false),
         });
         let webview = WebViewBuilder::new(&browser.servo, browser.rendering_context.clone())
             .url(start_url)
@@ -164,9 +170,24 @@ impl Browser {
         true
     }
 
+    fn draw_soon(&self) {
+        if self.is_hidden.get() {
+            self.has_hidden_frame.set(true);
+        } else {
+            self.window.request_redraw();
+        }
+    }
+
     /// Lets Servo handle everything that waits, and shows the result.
     fn spin_event_loop(&self) {
         self.servo.spin_event_loop();
+        // The system may not ask for a drawing of a hidden window, and each one that Servo keeps
+        // needs memory.
+        if self.has_hidden_frame.take()
+            && let Some(webview) = self.webview()
+        {
+            webview.paint();
+        }
         // The title and the address come in separate messages. Only after all of them do they
         // surely belong to the same page.
         if self.title_changed.take()
@@ -181,7 +202,7 @@ impl Browser {
 
 impl WebViewDelegate for Browser {
     fn notify_new_frame_ready(&self, _: WebView) {
-        self.window.request_redraw();
+        self.draw_soon();
     }
 
     fn notify_url_changed(&self, _: WebView, _: Url) {
@@ -222,6 +243,15 @@ impl WebViewDelegate for Browser {
     }
 }
 
+fn hides(event: &WindowEvent) -> Option<bool> {
+    match event {
+        WindowEvent::Occluded(is_hidden) => Some(*is_hidden),
+        // Windows doesn't say that, and only makes a minimized window this small.
+        WindowEvent::Resized(size) if cfg!(windows) => Some(size.width == 0 || size.height == 0),
+        _ => None,
+    }
+}
+
 /// `eprintln!` would end the browser if nobody reads its log any more.
 fn log(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
@@ -240,6 +270,9 @@ impl ApplicationHandler<Wake> for App {
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
         if let Some(browser) = &self.browser {
+            if browser.pace.is_due() {
+                browser.draw_soon();
+            }
             browser.spin_event_loop();
         }
     }
@@ -250,7 +283,16 @@ impl ApplicationHandler<Wake> for App {
             return;
         };
 
-        browser.pace.hear(&event);
+        if let Some(is_hidden) = hides(&event)
+            && browser.is_hidden.replace(is_hidden) != is_hidden
+        {
+            // Nothing moves in a hidden page.
+            if is_hidden {
+                webview.hide();
+            } else {
+                webview.show();
+            }
+        }
         match event {
             WindowEvent::CloseRequested => {
                 // The page and the browser refer to each other, so release the page first.
@@ -301,5 +343,24 @@ impl ApplicationHandler<Wake> for App {
             _ => {}
         }
         browser.spin_event_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use winit::dpi::PhysicalSize;
+
+    use super::*;
+
+    #[test]
+    fn a_covered_window_stays_hidden_when_its_size_changes() {
+        let resized =
+            |width, height| hides(&WindowEvent::Resized(PhysicalSize::new(width, height)));
+        assert_eq!(hides(&WindowEvent::Occluded(true)), Some(true));
+        assert_eq!(hides(&WindowEvent::Occluded(false)), Some(false));
+        let on_windows = |is_hidden| cfg!(windows).then_some(is_hidden);
+        assert_eq!(resized(800, 600), on_windows(false));
+        assert_eq!(resized(0, 0), on_windows(true));
+        assert_eq!(hides(&WindowEvent::Focused(false)), None);
     }
 }

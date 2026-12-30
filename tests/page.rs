@@ -18,8 +18,8 @@ use http::HeaderMap;
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetPropertyReply, ImageFormat,
-    InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    AtomEnum, ClientMessageEvent, ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply,
+    ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -875,7 +875,9 @@ onload = async () => {
 const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=true&image=true\
      &ports=true&broadcast=true";
 
-struct Browser(Child);
+/// On Linux, each browser has a screen of its own: a page that others cover slows down, and only one
+/// window gets the keys.
+struct Browser(Child, #[cfg(target_os = "linux")] Screen);
 
 impl Browser {
     fn open(address: &str, temporary: &Path) -> Self {
@@ -887,12 +889,23 @@ impl Browser {
         command
             .arg(address)
             .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, temporary)))
+            // Whoever runs this may have switched off animations.
+            .env("XDG_CONFIG_HOME", temporary)
             .stderr(Stdio::piped());
         command
     }
 
+    #[cfg(not(target_os = "linux"))]
     fn start(command: &mut Command) -> Self {
         Self(command.spawn().unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start(command: &mut Command) -> Self {
+        let screen = Screen::new();
+        command.env_remove("WAYLAND_DISPLAY");
+        let browser = command.env("DISPLAY", &screen.name).spawn().unwrap();
+        Self(browser, screen)
     }
 
     /// Passes on what the browser prints, and sends the lines about crashes.
@@ -916,6 +929,53 @@ impl Drop for Browser {
         // Content processes notice that the browser is gone, and end too.
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct Screen {
+    server: Child,
+    name: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Screen {
+    fn new() -> Self {
+        let mut server = Command::new("Xvfb")
+            // It chooses a free number, and writes it to the standard output once it's ready.
+            .args([
+                "-displayfd",
+                "1",
+                "-screen",
+                "0",
+                "1280x1024x24",
+                "-nolisten",
+                "tcp",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the tests need Xvfb");
+        let mut number = String::new();
+        let mut output = BufReader::new(server.stdout.take().unwrap());
+        output.read_line(&mut number).unwrap();
+        let name = format!(":{}", number.trim());
+        Self { server, name }
+    }
+
+    /// Also returns the window that contains all others.
+    fn connect(&self) -> (impl Connection + use<>, u32) {
+        let (display, screen) = x11rb::connect(Some(&self.name)).unwrap();
+        let root = display.setup().roots[screen].root;
+        (display, root)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = self.server.kill();
+        let _ = self.server.wait();
     }
 }
 
@@ -1532,11 +1592,10 @@ fn a_long_history_does_not_freeze_the_window() {
         let (port, reports) = serve();
         let temporary = temporary_folder("history");
         let address = format!("http://localhost:{port}{path}");
-        let mut browser =
-            Browser::start(Browser::command(&address, &temporary).env_remove("WAYLAND_DISPLAY"));
+        let mut browser = Browser::open(&address, &temporary);
         let _ = browser.crashes();
         let report = wait_for_reports(&reports, 1);
-        close_window(browser.0.id());
+        close_window(&browser);
         let start = Instant::now();
         while browser.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20) {
             std::thread::sleep(Duration::from_millis(10));
@@ -1554,10 +1613,9 @@ fn a_long_history_does_not_freeze_the_window() {
 
 /// Does what the window's close button does.
 #[cfg(target_os = "linux")]
-fn close_window(process: u32) {
-    let (display, screen) = x11rb::connect(None).unwrap();
-    let root = display.setup().roots[screen].root;
-    let window = window_of(&display, root, process).unwrap();
+fn close_window(browser: &Browser) {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
     let [protocols, close] =
         [&b"WM_PROTOCOLS"[..], b"WM_DELETE_WINDOW"].map(|name| atom(&display, name).unwrap());
     let event = ClientMessageEvent::new(32, window, protocols, [close, 0, 0, 0, 0]);
@@ -1575,9 +1633,8 @@ fn a_page_title_is_cleaned_before_it_reaches_the_system() {
     let (port, reports) = serve();
     let temporary = temporary_folder("title");
     let address = format!("http://localhost:{port}/odd_title");
-    let mut browser =
-        Browser::start(Browser::command(&address, &temporary).env_remove("WAYLAND_DISPLAY"));
-    let titles = Titles::new(browser.0.id());
+    let mut browser = Browser::open(&address, &temporary);
+    let titles = Titles::new(&browser);
     let opened = reports.recv_timeout(Duration::from_secs(120));
     let title = titles.wait_for(|title| title.contains("xxx"));
     let ended = browser.0.try_wait().unwrap();
@@ -1614,54 +1671,6 @@ fn going_back_does_not_keep_the_title_of_the_other_page() {
     assert!(!has(&titles, "127.0.0.1", "first words"), "{titles:?}");
 }
 
-/// Moves its caret from the start of the text to its third word and back, each half second.
-const PAGE_WITH_A_CARET: &str = r#"<!DOCTYPE html>
-<style>body { margin: 0 } input { font: 40px monospace; caret-color: #f00; width: 500px }</style>
-<input value=". . . . . .">
-<script>
-const input = document.querySelector("input");
-input.focus();
-let end = 0;
-setInterval(() => input.setSelectionRange(end = 4 - end, end), 500);
-</script>"#;
-
-#[test]
-#[ignore = "opens a browser window"]
-#[cfg(target_os = "linux")]
-fn the_only_caret_glides() {
-    let (port, _reports) = serve();
-    let temporary = temporary_folder("caret");
-    let address = format!("http://localhost:{port}/caret");
-    let mut command = Browser::command(&address, &temporary);
-    // Whoever runs this may have switched off animations.
-    command.env("XDG_CONFIG_HOME", &temporary);
-    let browser = Browser::start(command.env_remove("WAYLAND_DISPLAY"));
-    let (display, screen) = x11rb::connect(None).unwrap();
-    let root = display.setup().roots[screen].root;
-    let start = Instant::now();
-    let mut places = std::collections::BTreeSet::new();
-    // Without gliding, there are only the two ends.
-    while places.len() < 6 && start.elapsed() < Duration::from_secs(60) {
-        std::thread::sleep(Duration::from_millis(5));
-        let Some(window) = window_of(&display, root, browser.0.id()) else {
-            continue;
-        };
-        let _ = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-        let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 500, 1, !0);
-        if let Ok(row) = row.unwrap().reply() {
-            // Blue, green, red and an unused byte.
-            let pixels = row.data.chunks(4).enumerate();
-            let red = pixels.filter(|(_, pixel)| pixel[..3] == [0, 0, 255]);
-            let red: Vec<_> = red.map(|(place, _)| place).collect();
-            assert!(red.len() < 2, "more than one caret: {red:?}");
-            places.extend(red);
-        }
-    }
-    drop(browser);
-    let _ = std::fs::remove_dir_all(&temporary);
-    assert!(places.len() >= 6, "{places:?}");
-}
-
 /// Opens a page, and collects the window's titles until one has the last words. Also returns the
 /// port of the server.
 #[cfg(target_os = "linux")]
@@ -1669,9 +1678,8 @@ fn titles_of(path: &str, last_words: &str) -> (u16, Vec<String>) {
     let (port, _reports) = serve();
     let temporary = temporary_folder(&path[1..]);
     let address = format!("http://localhost:{port}{path}");
-    let browser =
-        Browser::start(Browser::command(&address, &temporary).env_remove("WAYLAND_DISPLAY"));
-    let titles = Titles::new(browser.0.id()).wait_for(|title| title.contains(last_words));
+    let browser = Browser::open(&address, &temporary);
+    let titles = Titles::new(&browser).wait_for(|title| title.contains(last_words));
     drop(browser);
     let _ = std::fs::remove_dir_all(&temporary);
     (port, titles)
@@ -1776,11 +1784,11 @@ struct Titles(Receiver<String>);
 
 #[cfg(target_os = "linux")]
 impl Titles {
-    fn new(process: u32) -> Self {
+    fn new(browser: &Browser) -> Self {
         let (sender, titles) = channel();
+        let (display, root) = browser.1.connect();
+        let process = browser.0.id();
         std::thread::spawn(move || {
-            let (display, screen) = x11rb::connect(None).unwrap();
-            let root = display.setup().roots[screen].root;
             let mut last = String::new();
             loop {
                 std::thread::sleep(Duration::from_millis(2));
@@ -4564,92 +4572,6 @@ fn a_frame_knows_who_is_around_it_while_that_page_is_in_the_history() {
     assert_eq!(said, ["right"]);
 }
 
-/// The focus goes along when the history shows another page.
-#[test]
-#[ignore = "opens a browser window"]
-#[cfg(target_os = "linux")]
-fn keys_reach_the_page_that_is_shown() {
-    let (_, titles) = say_and_look(
-        "keys",
-        &[
-            (
-                "/",
-                "Content-Type: text/html",
-                r#"<iframe id="frame" src="/frame"></iframe><script>SAY
-                let shown = 0;
-                onpageshow = async () => {
-                    shown += 1;
-                    await wait(500);
-                    if (shown === 1) {
-                        location = "FAR/shown";
-                    } else if (shown === 2) {
-                        frame.contentDocument.querySelector("input").focus();
-                        await wait(500);
-                        history.forward();
-                    } else {
-                        document.title = `the frame got (${frame.contentWindow.keys})`;
-                    }
-                };</script>"#,
-            ),
-            (
-                "/frame",
-                "Content-Type: text/html",
-                "<input><script>var keys = ''; onkeydown = event => { keys += event.key; }</script>",
-            ),
-            (
-                "/shown",
-                "Content-Type: text/html",
-                r#"<script>SAY
-                let shown = 0;
-                let keys = "";
-                onpageshow = async () => {
-                    shown += 1;
-                    await wait(500);
-                    if (shown === 1) {
-                        history.back();
-                    } else {
-                        say("end");
-                    }
-                };
-                onkeydown = event => {
-                    keys += event.key;
-                    document.title = `the page got (${keys})`;
-                    if (event.key === "3") {
-                        history.back();
-                    }
-                };</script>"#,
-            ),
-        ],
-        |browser| {
-            let titles = Titles::new(browser.0.id());
-            // The keys 1, 2 and 3.
-            type_keys(browser.0.id(), &[10, 11, 12]);
-            titles.wait_for(|title| title.contains("the frame got"))
-        },
-    );
-    let has = |text| titles.iter().any(|title| title.contains(text));
-    assert!(has("the page got (12"), "{titles:?}");
-    assert!(has("the frame got ()"), "{titles:?}");
-}
-
-/// Presses the keys with these numbers, one after the other.
-#[cfg(target_os = "linux")]
-fn type_keys(process: u32, keys: &[u8]) {
-    let (display, screen) = x11rb::connect(None).unwrap();
-    let root = display.setup().roots[screen].root;
-    let window = window_of(&display, root, process).unwrap();
-    let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-    focus.unwrap().check().unwrap();
-    std::thread::sleep(Duration::from_millis(200));
-    for key in keys {
-        for event in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
-            let input = display.xtest_fake_input(event, *key, 0, root, 0, 0, 0);
-            input.unwrap().check().unwrap();
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    }
-}
-
 #[test]
 #[ignore = "opens a browser window"]
 fn an_address_moves_nothing_outside_its_frame() {
@@ -5106,4 +5028,258 @@ fn the_browser_goes_on_after_it_had_no_files_left() {
         },
     );
     assert!(has_opened, "no page of another site opens any more");
+}
+
+/// Moves its caret from the start of the text to its third word and back, each half second.
+const PAGE_WITH_A_CARET: &str = r#"<!DOCTYPE html>
+<style>body { margin: 0 } input { font: 40px monospace; caret-color: #f00; width: 500px }</style>
+<input value=". . . . . .">
+<script>
+const input = document.querySelector("input");
+input.focus();
+let end = 0;
+setInterval(() => input.setSelectionRange(end = 4 - end, end), 500);
+</script>"#;
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn all_pages_keep_the_pace_of_the_display() {
+    let said = say_in_order(
+        "pace",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><iframe src="FAR/field"></iframe><script>SAY
+            let close = 0;
+            let last = 0;
+            requestAnimationFrame(function step() {
+                const now = performance.now();
+                close += now - last < 5;
+                last = now;
+                requestAnimationFrame(step);
+            });
+            wait(2000).then(async () => {
+                close = 0;
+                await wait(8000);
+                // The caret moves 20 times meanwhile.
+                say(close < 8 ? "even" : `uneven-${close}`);
+                say("end");
+            });</script>"#,
+            ),
+            (
+                "/field",
+                "Content-Type: text/html",
+                r#"<input value="Some words"><script>
+            const input = document.querySelector("input");
+            input.focus();
+            let end = 0;
+            setInterval(() => input.setSelectionRange(end = 9 - end, end), 400);
+            </script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["even"]);
+}
+
+/// Moves all the time, and draws a large picture 50 times a second.
+#[cfg(target_os = "linux")]
+const PAGE_THAT_MOVES: &str = r#"<body><canvas id="canvas" width="900" height="500"></canvas><script>
+SAY
+const context = canvas.getContext("2d");
+let steps = 0;
+setInterval(() => {
+context.fillStyle = steps % 2 ? "red" : "blue";
+context.fillRect(0, 0, 900, 500);
+document.title = `${steps} steps`;
+}, 20);
+requestAnimationFrame(function step() {
+steps += 1;
+requestAnimationFrame(step);
+});
+wait(3000).then(() => say("end"));
+</script>"#;
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_covered_window_stands_still_and_needs_no_more_memory() {
+    let pages = &[("/", "Content-Type: text/html", PAGE_THAT_MOVES)];
+    let (_, steps) = say_and_look("covered", pages, |browser| {
+        let process = browser.0.id();
+        let (display, root) = browser.1.connect();
+        let steps = || {
+            let title = title_of_window(&display, root, process).unwrap();
+            let words: Vec<_> = title.split(' ').collect();
+            let place = words.iter().position(|word| *word == "steps").unwrap();
+            words[place - 1].parse::<u64>().unwrap()
+        };
+        // In MB.
+        let memory = || {
+            let status = std::fs::read_to_string(format!("/proc/{process}/status")).unwrap();
+            let line = status
+                .lines()
+                .find(|line| line.starts_with("VmRSS"))
+                .unwrap();
+            line.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                / 1024
+        };
+
+        let screen = &display.setup().roots[0];
+        let cover = display.generate_id().unwrap();
+        let (width, height) = (screen.width_in_pixels, screen.height_in_pixels);
+        let values = CreateWindowAux::new().override_redirect(1);
+        display
+            .create_window(
+                0,
+                cover,
+                root,
+                0,
+                0,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &values,
+            )
+            .unwrap();
+        display.map_window(cover).unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let before = (steps(), memory());
+        std::thread::sleep(Duration::from_secs(10));
+        let covered = (steps() - before.0, memory().saturating_sub(before.1));
+        display.destroy_window(cover).unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+        let shown = steps() - before.0 - covered.0;
+        eprintln!("{before:?} {covered:?} {shown}");
+        (covered, shown)
+    });
+    let ((covered, grown), shown) = steps;
+    assert!(covered < 20, "{covered} steps");
+    assert!(grown < 100, "{grown} MB");
+    assert!(shown > 20, "{shown} steps");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_only_caret_glides() {
+    let (port, _reports) = serve();
+    let temporary = temporary_folder("caret");
+    let address = format!("http://localhost:{port}/caret");
+    let browser = Browser::open(&address, &temporary);
+    let (display, root) = browser.1.connect();
+    let start = Instant::now();
+    let mut places = std::collections::BTreeSet::new();
+    // Without gliding, there are only the two ends.
+    while places.len() < 6 && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(5));
+        let Some(window) = window_of(&display, root, browser.0.id()) else {
+            continue;
+        };
+        let _ = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 500, 1, !0);
+        if let Ok(row) = row.unwrap().reply() {
+            // Blue, green, red and an unused byte.
+            let pixels = row.data.chunks(4).enumerate();
+            let red = pixels.filter(|(_, pixel)| pixel[..3] == [0, 0, 255]);
+            let red: Vec<_> = red.map(|(place, _)| place).collect();
+            assert!(red.len() < 2, "more than one caret: {red:?}");
+            places.extend(red);
+        }
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert!(places.len() >= 6, "{places:?}");
+}
+
+/// The focus goes along when the history shows another page.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn keys_reach_the_page_that_is_shown() {
+    let (_, titles) = say_and_look(
+        "keys",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe id="frame" src="/frame"></iframe><script>SAY
+            let shown = 0;
+            onpageshow = async () => {
+                shown += 1;
+                await wait(500);
+                if (shown === 1) {
+                    location = "FAR/shown";
+                } else if (shown === 2) {
+                    frame.contentDocument.querySelector("input").focus();
+                    await wait(500);
+                    history.forward();
+                } else {
+                    document.title = `the frame got (${frame.contentWindow.keys})`;
+                }
+            };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                "<input><script>var keys = ''; onkeydown = event => { keys += event.key; }</script>",
+            ),
+            (
+                "/shown",
+                "Content-Type: text/html",
+                r#"<script>SAY
+            let shown = 0;
+            let keys = "";
+            onpageshow = async () => {
+                shown += 1;
+                await wait(500);
+                if (shown === 1) {
+                    history.back();
+                } else {
+                    say("end");
+                }
+            };
+            onkeydown = event => {
+                keys += event.key;
+                document.title = `the page got (${keys})`;
+                if (event.key === "3") {
+                    history.back();
+                }
+            };</script>"#,
+            ),
+        ],
+        |browser| {
+            let titles = Titles::new(browser);
+            // The keys 1, 2 and 3.
+            type_keys(browser, &[10, 11, 12]);
+            titles.wait_for(|title| title.contains("the frame got"))
+        },
+    );
+    let has = |text| titles.iter().any(|title| title.contains(text));
+    assert!(has("the page got (12"), "{titles:?}");
+    assert!(has("the frame got ()"), "{titles:?}");
+}
+
+/// Presses the keys with these numbers, one after the other.
+#[cfg(target_os = "linux")]
+fn type_keys(browser: &Browser, keys: &[u8]) {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+    focus.unwrap().check().unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    for key in keys {
+        for event in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
+            let input = display.xtest_fake_input(event, *key, 0, root, 0, 0, 0);
+            input.unwrap().check().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 }
