@@ -264,7 +264,10 @@ fn answer(
             }
             head.push(line.to_lowercase());
         }
-        answers(&head, &mut connection).ok()?;
+        if let Err(error) = answers(&head, &mut connection) {
+            eprintln!("Answer {number} broke off: {error}");
+            return None;
+        }
         let header = |name: &str| head.iter().find_map(|line| line.strip_prefix(name));
         let mut body = String::new();
         if header("transfer-encoding:").is_some() {
@@ -592,9 +595,8 @@ fn a_server_gets_large_messages_whole() {
         for size in [0, 10, 64 * 1024, 100 * MB, 100 * MB] {
             page.send(binary(size)).unwrap();
             let event = events.recv_timeout(LONG).unwrap();
-            assert!(
-                matches!(event, WebSocketNetworkEvent::ReportCSPViolations(list) if list.is_empty())
-            );
+            let has_room = matches!(&event, WebSocketNetworkEvent::ReportCSPViolations(list) if list.is_empty());
+            assert!(has_room, "{size}: {event:?}");
         }
         page.send(WebSocketDomAction::Close(Some(1000), None))
             .unwrap();
@@ -628,9 +630,9 @@ fn a_server_can_answer_before_it_reads_on() {
             message.extend(data);
             if kind & LAST != 0 {
                 let server = server.get_mut();
-                server.write_all(&[LAST | 2, 127])?;
-                server.write_all(&message.len().to_be_bytes())?;
-                server.write_all(&message)?;
+                write_patiently(server, &[LAST | 2, 127])?;
+                write_patiently(server, &message.len().to_be_bytes())?;
+                write_patiently(server, &message)?;
                 message.clear();
             }
         }
@@ -1212,13 +1214,63 @@ fn a_page_load_has_a_stored_answer_of_its_own() {
 /// The tests that need much of the space for answers on their way take turns.
 static SPACE: Mutex<()> = Mutex::new(());
 
+/// Also when macOS has no space for a while, because many servers send much at once.
+fn write_patiently(connection: &mut TcpStream, mut bytes: &[u8]) -> io::Result<()> {
+    const NO_BUFFER_SPACE: i32 = 55;
+    let mut has_waited = false;
+    while !bytes.is_empty() {
+        match connection.write(bytes) {
+            Ok(written) => bytes = &bytes[written..],
+            Err(error)
+                if cfg!(target_os = "macos") && error.raw_os_error() == Some(NO_BUFFER_SPACE) =>
+            {
+                if !std::mem::replace(&mut has_waited, true) {
+                    eprintln!("No space for {} bytes", bytes.len());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Sends a body of this length, whose last byte comes after `wait`.
 fn send_large(connection: &mut TcpStream, length: usize, wait: impl Fn()) -> io::Result<()> {
     let head = "HTTP/1.1 200 OK\r\nCache-Control: max-age=1000\r\nAccess-Control-Allow-Origin: *";
-    write!(connection, "{head}\r\nContent-Length: {length}\r\n\r\n")?;
-    connection.write_all(&vec![b'a'; length - 1])?;
+    let head = format!("{head}\r\nContent-Length: {length}\r\n\r\n");
+    write_patiently(connection, head.as_bytes())?;
+    write_patiently(connection, &vec![b'a'; length - 1])?;
     wait();
-    connection.write_all(b"a")
+    write_patiently(connection, b"a")
+}
+
+/// Servers that wait in the middle of their answers until this is dropped, also if the test fails.
+struct Waiting {
+    arrived: Receiver<()>,
+    _until: Sender<()>,
+}
+
+impl Waiting {
+    fn wait_for(&self, count: usize) {
+        for _ in 0..count {
+            self.arrived.recv_timeout(LONG).unwrap();
+        }
+        // The last parts can still be on their way through the system.
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// Returns what each of these servers calls to wait.
+fn waiting() -> (impl Fn() + Send + Sync, Waiting) {
+    let (arrives, arrived) = channel();
+    let (_until, end) = channel();
+    let end = Mutex::new(end);
+    let wait = move || {
+        let _ = arrives.send(());
+        let _: Result<(), _> = end.lock().unwrap().recv();
+    };
+    (wait, Waiting { arrived, _until })
 }
 
 #[test]
@@ -1231,7 +1283,7 @@ fn a_very_large_answer_arrives_whole_but_is_not_stored() {
         // Its length only shows at the end.
         let head = "HTTP/1.1 200 OK\r\nCache-Control: max-age=1000\r\nConnection: close\r\n\r\n";
         connection.write_all(head.as_bytes())?;
-        connection.write_all(&vec![b'a'; 60 * MB])?;
+        write_patiently(connection, &vec![b'a'; 60 * MB])?;
         Err(io::ErrorKind::ConnectionAborted.into())
     });
     for path in ["known", "open"] {
@@ -1270,16 +1322,14 @@ const HASH: &str = "sha256-of3k0gHJGogHAPIq2z3lzxfT5z2wwAL9fLxyGxdXH2Y=";
 #[test]
 fn a_site_cannot_keep_very_much_that_is_still_arriving() {
     let _alone = SPACE.lock();
-    let (all_have_sent, may_end) = (Arc::new(Barrier::new(5)), Arc::new(Barrier::new(5)));
-    let (sent, end) = (all_have_sent.clone(), may_end.clone());
+    let (wait, servers) = waiting();
     let asked = Arc::new(AtomicUsize::new(0));
     let number = asked.clone();
     let (port, requests) = serve_with(move |_, connection| {
         let is_early = number.fetch_add(1, Ordering::Relaxed) < 4;
         send_large(connection, 40 * MB, || {
             if is_early {
-                sent.wait();
-                end.wait();
+                wait();
             }
         })
     });
@@ -1294,14 +1344,12 @@ fn a_site_cannot_keep_very_much_that_is_still_arriving() {
         })
     };
     let first = start_all();
-    all_have_sent.wait();
-    // The last parts can still be on their way through the system.
-    std::thread::sleep(Duration::from_secs(1));
+    servers.wait_for(4);
     let second = start_all();
     std::thread::sleep(Duration::from_secs(1));
     // The others wait for what is kept.
     assert_eq!(asked.load(Ordering::Relaxed), 5);
-    may_end.wait();
+    drop(servers);
     // What isn't kept is still checked.
     for answer in first.into_iter().chain(second) {
         assert!(answer.recv_timeout(LONG).unwrap().is_ok);
@@ -1317,8 +1365,7 @@ fn a_site_cannot_keep_very_much_that_is_still_arriving() {
 fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
     let _alone = SPACE.lock();
     // 8 sites with 126 MB each, so 16 MB are left for the next one.
-    let (all_have_sent, may_end) = (Arc::new(Barrier::new(25)), Arc::new(Barrier::new(25)));
-    let (sent, end) = (all_have_sent.clone(), may_end.clone());
+    let (wait, servers) = waiting();
     let asked = Arc::new(AtomicUsize::new(0));
     let number = asked.clone();
     let (port, _requests) = serve_with(move |head, connection| {
@@ -1326,10 +1373,7 @@ fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
             number.fetch_add(1, Ordering::Relaxed);
             return send_large(connection, 40 * MB, || {});
         }
-        send_large(connection, 42 * MB, || {
-            sent.wait();
-            end.wait();
-        })
+        send_large(connection, 42 * MB, &wait)
     });
     let answers: Vec<_> = (0..24)
         .map(|n| {
@@ -1348,13 +1392,11 @@ fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
                 .integrity_metadata(hash.to_owned()),
         )
     };
-    all_have_sent.wait();
-    // The last parts can still be on their way through the system.
-    std::thread::sleep(Duration::from_secs(1));
+    servers.wait_for(24);
     // It isn't kept, but still checked.
     let is_right = [last(HASH), last(HASH), last(&HASH.replace("of3k", "gf3k"))];
     let while_full = asked.swap(0, Ordering::Relaxed);
-    may_end.wait();
+    drop(servers);
     for answer in answers {
         assert!(answer.recv_timeout(LONG).unwrap().is_ok);
     }
@@ -1462,7 +1504,7 @@ fn nobody_waits_for_an_answer_that_is_not_kept() {
         connection.write_all(head.as_bytes())?;
         if is_first {
             let _ = go_on.lock().unwrap().recv();
-            connection.write_all(&vec![b'a'; 60 * MB])?;
+            write_patiently(connection, &vec![b'a'; 60 * MB])?;
         } else {
             connection.write_all(b"a")?;
         }

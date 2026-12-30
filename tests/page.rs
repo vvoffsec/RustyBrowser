@@ -4557,8 +4557,6 @@ fn a_flood_does_not_delete_the_messages_of_others() {
                         request.send();
                         heard = request.responseText;
                     }
-                    const start = Date.now();
-                    while (Date.now() - start < 1000);
                     setTimeout(() => say("end"), 3000);
                 };
                 onload = () => {
@@ -4577,7 +4575,11 @@ fn a_flood_does_not_delete_the_messages_of_others() {
                         parent.postMessage("", "http://nobody.example", [own.port2]);
                         for (let i = 0; i < 2; i++) own.port1.postMessage(new Uint8Array(30 << 20));
                     }
-                    say("flooded");
+                    // The browser has read all of that when it answers this.
+                    setTimeout(() => {
+                        history.length;
+                        say("flooded");
+                    });
                 };</script>"#,
             ),
         ],
