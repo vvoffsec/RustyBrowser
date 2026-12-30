@@ -5012,6 +5012,8 @@ where
 
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
         if change.browsing_context_id == webview_id {
+            // They would wait forever for the step that ends here.
+            self.drop_waiting_steps(webview_id);
             self.return_to_shown_page(webview_id);
         }
         // Instead of a page that is gone there would be nothing at all. But if this was the attempt
@@ -5157,6 +5159,10 @@ where
                 TraversalDirection::Back(steps) => steps <= history.past.len(),
             };
             if !is_possible {
+                if webview.is_leaving_by_history_step() {
+                    // The person wants to leave as well, so the page can't go elsewhere any more.
+                    webview.load_by_page = None;
+                }
                 return self.notify_embedder_of_completed_session_history_traversal_request(
                     &traversal_request,
                 );

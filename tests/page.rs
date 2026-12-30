@@ -2347,6 +2347,22 @@ fn a_step_that_leads_nowhere_keeps_the_history() {
     let said = follow_steps("nowhere", "localhost", false, &steps, 1);
     assert_eq!(said, ["5,FIRST/page/fourth,4,null"]);
 
+    // The steps that waited for it are forgotten. Otherwise there'd be too many for another one.
+    let steps = [
+        Step::Page("onbeforeunload = () => {}; location = '/page/second'"),
+        Step::Page(
+            "onpageshow = async () => { await wait(2000); say(); }; location = '/page/third'",
+        ),
+        Step::Page(
+            "history.go(-2); for (let i = 0; i < 60; i++) history.back();
+             await wait(3000); history.back()",
+        ),
+        Step::Nothing,
+        SAY,
+    ];
+    let said = follow_steps("nowhere-twice", "localhost", false, &steps, 1);
+    assert_eq!(said, ["2,FIRST/page/second,3,null"]);
+
     // A frame of the page that someone leaves has nothing to show either.
     let steps = [
         Step::Page("onbeforeunload = () => {}; location = '/page/second'"),
