@@ -18,7 +18,8 @@ use http::HeaderMap;
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetPropertyReply,
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetPropertyReply, ImageFormat,
+    InputFocus,
 };
 
 /// Uses fonts, compiled JavaScript, time zones, cookies, storage, an image from another site and
@@ -1611,6 +1612,54 @@ fn going_back_does_not_keep_the_title_of_the_other_page() {
     assert!(!has(&titles, "127.0.0.1", "first words"), "{titles:?}");
 }
 
+/// Moves its caret from the start of the text to its third word and back, each half second.
+const PAGE_WITH_A_CARET: &str = r#"<!DOCTYPE html>
+<style>body { margin: 0 } input { font: 40px monospace; caret-color: #f00; width: 500px }</style>
+<input value=". . . . . .">
+<script>
+const input = document.querySelector("input");
+input.focus();
+let end = 0;
+setInterval(() => input.setSelectionRange(end = 4 - end, end), 500);
+</script>"#;
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_only_caret_glides() {
+    let (port, _reports) = serve();
+    let temporary = temporary_folder("caret");
+    let address = format!("http://localhost:{port}/caret");
+    let mut command = Browser::command(&address, &temporary);
+    // Whoever runs this may have switched off animations.
+    command.env("XDG_CONFIG_HOME", &temporary);
+    let browser = Browser::start(command.env_remove("WAYLAND_DISPLAY"));
+    let (display, screen) = x11rb::connect(None).unwrap();
+    let root = display.setup().roots[screen].root;
+    let start = Instant::now();
+    let mut places = std::collections::BTreeSet::new();
+    // Without gliding, there are only the two ends.
+    while places.len() < 6 && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(5));
+        let Some(window) = window_of(&display, root, browser.0.id()) else {
+            continue;
+        };
+        let _ = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 500, 1, !0);
+        if let Ok(row) = row.unwrap().reply() {
+            // Blue, green, red and an unused byte.
+            let pixels = row.data.chunks(4).enumerate();
+            let red = pixels.filter(|(_, pixel)| pixel[..3] == [0, 0, 255]);
+            let red: Vec<_> = red.map(|(place, _)| place).collect();
+            assert!(red.len() < 2, "more than one caret: {red:?}");
+            places.extend(red);
+        }
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert!(places.len() >= 6, "{places:?}");
+}
+
 /// Opens a page, and collects the window's titles until one has the last words. Also returns the
 /// port of the server.
 #[cfg(target_os = "linux")]
@@ -2486,6 +2535,9 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     }
     if path == "/crash" {
         body = format!("<body><script>{report}.then(() => {{ {CRASH} }})</script>");
+    }
+    if path == "/caret" {
+        body = PAGE_WITH_A_CARET.to_owned();
     }
     if path == "/odd_title" {
         body = PAGE_WITH_ODD_TITLE.to_owned();

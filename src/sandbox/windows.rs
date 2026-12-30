@@ -49,7 +49,13 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::System::WindowsProgramming::PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
 
 /// Environment variables a content process may see. Others can hold passwords or access keys.
-const ALLOWED_ENVIRONMENT: &[&str] = &["RUST_BACKTRACE", "RUST_LOG", "SystemRoot", "TZ"];
+const ALLOWED_ENVIRONMENT: &[&str] = &[
+    "RUST_BACKTRACE",
+    "RUST_LOG",
+    super::MOTION,
+    "SystemRoot",
+    "TZ",
+];
 
 /// Tells launchers how to reach the broker.
 const BROKER: &str = "RUSTYBROWSER_BROKER";

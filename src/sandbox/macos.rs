@@ -15,6 +15,7 @@ const ALLOWED_ENVIRONMENT: &[&str] = &[
     "HOME",
     "RUST_BACKTRACE",
     "RUST_LOG",
+    super::MOTION,
     "TZ",
     // The user's text encoding. Without it, the system tries to read it from a file.
     "__CF_USER_TEXT_ENCODING",

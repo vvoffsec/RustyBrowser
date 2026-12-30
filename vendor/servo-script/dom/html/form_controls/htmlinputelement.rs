@@ -1267,6 +1267,8 @@ impl TextControlElement for HTMLInputElement {
         *self.internal_value.safe_borrow_mut(cx.no_gc()) =
             self.text_input.borrow().get_content().traced();
         self.update_placeholder_shown_state(cx.no_gc());
+        // The text and the caret have to change in the same frame.
+        self.input_type().as_specific().update_shadow_tree(cx, self);
         self.upcast::<Node>()
             .dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
     }

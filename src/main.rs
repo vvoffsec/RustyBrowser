@@ -2,6 +2,8 @@
 
 mod app;
 mod input;
+#[path = "../vault/src/window/less_motion.rs"]
+mod less_motion;
 mod lifetime;
 mod pace;
 mod policy;
@@ -33,6 +35,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     sandbox::check()?;
+    let wants_less_motion = less_motion::wants_less_motion();
+    // SAFETY: Windows allows this at any time. Elsewhere, the browser has no other threads yet, and
+    // those that macOS may have started for the question above don't look for variables.
+    unsafe {
+        if wants_less_motion {
+            std::env::remove_var(sandbox::MOTION);
+        } else {
+            std::env::set_var(sandbox::MOTION, "1");
+        }
+    }
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();

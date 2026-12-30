@@ -3,7 +3,8 @@ name: Build
 on:
   push:
     branches: [main]
-    paths-ignore: ['**.md', 'vault/**']
+    # The browser includes two files of the vault.
+    paths: ['**', '!**.md', '!vault/**', 'vault/src/window/beat.rs', 'vault/src/window/less_motion.rs']
   pull_request:
   workflow_dispatch:
 

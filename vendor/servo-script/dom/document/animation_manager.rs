@@ -67,6 +67,9 @@ pub(crate) struct AnimationManager {
     /// Whether or not we have animations that are running.
     has_running_animations: Cell<bool>,
 
+    /// Whether the text caret is on its way to its place.
+    caret_glides: Cell<bool>,
+
     /// A map of nodes with in-progress CSS transitions or pending events.
     rooted_animation_nodes: DomRefCell<FxHashMap<NoTrace<OpaqueNode>, Dom<Node>>>,
 
@@ -93,6 +96,7 @@ impl AnimationManager {
             sets: Default::default(),
             animating_images: Default::default(),
             has_running_animations: Cell::new(false),
+            caret_glides: Cell::new(false),
             rooted_animation_nodes: Default::default(),
             rooted_image_nodes: Default::default(),
             pending_events: Default::default(),
@@ -103,6 +107,12 @@ impl AnimationManager {
 
     pub(crate) fn animating_images(&self) -> Arc<RwLock<AnimatingImages>> {
         self.animating_images.clone()
+    }
+
+    pub(crate) fn set_caret_glides(&self, window: &Window, glides: bool) {
+        if self.caret_glides.replace(glides) != glides {
+            self.update_running_animations_presence(window, self.sets.sets.read().values());
+        }
     }
 
     pub(crate) fn sets(&self) -> DocumentAnimationSet {
@@ -228,9 +238,7 @@ impl AnimationManager {
         // up space as soon as we are no longer tracking any animations for
         // a node.
         sets.retain(|_, state| !state.is_empty());
-        let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
-
-        self.update_running_animations_presence(window, have_running_animations);
+        self.update_running_animations_presence(window, sets.values());
 
         // Cancel animations for any images that are no longer rendering.
         self.rooted_image_nodes
@@ -327,7 +335,13 @@ impl AnimationManager {
             .min()
     }
 
-    fn update_running_animations_presence(&self, window: &Window, new_value: bool) {
+    fn update_running_animations_presence<'a>(
+        &self,
+        window: &Window,
+        mut sets: impl Iterator<Item = &'a ElementAnimationSet>,
+    ) {
+        let new_value =
+            self.caret_glides.get() || sets.any(|state| state.needs_animation_ticks());
         let had_running_animations = self.has_running_animations.get();
         if new_value == had_running_animations {
             return;

@@ -2934,6 +2934,8 @@ impl Window {
                 None
             };
 
+        let updates_the_rendering = matches!(reflow_goal, ReflowGoal::UpdateTheRendering);
+
         // Send new document and relevant styles to layout.
         let reflow = ReflowRequest {
             document: document.upcast::<Node>().to_trusted_node_address(),
@@ -2946,7 +2948,9 @@ impl Window {
             animations: document.animation_manager().sets(),
             animating_images: document.animation_manager().animating_images(),
             highlighted_dom_node: document.highlighted_dom_node().map(|node| node.to_opaque()),
-            frame_focused: self.webview_state().has_system_focus.get() &&
+            // While the page is throttled, its timeline stands still, and so would a gliding caret.
+            frame_focused: !self.throttled() &&
+                self.webview_state().has_system_focus.get() &&
                 document.focus_handler().has_focus(),
             halt_lcp: self.has_dispatched_scroll_event.get() ||
                 self.has_dispatched_input_event.get(),
@@ -2957,7 +2961,19 @@ impl Window {
             new_top_layer: document.overlay_handler().top_layer_opaque_nodes(),
         };
 
-        let Some(reflow_result) = self.layout.borrow_mut().reflow(reflow) else {
+        let reflow_result = self.layout.borrow_mut().reflow(reflow);
+        if updates_the_rendering {
+            // Layout only asks for another display list right after it built one while the caret glides.
+            let caret_glides = reflow_result.as_ref().is_some_and(|result| {
+                result
+                    .reflow_phases_run
+                    .contains(ReflowPhasesRun::BuiltDisplayList)
+            }) && self.layout().needs_new_display_list();
+            document
+                .animation_manager()
+                .set_caret_glides(self, caret_glides);
+        }
+        let Some(reflow_result) = reflow_result else {
             return Default::default();
         };
 
@@ -3923,6 +3939,7 @@ impl Window {
             self.as_global_scope().slow_down_timers();
         } else {
             self.as_global_scope().speed_up_timers();
+            self.layout().set_needs_new_display_list();
         }
     }
 

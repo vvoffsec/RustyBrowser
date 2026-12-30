@@ -62,10 +62,13 @@ seccompiler = "0.5"
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = "0.13"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
+
 [target.'cfg(windows)'.dependencies]
 # Draws through Direct3D, because OpenGL needs a full graphics driver.
 servo = { version = "=0.9.0", default-features = false, features = ["no-wgl"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_WindowsProgramming"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Performance", "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes"] }
@@ -80,6 +83,7 @@ ipc-channel = { path = "vendor/ipc-channel" }
 mozjs = { path = "vendor/mozjs" }
 servo-constellation = { path = "vendor/servo-constellation" }
 servo-default-resources = { path = "vendor/servo-default-resources" }
+servo-layout = { path = "vendor/servo-layout" }
 servo-net = { path = "vendor/servo-net" }
 servo-script = { path = "vendor/servo-script" }
 surfman = { path = "vendor/surfman" }

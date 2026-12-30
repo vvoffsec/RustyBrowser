@@ -30,6 +30,7 @@ const ALLOWED_ENVIRONMENT: &[&str] = &[
     "LANGUAGE",
     "RUST_BACKTRACE",
     "RUST_LOG",
+    super::MOTION,
     "TZ",
     "XDG_DATA_HOME",
 ];

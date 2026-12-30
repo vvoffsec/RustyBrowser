@@ -11,6 +11,10 @@
 //! - `enter` runs in a content process before anything else. Its token names the channel to the
 //!   browser.
 
+/// This variable is there if the system hasn't been asked for less motion. The changed copy of
+/// `servo-layout` reads it in content processes.
+pub const MOTION: &str = "RUSTYBROWSER_MOTION";
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod environment;
 #[cfg(target_os = "linux")]
