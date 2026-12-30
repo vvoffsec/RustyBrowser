@@ -10,46 +10,73 @@ publish = false
 # Built apart from the browser, so that the vault contains as little code as possible.
 [workspace]
 
+[[bin]]
+name = "rustybrowser-vault"
+path = "src/main.rs"
+required-features = ["program"]
+
 [features]
+default = ["program"]
+# Everything that the browser doesn't need to start the vault and talk to it.
+program = [
+    "dep:accesskit_winit",
+    "dep:arboard",
+    "dep:argon2",
+    "dep:aws-lc-rs",
+    "dep:egui",
+    "dep:icu_normalizer",
+    "dep:minicbor",
+    "dep:objc2",
+    "dep:objc2-app-kit",
+    "dep:objc2-core-foundation",
+    "dep:objc2-foundation",
+    "dep:objc2-local-authentication",
+    "dep:objc2-security",
+    "dep:psl",
+    "dep:softbuffer",
+    "dep:url",
+    "dep:winit",
+    "dep:xkbcommon-dl",
+]
 # Answers the vault's questions from a file instead of a person, for the attack tests. Never turn
 # this on in a build that people use.
 test-prompts = []
 
 [dependencies]
-argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"] }
-aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"] }
-minicbor = { version = "2.3", features = ["alloc"] }
+argon2 = { version = "0.6", default-features = false, features = ["alloc", "zeroize"], optional = true }
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"], optional = true }
+icu_normalizer = { version = "2.4", default-features = false, features = ["compiled_data"], optional = true }
+minicbor = { version = "2.3", features = ["alloc"], optional = true }
 postcard = { version = "1.1", default-features = false }
-psl = "2.1"
+psl = { version = "2.1", optional = true }
 serde = { version = "1", features = ["derive"] }
-url = "2"
+url = { version = "2", optional = true }
 zeroize = { version = "1.9", features = ["serde"] }
 
 # The window. No graphics drivers: it draws by itself, and `softbuffer` puts the pixels on the screen.
-accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"] }
-egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
-softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"] }
-winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+accesskit_winit = { version = "0.34.3", default-features = false, features = ["rwh_06"], optional = true }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"], optional = true }
+softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-arboard = { version = "3.7", default-features = false }
+arboard = { version = "3.7", default-features = false, optional = true }
 
 # winit needs these libraries and panics without them, so the vault looks first.
 [target.'cfg(target_os = "linux")'.dependencies]
-xkbcommon-dl = { version = "0.4.2", features = ["x11"] }
+xkbcommon-dl = { version = "0.4.2", features = ["x11"], optional = true }
 
 # For Touch ID, the clipboard, and whether the person wants less motion.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2 = { version = "0.6", default-features = false, features = ["std"] }
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSPasteboard", "NSPasteboardItem", "NSWorkspace"] }
-objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFDictionary", "CFError", "CFNumber", "CFString"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSString"] }
-objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError"] }
-objc2-security = { version = "0.3", default-features = false, features = ["std", "SecAccessControl", "SecBase", "SecItem", "SecKey"] }
+objc2 = { version = "0.6", default-features = false, features = ["std"], optional = true }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAccessibility", "NSPasteboard", "NSPasteboardItem", "NSWorkspace"], optional = true }
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFData", "CFDictionary", "CFError", "CFNumber", "CFString"], optional = true }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSError", "NSString"], optional = true }
+objc2-local-authentication = { version = "0.3", default-features = false, features = ["std", "LAContext", "LAError"], optional = true }
+objc2-security = { version = "0.3", default-features = false, features = ["std", "SecAccessControl", "SecBase", "SecItem", "SecKey"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com", "Win32_System_ErrorReporting", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

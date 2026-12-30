@@ -3,7 +3,8 @@
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
-use aws_lc_rs::digest;
+use aws_lc_rs::constant_time::verify_slices_are_equal;
+use aws_lc_rs::{digest, hkdf};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -30,6 +31,50 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         .try_into()
         .expect("SHA-256 has 32 bytes")
 }
+
+impl Key {
+    pub fn random() -> Self {
+        Self::fill(random)
+    }
+
+    /// A key for one purpose. Knowing it doesn't reveal this key, or those for other purposes.
+    pub fn derive(&self, purpose: &str) -> Self {
+        self.combine(&[], purpose)
+    }
+
+    /// A key that takes both this key and `other` to work out.
+    pub fn combine(&self, other: &[u8], purpose: &str) -> Self {
+        let info = [purpose.as_bytes()];
+        let prk = hkdf::Salt::new(hkdf::HKDF_SHA256, other).extract(self.bytes());
+        Self::fill(|own| {
+            prk.expand(&info, hkdf::HKDF_SHA256)
+                .and_then(|output| output.fill(own))
+                .expect("the length is right for this hash");
+        })
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        verify_slices_are_equal(self.bytes(), other.bytes()).is_ok()
+    }
+}
+
+impl PartialEq for SecretString {
+    fn eq(&self, other: &Self) -> bool {
+        verify_slices_are_equal(self.reveal().as_bytes(), other.reveal().as_bytes()).is_ok()
+    }
+}
+
+impl Eq for SecretString {}
+
+impl PartialEq for SecretBytes {
+    fn eq(&self, other: &Self) -> bool {
+        verify_slices_are_equal(self.reveal(), other.reveal()).is_ok()
+    }
+}
+
+impl Eq for SecretBytes {}
 
 fn cipher(key: &Key) -> LessSafeKey {
     let key = UnboundKey::new(&AES_256_GCM_SIV, key.bytes()).expect("the key has the right size");
@@ -189,5 +234,14 @@ mod tests {
             ..cost
         };
         assert!(password_key(&"a".into(), &[1; 16], greedy).is_err());
+    }
+
+    #[test]
+    fn keys_for_different_purposes_differ() {
+        let key = Key::random();
+        assert_eq!(key.derive("a"), key.derive("a"));
+        assert_ne!(key.derive("a"), key.derive("b"));
+        assert_ne!(key.combine(b"x", "a"), key.combine(b"y", "a"));
+        assert_ne!(key.derive("a"), key);
     }
 }

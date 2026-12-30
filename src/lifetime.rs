@@ -3,12 +3,15 @@
 
 use std::time::Duration;
 
-/// Called when the browser window closes. Ends the browser if Servo takes longer than `limit` to
+use crate::vault::Vault;
+
+/// Called when the browser closes. Ends the browser if Servo takes longer than `limit` to
 /// shut down: it waits for every page to finish, so a page process that hangs could keep the
-/// browser running forever. Nothing is lost, because the browser doesn't save anything yet.
-pub fn exit_within(limit: Duration) {
+/// browser running forever. Only the vault saves anything, so nothing else can be lost.
+pub fn exit_within(limit: Duration, vault: &'static Vault) {
     std::thread::spawn(move || {
         std::thread::sleep(limit);
+        vault.finish();
         std::process::exit(0);
     });
 }

@@ -8,14 +8,27 @@
 //! `Locked` if the request doesn't ask them. While all questions are paused, the answer to all of
 //! these is `Paused`, whether there is anything for the website or not.
 
+use std::fmt;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::launch::MESSAGE_LIMIT;
-use crate::model::ItemId;
 use crate::secret::{self, SecretBytes, SecretString};
 use crate::{Error, Result};
+
+/// Names a password or passkey in the vault.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemId(pub [u8; 16]);
+
+impl fmt::Debug for ItemId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0
+            .iter()
+            .try_for_each(|byte| write!(formatter, "{byte:02x}"))
+    }
+}
 
 /// The page, or the frame in it, that a request is about.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,7 +39,8 @@ pub struct Origins {
     pub from_the_tab: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "program", derive(PartialEq, Eq))]
 pub enum Request {
     /// Never asks the person anything.
     Status,
@@ -74,7 +88,8 @@ pub enum Request {
         client_data_hash: [u8; 32],
     },
     /// Whether it's worth asking for the sign-in of a site. Never asks the person anything. After
-    /// very many sites the answer is `Locked`. `LoadSignIn` asks who is there then.
+    /// very many sites the answer is `Locked`. `LoadSignIn` asks who is there then. After a no to
+    /// that, it's `Paused` until the vault is unlocked in another way.
     ///
     /// In this and the next requests, `site` is an origin such as `https://example.com`.
     MightHaveSignIn {
@@ -104,7 +119,8 @@ pub enum Request {
     ShowWindow,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(feature = "program", derive(PartialEq, Eq))]
 pub enum Answer {
     Done,
     Status {

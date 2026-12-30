@@ -21,7 +21,7 @@ use tempfile::TempDir;
 const PASSWORD: &str = "only for tests";
 const SITE: &str = "https://example.com";
 
-/// A computer with a new vault. Only one test at a time can have it.
+/// A computer that `test-prompts` works on. Only one test at a time can have it.
 struct Computer {
     places: Places,
     code: RecoveryCode,
@@ -29,7 +29,7 @@ struct Computer {
     _alone: MutexGuard<'static, ()>,
 }
 
-fn computer() -> Computer {
+fn computer_without_vault() -> Computer {
     static ALONE: Mutex<()> = Mutex::new(());
     let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -40,17 +40,22 @@ fn computer() -> Computer {
         unsafe { std::env::set_var(name, folder.path()) };
     }
     let places = Places::standard().unwrap();
-    let device = device::load_or_create(&places.folder, false).unwrap();
-    let code = RecoveryCode::generate();
-    let cost = PasswordCost::FOR_TESTS;
-    setup::create(&places, &PASSWORD.into(), &device, cost, &code, false).unwrap();
     fs::write(places.folder.join("test-password"), PASSWORD).unwrap();
     Computer {
         places,
-        code,
+        code: RecoveryCode::generate(),
         _folder: folder,
         _alone: alone,
     }
+}
+
+fn computer() -> Computer {
+    let computer = computer_without_vault();
+    let Computer { places, code, .. } = &computer;
+    let device = device::load_or_create(&places.folder, false).unwrap();
+    let cost = PasswordCost::FOR_TESTS;
+    setup::create(places, &PASSWORD.into(), &device, cost, code, false).unwrap();
+    computer
 }
 
 fn start() -> Vault {
@@ -235,6 +240,62 @@ fn what_was_sent_before_closing_is_saved() {
     }
     let store = Store::load(&path, &keys.items).unwrap();
     assert!(store.list().is_empty());
+}
+
+/// Also shows that the tests of the browser get a vault from `test-new-vault`, and only one.
+#[test]
+fn sign_ins_come_back_after_a_restart() {
+    let computer = computer_without_vault();
+    let status = |vault: &Vault| match ask(vault, &Request::Status) {
+        Answer::Status {
+            exists,
+            items_open: false,
+            sign_ins_open,
+        } => (exists, sign_ins_open),
+        answer => panic!("{answer:?}"),
+    };
+    assert_eq!(status(&start()), (false, false));
+    fs::write(computer.places.folder.join("test-new-vault"), "").unwrap();
+
+    let might_have = |site: &str| Request::MightHaveSignIn { site: site.into() };
+    let load = |site: &str| Request::LoadSignIn { site: site.into() };
+    let sites = [
+        SITE,
+        "https://localhost",
+        "https://127.0.0.1",
+        "https://[::1]",
+    ];
+    let vault = start();
+    assert_eq!(status(&vault), (true, false));
+    for site in sites {
+        let answer = ask(&vault, &might_have(site));
+        assert_eq!(answer, Answer::MightHaveSignIn(false), "{site}");
+    }
+    assert_eq!(ask(&vault, &load(SITE)), Answer::SignIn(None));
+    assert_eq!(status(&vault), (true, true));
+    let cookies = |site: &str| format!("cookies of {site}").into_bytes().as_slice().into();
+    let request = Request::SaveSignIns {
+        sites: sites.map(|site| (site.into(), cookies(site))).into(),
+    };
+    let answer = ask(&vault, &request);
+    assert_eq!(answer, Answer::SignInsSaved { refused: vec![] });
+    drop(vault);
+
+    let vault = start();
+    assert_eq!(status(&vault), (true, false));
+    for site in sites {
+        let answer = ask(&vault, &might_have(site));
+        assert_eq!(answer, Answer::MightHaveSignIn(true), "{site}");
+        let answer = ask(&vault, &load(site));
+        assert_eq!(answer, Answer::SignIn(Some(cookies(site))), "{site}");
+    }
+    // The second time there is nothing left to remove.
+    for site in sites.into_iter().chain(sites) {
+        let request = Request::RemoveSignIn { site: site.into() };
+        assert_eq!(ask(&vault, &request), Answer::Done, "{site}");
+        let answer = ask(&vault, &might_have(site));
+        assert_eq!(answer, Answer::MightHaveSignIn(false), "{site}");
+    }
 }
 
 #[test]

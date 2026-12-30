@@ -731,6 +731,27 @@ fn without_a_vault_nobody_is_asked() {
     assert_eq!(setup.questions(), 0);
     let answer = setup.look(SITE, false);
     assert_eq!(answer, Answer::Refused(Reason::NotFound));
+
+    let status = Answer::Status {
+        exists: false,
+        items_open: false,
+        sign_ins_open: false,
+    };
+    let remove = Request::RemoveSignIn { site: SITE.into() };
+    for (request, expected) in [
+        (Request::Status, status),
+        (hint(SITE), Answer::MightHaveSignIn(false)),
+        (load(SITE), Answer::Refused(Reason::NotFound)),
+        (
+            save_sign_in(SITE, b"cookie"),
+            Answer::Refused(Reason::Locked),
+        ),
+        (remove, Answer::Refused(Reason::Locked)),
+        (Request::ShowWindow, Answer::Done),
+    ] {
+        assert_eq!(setup.session.handle(request), expected);
+    }
+    assert_eq!(setup.questions(), 0);
 }
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -1584,6 +1605,47 @@ fn looking_for_many_sign_ins_needs_the_password() {
     setup.wait(5 * MINUTE);
     let answer = setup.session.handle(load("https://example.org"));
     assert_eq!(answer, Answer::SignIn(None));
+}
+
+/// The browser asks again for each page, and a website could measure how long that takes.
+#[test]
+fn after_a_no_the_answer_is_the_same_for_every_website() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    setup.person.password.replace(None);
+    let declined = Answer::Refused(Reason::Declined);
+    assert_eq!(setup.session.handle(load(SITE)), declined);
+    for site in [SITE, "https://evil.net"] {
+        for request in [hint(site), load(site)] {
+            let answer = setup.session.handle(request);
+            assert_eq!(answer, Answer::Refused(Reason::Paused), "{site}");
+        }
+    }
+    setup.person.password.replace(Some(PASSWORD));
+    setup.unlock();
+    let answer = setup.session.handle(hint(SITE));
+    assert_eq!(answer, Answer::MightHaveSignIn(true));
+}
+
+/// Otherwise nobody could stay signed in there any more.
+#[test]
+fn a_new_sign_in_replaces_a_damaged_one() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    // The cookies are at the end of the file, as there is only one website.
+    let path = setup.places.sign_ins();
+    let mut file = std::fs::read(&path).unwrap();
+    *file.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, file).unwrap();
+    let hinted = setup.session.handle(hint(SITE));
+    assert_eq!(hinted, Answer::MightHaveSignIn(true));
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    let answer = setup.session.handle(save_sign_in(SITE, b"new"));
+    assert_eq!(answer, all_saved());
+    let cookies = Answer::SignIn(Some(b"new"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
 }
 
 #[test]

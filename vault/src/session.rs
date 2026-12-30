@@ -632,7 +632,9 @@ impl<S: Surroundings> Session<S> {
                 let page = parse_site(&site)?;
                 self.search_sign_ins(&page, true)?;
                 let open = self.open_sign_ins()?;
-                Ok(Answer::SignIn(open.all.get(&page.origin(), &open.key)?))
+                // A damaged one is as good as none. Then the next sign-in there takes its place.
+                let cookies = open.all.get(&page.origin(), &open.key);
+                Ok(Answer::SignIn(cookies.unwrap_or_default()))
             }
             Request::SaveSignIns { sites } => {
                 let open = self.open_sign_ins()?;
@@ -734,6 +736,11 @@ impl<S: Surroundings> Session<S> {
     /// answer doesn't say what was there.
     fn search_sign_ins(&mut self, page: &Page, ask: bool) -> Outcome<()> {
         self.not_all_paused()?;
+        // Also without `ask`. Otherwise the time that it takes would tell a website whether there is
+        // something for another one, and the person sees no question any more.
+        if self.sign_ins_wait && self.sign_ins.is_none() {
+            return Err(Reason::Paused);
+        }
         let now = self.surroundings.time().steady;
         let has_room = (self.searched_sign_ins).has_room(page, MOST_SIGN_IN_SITES, now);
         if ask && has_room && self.sign_ins.is_none() {

@@ -26,14 +26,19 @@ use servo_base::id::CookieStoreId;
 use servo_url::ServoUrl;
 
 use crate::cookie::ServoCookie;
+use crate::sign_ins::Domain;
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct CookieStorage {
     version: u32,
-    cookies_map: HashMap<String, Vec<ServoCookie>>,
-    max_per_host: usize,
+    pub(crate) cookies_map: HashMap<String, Vec<ServoCookie>>,
+    pub(crate) max_per_host: usize,
     #[serde(skip)]
     listeners: HashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>,
+    /// What `sign_ins` knows about the keys of `cookies_map`, if it keeps them.
+    #[serde(skip)]
+    #[ignore_malloc_size_of = "Small"]
+    pub(crate) domains: Option<HashMap<String, Domain>>,
 }
 
 struct ServoCookieChange {
@@ -54,6 +59,7 @@ impl CookieStorage {
             cookies_map: HashMap::new(),
             max_per_host: max_cookies,
             listeners: HashMap::new(),
+            domains: None,
         }
     }
 
@@ -122,24 +128,8 @@ impl CookieStorage {
         let cookies = self.cookies_map.entry(domain).or_default();
 
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 2
-        if !cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
-            let new_domain = cookie.cookie.domain().as_ref().unwrap().to_owned();
-            let new_path = cookie.cookie.path().as_ref().unwrap().to_owned();
-
-            let any_overlapping = cookies.iter().any(|c| {
-                let existing_domain = c.cookie.domain().as_ref().unwrap().to_owned();
-                let existing_path = c.cookie.path().as_ref().unwrap().to_owned();
-
-                c.cookie.name() == cookie.cookie.name() &&
-                    c.cookie.secure().unwrap_or(false) &&
-                    (ServoCookie::domain_match(new_domain, existing_domain) ||
-                        ServoCookie::domain_match(existing_domain, new_domain)) &&
-                    ServoCookie::path_match(new_path, existing_path)
-            });
-
-            if any_overlapping {
-                return Err(RemoveCookieError::Overlapping);
-            }
+        if !url.is_secure_scheme() && cookies.iter().any(|c| is_hidden_by(c, cookie)) {
+            return Err(RemoveCookieError::Overlapping);
         }
 
         // Step 11.1
@@ -172,6 +162,7 @@ impl CookieStorage {
         // practice, this implementation can be revised to use `retain`
         // together with a temporary `HashSet` of sites.
         for site in sites {
+            self.mark(site);
             // TODO: We currently mark cookies as expired instead of removing
             // them immediately (same behavior as in the functions below).
             // This is safe because higher-level cookie accessors always call
@@ -196,18 +187,23 @@ impl CookieStorage {
     pub fn clear_storage(&mut self, url: Option<&ServoUrl>) {
         if let Some(url) = url {
             let domain = reg_host(url.host_str().unwrap_or(""));
+            self.mark(&domain);
             if let Some(cookies) = self.cookies_map.get_mut(&domain) {
                 for cookie in cookies.iter_mut() {
                     cookie.set_expiry_time_in_past();
                 }
             }
         } else {
+            for domain in self.cookies_map.keys().cloned().collect::<Vec<_>>() {
+                self.mark(&domain);
+            }
             self.cookies_map.clear();
         }
     }
 
     pub fn delete_cookie_with_name(&mut self, url: &ServoUrl, name: String) {
         let domain = reg_host(url.host_str().unwrap_or(""));
+        self.mark(&domain);
         if let Some(cookies) = self.cookies_map.get_mut(&domain) {
             for cookie in cookies.iter_mut() {
                 if cookie.cookie.name() == name {
@@ -228,6 +224,8 @@ impl CookieStorage {
             // This new cookie is not allowed to overwrite an existing one.
             return;
         };
+        let domain = reg_host(cookie.cookie.domain().as_ref().unwrap_or(&""));
+        self.mark(&domain);
 
         // Step 11
         if let Some(old_cookie) = &old_cookie {
@@ -254,7 +252,6 @@ impl CookieStorage {
 
         // Step 12
         let mut changes = vec![];
-        let domain = reg_host(cookie.cookie.domain().as_ref().unwrap_or(&""));
         let cookies = self.cookies_map.entry(domain).or_default();
 
         if cookies.len() == self.max_per_host {
@@ -319,7 +316,7 @@ impl CookieStorage {
 
     pub fn remove_expired_cookies_for_url(&mut self, url: &ServoUrl) {
         let domain = reg_host(url.host_str().unwrap_or(""));
-        if let Entry::Occupied(mut entry) = self.cookies_map.entry(domain) {
+        if let Entry::Occupied(mut entry) = self.cookies_map.entry(domain.clone()) {
             let cookies = entry.get_mut();
             let expired = evict_expired_cookies(cookies);
             if cookies.is_empty() {
@@ -331,6 +328,9 @@ impl CookieStorage {
             // > process cookie changes.
             // > - A user agent evicts expired cookies from the cookie store.
             self.process_cookie_changes(&expired);
+            if !expired.is_empty() {
+                self.mark(&domain);
+            }
         }
     }
 
@@ -347,6 +347,9 @@ impl CookieStorage {
         // > process cookie changes.
         // > - A user agent evicts expired cookies from the cookie store.
         self.process_cookie_changes(&expired);
+        for change in &expired {
+            self.mark(&reg_host(change.cookie.cookie.domain().unwrap_or("")));
+        }
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.4
@@ -450,7 +453,7 @@ fn observable_changes(url: &ServoUrl, changes: &[ServoCookieChange]) -> Vec<Cook
         .collect()
 }
 
-fn reg_host(url: &str) -> String {
+pub(crate) fn reg_host(url: &str) -> String {
     let host_for_ip_parse = url
         .strip_prefix('[')
         .and_then(|url| url.strip_suffix(']'))
@@ -463,11 +466,27 @@ fn reg_host(url: &str) -> String {
     reg_suffix(url).to_lowercase()
 }
 
+/// Whether a server could take `new`, which isn't `Secure`, for `existing`, which is.
+pub(crate) fn is_hidden_by(existing: &ServoCookie, new: &ServoCookie) -> bool {
+    let (existing, new) = (&existing.cookie, &new.cookie);
+    let existing_domain = existing.domain().unwrap_or("");
+    let new_domain = new.domain().unwrap_or("");
+    existing.secure().unwrap_or(false) &&
+        !new.secure().unwrap_or(false) &&
+        existing.name() == new.name() &&
+        (ServoCookie::domain_match(new_domain, existing_domain) ||
+            ServoCookie::domain_match(existing_domain, new_domain)) &&
+        ServoCookie::path_match(new.path().unwrap_or(""), existing.path().unwrap_or(""))
+}
+
 fn is_cookie_expired(cookie: &ServoCookie) -> bool {
     matches!(cookie.expiry_time, Some(date_time) if date_time <= SystemTime::now())
 }
 
-fn evict_one_cookie(is_secure_cookie: bool, cookies: &mut Vec<ServoCookie>) -> Option<ServoCookie> {
+pub(crate) fn evict_one_cookie(
+    is_secure_cookie: bool,
+    cookies: &mut Vec<ServoCookie>,
+) -> Option<ServoCookie> {
     // Remove non-secure cookie with oldest access time
     if let Some((index, _)) = get_oldest_accessed(false, cookies) {
         return Some(cookies.remove(index));

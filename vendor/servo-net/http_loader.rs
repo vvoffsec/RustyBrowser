@@ -106,6 +106,7 @@ use crate::http_cache::{
     construct_response, refresh, size_of_headers,
 };
 use crate::resource_thread::AuthCache;
+use crate::sign_ins::settle;
 use crate::websocket_loader::start_websocket;
 
 #[cfg(feature = "devtools")]
@@ -127,7 +128,7 @@ pub enum HttpCacheEntryState {
 
 pub struct HttpState {
     pub hsts_list: RwLock<HstsList>,
-    pub cookie_jar: RwLock<CookieStorage>,
+    pub cookie_jar: StdArc<RwLock<CookieStorage>>,
     pub http_cache: HttpCache,
     pub auth_cache: RwLock<AuthCache>,
     pub cors_cache: CorsCache,
@@ -361,11 +362,12 @@ pub fn determine_requests_referrer(
     }
 }
 
+/// Returns whether the saved cookies of this website may still come back later.
 fn set_request_cookies(
     url: &ServoUrl,
     headers: &mut HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
-) {
+) -> bool {
     let mut cookie_jar = cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(url);
     if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP) &&
@@ -373,21 +375,31 @@ fn set_request_cookies(
     {
         headers.insert(header::COOKIE, cookie_list_header_value);
     }
+    !cookie_jar.is_settled(url)
 }
 
-fn set_cookie_for_url(cookie_jar: &RwLock<CookieStorage>, request: &ServoUrl, cookie_val: &str) {
+fn set_cookie_for_url(
+    cookie_jar: &RwLock<CookieStorage>,
+    request: &ServoUrl,
+    cookie_val: &str,
+    was_early: bool,
+) {
     let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
 
-    if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) {
+    if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) &&
+        !(was_early && cookie_jar.came_back(&cookie))
+    {
         cookie_jar.push(cookie, request, source);
     }
 }
 
-fn set_cookies_from_headers(
+/// `was_early` is what `set_request_cookies` returned for the request.
+pub(crate) fn set_cookies_from_headers(
     url: &ServoUrl,
     headers: &HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
+    was_early: bool,
 ) {
     for cookie in headers.get_all(header::SET_COOKIE) {
         let cookie_bytes = cookie.as_bytes();
@@ -395,7 +407,7 @@ fn set_cookies_from_headers(
             continue;
         }
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str);
+            set_cookie_for_url(cookie_jar, url, cookie_str, was_early);
         }
     }
 }
@@ -1579,11 +1591,27 @@ async fn http_network_or_cache_fetch(
 
     // Step 8.21: If includeCredentials is true, then:
     // TODO some of this step can't be implemented yet
+    let mut is_early = false;
     if include_credentials {
         // Substep 1
         // TODO http://mxr.mozilla.org/servo/source/components/net/http_loader.rs#504
         // XXXManishearth http_loader has block_cookies: support content blocking here too
-        set_request_cookies(
+        // Only the page of a tab brings saved cookies back. Pages can give any request the
+        // destination of one, but the browser fills in the destination of those that navigate.
+        if http_request.mode == RequestMode::Navigate &&
+            http_request.destination == Destination::Document
+        {
+            let settled = settle(&context.state.cookie_jar, &current_url);
+            let is_cancelled = context
+                .cancellation_listener
+                .run_until_cancelled(settled)
+                .await
+                .is_none();
+            if is_cancelled {
+                return Response::network_error(NetworkError::LoadCancelled);
+            }
+        }
+        is_early = set_request_cookies(
             &current_url,
             &mut http_request.headers,
             &context.state.cookie_jar,
@@ -1644,8 +1672,14 @@ async fn http_network_or_cache_fetch(
             // includeCredentials, and isNewConnectionFetch.
             drop(cache_guard);
             let forward_response =
-                http_network_fetch(http_fetch_params, include_credentials, done_chan, context)
-                    .await;
+                http_network_fetch(
+                    http_fetch_params,
+                    include_credentials,
+                    is_early,
+                    done_chan,
+                    context,
+                )
+                .await;
 
             let http_request = &mut http_fetch_params.request;
             // Step 10.3 If httpRequest’s method is unsafe and forwardResponse’s status is in the range 200 to 399,
@@ -2189,6 +2223,7 @@ impl Drop for ResponseEndTimer {
 async fn http_network_fetch(
     fetch_params: &mut FetchParams,
     credentials_flag: bool,
+    is_early: bool,
     done_chan: &mut DoneChannel,
     context: &FetchContext,
 ) -> Response {
@@ -2259,6 +2294,7 @@ async fn http_network_fetch(
                 resource_event_sender,
                 protocols,
                 request,
+                is_early,
                 tls_config,
                 dom_action_receiver,
             )
@@ -2570,7 +2606,12 @@ async fn http_network_fetch(
     // TODO this step isn't possible yet
     // Step 15
     if credentials_flag {
-        set_cookies_from_headers(&url, &response.headers, &context.state.cookie_jar);
+        set_cookies_from_headers(
+            &url,
+            &response.headers,
+            &context.state.cookie_jar,
+            is_early,
+        );
     }
     context
         .state

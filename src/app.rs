@@ -22,6 +22,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
 use crate::pace::{Pace, Timer};
+use crate::vault::Vault;
 use crate::{input, lifetime, policy, shown_text};
 
 /// Sent to the window's event loop when Servo has work to do there.
@@ -110,6 +111,7 @@ impl EventLoopWaker for Waker {
 pub struct App {
     start_url: Url,
     waker: Waker,
+    vault: &'static Vault,
     browser: Option<Rc<Browser>>,
 }
 
@@ -119,6 +121,7 @@ struct Browser {
     pace: Rc<Pace>,
     servo: Servo,
     webview: RefCell<Option<WebView>>,
+    vault: &'static Vault,
     start_url: Url,
     pointer: Cell<DevicePoint>,
     modifiers: Cell<ModifiersState>,
@@ -131,17 +134,23 @@ struct Browser {
 }
 
 impl App {
-    pub fn new(event_loop: &EventLoop<Wake>, start_url: Url) -> Self {
+    pub fn new(event_loop: &EventLoop<Wake>, start_url: Url, vault: &'static Vault) -> Self {
         Self {
             start_url,
             waker: Waker::new(event_loop.create_proxy()),
+            vault,
             browser: None,
         }
     }
 }
 
 impl Browser {
-    fn open(event_loop: &ActiveEventLoop, waker: Waker, start_url: Url) -> Rc<Self> {
+    fn open(
+        event_loop: &ActiveEventLoop,
+        waker: Waker,
+        start_url: Url,
+        vault: &'static Vault,
+    ) -> Rc<Self> {
         let window = event_loop
             .create_window(Window::default_attributes().with_title("RustyBrowser"))
             .expect("could not create the window");
@@ -184,6 +193,7 @@ impl Browser {
             pace,
             servo,
             webview: RefCell::new(None),
+            vault,
             start_url: start_url.clone(),
             pointer: Cell::new(DevicePoint::zero()),
             modifiers: Cell::new(ModifiersState::empty()),
@@ -219,9 +229,12 @@ impl Browser {
             Key::Character(text) => command && text.eq_ignore_ascii_case("r"),
             _ => false,
         };
+        let show_vault = command
+            && modifiers.shift_key()
+            && matches!(&event.logical_key, Key::Character(text) if text.eq_ignore_ascii_case("l"));
         let back = modifiers.alt_key() && event.logical_key == Key::Named(NamedKey::ArrowLeft);
         let forward = modifiers.alt_key() && event.logical_key == Key::Named(NamedKey::ArrowRight);
-        if !(reload || back || forward) {
+        if !(reload || back || forward || show_vault) {
             return false;
         }
         if event.state == ElementState::Pressed {
@@ -231,6 +244,8 @@ impl Browser {
                 webview.go_back(1);
             } else if forward && webview.can_go_forward() {
                 webview.go_forward(1);
+            } else if show_vault && !event.repeat {
+                self.vault.show_window();
             }
         }
         true
@@ -322,7 +337,7 @@ fn hides(event: &WindowEvent) -> Option<bool> {
 }
 
 /// `eprintln!` would end the browser if nobody reads its log any more.
-fn log(line: &str) {
+pub fn log(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
@@ -333,8 +348,23 @@ impl ApplicationHandler<Wake> for App {
                 event_loop,
                 self.waker.clone(),
                 self.start_url.clone(),
+                self.vault,
             ));
         }
+    }
+
+    /// Comes when the window has closed, and when macOS ends the browser from its menu, which never
+    /// returns to `main`.
+    fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.vault.close();
+        lifetime::exit_within(Duration::from_secs(2), self.vault);
+        if let Some(browser) = self.browser.take() {
+            // The page and the browser refer to each other, so release the page first. Otherwise
+            // Servo never gets to shut down.
+            browser.webview.take();
+        }
+        // Servo has shut down now, so no more cookies come.
+        self.vault.finish();
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
@@ -361,11 +391,8 @@ impl ApplicationHandler<Wake> for App {
         }
         match event {
             WindowEvent::CloseRequested => {
-                // The page and the browser refer to each other, so release the page first.
-                // Otherwise Servo never gets to shut down.
-                browser.webview.take();
                 event_loop.exit();
-                lifetime::exit_within(Duration::from_secs(2));
+                return;
             }
             WindowEvent::RedrawRequested => {
                 webview.paint();

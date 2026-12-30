@@ -67,6 +67,7 @@ use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
 use crate::request_interceptor::RequestInterceptor;
+use crate::sign_ins;
 use crate::websocket_loader::create_handshake_request;
 
 /// Load a file with CA certificate and produce a RootCertStore with the results.
@@ -213,7 +214,7 @@ fn create_http_states(
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
-        cookie_jar: RwLock::new(cookie_jar),
+        cookie_jar: sign_ins::keep(cookie_jar),
         auth_cache: RwLock::new(auth_cache),
         cors_cache: CorsCache::default(),
         history_states: RwLock::new(FxHashMap::default()),
@@ -230,7 +231,7 @@ fn create_http_states(
     let override_manager = CertificateErrorOverrideManager::new();
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
-        cookie_jar: RwLock::new(CookieStorage::new(150)),
+        cookie_jar: Arc::new(RwLock::new(CookieStorage::new(150))),
         auth_cache: RwLock::new(AuthCache::default()),
         cors_cache: CorsCache::default(),
         history_states: RwLock::new(FxHashMap::default()),

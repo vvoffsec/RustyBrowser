@@ -2,7 +2,7 @@
 
 A separate program that keeps RustyBrowser's passwords, passkeys and saved sign-ins. The browser starts it and gets one item at a time, only after the person has unlocked the vault.
 
-It is **not ready for real passwords**. Nothing in the browser uses it yet, and it still needs a review by people outside the project.
+It is **not ready for real passwords**, and still needs a review by people outside the project. The browser uses it only for sign-ins so far: it starts the vault, loads them when the person opens a website, and saves them when they change. It doesn't use passwords and passkeys yet.
 
 ## What it protects against
 
@@ -21,6 +21,7 @@ A browser has to ask whether there is something for a website, so a hacked one c
 
 - **Logins and passkeys**: 30 websites in 5 minutes, and only while the vault is open. For more, the person has to prove who they are.
 - **Sign-ins**: 300 websites in 5 minutes, also while the vault is locked, because the browser has to know whether unlocking is worth it. That's enough to open all tabs of last time. For more, the person has to prove who they are.
+- After a no to the question about sign-ins, or a wrong password there, the answer is the same for every website until the vault is unlocked in another way.
 - After 10 refusals in 15 minutes, everything is paused and the answer is the same for every website, until some of that time has passed or the person proves who they are.
 
 This makes a search slow and visible, but doesn't prevent it. Locking the vault doesn't end the counts, and neither does opening it again: only time does, or the person's answer to the question that says what happened. But the counts are only in memory, so a browser that is completely taken over can start the vault again and go on with 300 more websites. So don't count on the vault to hide where the person is signed in. Once the sign-ins are open, such a browser can also change or remove them, and find out from that which ones there are.
@@ -155,6 +156,8 @@ The keys are locked in memory, which keeps them out of the swap file. If the sys
 A computer that hibernates writes all of its memory to the disk, and the keys of an open vault with it. On Windows, the key for passwords and passkeys is wiped before that unless a question is open, but not the one for sign-ins. Only an encrypted disk protects them then.
 
 ## Where the code is
+
+The browser uses this crate as a library without the feature `program`. Then only `launch`, `protocol.rs`, `secret.rs`, `error.rs` and what they need of `harden` are left, so that nothing of the window, the files or the encryption gets into the browser.
 
 | File | What it does |
 | --- | --- |

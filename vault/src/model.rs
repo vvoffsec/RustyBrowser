@@ -1,13 +1,9 @@
 //! What the vault keeps.
 
-use std::fmt;
-
 use serde::{Deserialize, Serialize};
 
+pub use crate::protocol::ItemId;
 use crate::secret::{SecretBytes, SecretString};
-
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct ItemId(pub [u8; 16]);
 
 impl ItemId {
     pub fn random() -> Self {
@@ -25,14 +21,6 @@ impl ItemId {
     pub fn family(self) -> [u8; 8] {
         let [a, b, c, d, e, f, g, h, ..] = self.0;
         [a, b, c, d, e, f, g, h]
-    }
-}
-
-impl fmt::Debug for ItemId {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0
-            .iter()
-            .try_for_each(|byte| write!(formatter, "{byte:02x}"))
     }
 }
 

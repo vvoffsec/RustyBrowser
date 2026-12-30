@@ -24,7 +24,7 @@ use headers::{
     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
 };
 use http::HeaderMap;
-use http::header::{self, HeaderName, HeaderValue};
+use http::header::{HeaderName, HeaderValue};
 use log::{debug, trace, warn};
 use net_traits::request::{CacheMode, RedirectMode, RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
@@ -46,10 +46,9 @@ use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::async_runtime::spawn_task;
 use crate::connector::TlsConfig;
-use crate::cookie::ServoCookie;
 use crate::hosts::replace_host;
 use crate::http_cache::{ArrivingBody, Owner};
-use crate::http_loader::{HttpState, LARGEST_PIECE};
+use crate::http_loader::{HttpState, LARGEST_PIECE, set_cookies_from_headers};
 
 /// What a message takes besides its data, roughly.
 const MESSAGE_SIZE: usize = 512;
@@ -146,6 +145,7 @@ fn process_ws_response(
     response: &Response,
     resource_url: &ServoUrl,
     protocols: &[String],
+    is_early: bool,
 ) -> Result<Option<String>, Error> {
     trace!("processing websocket http response for {}", resource_url);
     let mut protocol_in_use = None;
@@ -159,20 +159,12 @@ fn process_ws_response(
         protocol_in_use = Some(protocol_name.to_string());
     }
 
-    let mut jar = http_state.cookie_jar.write();
-    // TODO(eijebong): Replace thise once typed headers settled on a cookie impl
-    for cookie in response.headers().get_all(header::SET_COOKIE) {
-        let cookie_bytes = cookie.as_bytes();
-        if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
-            continue;
-        }
-        if let Ok(s) = std::str::from_utf8(cookie_bytes) &&
-            let Some(cookie) =
-                ServoCookie::from_cookie_string(s, resource_url, CookieSource::HTTP)
-        {
-            jar.push(cookie, resource_url, CookieSource::HTTP);
-        }
-    }
+    set_cookies_from_headers(
+        resource_url,
+        response.headers(),
+        &http_state.cookie_jar,
+        is_early,
+    );
 
     http_state
         .hsts_list
@@ -397,6 +389,7 @@ pub(crate) async fn start_websocket(
     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
     protocols: &[String],
     client: &net_traits::request::Request,
+    is_early: bool,
     tls_config: TlsConfig,
     dom_action_receiver: CallbackSetter<WebSocketDomAction>,
 ) -> Result<Response, Error> {
@@ -454,7 +447,7 @@ pub(crate) async fn start_websocket(
         result = connection => result?,
     };
 
-    let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols)?;
+    let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols, is_early)?;
 
     if !initiated_close.load(Ordering::SeqCst) {
         if resource_event_sender

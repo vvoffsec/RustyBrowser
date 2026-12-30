@@ -3,8 +3,21 @@ name: Build
 on:
   push:
     branches: [main]
-    # The browser includes two files of the vault.
-    paths: ['**', '!**.md', '!vault/**', 'vault/src/window/beat.rs', 'vault/src/window/less_motion.rs']
+    # Of the vault, only what the browser contains too.
+    paths:
+      - '**'
+      - '!**.md'
+      - '!vault/**'
+      - 'vault/Cargo.toml'
+      - 'vault/src/error.rs'
+      - 'vault/src/harden/**'
+      - 'vault/src/launch/**'
+      - 'vault/src/launch.rs'
+      - 'vault/src/lib.rs'
+      - 'vault/src/protocol.rs'
+      - 'vault/src/secret.rs'
+      - 'vault/src/window/beat.rs'
+      - 'vault/src/window/less_motion.rs'
   pull_request:
   workflow_dispatch:
 
@@ -55,6 +68,16 @@ jobs:
       - name: Open a page
         if: ${{ !cancelled() }}
         run: cargo test --locked --test page -- --ignored
+
+      # Not the vault that people use: this one answers its own questions.
+      - name: Build the vault for the next test
+        if: ${{ !cancelled() }}
+        run: cargo build --locked --manifest-path vault/Cargo.toml --target-dir vault/target --features test-prompts
+
+      # Without -noreset, Xvfb starts again each time a browser closes.
+      - name: Stay signed in
+        if: ${{ !cancelled() }}
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --test sign_ins -- --ignored
 
       - name: Show what the macOS sandbox refused
         if: ${{ !cancelled() && runner.os == 'macOS' }}

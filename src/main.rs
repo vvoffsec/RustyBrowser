@@ -9,6 +9,7 @@ mod pace;
 mod policy;
 mod sandbox;
 mod shown_text;
+mod vault;
 
 use std::error::Error;
 use std::io::{self, Write};
@@ -55,6 +56,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::env::set_var(sandbox::MOTION, "1");
         }
     }
+    let vault = vault::start();
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();
@@ -69,7 +71,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     lifetime::allow_many_open_files();
 
     let event_loop = EventLoop::with_user_event().build()?;
-    let mut app = app::App::new(&event_loop, start_url);
+    let mut app = app::App::new(&event_loop, start_url, vault);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

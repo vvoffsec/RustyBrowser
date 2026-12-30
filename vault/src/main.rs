@@ -7,7 +7,14 @@ use rustybrowser_vault::session::{Choice, Limit, Question, Surroundings, TIME_TO
 use rustybrowser_vault::setup::Places;
 use rustybrowser_vault::{Result, device, harden, launch, session::Session};
 #[cfg(feature = "test-prompts")]
-use rustybrowser_vault::{secret::SecretString, setup::Notices, sites::Shown};
+use rustybrowser_vault::{
+    crypto::PasswordCost,
+    device::DeviceSecret,
+    recovery::RecoveryCode,
+    secret::SecretString,
+    setup::{self, Notices},
+    sites::Shown,
+};
 
 #[cfg(all(feature = "test-prompts", not(debug_assertions)))]
 compile_error!("test-prompts answers for the person, so it must never be in a real build");
@@ -42,6 +49,9 @@ fn run() -> Result<()> {
     std::thread::spawn(move || device::upgrade(&folder));
     #[cfg(feature = "test-prompts")]
     {
+        if let Some(device) = &device {
+            make_vault(&places, device)?;
+        }
         let window = Window::new(&places);
         Session::new(places, device, window).serve(connection);
     }
@@ -85,6 +95,21 @@ fn note(text: &str) {
 
 #[cfg(not(feature = "test-prompts"))]
 fn note(_: &str) {}
+
+/// Makes a new vault with the password from `test-password`, if there is none and the file
+/// `test-new-vault` is beside it. The tests of the browser want this, as the browser's part of the
+/// library can't make one.
+#[cfg(feature = "test-prompts")]
+fn make_vault(places: &Places, device: &DeviceSecret) -> Result<()> {
+    if places.has_vault() || !places.folder.join("test-new-vault").exists() {
+        return Ok(());
+    }
+    let password = std::fs::read_to_string(places.folder.join("test-password"))?;
+    let password = SecretString::new(password);
+    let (cost, code) = (PasswordCost::FOR_TESTS, RecoveryCode::generate());
+    setup::create(places, &password, device, cost, &code, false)?;
+    Ok(())
+}
 
 /// Types what the attack tests wrote to a file, and says yes to everything. Without the file, the
 /// question stays open.
