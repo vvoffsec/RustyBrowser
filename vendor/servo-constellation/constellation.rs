@@ -2642,11 +2642,10 @@ where
             error!("Refused a message to a port from a page process: {reason}");
             return;
         }
-        let sender = self.port_rules.sender;
         if let Some(info) = self.message_ports.get_mut(&port_id) &&
             let Some(queue) = info.state.queue()
         {
-            queue.push_back((sender, task));
+            self.port_rules.add_waiting(port_id, queue, task);
         }
     }
 

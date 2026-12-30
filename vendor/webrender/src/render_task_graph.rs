@@ -53,7 +53,6 @@ pub struct RenderTaskAllocation<'a> {
 /// for 512 MB, or 64 pictures as large as a window of 1920 x 1080. Above that, the rest isn't drawn.
 const MOST_PIXELS: i64 = 1 << 27;
 
-
 impl<'l> RenderTaskAllocation<'l> {
     #[inline(always)]
     pub fn init(self, value: RenderTask) -> RenderTaskId {

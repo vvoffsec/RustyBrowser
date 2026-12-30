@@ -64,6 +64,10 @@ pub struct MessagePortImpl {
     /// <https://html.spec.whatwg.org/multipage/#port-message-queue>
     message_buffer: Option<VecDeque<PortMessageTask>>,
 
+    /// How many messages were in the buffer when the port was shipped. They are older than those
+    /// that waited in the constellation.
+    shipped_messages: usize,
+
     /// The UUID of this port.
     message_port_id: MessagePortId,
 }
@@ -75,6 +79,7 @@ impl MessagePortImpl {
             state: MessagePortState::Disabled(false),
             entangled_port: None,
             message_buffer: None,
+            shipped_messages: 0,
             message_port_id: port_id,
         }
     }
@@ -107,6 +112,7 @@ impl MessagePortImpl {
     /// Mark this port as having been shipped.
     /// <https://html.spec.whatwg.org/multipage/#has-been-shipped>
     pub fn set_has_been_shipped(&mut self) {
+        self.shipped_messages = self.message_buffer.as_ref().map_or(0, VecDeque::len);
         match self.state {
             MessagePortState::Detached => {
                 panic!("Messageport set_has_been_shipped called in detached state")
@@ -126,14 +132,14 @@ impl MessagePortImpl {
         }
 
         // Note: these are the tasks that were buffered while the transfer was ongoing,
-        // hence they need to execute first.
+        // hence they need to execute before those that came here directly.
         // The global will call `start` if we are enabled,
         // which will add tasks on the event-loop to dispatch incoming messages.
         match self.message_buffer {
             Some(ref mut incoming_buffer) => {
-                while let Some(task) = tasks.pop_back() {
-                    incoming_buffer.push_front(task);
-                }
+                let shipped = self.shipped_messages.min(incoming_buffer.len());
+                tasks.append(&mut incoming_buffer.split_off(shipped));
+                incoming_buffer.append(&mut tasks);
             },
             None => self.message_buffer = Some(tasks),
         }

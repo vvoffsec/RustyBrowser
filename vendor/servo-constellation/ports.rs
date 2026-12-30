@@ -454,6 +454,20 @@ impl Ports {
         Ok(())
     }
 
+    /// Adds the message that was checked last to those that wait for the port. If it comes back from
+    /// a page that has sent the port on, it's older than the ones from others.
+    pub(crate) fn add_waiting(&self, id: MessagePortId, queue: &mut Queue, task: PortMessageTask) {
+        let sender = self.sender;
+        let partner = self.ports.get(&id).and_then(|port| port.partner);
+        let comes_back = partner
+            .and_then(|partner| self.ports.get(&partner))
+            .and_then(|partner| partner.holders.last())
+            .is_some_and(|(holder, _)| Some(*holder) != sender);
+        let mut others = queue.iter().map(|(other, _)| *other != sender);
+        let place = others.position(|is_other| comes_back && is_other);
+        queue.insert(place.unwrap_or(queue.len()), (sender, task));
+    }
+
     /// Makes room for the message that was checked last, which goes to the port `id`. Gives up
     /// messages from the same process that have waited for other ports for longer, because those
     /// may never arrive. If that isn't enough, it gives up none.
@@ -914,10 +928,6 @@ impl Ports {
         port.complete_transfer(VecDeque::new());
         let waiting = port.start().unwrap_or_default();
         let mut remade = MessagePortImpl::new(id);
-        if was_enabled {
-            remade.start();
-        }
-        remade.set_has_been_shipped();
         if port.entangled_port_id().is_some()
             && let Some(partner) = self.ports.get(&id).and_then(|port| port.partner)
         {
@@ -926,6 +936,10 @@ impl Ports {
         for mut task in waiting {
             self.check_task(from, id, &mut task, depth + 1)?;
             remade.handle_incoming(task);
+        }
+        remade.set_has_been_shipped();
+        if was_enabled {
+            remade.start();
         }
         *port = remade;
 

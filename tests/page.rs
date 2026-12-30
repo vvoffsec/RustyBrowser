@@ -426,18 +426,18 @@ last.port1.postMessage("");
 
 /// Sends a port and a message for it to a frame from another site, gets the port back while the
 /// frame is still busy, and sends it there again. That's before the frame has returned the message,
-/// or while it is on its way here.
+/// or while it is on its way here. The message can also move together with the port.
 const PAGE_AROUND_PORT: &str = r#"<!DOCTYPE html>
-<iframe src="http://OTHER_SITE/sends_port_back"></iframe>
+<iframe src="http://OTHER_SITE/sends_port_back?HOW"></iframe>
 <script>
 const channel = new MessageChannel();
 const frame = document.querySelector("iframe").contentWindow;
 onload = () => {
     frame.postMessage("first", "*", [channel.port2]);
-    channel.port1.postMessage("kept");
+    setTimeout(() => channel.port1.postMessage("kept"), "HOW" === "late" ? 1000 : 0);
 };
 onmessage = ({ ports: [port] }) => setTimeout(() => {
-    for (const end = Date.now() + +location.search.slice(1); Date.now() < end;);
+    for (const end = Date.now() + TIME; Date.now() < end;);
     frame.postMessage("second", "*", [port]);
     channel.port1.postMessage("arrived");
 }, 300);
@@ -451,10 +451,18 @@ onmessage = ({ data, ports: [port] }) => {
         return port.onmessage = ({ data }) => {
             if (got.push(data) === 2) fetch("/report/port?" + got.join("-"));
         };
-    setTimeout(() => {
+    const wait = (time) => { for (const end = Date.now() + time; Date.now() < end;); };
+    const send = () => {
         parent.postMessage("", "*", [port]);
-        for (const end = Date.now() + 2500; Date.now() < end;);
-    });
+        wait(2500);
+    };
+    if (location.search === "?at_once") send();
+    else if (location.search === "?late") setTimeout(() => {
+        // The message for the port gets here, but not into the port.
+        wait(1000);
+        send();
+    }, 500);
+    else setTimeout(send);
 };
 "#;
 
@@ -1075,7 +1083,12 @@ fn only_so_much_waits_for_a_port_on_its_way() {
 #[test]
 #[ignore = "opens a browser window"]
 fn a_port_can_be_sent_on_before_it_has_arrived() {
-    for path in ["/around_port?0", "/around_port?4000"] {
+    for path in [
+        "/around_port?0",
+        "/around_port?4000",
+        "/around_port?0&at_once",
+        "/around_port?0&late",
+    ] {
         let results = open_and_report(path, "port", 1);
         assert_eq!(results["port"], "kept-arrived", "{path}");
     }
@@ -2924,10 +2937,14 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/too_much_waiting" {
         body = format!("<body><script>{PAGE_WITH_TOO_MUCH_WAITING}</script>");
     }
-    if path.starts_with("/around_port?") {
-        body = PAGE_AROUND_PORT.replace("OTHER_SITE", &other_site);
+    if let Some(time) = path.strip_prefix("/around_port?") {
+        let (time, how) = time.split_once('&').unwrap_or((time, ""));
+        body = PAGE_AROUND_PORT
+            .replace("OTHER_SITE", &other_site)
+            .replace("HOW", how)
+            .replace("TIME", time);
     }
-    if path == "/sends_port_back" {
+    if path.starts_with("/sends_port_back?") {
         body = format!("<body><script>{SENDS_PORT_BACK}</script>");
     }
     if path.starts_with("/port_back?") {
