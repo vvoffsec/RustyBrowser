@@ -16,7 +16,7 @@ There is no address bar, tabs, downloads or settings yet.
 ## Security defaults
 
 - Each site runs in its own process, separate from the one that owns the window and the network.
-- Those processes are sandboxed: they can't read your personal files, reach the network, start programs or connect to other apps.
+- Those processes are sandboxed: they can't read your personal files, start programs, connect to other apps or open network connections themselves. What a page needs from the web, the browser's own process loads for it, after checking each request.
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
 - Pages can't open local files. Only a file you name on the command line can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
