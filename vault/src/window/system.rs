@@ -17,6 +17,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{CursorIcon, ImePurpose, Theme, UserAttentionType, Window, WindowId};
 
 use super::beat::Beat;
+use super::less_motion::wants_less_motion;
 use super::person::{Message, Opener};
 use super::view::{Input, Size, View};
 use super::{All, clipboard};
@@ -687,31 +688,6 @@ fn named_key(key: NamedKey) -> Option<egui::Key> {
         NamedKey::Paste => egui::Key::Paste,
         _ => return None,
     })
-}
-
-/// Whether the person has switched off animations for all programs. Yes if nobody can tell.
-#[cfg(windows)]
-fn wants_less_motion() -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
-    };
-    let mut has_animations = windows_sys::core::BOOL::default();
-    let place = (&raw mut has_animations).cast();
-    // SAFETY: this one writes a BOOL, and only during the call.
-    let is_known = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, place, 0) } != 0;
-    !is_known || has_animations == 0
-}
-
-#[cfg(target_os = "macos")]
-fn wants_less_motion() -> bool {
-    objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
-}
-
-/// Each desktop keeps this somewhere else, and asking them all takes more code than it's worth so
-/// far.
-#[cfg(target_os = "linux")]
-fn wants_less_motion() -> bool {
-    true
 }
 
 /// While this exists, macOS gives the keys to no other program. The system counts how often it was
