@@ -162,7 +162,7 @@ mod person {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{
         AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt, ImageFormat, InputFocus,
-        KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, Window,
+        KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, Window,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
@@ -221,6 +221,12 @@ mod person {
 
         fn find(&mut self, name: &str) {
             let is_it = |window: &Window| {
+                // The vault makes its window before it shows it, and only a shown one can get the
+                // keyboard.
+                let state = self.display.get_window_attributes(*window).unwrap();
+                if !(state.reply()).is_ok_and(|it| it.map_state == MapState::VIEWABLE) {
+                    return false;
+                }
                 let found = (self.display)
                     .get_property(false, *window, AtomEnum::WM_NAME, AtomEnum::ANY, 0, 100)
                     .unwrap();
