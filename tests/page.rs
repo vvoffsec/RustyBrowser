@@ -2203,6 +2203,10 @@ fn follow_steps(
                         }
                     }
                 }
+                Some("/nothing") => {
+                    std::thread::sleep(Duration::from_secs(3));
+                    status = "204 No Content".into();
+                }
                 Some(path) => {
                     if let Some(said) = path.strip_prefix("/say?") {
                         let _ = sender.send(said.to_owned());
@@ -2342,6 +2346,18 @@ fn a_step_that_leads_nowhere_keeps_the_history() {
     let said = follow_steps("nowhere", "localhost", false, &steps, 1);
     assert_eq!(said, ["5,FIRST/page/fourth,4,null"]);
 
+    // A frame of the page that someone leaves has nothing to show either.
+    let steps = [
+        Step::Page("onbeforeunload = () => {}; location = '/page/second'"),
+        Step::Page(
+            "const frame = document.createElement('iframe'); document.body.append(frame);
+             history.back(); await wait(500); frame.src = '/nothing'",
+        ),
+        Step::Late("say()"),
+    ];
+    let said = follow_steps("nothing-in-a-frame", "localhost", false, &steps, 1);
+    assert_eq!(said, ["3,FIRST/page/first,2,null"]);
+
     // The page that someone leaves crashes before the other one comes.
     let steps = [
         Step::Page("onbeforeunload = () => {}; location = 'OTHER/page/second'"),
@@ -2369,6 +2385,42 @@ fn a_page_that_is_not_kept_opens_again_after_a_quick_return() {
         let said = follow_steps("quick-return", "127.0.0.1", in_frame, &steps, 2);
         assert_eq!(said, expected, "in a frame: {in_frame}");
     }
+
+    let in_frame = "onbeforeunload = () => {};
+         onpagehide = () => { const end = Date.now() + 2000; while (Date.now() < end); };
+         location = 'FIRST/page/second';";
+    // The frame loads something else at that moment, but that has nothing to show.
+    let steps = [
+        Step::Page(
+            "const frame = document.createElement('iframe'); frame.src = 'OTHER/page/frame';
+             onmessage = async () => {
+                 history.back(); await wait(500); frame.src = '/nothing';
+             };
+             document.body.append(frame);",
+        ),
+        Step::Page(in_frame),
+        Step::Page("parent.postMessage('', '*')"),
+        SAY,
+    ];
+    let said = follow_steps("return-to-nothing", "127.0.0.1", false, &steps, 1);
+    assert_eq!(said, ["4,OTHER/page/frame,2,null"]);
+
+    // The page around the frame isn't shown at that moment.
+    let steps = [
+        Step::Page(
+            "onpageshow = async () => { await wait(3000); history.forward(); };
+             location = '/page/around';",
+        ),
+        Step::Page(
+            "const frame = document.createElement('iframe'); frame.src = 'OTHER/page/frame';
+             document.body.append(frame);",
+        ),
+        Step::Page(in_frame),
+        Step::Page("history.go(-2)"),
+        SAY,
+    ];
+    let said = follow_steps("return-around", "127.0.0.1", false, &steps, 1);
+    assert_eq!(said, ["5,OTHER/page/frame,3,null"]);
 }
 
 #[test]

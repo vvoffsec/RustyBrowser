@@ -92,6 +92,9 @@ pub struct Pipeline {
     /// not update animations and their timers are slowed.
     has_active_document: bool,
 
+    /// Whether another page has taken its place at some time, so that its document was unloaded.
+    pub was_unloaded: bool,
+
     /// Whether the page was told to close. It stays here until its process says that it did.
     pub is_closing: bool,
 }
@@ -180,6 +183,7 @@ impl Pipeline {
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,
+            was_unloaded: false,
             is_closing: false,
         };
 

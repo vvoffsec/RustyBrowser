@@ -5002,6 +5002,23 @@ where
         }
     }
 
+    /// Loads the page of a tab or frame again if it's gone, unless another one is on its way.
+    fn open_closed_page(&mut self, webview_id: WebViewId, browsing_context_id: BrowsingContextId) {
+        let is_loading = self.webviews.get(&webview_id).is_some_and(|webview| {
+            webview
+                .pending_changes
+                .iter()
+                .any(|change| change.browsing_context_id == browsing_context_id)
+        });
+        if !is_loading &&
+            let Some(context) = self.browsing_contexts.get(&browsing_context_id) &&
+            let Some(closed) = context.closed.clone()
+        {
+            let entry = NeedsToReload::Yes(context.pipeline_id, closed);
+            self.activate_history_entry_in_browsing_context(browsing_context_id, entry);
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_abort_load_url_msg(&mut self, webview_id: WebViewId, new_pipeline_id: PipelineId) {
         let Some(change) = self
@@ -5022,7 +5039,19 @@ where
         }
 
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
-        self.return_to_shown_page(webview_id);
+        if change.browsing_context_id == webview_id {
+            self.return_to_shown_page(webview_id);
+        }
+        // Instead of a page that is gone there would be nothing at all. But if this was the attempt
+        // to open it again, the next one wouldn't help either.
+        let is_gone_page = self
+            .browsing_contexts
+            .get(&change.browsing_context_id)
+            .zip(change.replace)
+            .is_some_and(|(context, entry)| entry.pipeline_id() == context.pipeline_id);
+        if !is_gone_page {
+            self.open_closed_page(webview_id, change.browsing_context_id);
+        }
 
         if change.browsing_context_id == BrowsingContextId::from(webview_id) &&
             !self.webview_is_navigating(webview_id)
@@ -5132,6 +5161,7 @@ where
         traversal_request: SessionHistoryTraversalRequest,
     ) {
         let webview_id = traversal_request.webview_id;
+        let is_loading_for_person = self.is_loading_for_person(webview_id);
         let Some(webview) = self.webviews.get_mut(&webview_id) else {
             self.notify_embedder_of_completed_session_history_traversal_request(&traversal_request);
             return warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
@@ -5154,13 +5184,10 @@ where
             if let Some(ongoing) = webview.ongoing_history_traversal_request.take() {
                 given_up.push(ongoing.traversal_request);
             }
-        } else if webview
-            .ongoing_history_traversal_request
-            .as_ref()
-            .is_some_and(|ongoing| {
-                ongoing.traversal_request.source == HistoryTraversalSource::Embedder
-            })
-        {
+        } else if match &webview.ongoing_history_traversal_request {
+            Some(ongoing) => ongoing.traversal_request.source == HistoryTraversalSource::Embedder,
+            None => is_loading_for_person,
+        } {
             // The person is leaving the page that asks. It mustn't bring them back afterwards.
             return;
         }
@@ -6945,35 +6972,28 @@ where
         let Some(closed) = self.closed_page(pipeline_id) else {
             return warn!("{}: Discarding closed pipeline", pipeline_id);
         };
-        let entry = NeedsToReload::Yes(pipeline_id, closed.clone());
         match self.webviews.get_mut(&webview_id) {
             Some(webview) => {
-                webview
-                    .session_history
-                    .replace_reloader(NeedsToReload::No(pipeline_id), entry.clone());
+                webview.session_history.replace_reloader(
+                    NeedsToReload::No(pipeline_id),
+                    NeedsToReload::Yes(pipeline_id, closed.clone()),
+                );
             },
             None => {
                 return warn!("{pipeline_id}: Discarding after closure of {webview_id}",);
             },
         };
         // Someone may have come back to the page before it said that it can't be kept.
-        let is_shown = self.get_activity(pipeline_id) == DocumentActivity::FullyActive;
-        let browsing_context_id = self.pipelines[&pipeline_id].browsing_context_id;
+        // A window that closes itself says so too, and isn't opened again.
+        let page = &self.pipelines[&pipeline_id];
+        let (browsing_context_id, was_unloaded) = (page.browsing_context_id, page.was_unloaded);
         self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
-        if !is_shown {
-            return;
-        }
-        if let Some(context) = self.browsing_contexts.get_mut(&browsing_context_id) {
+        if was_unloaded &&
+            let Some(context) = self.browsing_contexts.get_mut(&browsing_context_id) &&
+            context.pipeline_id == pipeline_id
+        {
             context.closed = Some(closed);
-        }
-        let is_loading = self.webviews.get(&webview_id).is_some_and(|webview| {
-            webview
-                .pending_changes
-                .iter()
-                .any(|change| change.browsing_context_id == browsing_context_id)
-        });
-        if !is_loading {
-            self.activate_history_entry_in_browsing_context(browsing_context_id, entry);
+            self.open_closed_page(webview_id, browsing_context_id);
         }
     }
 
@@ -6982,6 +7002,7 @@ where
     fn unload_document(&mut self, pipeline_id: PipelineId) {
         if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) {
             pipeline.set_has_active_document(false);
+            pipeline.was_unloaded = true;
             let _ = pipeline
                 .event_loop
                 .send(ScriptThreadMessage::UnloadDocument(pipeline_id));
