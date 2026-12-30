@@ -1110,6 +1110,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             pipeline.cross_site_redirects = cross_site_redirects;
         }
         if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.load_goes_on_as(pipeline_id, new_pipeline_id);
             webview.add_pending_change(SessionHistoryChange {
                 webview_id,
                 browsing_context_id,

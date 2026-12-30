@@ -311,6 +311,18 @@ impl ConstellationWebView {
         )
     }
 
+    /// A load goes on as another pipeline after a redirect to another site.
+    pub(crate) fn load_goes_on_as(&mut self, old: PipelineId, new: PipelineId) {
+        if self.load_by_page == Some(old) {
+            self.load_by_page = Some(new);
+        }
+        if let Some(ongoing) = &mut self.ongoing_history_traversal_request &&
+            ongoing.pipelines_awaiting_activation.remove(&old)
+        {
+            ongoing.pipelines_awaiting_activation.insert(new);
+        }
+    }
+
     pub(crate) fn has_pending_change(&self) -> bool {
         !self.pending_changes.is_empty()
     }

@@ -1315,6 +1315,129 @@ fn the_last_of_two_addresses_wins_if_it_may_open() {
     }
 }
 
+/// Here, the first one is allowed already, and waits for a server. In the second case it goes on in
+/// another process.
+#[test]
+#[ignore = "opens a browser window"]
+fn the_newest_load_of_a_tab_wins() {
+    const OPENED: (&str, &str, &str) = (
+        "/opened",
+        "Content-Type: text/html",
+        "<script>SAY say('opened'); wait(2000).then(() => say('end'));</script>",
+    );
+    const SLOW: (&str, &str, &str) = (
+        "/slow",
+        "Content-Type: text/html",
+        "<script>SAY say('slow');</script>",
+    );
+    const START: &str = r#"<script>onload = () => setTimeout(() => {
+        location = "/first";
+        setTimeout(() => location = "/opened", 500);
+    });</script>"#;
+    let start = ("/", "Content-Type: text/html", START);
+    let said = say_in_order(
+        "newest-load",
+        &*vec![start, ("/first", "Location: /slow", ""), SLOW, OPENED].leak(),
+    );
+    assert_eq!(said, ["opened"]);
+    let said = say_in_order(
+        "newest-load-elsewhere",
+        &*vec![start, ("/first", "Location: FAR/slow", ""), SLOW, OPENED].leak(),
+    );
+    assert_eq!(said, ["opened"]);
+}
+
+/// The way back works while another page loads, also if that is one from the history that never
+/// answers.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn nothing_holds_up_the_way_back() {
+    let look = |browser: &Browser| {
+        // Alt and the left arrow.
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        focus.unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        for (event, key) in [
+            (KEY_PRESS_EVENT, 64),
+            (KEY_PRESS_EVENT, 113),
+            (KEY_RELEASE_EVENT, 113),
+            (KEY_RELEASE_EVENT, 64),
+        ] {
+            let input = display.xtest_fake_input(event, key, 0, root, 0, 0, 0);
+            input.unwrap().check().unwrap();
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 200, 200, 1, 1, !0);
+        <[u8; 3]>::try_from(&pixel.unwrap().reply().unwrap().data[..3]).unwrap()
+    };
+    // The first page is green, and goes on only once.
+    const FIRST: (&str, &str, &str) = (
+        "/",
+        "Content-Type: text/html",
+        r#"<body style="background: lime"><script>onload = () => setTimeout(() => {
+            if (!sessionStorage.length) {
+                sessionStorage.seen = "yes";
+                location = "/only-once";
+            }
+        }, 200);</script>"#,
+    );
+    let (_, shown) = say_and_look(
+        "back-from-a-load",
+        &[
+            FIRST,
+            (
+                "/only-once",
+                "Content-Type: text/html",
+                r#"<script>SAY onload = () => setTimeout(() => {
+                    say("end").then(() => location = "/very-slow");
+                }, 200);</script>"#,
+            ),
+            (
+                "/very-slow",
+                "Content-Type: text/html",
+                r#"<body style="background: red">"#,
+            ),
+        ],
+        look,
+    );
+    assert_eq!(shown, [0, 255, 0], "a load undid the step back");
+    let (_, shown) = say_and_look(
+        "back-from-a-step",
+        &[
+            FIRST,
+            (
+                "/only-once",
+                "Content-Type: text/html",
+                r#"<script>SAY onload = () => setTimeout(() => {
+                    say("only-once").then(() => location = "/step?0");
+                }, 200);</script>"#,
+            ),
+            // The browser only keeps the last pages.
+            (
+                "/step",
+                "Content-Type: text/html",
+                r#"<body style="background: red"><script>SAY onload = () => setTimeout(() => {
+                    const step = +location.search.slice(1);
+                    if (step < 25) {
+                        location = `/step?${step + 1}`;
+                    } else {
+                        say("end").then(() => history.go(-26));
+                    }
+                });</script>"#,
+            ),
+        ],
+        look,
+    );
+    assert_eq!(
+        shown,
+        [0, 255, 0],
+        "a step that never ends held up the next"
+    );
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn sandboxed_frames_and_their_frames_still_work() {
@@ -2831,6 +2954,9 @@ fn say_and_look<T>(
             }
             if path.contains("slow") {
                 std::thread::sleep(Duration::from_secs(1));
+            }
+            if path == "/only-once" && heard.lock().unwrap().contains("only-once") {
+                std::thread::sleep(Duration::from_secs(60));
             }
             if let Some(key) = headers.iter().find_map(|line| {
                 let (name, value) = line.split_once(": ")?;
@@ -5192,7 +5318,7 @@ fn pictures_go_when_nothing_shows_them() {
 #[cfg(target_os = "linux")]
 fn many_large_drawings_all_appear() {
     let (said, row) = say_and_look(
-        "drawings",
+        "large-drawings",
         &[(
             "/",
             "Content-Type: text/html",

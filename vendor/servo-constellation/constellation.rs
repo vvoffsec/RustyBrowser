@@ -5030,6 +5030,24 @@ where
             return warn!("Ignoring history traversal in non-existent WebView ({webview_id:?}).");
         };
 
+        // The person doesn't have to wait for steps before, which may never finish.
+        let mut given_up = vec![];
+        if traversal_request.source == HistoryTraversalSource::Embedder {
+            given_up.extend(webview.session_history_traversal_request_queue.drain(..));
+            if let Some(ongoing) = webview.ongoing_history_traversal_request.take() {
+                given_up.push(ongoing.traversal_request);
+                for pipeline_id in ongoing.pipelines_awaiting_activation {
+                    self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
+                }
+            }
+        }
+        for request in given_up {
+            self.notify_embedder_of_completed_session_history_traversal_request(&request);
+        }
+
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return;
+        };
         webview
             .session_history_traversal_request_queue
             .push_back(traversal_request);
@@ -5173,6 +5191,24 @@ where
                         webview.session_history.future.push(diff);
                     }
                 },
+            }
+        }
+
+        // A load that is still on its way must not undo this step. A page only ends loads that a
+        // page asked for.
+        if let Some(webview) = self.webviews.get(&webview_id) {
+            let whole_tab = BrowsingContextId::from(webview_id);
+            let by_person = traversal_request.source == HistoryTraversalSource::Embedder;
+            let is_left = browsing_context_changes.contains_key(&whole_tab);
+            let loads_to_end: Vec<_> = webview
+                .pending_changes
+                .iter()
+                .filter(|change| change.browsing_context_id == whole_tab)
+                .map(|change| change.new_pipeline_id)
+                .filter(|id| by_person || is_left && webview.load_by_page == Some(*id))
+                .collect();
+            for pipeline_id in loads_to_end {
+                self.close_pipeline(pipeline_id, DiscardBrowsingContext::No);
             }
         }
 
@@ -5404,6 +5440,15 @@ where
                 return Some(new_pipeline_id);
             },
         };
+
+        // The page that a step should have led away from is still shown if the step was given up.
+        if self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .is_some_and(|context| context.pipeline_id == new_pipeline_id)
+        {
+            return None;
+        }
 
         self.leave_frames_of(browsing_context_id);
         let (old_pipeline_id, parent_pipeline_id, webview_id) =
@@ -6159,6 +6204,8 @@ where
                             _ => {},
                         }
                     }
+                    // The history can still lead back to the page that was just left.
+                    pipelines_to_close.retain(|id| *id != old_pipeline_id);
 
                     (Some(pipelines_to_close), Some(states_to_close))
                 };
