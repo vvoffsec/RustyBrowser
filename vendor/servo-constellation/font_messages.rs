@@ -7,16 +7,15 @@
 
 use std::thread;
 
-use fonts::{SystemFontServiceMessage, SystemFontServiceProxySender};
+use fonts::{FontIdentifier, SystemFontServiceMessage, SystemFontServiceProxySender};
 use log::error;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, GenericReceiver, GenericSender, GenericSharedMemory, ReceiveError, SendError,
 };
 use servo_base::id::ScriptEventLoopId;
-use webrender_api::units::Au;
 
-use crate::paint_messages::{PaintRules, Refused, check_variations};
+use crate::paint_messages::{PaintRules, Refused, SystemFontStyle};
 
 /// Starts the checkpoint for a new process, and returns the channel for the process.
 pub(crate) fn start(
@@ -80,22 +79,20 @@ impl FontCheckpoint {
                 answer,
             ) => {
                 rules.check_painter(process, painter)?;
-                rules.check_system_font(process, &font)?;
-                check_variations(&variations)?;
-                if size < Au(0) {
-                    return Err("a font can't have this size");
-                }
-                let key = self.ask(|sender| {
-                    SystemFontServiceMessage::GetFontInstance(
-                        painter, font, size, flags, options, variations, sender,
-                    )
-                })?;
-                rules.give_system_font_instance(process, key)?;
-                let _ = answer.send(key);
-            }
-            SystemFontServiceMessage::PrefetchFontKeys(painter) => {
-                rules.check_painter(process, painter)?;
-                let _ = self.fonts.send(message);
+                // The thread for fonts would wait for the window here.
+                let FontIdentifier::Local(local) = &font else {
+                    return Err("it isn't a font of the system");
+                };
+                let local = local.clone();
+                let handle = || local.native_font_handle();
+                let style = SystemFontStyle {
+                    size,
+                    flags,
+                    options,
+                    variations,
+                };
+                let _ =
+                    answer.send(rules.system_font_instance(process, painter, font, handle, style)?);
             }
             SystemFontServiceMessage::GetFontKey(painter, answer) => {
                 rules.check_painter(process, painter)?;
@@ -105,7 +102,7 @@ impl FontCheckpoint {
                 rules.check_painter(process, painter)?;
                 let _ = answer.send(rules.new_font_instance_key(process, painter)?);
             }
-            SystemFontServiceMessage::Ping => {}
+            SystemFontServiceMessage::PrefetchFontKeys(_) | SystemFontServiceMessage::Ping => {}
             SystemFontServiceMessage::CollectMemoryReport(_)
             | SystemFontServiceMessage::Exit(_) => {
                 return Err("only the browser itself may send it");
@@ -164,7 +161,7 @@ pub(crate) mod tests {
         Index, PainterId, PipelineId, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, WebViewId,
     };
     use servo_url::ServoUrl;
-    use webrender_api::{FontInstanceKey, FontVariation};
+    use webrender_api::units::Au;
 
     use super::*;
     use crate::site::Site;
@@ -191,7 +188,6 @@ pub(crate) mod tests {
         fn wake(&self) {}
     }
 
-    /// Answers with the same key each time.
     fn font_service() -> SystemFontServiceProxySender {
         let (sender, receiver) = generic_channel::channel().unwrap();
         thread::spawn(move || {
@@ -199,9 +195,6 @@ pub(crate) mod tests {
                 match message {
                     SystemFontServiceMessage::GetFontTemplates(.., answer) => {
                         let _ = answer.send(Vec::<FontTemplate>::new());
-                    }
-                    SystemFontServiceMessage::GetFontInstance(painter, .., answer) => {
-                        let _ = answer.send(FontInstanceKey::new(painter.into(), 1));
                     }
                     _ => panic!("this may not come here"),
                 }
@@ -244,30 +237,20 @@ pub(crate) mod tests {
             assert_eq!(receiver.recv().is_ok(), is_allowed);
         }
 
-        // Only a font that the font service has named can be opened.
+        // Web fonts don't come from here, whatever the page says.
         let url = ServoUrl::parse("https://fonts.example/a").unwrap();
-        let font = FontIdentifier::Web(url);
-        let open = |size, variations| {
-            let (sender, receiver) = generic_channel::channel().unwrap();
-            let (flags, options) = (Default::default(), Default::default());
-            let ask = SystemFontServiceMessage::GetFontInstance(
-                own,
-                font.clone(),
-                size,
-                flags,
-                options,
-                variations,
-                sender,
-            );
-            checkpoint.handle(ask).is_ok() && receiver.recv().is_ok()
-        };
-        assert!(!open(Au(960), vec![]));
-        rules.give_system_fonts(process, std::iter::once(font.clone()));
-        assert!(open(Au(960), vec![]));
-        assert!(!open(Au(-1), vec![]));
-        let variation = |value| FontVariation { tag: 1, value };
-        assert!(!open(Au(960), vec![variation(f32::NAN)]));
-        assert!(!open(Au(960), vec![variation(1.0); 101]));
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let ask = SystemFontServiceMessage::GetFontInstance(
+            own,
+            FontIdentifier::Web(url),
+            Au(960),
+            Default::default(),
+            Default::default(),
+            vec![],
+            sender,
+        );
+        assert!(checkpoint.handle(ask).is_err());
+        assert!(receiver.recv().is_err());
 
         let (sender, _receiver) = generic_channel::channel().unwrap();
         let exit = SystemFontServiceMessage::Exit(sender);

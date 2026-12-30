@@ -693,22 +693,21 @@ impl ImageCacheStore {
         image_id: &PendingImageId,
         device_size: &DeviceIntSize,
     ) {
-        if let Some(entry) = self
+        let Some(entry) = self
             .rasterized_vector_images
             .remove(&(*image_id, *device_size))
-        {
-            if let Some(result) = entry.result {
-                if let Some(image_id) = result.id {
-                    self.paint_api.update_images(
-                        self.webview_id.into(),
-                        vec![ImageUpdate::DeleteImage(image_id)].into(),
-                    );
-                }
-            } else {
-                // It's still being rasterized.
-                self.evicted_images.insert((*image_id, *device_size));
+        else {
+            return;
+        };
+        if let Some(result) = entry.result {
+            if let Some(image_id) = result.id {
+                self.paint_api.update_images(
+                    self.webview_id.into(),
+                    vec![ImageUpdate::DeleteImage(image_id)].into(),
+                );
             }
         } else {
+            // It's still being rasterized.
             self.evicted_images.insert((*image_id, *device_size));
         }
     }

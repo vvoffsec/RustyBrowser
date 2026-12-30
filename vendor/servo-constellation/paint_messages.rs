@@ -10,6 +10,7 @@
 //! messages, checks them and passes them on.
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -28,9 +29,11 @@ use servo_base::generic_channel::{
 use servo_base::id::{PainterId, PipelineId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
 use servo_url::Host;
+use webrender_api::units::Au;
 use webrender_api::{
-    BuiltDisplayList, DisplayListPayload, FontInstanceKey, FontKey, FontVariation, IdNamespace,
-    ImageDescriptor, ImageFormat, ImageKey,
+    BuiltDisplayList, DisplayListPayload, FontInstanceFlags, FontInstanceKey,
+    FontInstancePlatformOptions, FontKey, FontVariation, IdNamespace, ImageDescriptor, ImageFormat,
+    ImageKey, NativeFontHandle,
 };
 
 use crate::display_lists::{self, Depth, Drawing, finite_vector, page_id};
@@ -60,8 +63,6 @@ const MESSAGES_PER_BATCH: usize = 256;
 /// when the window is busy with other sites, so that must not happen to one that sends little.
 const MOST_UNHANDLED_BATCHES: usize = 16;
 const MOST_UNHANDLED_BYTES: usize = 16 << 20;
-/// WebRender gives out the keys below this for the fonts of the system.
-const FIRST_KEY: u32 = 1 << 31;
 
 const BROWSER_ONLY: Refused = "only the browser itself may send it";
 const OTHER_PAGE: Refused = "it's about a page that the process doesn't have";
@@ -133,10 +134,17 @@ enum FontInstance {
     /// The key has been given out, but there's no font yet.
     Given,
     Web(FontKey),
-    /// A font of the system. The browser may not have heard of it yet if it isn't settled.
-    System {
-        is_settled: bool,
-    },
+    /// A font of the system.
+    System,
+}
+
+/// What a system font looks like, apart from the font itself.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub(crate) struct SystemFontStyle {
+    pub(crate) size: Au,
+    pub(crate) flags: FontInstanceFlags,
+    pub(crate) options: FontInstancePlatformOptions,
+    pub(crate) variations: Vec<FontVariation>,
 }
 
 #[derive(Default)]
@@ -154,6 +162,9 @@ struct Process {
     leaving_instances: HashSet<FontInstanceKey>,
     /// The fonts of the system that the process has been told about.
     system_fonts: HashSet<FontIdentifier>,
+    /// Those that it has drawn with, in each tab.
+    system_font_keys: HashMap<(PainterId, FontIdentifier), FontKey>,
+    system_instances: HashMap<(FontKey, SystemFontStyle), FontInstanceKey>,
     bytes: u64,
 }
 
@@ -286,19 +297,38 @@ struct Rules {
     shown_in: HashMap<PipelineId, PipelineId>,
     namespaces: HashMap<PipelineNamespaceId, ScriptEventLoopId>,
     /// How many keys pages have been given.
-    keys: u32,
+    keys: u64,
+    /// Mixes the keys up, so that no page can tell from its own how many others were given.
+    mixer: RandomState,
 }
 
 impl Rules {
-    /// Makes a key that no process has. The numbers start again when all have been used.
+    /// Makes a key that no process has.
     fn new_key<T>(&mut self, make: impl Fn(u32) -> T, has: impl Fn(&Process, &T) -> bool) -> T {
         loop {
-            let key = make(FIRST_KEY | self.keys);
-            self.keys = (self.keys + 1) % FIRST_KEY;
+            let key = make(self.mixer.hash_one(self.keys) as u32);
+            self.keys += 1;
             if !self.processes.values().any(|process| has(process, &key)) {
                 return key;
             }
         }
+    }
+
+    fn unused_font_key(&mut self, painter: PainterId) -> FontKey {
+        self.new_key(
+            |number| FontKey::new(painter.into(), number),
+            |process, key| {
+                process.fonts.contains_key(key)
+                    || process.system_font_keys.values().any(|font| font == key)
+            },
+        )
+    }
+
+    fn unused_font_instance_key(&mut self, painter: PainterId) -> FontInstanceKey {
+        self.new_key(
+            |number| FontInstanceKey::new(painter.into(), number),
+            |process, key| process.font_instances.contains_key(key),
+        )
     }
 
     fn process(&mut self, id: ScriptEventLoopId) -> Result<&mut Process, Refused> {
@@ -545,7 +575,7 @@ impl Rules {
                 Some(FontInstance::Web(_)) => {
                     web_fonts.insert(*key);
                 }
-                Some(FontInstance::System { is_settled: true }) => {}
+                Some(FontInstance::System) => {}
                 _ => return Err(OTHER_FONT),
             }
         }
@@ -784,14 +814,14 @@ impl Rules {
             .collect();
         for id in ended {
             if let Some(process) = self.processes.get_mut(&id) {
-                process.leaving_fonts.extend(process.fonts.keys());
-                process.leaving_instances.extend(
-                    process
-                        .font_instances
-                        .iter()
-                        .filter(|(_, font)| !matches!(font, FontInstance::System { .. }))
-                        .map(|(key, _)| key),
-                );
+                let fonts = process
+                    .fonts
+                    .keys()
+                    .chain(process.system_font_keys.values());
+                process.leaving_fonts.extend(fonts);
+                process
+                    .leaving_instances
+                    .extend(process.font_instances.keys());
             }
             let pages: Vec<_> = self
                 .pages
@@ -1011,28 +1041,51 @@ impl PaintRules {
         }
     }
 
-    pub(crate) fn check_system_font(
+    /// Returns the key of a system font in one size and style, and tells the window of it if it's new.
+    /// Each process has keys of its own, so none learns what others draw with.
+    pub(crate) fn system_font_instance(
         &self,
         process: ScriptEventLoopId,
-        font: &FontIdentifier,
-    ) -> Result<(), Refused> {
+        painter: PainterId,
+        font: FontIdentifier,
+        handle: impl FnOnce() -> NativeFontHandle,
+        style: SystemFontStyle,
+    ) -> Result<FontInstanceKey, Refused> {
+        check_variations(&style.variations)?;
+        ensure(style.size >= Au(0), "a font can't have this size")?;
         let mut rules = self.lock();
-        let process = rules.process(process)?;
-        ensure(process.font_instances.len() < MOST_FONTS, TOO_MANY)?;
-        ensure(process.system_fonts.contains(font), OTHER_FONT)
-    }
+        let own = rules.process(process)?;
+        ensure(own.system_fonts.contains(&font), OTHER_FONT)?;
+        let name = (painter, font);
+        let known = own.system_font_keys.get(&name).copied();
+        if let Some(key) = known.and_then(|font| own.system_instances.get(&(font, style.clone()))) {
+            return Ok(*key);
+        }
+        ensure(own.font_instances.len() < MOST_FONTS, TOO_MANY)?;
 
-    pub(crate) fn give_system_font_instance(
-        &self,
-        process: ScriptEventLoopId,
-        key: FontInstanceKey,
-    ) -> Result<(), Refused> {
-        let mut rules = self.lock();
-        let instances = &mut rules.process(process)?.font_instances;
-        instances
-            .entry(key)
-            .or_insert(FontInstance::System { is_settled: false });
-        Ok(())
+        let mut messages = Vec::new();
+        let font = known.unwrap_or_else(|| {
+            let key = rules.unused_font_key(painter);
+            messages.push(PaintMessage::AddSystemFont(painter, key, handle()));
+            key
+        });
+        let key = rules.unused_font_instance_key(painter);
+        messages.push(PaintMessage::AddFontInstance(
+            painter,
+            key,
+            font,
+            style.size.to_f32_px(),
+            style.flags,
+            style.options,
+            style.variations.clone(),
+        ));
+        let own = rules.process(process)?;
+        own.system_font_keys.insert(name, font);
+        own.system_instances.insert((font, style), key);
+        own.font_instances.insert(key, FontInstance::System);
+        // The display lists take the same way, so none can come before its fonts.
+        self.send_all(&rules, messages);
+        Ok(key)
     }
 
     /// Keys for web fonts are made here, so that no page waits for the window. See
@@ -1044,10 +1097,7 @@ impl PaintRules {
     ) -> Result<FontKey, Refused> {
         let mut rules = self.lock();
         ensure(rules.process(process)?.fonts.len() < MOST_FONTS, TOO_MANY)?;
-        let key = rules.new_key(
-            |number| FontKey::new(painter.into(), number),
-            |process, key| process.fonts.contains_key(key),
-        );
+        let key = rules.unused_font_key(painter);
         rules.process(process)?.fonts.insert(key, None);
         Ok(key)
     }
@@ -1060,10 +1110,7 @@ impl PaintRules {
         let mut rules = self.lock();
         let instances = &rules.process(process)?.font_instances;
         ensure(instances.len() < MOST_FONTS, TOO_MANY)?;
-        let key = rules.new_key(
-            |number| FontInstanceKey::new(painter.into(), number),
-            |process, key| process.font_instances.contains_key(key),
-        );
+        let key = rules.unused_font_instance_key(painter);
         let instances = &mut rules.process(process)?.font_instances;
         instances.insert(key, FontInstance::Given);
         Ok(key)
@@ -1182,7 +1229,6 @@ impl Checkpoint {
         list: BuiltDisplayList,
     ) -> Result<(), Refused> {
         let drawing = display_lists::check(&info, &list)?;
-        self.settle_fonts(tab, &drawing)?;
         self.unhandled_bytes += list.size_in_bytes();
 
         // `Paint` waits for these as soon as it gets the message, so nothing here may depend on
@@ -1210,36 +1256,6 @@ impl Checkpoint {
             items_data: payload.items_data,
             spatial_tree: payload.spatial_tree,
         });
-        Ok(())
-    }
-
-    /// The browser hears of new system fonts on another channel. Before a page draws with them,
-    /// this waits until they have arrived.
-    fn settle_fonts(&mut self, tab: WebViewId, drawing: &Drawing) -> Result<(), Refused> {
-        let mut unsettled = Vec::new();
-        {
-            let mut rules = self.rules.lock();
-            ensure(rules.has_page_in(self.process, tab), OTHER_TAB)?;
-            let instances = &rules.process(self.process)?.font_instances;
-            unsettled.extend(drawing.fonts.iter().filter(|key| {
-                let instance = instances.get(key);
-                matches!(instance, Some(FontInstance::System { is_settled: false }))
-            }));
-        }
-        if unsettled.is_empty() {
-            return Ok(());
-        }
-        // The font service uses this channel too. An answer means that all before it is there.
-        self.rules
-            .paint
-            .cross_process_paint_api
-            .generate_image_key_blocking(tab)
-            .ok_or(NO_CHANNEL)?;
-        let mut rules = self.rules.lock();
-        let instances = &mut rules.process(self.process)?.font_instances;
-        for key in unsettled {
-            instances.insert(key, FontInstance::System { is_settled: true });
-        }
         Ok(())
     }
 
@@ -1281,6 +1297,7 @@ pub(crate) mod tests {
     use embedder_traits::EventLoopWaker;
     use servo_base::generic_channel::SendError;
     use servo_base::id::{Index, PipelineNamespace};
+    use servo_url::ServoUrl;
     use webrender_api::units::{DeviceIntSize, LayoutVector2D};
     use webrender_api::{
         AlphaType, ColorF, DisplayListBuilder, ExternalImageData, ExternalImageId,
@@ -1334,17 +1351,9 @@ pub(crate) mod tests {
     /// The rules, and what they pass on.
     pub(crate) fn rules() -> (PaintRules, Receiver<Result<PaintMessage, SendError>>) {
         let (sender, paint) = unbounded();
-        // Only the answer for the font keys of `settle_fonts` is needed.
-        let answers = |message| {
-            if let PaintMessage::GenerateImageKey(tab, answer) = message {
-                let _ = answer.send(ImageKey::new(PainterId::from(tab).into(), 1000));
-            }
-        };
-        let cross_process_paint_api =
-            CrossProcessPaintApi::dummy_with_callback(Some(Box::new(answers)));
         let rules = PaintRules::new(PaintProxy {
             sender,
-            cross_process_paint_api,
+            cross_process_paint_api: CrossProcessPaintApi::dummy(),
             event_loop_waker: Box::new(NoWaker),
         });
         (rules, paint)
@@ -1668,7 +1677,10 @@ pub(crate) mod tests {
 
         // Not in a tab that the process has no page in.
         browser.tab = new_tab();
-        assert_eq!(browser.draw(false, page(101, 3), |_, _| {}), Err(OTHER_TAB));
+        assert_eq!(
+            browser.draw(false, page(101, 3), |_, _| {}),
+            Err(OTHER_PAGE)
+        );
     }
 
     #[test]
@@ -2001,24 +2013,71 @@ pub(crate) mod tests {
         assert_eq!(browser.draw(false, page_a, |_, _| {}), Ok(()));
     }
 
+    fn native_font() -> NativeFontHandle {
+        NativeFontHandle {
+            path: "font".into(),
+            #[cfg(target_os = "macos")]
+            name: "font".into(),
+            #[cfg(not(target_os = "macos"))]
+            index: 0,
+        }
+    }
+
     #[test]
     fn system_fonts_are_for_who_asked() {
         let mut browser = Browser::new();
         let (page_a, page_b) = (browser.page_a, browser.page_b);
-        let key = FontInstanceKey::new(browser.painter().into(), 7);
+        let (painter, process) = (browser.painter(), browser.a.process);
         let shows = |key| move |builder: &mut DisplayListBuilder, id| show_text(builder, id, key);
-        assert_eq!(browser.draw(false, page_a, shows(key)), Err(OTHER_FONT));
-        browser
-            .rules
-            .give_system_font_instance(browser.a.process, key)
-            .unwrap();
+        let made_up = FontInstanceKey::new(painter.into(), 7);
+        assert_eq!(browser.draw(false, page_a, shows(made_up)), Err(OTHER_FONT));
+        browser.sent();
+
+        let rules = browser.rules.clone();
+        let font = FontIdentifier::Web(ServoUrl::parse("https://fonts.example/a").unwrap());
+        let ask_for = |process, size, variations| {
+            let style = SystemFontStyle {
+                size: Au(size),
+                flags: FontInstanceFlags::empty(),
+                options: FontInstancePlatformOptions::default(),
+                variations,
+            };
+            rules.system_font_instance(process, painter, font.clone(), native_font, style)
+        };
+        let ask = |process, size| ask_for(process, size, vec![]);
+        assert_eq!(ask(process, 960), Err(OTHER_FONT));
+        rules.give_system_fonts(process, std::iter::once(font.clone()));
+        let key = ask(process, 960).unwrap();
+        // The window hears of each only once, and before any page draws with it.
+        assert_eq!(browser.sent(), ["AddSystemFont", "AddFontInstance"]);
+        assert_eq!(ask(process, 960), Ok(key));
+        assert!(browser.sent().is_empty());
+        assert_ne!(ask(process, 1200), Ok(key));
+        assert_eq!(browser.sent(), ["AddFontInstance"]);
         assert_eq!(browser.draw(false, page_a, shows(key)), Ok(()));
         assert_eq!(browser.draw(true, page_b, shows(key)), Err(OTHER_FONT));
-        // The font service has its own list of these, and shares them.
+
+        assert!(ask(process, -1).is_err());
+        let variation = |value| FontVariation { tag: 1, value };
+        assert!(ask_for(process, 960, vec![variation(f32::NAN)]).is_err());
+        assert!(ask_for(process, 960, vec![variation(1.0); 101]).is_err());
+
+        // They stay until the process ends.
         browser.sent();
-        let remove = PaintMessage::RemoveFonts(browser.painter(), vec![], vec![key]);
+        let remove = PaintMessage::RemoveFonts(painter, vec![], vec![key]);
         assert_eq!(browser.a.handle(remove), Ok(()));
         assert!(browser.sent().is_empty());
+        let messages = browser.rules.lock().keep_only(&HashSet::new());
+        let removed: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                PaintMessage::RemoveFonts(_, fonts, instances) => {
+                    Some((fonts.len(), instances.len()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removed, [(1, 2)]);
     }
 
     #[test]
@@ -2036,14 +2095,14 @@ pub(crate) mod tests {
         assert_ne!(ask(true, tab).unwrap(), key);
         assert_eq!(ask(false, new_tab()), Err(OTHER_TAB));
 
-        // When the numbers start again, those that are in use are left out.
+        // Keys that are in use are left out.
         browser.rules.lock().keys = 0;
         let (sender, receiver) = generic_channel::channel().unwrap();
         let ask = PaintMessage::GenerateImageKey(tab, sender);
         assert_eq!(browser.b.handle(ask), Ok(()));
-        let next = receiver.recv().unwrap();
-        assert_eq!((next.0, next.1), (key.0, key.1 + 2));
+        assert_ne!(receiver.recv().unwrap(), key);
         let rules = browser.rules.lock();
+        assert_eq!(rules.keys, 3);
         assert!(rules.processes[&browser.a.process].has_or_had_image(&key));
         assert!(!rules.processes[&browser.b.process].has_or_had_image(&key));
     }

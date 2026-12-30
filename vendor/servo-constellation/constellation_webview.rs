@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
 use euclid::Size2D;
@@ -20,6 +19,7 @@ use servo_constellation_traits::{ScreenshotReadinessResponse, SessionHistoryTrav
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterator};
+use crate::connections::Connection;
 use crate::constellation::BrowsingContextGroup;
 use crate::pipeline::Pipeline;
 use crate::screenshot_readiness_request::{ScreenshotReadinessRequest, ScreenshotRequestState};
@@ -52,10 +52,6 @@ pub(crate) struct ConstellationWebView {
     /// multiple `WebView`s in the case of `window.open()`.
     browsing_context_group: Rc<RefCell<BrowsingContextGroup>>,
 
-    /// The sandbox flags of the page that opened this window, if they go on to its windows:
-    /// <https://html.spec.whatwg.org/multipage/#popup-sandboxing-flag-set>.
-    pub popup_sandboxing_flags: SandboxingFlagSet,
-
     /// The currently focused browsing context in this webview for key events.
     /// The focused pipeline is the current entry of the focused browsing
     /// context.
@@ -68,8 +64,9 @@ pub(crate) struct ConstellationWebView {
     /// The joint session history for this webview.
     pub session_history: JointSessionHistory,
 
-    /// What the window was told last: the address, and the number of entries before and after it.
-    pub shown_history: Option<(ServoUrl, usize, usize)>,
+    /// What the window was told last: the address, the number of entries before and after it, and how
+    /// the page came here.
+    pub shown_history: Option<(ServoUrl, usize, usize, Option<Connection>)>,
 
     /// <https://html.spec.whatwg.org/multipage/#tn-session-history-traversal-queue>
     ///
@@ -132,7 +129,6 @@ impl ConstellationWebView {
             pending_changes: Default::default(),
             load_by_page: None,
             browsing_context_group,
-            popup_sandboxing_flags: SandboxingFlagSet::empty(),
             focused_browsing_context_id,
             hovered_browsing_context_id: None,
             session_history: JointSessionHistory::new(),
@@ -156,11 +152,6 @@ impl ConstellationWebView {
     pub(crate) fn set_theme(&mut self, new_theme: Theme) -> bool {
         let old_theme = std::mem::replace(&mut self.theme, new_theme);
         old_theme != self.theme
-    }
-
-    /// Get the [`Theme`] of this [`ConstellationWebView`].
-    pub(crate) fn theme(&self) -> Theme {
-        self.theme
     }
 
     /// Whether or not the [`ConstellationWebView`] is hidden.

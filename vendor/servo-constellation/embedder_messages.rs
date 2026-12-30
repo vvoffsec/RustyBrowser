@@ -9,9 +9,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    AllowOrDeny, ClipboardAction, EmbedderControlRequest, EmbedderMsg, GeolocationError,
-    InputEvent, InputEventAndId, InputEventId, MouseButtonAction, SimpleDialogRequest,
-    TouchEventType,
+    AllowOrDeny, ClipboardAction, EmbedderMsg, GeolocationError, InputEvent, InputEventAndId,
+    InputEventId, MouseButtonAction, TouchEventType,
 };
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use servo_base::id::{PipelineId, ScriptEventLoopId, WebViewId};
@@ -34,7 +33,6 @@ pub(crate) trait Pages {
     fn has_page_in(&self, tab: WebViewId) -> bool;
     /// The page of the process that fills the tab, instead of being in a frame.
     fn main_page(&self, tab: WebViewId) -> Option<MainPage>;
-    fn was_opened_by_page(&self, tab: WebViewId) -> bool;
 }
 
 pub(crate) enum MainPage {
@@ -202,28 +200,6 @@ pub(crate) fn check(
             return main_page(*tab);
         }
 
-        // The person sees these as questions from the site in the address bar, so frames of other
-        // sites can't ask them.
-        EmbedderMsg::PromptPermission(tab, ..) | EmbedderMsg::RequestPermission(tab, ..) => {
-            return main_page(*tab);
-        }
-        EmbedderMsg::ShowSimpleDialog(tab, dialog) => {
-            let (SimpleDialogRequest::Alert { id, .. }
-            | SimpleDialogRequest::Confirm { id, .. }
-            | SimpleDialogRequest::Prompt { id, .. }) = dialog;
-            if id.webview_id != *tab || pages.tab_of(id.pipeline_id) != Some(*tab) {
-                return Err(OTHER_PAGE);
-            }
-            return main_page(*tab);
-        }
-
-        EmbedderMsg::MoveTo(tab, _) | EmbedderMsg::ResizeTo(tab, _) => {
-            if !pages.was_opened_by_page(*tab) {
-                return Err("only windows that a page opened can be moved by a page");
-            }
-            return main_page(*tab);
-        }
-
         EmbedderMsg::GetClipboardText(tab, _) => {
             has_page_in(*tab)?;
             if !input.take_paste(from, now) {
@@ -237,16 +213,6 @@ pub(crate) fn check(
             }
         }
 
-        EmbedderMsg::ShowEmbedderControl(id, rect, request) => {
-            if pages.tab_of(id.pipeline_id) != Some(id.webview_id)
-                || rect.pipeline_id != id.pipeline_id
-            {
-                return Err(OTHER_PAGE);
-            }
-            if matches!(request, EmbedderControlRequest::FilePicker(_)) {
-                return Err("pages ask for files in another way");
-            }
-        }
         EmbedderMsg::HideEmbedderControl(id) => {
             if pages.tab_of(id.pipeline_id) != Some(id.webview_id) {
                 return Err(OTHER_PAGE);
@@ -265,13 +231,20 @@ pub(crate) fn check(
         // Pages also send it to the constellation, which knows whether they are shown.
         EmbedderMsg::ChangePageTitle(..) => return Err("the title comes from the constellation"),
 
-        // The time until the window's thread answers would tell what other sites do.
+        // The time until the window's thread answers would tell what other sites do. The window has
+        // no dialogs and menus yet, and gives no permissions. Once it does, only the main page of
+        // the tab may ask, because the person takes it for a question from the site in the address
+        // bar, and only after the person has chosen something, so that a page can't ask in a loop.
         EmbedderMsg::GetWindowRect(..)
         | EmbedderMsg::GetScreenMetrics(..)
-        | EmbedderMsg::AllowUnload(..) => return Err("pages may not wait for the window"),
+        | EmbedderMsg::AllowUnload(..)
+        | EmbedderMsg::ShowSimpleDialog(..)
+        | EmbedderMsg::ShowEmbedderControl(..)
+        | EmbedderMsg::PromptPermission(..)
+        | EmbedderMsg::RequestPermission(..) => return Err("pages may not wait for the window"),
 
         // Either only the browser itself sends these, or they're for something that is turned off:
-        // notifications, locations, protocol handlers, Bluetooth, screen readers and gamepads.
+        // windows that a page opened, notifications, locations, protocol handlers, Bluetooth, screen readers and gamepads.
         _ => return Err("pages have no use for it in this browser"),
     }
     Ok(Decision::Pass)
@@ -304,9 +277,9 @@ pub(crate) fn refuse(message: EmbedderMsg) {
 #[cfg(test)]
 mod tests {
     use embedder_traits::{
-        AlertResponse, Cursor, EmbedderControlId, FilePickerRequest, InputEventOutcome,
+        AlertResponse, Cursor, EmbedderControlId, EmbedderControlRequest, InputEventOutcome,
         KeyboardEvent, LoadStatus, MouseButton, MouseButtonEvent, PermissionFeature, PipelineRect,
-        TooltipRequest, TouchEvent, TouchId, TouchPointerType, WebViewPoint,
+        RgbColor, SimpleDialogRequest, TouchEvent, TouchId, TouchPointerType, WebViewPoint,
     };
     use euclid::Rect;
     use keyboard_types::{Code, Location};
@@ -322,21 +295,15 @@ mod tests {
     /// A process with one page, in the tab [`TEST_WEBVIEW_ID`].
     struct OnePage {
         main_page: Option<fn() -> MainPage>,
-        opened_by_page: bool,
     }
 
     const MAIN: OnePage = OnePage {
         main_page: Some(|| MainPage::Shown),
-        opened_by_page: false,
     };
     const LOADING: OnePage = OnePage {
         main_page: Some(|| MainPage::Loading(TEST_PIPELINE_ID)),
-        opened_by_page: false,
     };
-    const FRAME: OnePage = OnePage {
-        main_page: None,
-        opened_by_page: false,
-    };
+    const FRAME: OnePage = OnePage { main_page: None };
 
     impl Pages for OnePage {
         fn tab_of(&self, page: PipelineId) -> Option<WebViewId> {
@@ -351,10 +318,6 @@ mod tests {
             self.main_page
                 .filter(|_| self.has_page_in(tab))
                 .map(|page| page())
-        }
-
-        fn was_opened_by_page(&self, _: WebViewId) -> bool {
-            self.opened_by_page
         }
     }
 
@@ -450,6 +413,24 @@ mod tests {
             EmbedderMsg::GetWindowRect(tab, generic_channel::channel().unwrap().0),
             EmbedderMsg::GetScreenMetrics(tab, generic_channel::channel().unwrap().0),
             EmbedderMsg::AllowUnload(tab, generic_channel::channel().unwrap().0),
+            EmbedderMsg::PromptPermission(
+                tab,
+                PermissionFeature::Camera,
+                generic_channel::channel().unwrap().0,
+            ),
+            alert(tab, TEST_PIPELINE_ID),
+            EmbedderMsg::ShowEmbedderControl(
+                control(tab, TEST_PIPELINE_ID),
+                PipelineRect {
+                    rect: Rect::zero(),
+                    pipeline_id: TEST_PIPELINE_ID,
+                },
+                EmbedderControlRequest::ColorPicker(RgbColor {
+                    red: 0,
+                    green: 0,
+                    blue: 0,
+                }),
+            ),
         ];
         for message in messages {
             assert!(decide(&MAIN, message).is_err());
@@ -458,14 +439,9 @@ mod tests {
 
     #[test]
     fn only_the_main_page_speaks_for_the_tab() {
-        let messages: [fn(WebViewId) -> EmbedderMsg; 4] = [
+        let messages: [fn(WebViewId) -> EmbedderMsg; 2] = [
             |tab| EmbedderMsg::SetFavicon(tab, None),
             |tab| EmbedderMsg::NotifyLoadStatusChanged(tab, LoadStatus::Complete),
-            |tab| {
-                let answer = generic_channel::channel().unwrap().0;
-                EmbedderMsg::PromptPermission(tab, PermissionFeature::Camera, answer)
-            },
-            |tab| alert(tab, TEST_PIPELINE_ID),
         ];
         for message in messages {
             assert_eq!(decide(&MAIN, message(TEST_WEBVIEW_ID)), Ok(Decision::Pass));
@@ -477,53 +453,15 @@ mod tests {
                 Ok(Decision::WaitFor(TEST_PIPELINE_ID))
             );
         }
-        assert!(decide(&MAIN, alert(TEST_WEBVIEW_ID, other_page())).is_err());
-    }
-
-    #[test]
-    fn only_windows_that_a_page_opened_can_be_moved() {
-        let popup = OnePage {
-            opened_by_page: true,
-            ..MAIN
-        };
-        let resize = || EmbedderMsg::ResizeTo(TEST_WEBVIEW_ID, Default::default());
-        assert_eq!(decide(&popup, resize()), Ok(Decision::Pass));
-        assert!(decide(&MAIN, resize()).is_err());
     }
 
     #[test]
     fn controls_belong_to_a_page_of_the_process() {
-        let show = |tab, page, rect_page, request| {
-            let rect = PipelineRect {
-                rect: Rect::zero(),
-                pipeline_id: rect_page,
-            };
-            decide(
-                &FRAME,
-                EmbedderMsg::ShowEmbedderControl(control(tab, page), rect, request),
-            )
+        let hide = |page| {
+            let id = control(TEST_WEBVIEW_ID, page);
+            decide(&FRAME, EmbedderMsg::HideEmbedderControl(id))
         };
-        let tooltip = || {
-            EmbedderControlRequest::Tooltip(TooltipRequest {
-                text: "Hello".to_owned(),
-            })
-        };
-        let (tab, page) = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID);
-        assert_eq!(show(tab, page, page, tooltip()), Ok(Decision::Pass));
-        assert!(show(other_tab(), page, page, tooltip()).is_err());
-        assert!(show(tab, other_page(), page, tooltip()).is_err());
-        assert!(show(tab, page, other_page(), tooltip()).is_err());
-        let files = EmbedderControlRequest::FilePicker(FilePickerRequest {
-            origin: servo_url::ImmutableOrigin::new_opaque(),
-            current_paths: vec![],
-            filter_patterns: vec![],
-            allow_select_multiple: false,
-            accept_current_paths_for_testing: true,
-            select_directory: false,
-        });
-        assert!(show(tab, page, page, files).is_err());
-        let hide = |page| decide(&FRAME, EmbedderMsg::HideEmbedderControl(control(tab, page)));
-        assert_eq!(hide(page), Ok(Decision::Pass));
+        assert_eq!(hide(TEST_PIPELINE_ID), Ok(Decision::Pass));
         assert!(hide(other_page()).is_err());
     }
 

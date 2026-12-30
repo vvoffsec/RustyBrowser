@@ -817,28 +817,11 @@ impl Gate {
         let mut answer: Option<PassOn> = None;
         let mut gone = None;
         match &mut message {
-            FileManagerThreadMsg::SelectFiles(_, request, page) => {
-                self.check_origin(&request.origin)?;
-                // The browser always asks the person. These two are only for Servo's own tests.
-                request.accept_current_paths_for_testing = false;
-                request.current_paths.clear();
-                let (files, origin) = (self.files.clone(), request.origin.clone());
-                let (claims, process) = (self.real.claims.clone(), self.event_loop_id);
-                look_and_pass_on(page, &self.later, move |answer| {
-                    let EmbedderControlResponse::FilePicker(Some(picked)) = answer else {
-                        return;
-                    };
-                    let picked = picked.iter().map(|file| {
-                        claims.hold_file(process, file.id, &origin);
-                        let held = HeldFile {
-                            origin: origin.clone(),
-                            has_object: true,
-                            has_address: false,
-                        };
-                        (file.id, held)
-                    });
-                    lock(&files).extend(picked);
-                })?;
+            // There is no window for picking files yet, and the page would wait for the thread of
+            // the one that it's in.
+            FileManagerThreadMsg::SelectFiles(_, _, page) => {
+                let _ = page.send(EmbedderControlResponse::FilePicker(None));
+                return Ok(());
             }
             FileManagerThreadMsg::GetTokenForFile(file, page) => {
                 let token = self.new_token(*file);
@@ -1607,17 +1590,7 @@ impl Gate {
                 self.check_storage(Some(*tab), origin)?;
                 stand_between(page)
             }
-            // A tab that a page opens starts with a copy of the page's session.
-            WebStorageThreadMsg::Clone { sender, src, dest } => {
-                if !self
-                    .real
-                    .claims
-                    .take_new_tab(self.event_loop_id, *src, *dest)
-                {
-                    return Err("the process hasn't just opened this tab");
-                }
-                stand_between(sender)
-            }
+            WebStorageThreadMsg::Clone { .. } => Err("pages can't open tabs in this browser"),
             WebStorageThreadMsg::ListOrigins(..)
             | WebStorageThreadMsg::ClearDataForSites(..)
             | WebStorageThreadMsg::CollectMemoryReport(_)
@@ -1728,9 +1701,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use content_security_policy::sandboxing_directive::SandboxingFlagSet;
-    use embedder_traits::{
-        EmbedderControlId, FilePickerRequest, GenericEmbedderProxy, SelectedFile,
-    };
+    use embedder_traits::{EmbedderControlId, FilePickerRequest, GenericEmbedderProxy};
     use http::HeaderValue;
     use http::header::SET_COOKIE;
     use net::filemanager_thread::FileManager;
@@ -2031,38 +2002,6 @@ mod tests {
                 .network(CoreResourceMsg::ListCookies(sender))
                 .is_none()
         );
-    }
-
-    #[test]
-    fn the_browser_always_asks_which_file_to_open() {
-        let between = between();
-        let pick = |address| {
-            let request = FilePickerRequest {
-                origin: origin(address),
-                current_paths: vec!["/etc/passwd".into()],
-                filter_patterns: vec![],
-                allow_select_multiple: false,
-                accept_current_paths_for_testing: true,
-                select_directory: false,
-            };
-            let id = EmbedderControlId {
-                webview_id: TEST_WEBVIEW_ID,
-                pipeline_id: TEST_PIPELINE_ID,
-                index: Epoch(0),
-            };
-            let answer = ProfiledCallback::new(|_| {}).unwrap();
-            between.network(CoreResourceMsg::ToFileManager(
-                FileManagerThreadMsg::SelectFiles(id, request, answer),
-            ))
-        };
-        let Some(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::SelectFiles(_, request, _))) =
-            pick(OWN)
-        else {
-            panic!("expected the question");
-        };
-        assert!(request.current_paths.is_empty());
-        assert!(!request.accept_current_paths_for_testing);
-        assert!(pick(OTHER).is_none());
     }
 
     #[test]
@@ -3349,18 +3288,6 @@ mod tests {
         };
         assert!(copy().recv().is_err());
         assert!(between.web_storage.try_recv().is_err());
-
-        // A tab that the page has just opened gets a copy once.
-        between
-            .claims
-            .add_new_tab(TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID, TEST_WEBVIEW_ID);
-        let answer = copy();
-        let WebStorageThreadMsg::Clone { sender, .. } = between.web_storage.recv().unwrap() else {
-            panic!("expected the message");
-        };
-        sender.send(()).unwrap();
-        assert!(answer.recv().is_ok());
-        assert!(copy().recv().is_err());
     }
 
     #[test]
@@ -3776,14 +3703,14 @@ mod tests {
     }
 
     #[test]
-    fn picked_files_end_with_the_process() {
+    fn nobody_can_pick_files() {
         let between = between();
         let request = FilePickerRequest {
             origin: origin(OWN),
-            current_paths: vec![],
+            current_paths: vec!["/etc/passwd".into()],
             filter_patterns: vec![],
             allow_select_multiple: false,
-            accept_current_paths_for_testing: false,
+            accept_current_paths_for_testing: true,
             select_directory: false,
         };
         let control = EmbedderControlId {
@@ -3793,38 +3720,12 @@ mod tests {
         };
         let (sender, answered) = unbounded();
         let page = ProfiledCallback::new(move |answer| {
-            let _ = sender.send(answer.is_ok());
+            let is_none = matches!(answer, Ok(EmbedderControlResponse::FilePicker(None)));
+            let _ = sender.send(is_none);
         });
-        let question = FileManagerThreadMsg::SelectFiles(control, request, page.unwrap());
-        let Some(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::SelectFiles(_, _, picker))) =
-            between.network(CoreResourceMsg::ToFileManager(question))
-        else {
-            panic!("expected the question");
-        };
-        let file = SelectedFile {
-            id: Uuid::new_v4(),
-            filename: "file".into(),
-            modified: std::time::SystemTime::now(),
-            size: 5,
-            type_string: String::new(),
-            relative_path: None,
-        };
-        let id = file.id;
-        picker
-            .send(EmbedderControlResponse::FilePicker(Some(vec![file])))
-            .unwrap();
+        let ask = FileManagerThreadMsg::SelectFiles(control, request, page.unwrap());
+        let passed = between.network(CoreResourceMsg::ToFileManager(ask));
+        assert!(passed.is_none());
         assert!(answered.recv_timeout(Duration::from_secs(10)).unwrap());
-
-        let Between { page, network, .. } = between;
-        drop(page);
-        loop {
-            match network.recv().unwrap() {
-                CoreResourceMsg::ToFileManager(FileManagerThreadMsg::DecRef(file, ..)) => {
-                    break assert_eq!(file, id);
-                }
-                CoreResourceMsg::Cancel(_) => {}
-                _ => panic!("expected the end of the file"),
-            }
-        }
     }
 }

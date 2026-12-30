@@ -25,7 +25,7 @@ use net_traits::request::{
     CacheMode, Destination, NetworkPartitionKey, Origin, Request, RequestMode,
 };
 use net_traits::response::{Response, ResponseBody};
-use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming};
+use net_traits::{CacheEntryDescriptor, Metadata, ResourceFetchTiming, TlsSecurityInfo};
 use parking_lot::{Mutex as ParkingLotMutex, RwLock as ParkingLotRwLock};
 use quick_cache::sync::{Cache, PlaceholderGuard};
 use quick_cache::{DefaultHashBuilder, Lifecycle, UnitWeighter};
@@ -376,6 +376,8 @@ struct CachedMetadata {
     pub charset: Option<String>,
     /// HTTP Status
     pub status: HttpStatus,
+    /// How the connection to the server was encrypted.
+    pub tls_security_info: Option<TlsSecurityInfo>,
 }
 
 /// Whether a cached response is fresh or requires validation before or after use.
@@ -999,6 +1001,9 @@ fn create_cached_response(
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
     response.aborted = cached_resource.aborted.clone();
+    response
+        .tls_security_info
+        .clone_from(&cached_resource.metadata.tls_security_info);
 
     let expires = cached_resource.expires;
     let adjusted_expires = get_expiry_adjustment_from_request_headers(request, expires);
@@ -1155,6 +1160,11 @@ pub fn refresh(
         stored_headers.extend(new_headers);
         constructed_response.headers = stored_headers.clone().into_inner();
     }
+    // The page is about the connection that was used last, like in other browsers.
+    cached_resource.metadata.tls_security_info = response.tls_security_info;
+    constructed_response
+        .tls_security_info
+        .clone_from(&cached_resource.metadata.tls_security_info);
     cached_resource.expires = get_response_expiry(&constructed_response);
     cached_resource.stale_while_revalidate =
         get_stale_while_revalidate(&constructed_response.headers);
@@ -1338,6 +1348,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
             content_type: metadata.content_type,
             charset: metadata.charset,
             status: metadata.status,
+            tls_security_info: metadata.tls_security_info,
         };
         let entry_resource = CachedResource {
             request_headers: Serde(request.headers.clone()),

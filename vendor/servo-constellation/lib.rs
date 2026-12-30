@@ -15,6 +15,7 @@ mod broadcastchannel;
 mod browsingcontext;
 mod canvases;
 mod claims;
+pub mod connections;
 mod constellation;
 mod constellation_webview;
 mod display_lists;

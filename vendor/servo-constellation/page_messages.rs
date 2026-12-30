@@ -12,7 +12,9 @@ use std::time::Instant;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
-use embedder_traits::{EmbedderMsg, JavaScriptEvaluationError};
+use embedder_traits::{
+    EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, JavaScriptEvaluationError,
+};
 use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use layout_api::ScriptThreadFactory;
@@ -147,14 +149,6 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Pages for Pages
             .map(|change| change.new_pipeline_id)
             .find(|page| self.tab_of(*page).is_some())
             .map(MainPage::Loading)
-    }
-
-    fn was_opened_by_page(&self, tab: WebViewId) -> bool {
-        self.constellation
-            .browsing_contexts
-            .get(&BrowsingContextId::from(tab))
-            .and_then(|context| self.constellation.pipelines.get(&context.pipeline_id))
-            .is_some_and(|pipeline| pipeline.opener.is_some())
     }
 }
 
@@ -332,6 +326,20 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         };
         let name: &'static str = (&message).into();
         warn!("Refused {name} from a page process: {reason}");
+        // A menu that doesn't open closes again with the same choice.
+        if let EmbedderMsg::ShowEmbedderControl(
+            id,
+            _,
+            EmbedderControlRequest::SelectElement(menu),
+        ) = message
+        {
+            let choice = EmbedderControlResponse::SelectElement(menu.selected_options);
+            let answer = ScriptThreadMessage::EmbedderControlResponse(id, choice);
+            if let Some(page) = self.event_loop(process) {
+                let _ = page.send(answer);
+            }
+            return;
+        }
         let _ = later.send(Box::new(|| embedder_messages::refuse(message)));
     }
 
@@ -449,12 +457,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         source: PipelineId,
         message: &mut ScriptToConstellationMessage,
     ) {
-        let mut is_frame = false;
-        let (load_data, flags) = match message {
+        let (load_data, flags, is_frame) = match message {
             // The source is the page that is replaced.
             ScriptToConstellationMessage::LoadUrl(load_data, _, params) => {
                 params.sandboxing_flags |= self.flags_for_next_page(source);
-                is_frame = (self.pipelines.get(&source))
+                let is_frame = (self.pipelines.get(&source))
                     .is_some_and(|page| page.browsing_context_id != page.webview_id);
                 // The page has added its own rules to these since, and will do that again.
                 if load_data.reload_navigation
@@ -463,7 +470,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 {
                     load_data.policy_container = page.load_data.policy_container.clone();
                 }
-                (load_data, params.sandboxing_flags)
+                (load_data, params.sandboxing_flags, is_frame)
             },
             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load) |
             ScriptToConstellationMessage::ScriptNewIFrame(load) => {
@@ -471,21 +478,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     // This is about to be replaced with the real load.
                     return;
                 }
-                is_frame = true;
                 let flags = &mut load.info.target_snapshot_params.sandboxing_flags;
                 *flags |= self.sandboxing_flags(load.info.parent_pipeline_id);
-                (&mut load.load_data, *flags)
-            },
-            // <https://html.spec.whatwg.org/multipage/#the-rules-for-choosing-a-navigable>
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
-                let mut flags = request.load_data.creation_sandboxing_flag_set;
-                let opener = self.sandboxing_flags(request.opener_pipeline_id);
-                if opener.contains(
-                    SandboxingFlagSet::SANDBOX_PROPOGATES_TO_AUXILIARY_BROWSING_CONTEXTS_FLAG,
-                ) {
-                    flags |= opener;
-                }
-                (&mut request.load_data, flags)
+                (&mut load.load_data, *flags, true)
             },
             _ => return,
         };
@@ -525,12 +520,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 self.sandboxing_flags(parent.id)
             },
             Some(parent) => self.sandboxing_flags(parent.id) | self.sandboxing_flags(page),
-            // A window keeps the flags that it was opened with, but not those of its last page.
-            None if pipeline.browsing_context_id == pipeline.webview_id => self
-                .webviews
-                .get(&pipeline.webview_id)
-                .map(|webview| webview.popup_sandboxing_flags)
-                .unwrap_or_default(),
+            // A tab doesn't keep the flags of its last page.
+            None if pipeline.browsing_context_id == pipeline.webview_id => {
+                SandboxingFlagSet::empty()
+            },
             None => self.sandboxing_flags(page),
         }
     }
@@ -553,7 +546,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         const OTHER_TAB: &str = "it's about a page in a tab that it has nothing to do with";
         const NOT_USED: &str = "this is turned off";
         const NO_SIZE: &str = "a frame can't have this size";
-        const NOT_EMPTY: &str = "new frames and windows start with an empty page";
+        const NOT_EMPTY: &str = "new frames start with an empty page";
 
         let can_see_page = |page: &PipelineId| self.can_see_page(event_loop_id, *page);
         let can_see_frame = |frame: &BrowsingContextId| {
@@ -589,9 +582,6 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::FocusRemoteBrowsingContext(..)
             | ScriptToConstellationMessage::ForwardKeyboardScroll(..) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
-                Some(request.opener_pipeline_id)
-            },
             _ => None,
         };
         ensure(
@@ -654,14 +644,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 )?;
                 check_load(&load.load_data)
             },
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
-                ensure(owns(request.opener_pipeline_id), OTHER_PAGE)?;
-                ensure(
-                    is_tab_of(request.opener_pipeline_id, request.opener_webview_id),
-                    OTHER_TAB,
-                )?;
-                ensure(starts_empty(&request.load_data), NOT_EMPTY)?;
-                check_load(&request.load_data)
+            // Everybody would wait for the thread of the window here, which always says no.
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(_) => {
+                Err("pages can't open windows in this browser")
             },
             ScriptToConstellationMessage::RemoveIFrame(frame, _) => ensure(
                 self.browsing_contexts.get(frame).is_none_or(|frame| {
@@ -1157,7 +1142,7 @@ fn origin_of_page(page: &Pipeline) -> ImmutableOrigin {
     }
 }
 
-/// Whether a load is the empty page that every frame and window starts with.
+/// Whether a load is the empty page that every frame starts with.
 fn starts_empty(load_data: &LoadData) -> bool {
     load_data.url.as_str() == "about:blank" && load_data.js_eval_result.is_none()
 }

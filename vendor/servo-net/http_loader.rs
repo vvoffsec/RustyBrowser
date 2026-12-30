@@ -175,7 +175,7 @@ impl HttpState {
 
         // Only a page of its own can ask the person. A frame could load again and again, and learn
         // how busy the window is.
-        if request.destination != Destination::Document {
+        if request.mode != RequestMode::Navigate || request.destination != Destination::Document {
             return None;
         }
 

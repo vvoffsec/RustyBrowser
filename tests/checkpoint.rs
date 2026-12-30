@@ -14,6 +14,8 @@ mod blob_tokens;
 mod broadcastchannel;
 #[path = "../vendor/servo-constellation/claims.rs"]
 mod claims;
+#[path = "../vendor/servo-constellation/connections.rs"]
+mod connections;
 #[path = "../vendor/servo-constellation/display_lists.rs"]
 mod display_lists;
 #[path = "../vendor/servo-constellation/embedder_messages.rs"]

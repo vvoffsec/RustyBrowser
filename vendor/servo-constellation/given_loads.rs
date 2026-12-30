@@ -22,6 +22,7 @@ use servo_base::id::PipelineId;
 use servo_constellation_traits::{LoadData, LoadOrigin};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 
+use crate::connections::{Answered, from_answer};
 use crate::page_loads::{follow, form_may_go_to};
 use crate::private_answers::cannot_be_shown;
 use crate::site::{Site, is_blank_or_srcdoc};
@@ -36,6 +37,8 @@ struct Loads {
     /// The pages that don't have the origin of their address, because their server put them into a
     /// sandbox, or because the browser shows a page of its own instead of them.
     sandboxed: HashSet<PipelineId>,
+    /// The pages that came encrypted.
+    encrypted: HashMap<PipelineId, Answered>,
 }
 
 struct GivenLoad {
@@ -90,11 +93,17 @@ impl GivenLoads {
         let mut loads = self.loads();
         loads.running.remove(&page);
         loads.sandboxed.remove(&page);
+        loads.encrypted.remove(&page);
     }
 
     /// Whether this page has an origin of its own because of the server's answer.
     pub(crate) fn is_sandboxed(&self, page: PipelineId) -> bool {
         self.loads().sandboxed.contains(&page)
+    }
+
+    /// How this page came here, if it was encrypted.
+    pub(crate) fn connection(&self, page: PipelineId) -> Option<Answered> {
+        self.loads().encrypted.get(&page).cloned()
     }
 
     /// Makes `request` the one for the page that it says it's for.
@@ -115,9 +124,11 @@ impl GivenLoads {
         let FetchResponseMsg::ProcessResponse(_, answer) = message else {
             return;
         };
-        let is_sandboxed = answer
+        // The browser shows a page of its own instead.
+        let is_replaced = answer
             .as_ref()
-            .is_ok_and(|answer| is_put_into_sandbox(answer) || cannot_be_shown(answer.metadata()));
+            .is_ok_and(|answer| cannot_be_shown(answer.metadata()));
+        let is_sandboxed = is_replaced || answer.as_ref().is_ok_and(is_put_into_sandbox);
         let mut loads = self.loads();
         let Some(load) = loads.running.get_mut(&page) else {
             return;
@@ -133,6 +144,12 @@ impl GivenLoads {
             loads.running.remove(&page);
             if is_sandboxed {
                 loads.sandboxed.insert(page);
+            }
+            if let Ok(answer) = answer
+                && !is_replaced
+                && let Some(answered) = from_answer(answer.metadata())
+            {
+                loads.encrypted.insert(page, answered);
             }
             return;
         };
@@ -306,10 +323,12 @@ mod tests {
 
     use http::HeaderValue;
     use http::header::{CONTENT_SECURITY_POLICY_REPORT_ONLY, CONTENT_TYPE, HeaderName};
-    use net_traits::Metadata;
+    use net_traits::{Metadata, ServoNamedGroup, TlsSecurityInfo};
+    use rustls::NamedGroup;
     use servo_base::id::TEST_PIPELINE_ID;
 
     use super::*;
+    use crate::connections::Connection;
 
     const RULES: HeaderName = CONTENT_SECURITY_POLICY;
 
@@ -384,6 +403,68 @@ mod tests {
             assert!(has_own_origin(&[(CONTENT_TYPE, unknown)]), "{unknown}");
         }
         assert!(has_own_origin(&[(RULES, "sandbox")]));
+    }
+
+    #[test]
+    fn the_network_says_how_a_page_came() {
+        let connection = |answers: Vec<Result<FetchMetadata, NetworkError>>| {
+            let loads = GivenLoads::default();
+            let address = ServoUrl::parse("https://a.example").unwrap();
+            let load_data = LoadData::new_for_new_unrelated_webview(address);
+            loads.give(TEST_PIPELINE_ID, &load_data);
+            for answer in answers {
+                let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
+                loads.answered(TEST_PIPELINE_ID, &answer);
+            }
+            let connection = loads.connection(TEST_PIPELINE_ID);
+            loads.forget(TEST_PIPELINE_ID);
+            assert_eq!(loads.connection(TEST_PIPELINE_ID), None);
+            connection.map(|(url, connection)| (url.to_string(), connection))
+        };
+        let over = |address: &str, group: Option<NamedGroup>| {
+            let mut answer = Metadata::default(ServoUrl::parse(address).unwrap());
+            answer.tls_security_info = Some(TlsSecurityInfo {
+                kea_group_name: group.map(ServoNamedGroup),
+                ..Default::default()
+            });
+            answer
+        };
+        let page = |answer| vec![Ok(FetchMetadata::Unfiltered(answer))];
+        let address = "https://a.example/";
+
+        for (group, expected) in [
+            (Some(NamedGroup::X25519MLKEM768), Connection::PostQuantum),
+            (Some(NamedGroup::secp256r1MLKEM768), Connection::PostQuantum),
+            (
+                Some(NamedGroup::secp384r1MLKEM1024),
+                Connection::PostQuantum,
+            ),
+            (Some(NamedGroup::X25519), Connection::Encrypted),
+            (Some(NamedGroup::Unknown(0x6399)), Connection::Encrypted),
+            (None, Connection::Encrypted),
+        ] {
+            let found = connection(page(over(address, group)));
+            assert_eq!(found, Some((address.to_owned(), expected)), "{group:?}");
+        }
+
+        // Without encryption, or with a page that the browser made.
+        let best = Some(NamedGroup::X25519MLKEM768);
+        let plain = Metadata::default(ServoUrl::parse(address).unwrap());
+        assert_eq!(connection(page(plain)), None);
+        assert_eq!(connection(page(over("http://a.example/", best))), None);
+        let error = Err(NetworkError::ConnectionFailure);
+        assert_eq!(connection(vec![error]), None);
+        let mut unknown = over(address, best);
+        unknown.headers = answer(&[(CONTENT_TYPE, "application/pdf")])
+            .metadata()
+            .headers
+            .clone();
+        assert_eq!(connection(page(unknown)), None);
+
+        // Only the last server counts.
+        let mut redirect = over(address, best);
+        redirect.location_url = Some(Ok(ServoUrl::parse("https://b.example/").unwrap()));
+        assert_eq!(connection(page(redirect)), None);
     }
 
     #[test]

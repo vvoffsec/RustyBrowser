@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 use content_security_policy::{CspList, PolicyDisposition, PolicySource};
 use embedder_traits::{EventLoopWaker, GenericEmbedderProxy};
 use headers::{HeaderMapExt, SecWebsocketAccept, SecWebsocketKey};
-use http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, RANGE, TRANSFER_ENCODING};
+use http::header::{
+    AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH, RANGE, TRANSFER_ENCODING,
+};
 use http::{HeaderMap, HeaderValue, Method, Response};
 use ipc_channel::ipc::{self, IpcReceiver};
 use ipc_channel::router::ROUTER;
@@ -186,6 +188,8 @@ fn request(port: u16, path: &str, site: &str) -> RequestBuilder {
 /// What a page gets to see.
 #[derive(Default)]
 struct Answer {
+    /// How the encryption of the connection was agreed on.
+    key_exchange: Option<NamedGroup>,
     is_ok: bool,
     headers: HeaderMap,
     length: usize,
@@ -198,6 +202,8 @@ fn start(request: RequestBuilder) -> Receiver<Answer> {
         FetchResponseMsg::ProcessResponse(_, Ok(metadata)) => {
             let headers = metadata.metadata().headers.clone();
             answer.headers = headers.map(|headers| headers.into_inner()).unwrap();
+            let tls = metadata.metadata().tls_security_info.as_ref();
+            answer.key_exchange = tls.and_then(|tls| Some(tls.kea_group_name.as_ref()?.0));
         }
         FetchResponseMsg::ProcessResponseChunk(_, chunk) => answer.length += chunk.len(),
         FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
@@ -898,6 +904,14 @@ async fn answer_securely(
                 .status(401)
                 .header("WWW-Authenticate", question)
         }
+        "/kept" => Response::builder().header("Cache-Control", "max-age=1000"),
+        "/checked" => {
+            let is_known = head.headers.contains_key(IF_NONE_MATCH);
+            Response::builder()
+                .status(if is_known { 304 } else { 200 })
+                .header("Cache-Control", "no-cache")
+                .header("ETag", "\"1\"")
+        }
         _ => Response::builder(),
     };
     let _ = requests.send(SecureRequest {
@@ -992,6 +1006,24 @@ fn connections_are_post_quantum_if_the_server_can() {
         let handshake = requests.recv_timeout(LONG).unwrap().handshake;
         assert_eq!(handshake.key_exchange, expected);
         assert!(handshake.is_post_quantum_ready, "{expected:?}");
+    }
+}
+
+/// The address bar shows it, also for a page that comes from the web cache.
+#[test]
+fn the_web_cache_knows_how_an_answer_came() {
+    for (path, asked) in [("kept", 1), ("checked", 2)] {
+        let (port, requests) = serve_securely();
+        for _ in 0..2 {
+            let request = secure_request(port, "", path, SITE).method(Method::GET);
+            let answer = start(request).recv_timeout(LONG).unwrap();
+            assert_eq!(
+                answer.key_exchange,
+                Some(NamedGroup::X25519MLKEM768),
+                "{path}"
+            );
+        }
+        assert_eq!(requests.try_iter().count(), asked, "{path}");
     }
 }
 

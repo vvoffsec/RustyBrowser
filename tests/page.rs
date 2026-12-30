@@ -5716,6 +5716,63 @@ fn a_frame_cannot_tell_whether_the_page_around_it_moves() {
     assert_eq!(said, ["same-clock", "same-time"]);
 }
 
+/// The window has no dialogs, menus or pickers yet, and never opens another one. A page hears that at
+/// once, and goes on.
+#[test]
+#[ignore = "opens a browser window"]
+fn dialogs_and_new_windows_end_at_once() {
+    let said = say_in_order(
+        "dialogs",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<script>SAY
+            onload = () => {
+                alert("a");
+                say(`${confirm("a")}-${prompt("a")}-${open("/next")}`);
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["false-null-null"]);
+}
+
+/// The browser has no menus yet, so one closes at once, and can be opened again.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_menu_closes_at_once() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<body style="margin: 0"><select style="width: 100vw; height: 100vh"><option>a
+        <option selected>b</select><script>SAY
+        const menu = document.querySelector("select");
+        let clicks = 0;
+        onmouseup = async () => {
+            await wait(300);
+            document.title = `click ${++clicks}: ${menu.matches(":open")} ${menu.value}`;
+        };
+        // Servo forgets a menu that gets the focus with the click, and it then stays `:open`.
+        onload = () => {
+            menu.focus();
+            say("end");
+        };</script>"#,
+    )];
+    say_and_look("menu", pages, |browser| {
+        let titles = Titles::new(browser);
+        for i in 1..=2 {
+            click(browser, 300, 300);
+            let seen = titles.wait_for(|seen| seen.contains(&format!("click {i}")));
+            let is_closed = seen
+                .last()
+                .is_some_and(|seen| seen.contains(&format!("click {i}: false b")));
+            assert!(is_closed, "{seen:?}");
+        }
+    });
+}
+
 /// A page would have to ask the thread of the window for more, and could time the answers.
 #[test]
 #[ignore = "opens a browser window"]

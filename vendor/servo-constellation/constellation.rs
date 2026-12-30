@@ -163,7 +163,7 @@ use servo_canvas_traits::ConstellationCanvasMsg;
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
 use servo_constellation_traits::{
-    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, BroadcastChannelMsg,
+    BroadcastChannelMsg,
     ConstellationInterest, EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo,
     IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LoadOrigin, LogEntry, MessagePortMsg,
     NavigationHistoryBehavior, PaintMetricEvent, PortMessageTask, PortTransferInfo,
@@ -190,6 +190,7 @@ use crate::browsingcontext::{
     NewBrowsingContextInfo,
 };
 use crate::claims::Claims;
+use crate::connections;
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
 use crate::embedder_messages::PersonInput;
 use crate::event_loop::EventLoop;
@@ -1945,9 +1946,8 @@ where
             ScriptToConstellationMessage::ScriptNewIFrame(load_info) => {
                 self.handle_script_new_iframe(load_info);
             },
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info) => {
-                self.handle_script_new_auxiliary(load_info);
-            },
+            // Always refused before, see `page_messages.rs`.
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(_) => {},
             ScriptToConstellationMessage::ChangeRunningAnimationsState(animation_state) => {
                 self.handle_change_running_animations_state(source_pipeline_id, animation_state)
             },
@@ -3895,9 +3895,6 @@ where
             TargetSnapshotParams::default(),
             None,
         );
-
-        self.system_font_service
-            .prefetch_font_keys_for_painter(PainterId::from(webview_id));
     }
 
     /// Opens a page in a new tab instead of the first one, which `change` stands for.
@@ -3956,6 +3953,7 @@ where
         // hide its tab in a tabbed browser).
         self.constellation_to_embedder_proxy
             .send(ConstellationToEmbedderMsg::WebViewClosed(webview_id));
+        connections::show(webview_id, None);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
@@ -4255,141 +4253,6 @@ where
             is_parent_secure,
             parent_upgrade_insecure_navigations_set,
         );
-    }
-
-    #[servo_tracing::instrument(skip_all)]
-    fn handle_script_new_auxiliary(&mut self, load_info: AuxiliaryWebViewCreationRequest) {
-        let AuxiliaryWebViewCreationRequest {
-            load_data,
-            opener_webview_id,
-            opener_pipeline_id,
-            response_sender,
-        } = load_info;
-
-        let Some(browsing_context_group) =
-            self.browsing_context_group_for_webview_id(&opener_webview_id)
-        else {
-            warn!("Opener WebView ({opener_webview_id:?}) not found for new auxiliary WebView");
-            let _ = response_sender.send(None);
-            return;
-        };
-
-        let Some((webview_id_sender, webview_id_receiver)) = generic_channel::channel() else {
-            warn!("Failed to create channel");
-            let _ = response_sender.send(None);
-            return;
-        };
-        self.constellation_to_embedder_proxy
-            .send(ConstellationToEmbedderMsg::AllowOpeningWebView(
-                opener_webview_id,
-                webview_id_sender,
-            ));
-        let NewWebViewDetails {
-            webview_id: new_webview_id,
-            viewport_details,
-            user_content_manager_id,
-        } = match webview_id_receiver.recv() {
-            Ok(Some(new_webview_details)) => new_webview_details,
-            Ok(None) | Err(_) => {
-                let _ = response_sender.send(None);
-                return;
-            },
-        };
-        let new_browsing_context_id = BrowsingContextId::from(new_webview_id);
-
-        let (script_sender, opener_browsing_context_id) =
-            match self
-                .pipelines
-                .get(&opener_pipeline_id)
-                .filter(|pipeline| !pipeline.is_closing)
-            {
-                Some(pipeline) => {
-                    self.claims.add_new_tab(
-                        pipeline.event_loop.id(),
-                        pipeline.webview_id,
-                        new_webview_id,
-                    );
-                    (pipeline.event_loop.clone(), pipeline.browsing_context_id)
-                },
-                None => {
-                    return warn!(
-                        "{}: Auxiliary loaded url in closed iframe pipeline",
-                        opener_pipeline_id
-                    );
-                },
-            };
-        let (is_opener_private, is_opener_secure, opener_upgrade_insecure_navigations_set) =
-            match self.browsing_contexts.get(&opener_browsing_context_id) {
-                Some(ctx) => (
-                    ctx.is_private,
-                    ctx.inherited_secure_context,
-                    ctx.upgrade_insecure_navigations_set.clone(),
-                ),
-                None => {
-                    return warn!(
-                        "{}: New auxiliary {} loaded in closed opener browsing context",
-                        opener_browsing_context_id, new_browsing_context_id,
-                    );
-                },
-            };
-        let new_pipeline_id = PipelineId::new();
-        self.paint_rules
-            .page_opened(new_pipeline_id, script_sender.id(), new_webview_id, None);
-        let sandboxing_flags = load_data.creation_sandboxing_flag_set;
-        let mut pipeline = Pipeline::new_already_spawned(
-            new_pipeline_id,
-            new_browsing_context_id,
-            new_webview_id,
-            Some(opener_browsing_context_id),
-            script_sender,
-            self.paint_proxy.clone(),
-            // New auxiliary WebViews start out as visible. The embedder can still
-            // hide it with an explicit call to `WebView::hide()` in which case a
-            // followup message will arrive to the Constellation to hide it.
-            false, /* hidden */
-            load_data,
-        );
-        pipeline.target_snapshot_params.sandboxing_flags = sandboxing_flags;
-        let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
-            new_webview_id,
-            new_pipeline_id,
-            user_content_manager_id,
-        }));
-
-        assert!(!self.pipelines.contains_key(&new_pipeline_id));
-        self.pipelines.insert(new_pipeline_id, pipeline);
-
-        let mut new_webview = ConstellationWebView::new(
-            new_webview_id,
-            browsing_context_group,
-            new_browsing_context_id,
-            user_content_manager_id,
-        );
-
-        // Inherit the opener's theme, which is also what script does. This
-        // ensures that the two states are in sync.
-        let opener_theme = self
-            .webviews
-            .get(&opener_webview_id)
-            .map_or(Theme::Light, |webview| webview.theme());
-        new_webview.set_theme(opener_theme);
-        new_webview.popup_sandboxing_flags = sandboxing_flags;
-
-        // Per <https://html.spec.whatwg.org/multipage/#initialize-the-navigable>
-        // we want to set the session history entry directly instead of adding
-        // a pending operation.
-        self.webviews.insert(new_webview_id, new_webview);
-        self.new_browsing_context(
-            new_browsing_context_id,
-            new_webview_id,
-            new_pipeline_id,
-            None,
-            viewport_details,
-            is_opener_private,
-            is_opener_secure,
-            opener_upgrade_insecure_navigations_set,
-        );
-        self.set_frame_tree_for_webview(new_webview_id);
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -4734,13 +4597,15 @@ where
         let url = navigation.load_data.url.clone();
         let is_initial_about_blank = navigation.load_data.is_initial_about_blank;
         // A page can load such addresses again and again, and would learn from the time until the
-        // window's thread answers what other sites do. `src/policy.rs` always allows them. Only what
+        // window's thread answers what other sites do. This is what `src/policy.rs` says too. Only what
         // the person has chosen in a tab still waits, because the page may name a newer address right
         // after that, and only the last one may use the choice.
-        let is_always_allowed = match url.scheme() {
-            "http" | "https" | "blob" | "data" => true,
-            "about" => matches!(url.path(), "blank" | "srcdoc"),
-            _ => false,
+        let answer = match url.scheme() {
+            "http" | "https" | "blob" | "data" => Some(true),
+            "about" => Some(matches!(url.path(), "blank" | "srcdoc")),
+            // Only the window knows which file the person has opened.
+            "file" => None,
+            _ => Some(false),
         };
         let is_choice = navigation.load_data.has_transient_activation
             && self.pipelines.get(&source_id).is_some_and(|page| {
@@ -4749,8 +4614,13 @@ where
         self.pending_approval_navigations
             .insert(source_id, navigation);
 
-        if is_initial_about_blank || is_always_allowed && !is_choice {
+        if is_initial_about_blank {
             self.handle_allow_navigation_response(source_id, true);
+        } else if let Some(is_allowed) = answer.filter(|_| !is_choice) {
+            if !is_allowed {
+                warn!("Blocked a navigation to {}:", url.scheme());
+            }
+            self.handle_allow_navigation_response(source_id, is_allowed);
         } else {
             // Allow the embedder to handle the url itself
             self.constellation_to_embedder_proxy.send(
@@ -6394,15 +6264,22 @@ where
             return warn!("{webview_id}: The history changed after the tab closed");
         };
         let history = &webview.session_history;
-        let shown = (page.url.clone(), history.past.len(), history.future.len());
+        let answered = page.event_loop.given_loads().connection(page.id);
+        let shown = (
+            page.url.clone(),
+            history.past.len(),
+            history.future.len(),
+            answered.as_ref().map(|(_, connection)| *connection),
+        );
         if webview.shown_history.as_ref() == Some(&shown) {
             return;
         }
         webview.shown_history = Some(shown.clone());
+        connections::show(webview_id, answered);
 
         // The window copies all of this each time, and pages can change the history very often. It
         // only uses the current address, and how many entries there are before and after it.
-        let (url, past, future) = shown;
+        let (url, past, future, _) = shown;
         let blank = ServoUrl::parse("about:blank").expect("this address is valid");
         let mut entries = vec![blank; past + 1 + future];
         entries[past] = url;

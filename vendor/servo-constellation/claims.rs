@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
+use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId};
 
 use servo_url::ImmutableOrigin;
 use uuid::Uuid;
@@ -59,8 +59,6 @@ struct Lists {
     origins: HashMap<ScriptEventLoopId, HashSet<ImmutableOrigin>>,
     /// The files, the processes that made them, and whether they are of these origins.
     files: HashMap<Uuid, (ScriptEventLoopId, bool)>,
-    /// Tabs that a process has just opened from another tab.
-    new_tabs: HashSet<(ScriptEventLoopId, WebViewId, WebViewId)>,
 }
 
 impl Claims {
@@ -144,9 +142,6 @@ impl Claims {
         lists
             .namespaces
             .retain(|_, process| running.contains(process));
-        lists
-            .new_tabs
-            .retain(|(process, ..)| running.contains(process));
     }
 
     /// Notes that `owner` keeps a state under this id. Returns the states that have to go to
@@ -219,26 +214,6 @@ impl Claims {
             .map(|(id, _)| id)
             .collect()
     }
-
-    /// Notes that a page of `process` in the tab `opener` has opened the tab `new`.
-    pub(crate) fn add_new_tab(
-        &self,
-        process: ScriptEventLoopId,
-        opener: WebViewId,
-        new: WebViewId,
-    ) {
-        self.lists().new_tabs.insert((process, opener, new));
-    }
-
-    /// Whether `process` has opened the tab `new` from `opener`. It's only true once.
-    pub(crate) fn take_new_tab(
-        &self,
-        process: ScriptEventLoopId,
-        opener: WebViewId,
-        new: WebViewId,
-    ) -> bool {
-        self.lists().new_tabs.remove(&(process, opener, new))
-    }
 }
 
 impl Lists {
@@ -251,7 +226,7 @@ impl Lists {
 
 #[cfg(test)]
 mod tests {
-    use servo_base::id::{Index, TEST_WEBVIEW_ID};
+    use servo_base::id::Index;
     use servo_url::ServoUrl;
 
     use super::*;
@@ -359,16 +334,5 @@ mod tests {
             set(3, MOST_STATE_BYTES).map(|given_up| given_up.len()),
             Some(MOST_STATES - 1)
         );
-    }
-
-    #[test]
-    fn a_new_tab_is_only_new_once() {
-        let claims = Claims::default();
-        let (process, other) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
-        let tab = TEST_WEBVIEW_ID;
-        claims.add_new_tab(process, tab, tab);
-        assert!(!claims.take_new_tab(other, tab, tab));
-        assert!(claims.take_new_tab(process, tab, tab));
-        assert!(!claims.take_new_tab(process, tab, tab));
     }
 }
