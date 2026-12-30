@@ -20,6 +20,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Window, WindowId};
 
+use crate::pace::Pace;
 use crate::{input, lifetime, policy, shown_text};
 
 /// Sent to the window's event loop when Servo has work to do there.
@@ -47,8 +48,9 @@ pub struct App {
 }
 
 struct Browser {
-    window: Window,
+    window: Rc<Window>,
     rendering_context: Rc<WindowRenderingContext>,
+    pace: Rc<Pace>,
     servo: Servo,
     webview: RefCell<Option<WebView>>,
     start_url: Url,
@@ -73,11 +75,14 @@ impl Browser {
         let window = event_loop
             .create_window(Window::default_attributes().with_title("RustyBrowser"))
             .expect("could not create the window");
+        let window = Rc::new(window);
+        let pace = Rc::new(Pace::of(window.clone()));
         let rendering_context = Rc::new(
-            WindowRenderingContext::new(
+            WindowRenderingContext::new_with_refresh_driver(
                 event_loop.display_handle().expect("no display handle"),
                 window.window_handle().expect("no window handle"),
                 window.inner_size(),
+                pace.clone(),
             )
             .expect("could not set up drawing for the window"),
         );
@@ -106,6 +111,7 @@ impl Browser {
         let browser = Rc::new(Self {
             window,
             rendering_context,
+            pace,
             servo,
             webview: RefCell::new(None),
             start_url: start_url.clone(),
@@ -244,6 +250,7 @@ impl ApplicationHandler<Wake> for App {
             return;
         };
 
+        browser.pace.hear(&event);
         match event {
             WindowEvent::CloseRequested => {
                 // The page and the browser refer to each other, so release the page first.

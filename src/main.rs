@@ -3,6 +3,7 @@
 mod app;
 mod input;
 mod lifetime;
+mod pace;
 mod policy;
 mod sandbox;
 mod shown_text;
