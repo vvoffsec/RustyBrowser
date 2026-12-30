@@ -203,6 +203,19 @@ fn an_address_is_typed_and_opened() {
 }
 
 #[test]
+fn a_long_address_is_edited_from_its_start() {
+    let address = format!("http://evil.test/{}/https://bank.test/", "a".repeat(500));
+    let mut stage = Stage::new(&address);
+    stage.click(FIELD, PointerButton::Primary);
+    let texts = stage.settle();
+    let typed = find(&texts, &address);
+    assert!(typed.clip.x_range().contains(typed.rect.left()));
+    // All of it is selected.
+    stage.write("a.b");
+    assert_eq!(stage.press(Key::Enter), [Order::Open("a.b".into())]);
+}
+
+#[test]
 fn keys_go_to_the_field_right_after_the_click() {
     let mut stage = Stage::new("https://example.com/");
     let press = Event::PointerButton {

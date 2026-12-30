@@ -345,27 +345,18 @@ impl Document {
     fn write_content_to_the_clipboard(&self, drag_data_store: &DragDataStore) {
         // Step 1
         if drag_data_store.list_len() > 0 {
-            // Step 1.1 Clear the clipboard.
-            self.send_to_embedder(EmbedderMsg::ClearClipboard(self.webview_id()));
-            // Step 1.2
-            for item in drag_data_store.iter_item_list() {
-                match item {
-                    Kind::Text { data, .. } => {
-                        // Step 1.2.1.1 Ensure encoding is correct per OS and locale conventions
-                        // Step 1.2.1.2 Normalize line endings according to platform conventions
-                        // Step 1.2.1.3
-                        self.send_to_embedder(EmbedderMsg::SetClipboardText(
-                            self.webview_id(),
-                            data.to_string(),
-                        ));
-                    },
-                    Kind::File { .. } => {
-                        // Step 1.2.2 If data is of a type listed in the mandatory data types list, then
-                        // Step 1.2.2.1 Place part on clipboard with the appropriate OS clipboard format description
-                        // Step 1.2.3 Else this is left to the implementation
-                    },
-                }
-            }
+            // Only plain text can be put there so far.
+            let text = drag_data_store.iter_item_list().find_map(|item| match item {
+                Kind::Text { data, type_ } if *type_ == "text/plain" => Some(data.to_string()),
+                _ => None,
+            });
+            // Step 1.1 Clear the clipboard. New text does that too, and on X11 it would get lost if
+            // it came right after an order to clear.
+            // Step 1.2.1.3
+            self.send_to_embedder(match text {
+                Some(text) => EmbedderMsg::SetClipboardText(self.webview_id(), text),
+                None => EmbedderMsg::ClearClipboard(self.webview_id()),
+            });
         } else {
             // Step 2.1
             if drag_data_store.clear_was_called {

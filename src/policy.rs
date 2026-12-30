@@ -24,9 +24,12 @@ fn is_address(input: &str, url: &Url) -> bool {
     if names_scheme {
         return true;
     }
-    // An email address, for example.
-    if input.contains(char::is_whitespace) || !url.username().is_empty() {
+    if input.contains(char::is_whitespace) {
         return false;
+    }
+    if !url.username().is_empty() {
+        // Without a password it's an email address, for example. A password isn't for the search engine.
+        return url.password().is_some() && url.username() != "mailto";
     }
     let host = input.split(['/', '?', '#']).next().unwrap_or_default();
     match url.host() {
@@ -54,6 +57,14 @@ pub fn parse_address(input: &str) -> Result<Url, url::ParseError> {
         }
         // `localhost:8000` and `example.com:8080` parse as a scheme followed by a path.
         Ok(url) if url.has_host() || matches!(url.scheme(), "about" | "data" | "file") => Ok(url),
+        // Its scheme isn't the name of a server.
+        parsed
+            if input
+                .split_once(':')
+                .is_some_and(|(_, rest)| rest.starts_with("//")) =>
+        {
+            Err(parsed.err().unwrap_or(url::ParseError::EmptyHost))
+        }
         _ => Url::parse(&format!("https://{input}")),
     }
 }
@@ -99,6 +110,10 @@ mod tests {
             "what is example.com",
             "either/or both",
             "someone@example.com",
+            "mailto:someone@example.com",
+            "http://exa mple.com/",
+            "http://:80/a",
+            "resource:///a",
             "1.5",
             "end.",
             "note:",
@@ -127,6 +142,9 @@ mod tests {
             ("localhost", "https://localhost/"),
             ("127.0.0.1", "https://127.0.0.1/"),
             ("[::1]:80", "https://[::1]:80/"),
+            // The search engine must not get the password.
+            ("me:secret@example.com/a", "https://me:secret@example.com/a"),
+            ("me:secret@printer", "https://me:secret@printer/"),
             ("about:blank", "about:blank"),
             ("file:///tmp/a.html", "file:///tmp/a.html"),
         ] {

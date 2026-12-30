@@ -130,7 +130,9 @@ impl View {
             ""
         };
         let mut state = TextEditState::default();
-        let all = CCursorRange::select_all_str(text);
+        // The field shows the place of the caret. The start of a long address says where it leads.
+        let mut all = CCursorRange::select_all_str(text);
+        std::mem::swap(&mut all.primary, &mut all.secondary);
         state.cursor.set_char_range(Some(all));
         state.store(&self.context, field());
         self.context

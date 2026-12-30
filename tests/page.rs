@@ -6413,6 +6413,48 @@ fn the_newest_address_opens_while_others_still_load() {
     });
 }
 
+/// Each page copies the address of the other one in its own way, also right after the last copy.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn what_a_page_copies_can_be_pasted_into_the_bar() {
+    let html = "Content-Type: text/html";
+    let page = |name: &str, next: &str, last: &str| {
+        format!(
+            r#"<title>{name}</title><script>SAY
+            oncopy = event => {{
+                event.preventDefault();
+                event.clipboardData.setData("text/plain", "NEAR{next}");
+                event.clipboardData.setData("text/html", "<b>not this</b>");
+            }};
+            onload = () => say("{last}");</script>"#
+        )
+        .leak() as &str
+    };
+    let pages = vec![
+        ("/", html, page("one", "/two", "end")),
+        ("/one", html, page("one", "/two", "one")),
+        ("/two", html, page("two", "/one", "two")),
+    ];
+    say_and_look("tabs-copies", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        for name in ["two", "one", "two"] {
+            write(browser, CONTROL, "c");
+            // The page does this in its own time.
+            std::thread::sleep(Duration::from_millis(500));
+            write(browser, CONTROL, "l");
+            write(browser, CONTROL, "v");
+            write(browser, &[], "\n");
+            let seen = titles.wait_for(|seen| seen.contains(&format!("] {name}")));
+            let is_there = seen
+                .last()
+                .is_some_and(|seen| seen.contains(&format!("] {name}")));
+            assert!(is_there, "{name}: {seen:?}");
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    });
+}
+
 /// The bar must not wait forever for something that isn't a page, such as a file to download.
 #[test]
 #[ignore = "opens a browser window"]
