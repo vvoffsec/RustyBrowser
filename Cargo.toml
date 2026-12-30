@@ -97,6 +97,7 @@ servo-net = { path = "vendor/servo-net" }
 servo-paint = { path = "vendor/servo-paint" }
 servo-script = { path = "vendor/servo-script" }
 surfman = { path = "vendor/surfman" }
+webrender = { path = "vendor/webrender" }
 
 [profile.dev]
 debug = "line-tables-only"
