@@ -738,7 +738,7 @@ impl<S: Surroundings> Session<S> {
         self.not_all_paused()?;
         // Also without `ask`. Otherwise the time that it takes would tell a website whether there is
         // something for another one, and the person sees no question any more.
-        if self.sign_ins_wait && self.sign_ins.is_none() {
+        if self.sign_ins_wait {
             return Err(Reason::Paused);
         }
         let now = self.surroundings.time().steady;
@@ -1146,9 +1146,6 @@ impl<S: Surroundings> Session<S> {
     /// Opens only the sign-ins, because the person was asked about nothing else. If they are open
     /// already, this makes sure that the person is here.
     fn unlock_sign_ins(&mut self, page: &Page, question: &Question) -> Outcome<()> {
-        if self.sign_ins_wait {
-            return Err(Reason::Paused);
-        }
         self.may_ask(page)?;
         // Until it has worked.
         self.sign_ins_wait = true;

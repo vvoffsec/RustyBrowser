@@ -170,7 +170,7 @@ impl Vault {
 }
 
 impl SignIns for &'static Vault {
-    fn load(&self, domain: &str) -> Load {
+    fn load(&self, domain: &str, may_ask: bool) -> Load {
         let site = site(domain);
         let Some(mut turn) = self.turn() else {
             return Load::Locked;
@@ -188,10 +188,14 @@ impl SignIns for &'static Vault {
             return Load::Nothing;
         }
         let mut asks = !sign_ins_open;
+        // This comes before anything that depends on what is saved.
+        if asks && !may_ask {
+            return Load::Locked;
+        }
         match turn.ask(&Request::MightHaveSignIn { site: site.clone() }) {
             Some(Answer::MightHaveSignIn(true)) => {}
             // It was asked about too many websites. The person can allow more.
-            Some(Answer::Refused(Reason::Locked)) => asks = true,
+            Some(Answer::Refused(Reason::Locked)) if may_ask => asks = true,
             // It doesn't keep anything for some names, such as those that end in a dot.
             Some(Answer::MightHaveSignIn(false) | Answer::Refused(Reason::Invalid)) => {
                 return Load::Nothing;

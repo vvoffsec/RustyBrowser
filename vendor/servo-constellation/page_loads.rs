@@ -107,18 +107,20 @@ fn check_request(load_data: &LoadData) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Takes out what only an honest mistake or a taken-over page can put into a load. `is_activated`
-/// says whether the person has just clicked or pressed a key in a page of the process.
+/// Takes out what only an honest mistake or a taken-over page can put into a load. `is_chosen`
+/// says whether the person has just chosen something in a page of the process, and is only asked if
+/// the page says so, or if it loads itself again.
 pub(crate) fn clean_load(
     load_data: &mut LoadData,
     site: &Site,
-    is_activated: bool,
+    is_chosen: impl FnOnce() -> bool,
     still_exists: impl Fn(PipelineId) -> bool,
 ) {
     // The page that made it can have closed in the meantime. Without it, the new page gets a
     // process of its own if it can't be in that of the page around it.
     load_data.creator_pipeline_id = load_data.creator_pipeline_id.filter(|id| still_exists(*id));
-    load_data.has_transient_activation &= is_activated;
+    let says_so = load_data.has_transient_activation || load_data.reload_navigation;
+    load_data.has_transient_activation = says_so && is_chosen();
     if let Referrer::Client(url) | Referrer::ReferrerUrl(url) = &load_data.referrer {
         let is_own = registered_domain_name(url).is_some()
             && (site.may_show(url) || site.may_use_data_of(url));
@@ -648,7 +650,7 @@ mod tests {
             let mut load_data = load("https://a.example", "https://b.example");
             load_data.referrer = Referrer::Client(url(referrer));
             load_data.creator_pipeline_id = Some(TEST_PIPELINE_ID);
-            clean_load(&mut load_data, &site, false, |_| false);
+            clean_load(&mut load_data, &site, || false, |_| false);
             // The page that made it has closed.
             assert_eq!(load_data.creator_pipeline_id, None);
             shorten_referrer(&mut load_data);
@@ -674,11 +676,25 @@ mod tests {
     #[test]
     fn a_page_cannot_make_up_a_click() {
         let site = Site::for_load(&load("https://a.example", "https://a.example"));
-        for (says_so, is_true) in [(true, true), (true, false), (false, true)] {
+        for (says_so, reloads, is_true) in [
+            (true, false, true),
+            (true, false, false),
+            (false, false, true),
+            (false, true, true),
+            (false, true, false),
+        ] {
             let mut load_data = load("https://a.example", "https://b.example");
             load_data.has_transient_activation = says_so;
-            clean_load(&mut load_data, &site, is_true, |_| true);
-            assert_eq!(load_data.has_transient_activation, says_so && is_true);
+            load_data.reload_navigation = reloads;
+            let mut is_asked = false;
+            let is_chosen = || {
+                is_asked = true;
+                is_true
+            };
+            clean_load(&mut load_data, &site, is_chosen, |_| true);
+            // Asking uses it up.
+            assert_eq!(is_asked, says_so || reloads);
+            assert_eq!(load_data.has_transient_activation, is_asked && is_true);
         }
     }
 

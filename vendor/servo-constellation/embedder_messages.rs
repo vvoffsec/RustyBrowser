@@ -56,8 +56,8 @@ pub(crate) enum Decision {
 pub(crate) struct PersonInput {
     /// The events that the process hasn't answered yet.
     events: HashMap<InputEventId, (ScriptEventLoopId, WebViewId)>,
-    /// When the person last clicked, tapped or pressed a key.
-    activations: HashMap<ScriptEventLoopId, Instant>,
+    /// When the person last chose something, if no page was opened because of it yet.
+    choices: HashMap<ScriptEventLoopId, Instant>,
     /// When the person last pressed the keys for copying or cutting.
     copies: HashMap<ScriptEventLoopId, Instant>,
     /// Each time that the person pressed the keys for pasting, until the page has pasted.
@@ -73,8 +73,8 @@ impl PersonInput {
         now: Instant,
     ) {
         self.events.insert(event.id, (to, tab));
-        if is_activation(&event.event) {
-            self.activations.insert(to, now);
+        if is_choice(&event.event) {
+            self.chose(to, now);
         }
         match clipboard_action(&event.event) {
             Some(ClipboardAction::Copy | ClipboardAction::Cut) => {
@@ -92,18 +92,31 @@ impl PersonInput {
     pub(crate) fn keep_only(&mut self, running: &HashSet<ScriptEventLoopId>) {
         self.events
             .retain(|_, (process, _)| running.contains(process));
-        self.activations
-            .retain(|process, _| running.contains(process));
+        self.choices.retain(|process, _| running.contains(process));
         self.copies.retain(|process, _| running.contains(process));
         self.pastes.retain(|(process, _)| running.contains(process));
     }
 
-    /// <https://html.spec.whatwg.org/multipage/#transient-activation>, for all pages of a process.
-    pub(crate) fn is_activated(&self, process: ScriptEventLoopId, now: Instant) -> bool {
+    pub(crate) fn chose(&mut self, process: ScriptEventLoopId, now: Instant) {
+        self.choices.insert(process, now);
+    }
+
+    /// Whether the person has just chosen something in one of the pages of a process. This is what
+    /// <https://html.spec.whatwg.org/multipage/#transient-activation> is for, but stricter, also for
+    /// the header `Sec-Fetch-User`.
+    pub(crate) fn has_chosen(&self, process: ScriptEventLoopId, now: Instant) -> bool {
         let time = pref!(dom_transient_activation_duration_ms).max(0) as u64;
-        self.activations.get(&process).is_some_and(|activated| {
-            now.saturating_duration_since(*activated) < Duration::from_millis(time)
+        self.choices.get(&process).is_some_and(|chosen| {
+            now.saturating_duration_since(*chosen) < Duration::from_millis(time)
         })
+    }
+
+    /// Each choice is good for opening one page. Otherwise a page could try many websites after one
+    /// click, and see at which ones the person is asked to unlock their sign-ins.
+    pub(crate) fn take_choice(&mut self, process: ScriptEventLoopId, now: Instant) -> bool {
+        let has_chosen = self.has_chosen(process, now);
+        self.choices.remove(&process);
+        has_chosen
     }
 
     fn may_copy(&self, process: ScriptEventLoopId, now: Instant) -> bool {
@@ -126,12 +139,15 @@ fn is_recent(pressed: Instant, now: Instant) -> bool {
     now.saturating_duration_since(pressed) < CLIPBOARD_TIME
 }
 
-/// Whether Servo's pages count this as a sign that the person wants something:
-/// <https://html.spec.whatwg.org/multipage/#activation-triggering-input-event>.
-fn is_activation(event: &InputEvent) -> bool {
+/// Whether the person may want to open something with this. Pages count all keys but Escape:
+/// <https://html.spec.whatwg.org/multipage/#activation-triggering-input-event>. But whoever writes a
+/// text doesn't choose anything with each letter or space.
+fn is_choice(event: &InputEvent) -> bool {
     match event {
         InputEvent::Keyboard(event) => {
-            event.event.state == KeyState::Down && event.event.key != Key::Named(NamedKey::Escape)
+            event.event.state == KeyState::Down
+                && event.event.key == Key::Named(NamedKey::Enter)
+                && !event.event.repeat
         }
         InputEvent::MouseButton(event) => matches!(event.action, MouseButtonAction::Down),
         InputEvent::Touch(event) => matches!(event.event_type, TouchEventType::Up),
@@ -567,16 +583,18 @@ mod tests {
     }
 
     #[test]
-    fn only_real_input_shows_that_the_person_is_there() {
+    fn only_real_input_is_a_choice_and_good_for_one_page() {
         let process = ScriptEventLoopId::new();
         let start = Instant::now();
-        let is_activated_by = |event: InputEventAndId, now| {
+        let chosen_by = |event: InputEventAndId, now| {
             let mut input = PersonInput::default();
             input.sent(process, TEST_WEBVIEW_ID, &event, start);
-            assert!(!input.is_activated(ScriptEventLoopId::new(), now));
-            input.is_activated(process, now)
+            assert!(!input.take_choice(ScriptEventLoopId::new(), now));
+            let has_chosen = input.has_chosen(process, now);
+            assert_eq!(input.take_choice(process, now), has_chosen);
+            assert!(!input.take_choice(process, now));
+            has_chosen
         };
-        assert!(!PersonInput::default().is_activated(process, start));
 
         let point = WebViewPoint::Page(Default::default());
         let mouse = |action| {
@@ -587,21 +605,32 @@ mod tests {
             let kind = TouchEvent::new(kind, TouchId(1), point, TouchPointerType::Touch);
             InputEvent::Touch(kind).into()
         };
-        let mut escape = press("a", Modifiers::empty());
-        if let InputEvent::Keyboard(event) = &mut escape.event {
-            event.event.key = Key::Named(NamedKey::Escape);
+        let named = |key| {
+            let mut event = press("a", Modifiers::empty());
+            if let InputEvent::Keyboard(event) = &mut event.event {
+                event.event.key = Key::Named(key);
+            }
+            event
+        };
+        assert!(chosen_by(named(NamedKey::Enter), start));
+        assert!(chosen_by(mouse(MouseButtonAction::Down), start));
+        assert!(chosen_by(touch(TouchEventType::Up), start));
+        assert!(!chosen_by(named(NamedKey::Escape), start));
+        let mut held = named(NamedKey::Enter);
+        if let InputEvent::Keyboard(event) = &mut held.event {
+            event.event.repeat = true;
         }
-        assert!(is_activated_by(press("a", Modifiers::empty()), start));
-        assert!(is_activated_by(mouse(MouseButtonAction::Down), start));
-        assert!(is_activated_by(touch(TouchEventType::Up), start));
-        assert!(!is_activated_by(escape, start));
-        assert!(!is_activated_by(mouse(MouseButtonAction::Up), start));
-        assert!(!is_activated_by(touch(TouchEventType::Move), start));
+        assert!(!chosen_by(held, start));
+        // Otherwise writing a text would give a page many tries.
+        assert!(!chosen_by(press("a", Modifiers::empty()), start));
+        assert!(!chosen_by(press(" ", Modifiers::empty()), start));
+        assert!(!chosen_by(mouse(MouseButtonAction::Up), start));
+        assert!(!chosen_by(touch(TouchEventType::Move), start));
 
         let click = || mouse(MouseButtonAction::Down);
         let time = Duration::from_millis(pref!(dom_transient_activation_duration_ms) as u64);
-        assert!(is_activated_by(click(), start + time / 2));
-        assert!(!is_activated_by(click(), start + time));
+        assert!(chosen_by(click(), start + time / 2));
+        assert!(!chosen_by(click(), start + time));
     }
 
     #[test]

@@ -55,13 +55,13 @@ type Answer = Box<dyn FnMut() -> Load + Send>;
 #[derive(Default)]
 struct Place {
     answers: Mutex<HashMap<String, Arc<Mutex<Answer>>>>,
-    /// The domain of each call of `load`.
-    calls: Mutex<Vec<String>>,
+    /// The domain of each call of `load`, and whether it may ask.
+    calls: Mutex<Vec<(String, bool)>>,
 }
 
 impl SignIns for Place {
-    fn load(&self, domain: &str) -> Load {
-        self.calls.lock().unwrap().push(domain.into());
+    fn load(&self, domain: &str, may_ask: bool) -> Load {
+        self.calls.lock().unwrap().push((domain.into(), may_ask));
         let answer = self.answers.lock().unwrap().get(domain).cloned();
         answer.map_or(Load::Nothing, |answer| {
             let mut answer = answer.lock().unwrap_or_else(|error| error.into_inner());
@@ -79,10 +79,16 @@ fn when_asked(domain: &str, answer: impl FnMut() -> Load + Send + 'static) {
     answers.insert(domain.into(), Arc::new(Mutex::new(answer)));
 }
 
+/// Whether each call of `load` for the domain was allowed to ask.
+fn may_ask(domain: &str) -> Vec<bool> {
+    let calls = PLACE.calls.lock().unwrap();
+    let own = calls.iter().filter(|(called, _)| called == domain);
+    own.map(|(_, may_ask)| *may_ask).collect()
+}
+
 /// How often `load` was called for the domain.
 fn calls(domain: &str) -> usize {
-    let calls = PLACE.calls.lock().unwrap();
-    calls.iter().filter(|called| *called == domain).count()
+    may_ask(domain).len()
 }
 
 type Changes = Vec<Option<Vec<u8>>>;
@@ -156,7 +162,7 @@ fn hosts_file() -> String {
         "flags", "page", "frame", "image", "lie", "socket", "redirect", "beacon", "stranger",
         "worth", "out", "deleted", "same", "failed", "waits", "expiry", "private", "once", "other",
         "gone", "panic", "full", "last", "crowd", "from", "late0", "late1", "late2", "rules",
-        "planted",
+        "planted", "chosen", "led", "slow", "main",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -268,8 +274,13 @@ fn request(host: &str, path: &str, mode: RequestMode, destination: Destination) 
         .credentials_mode(CredentialsMode::Include)
 }
 
-/// The page in a tab itself.
+/// The page in a tab itself, chosen by the person.
 fn page(host: &str, path: &str) -> RequestBuilder {
+    page_by_itself(host, path).user_activation(true)
+}
+
+/// The same if another page leads the tab there.
+fn page_by_itself(host: &str, path: &str) -> RequestBuilder {
     request(host, path, RequestMode::Navigate, Destination::Document)
 }
 
@@ -324,7 +335,9 @@ fn script_reads(url: ServoUrl) -> Option<String> {
 
 fn script_sets(url: ServoUrl, cookie: &str) {
     let cookie = ServoCookie::from_cookie_string(cookie, &url, CookieSource::HTTP).unwrap();
-    let cookie = hyper_serde::Serde(cookie.cookie);
+    let mut cookie = hyper_serde::Serde(cookie.cookie);
+    // Pages send what the script wrote, and there is no domain in it.
+    cookie.unset_domain();
     let source = CookieSource::NonHTTP;
     send(CoreResourceMsg::SetCookieForUrl(url, cookie, source, None));
 }
@@ -908,6 +921,62 @@ fn one_question_is_enough_and_holds_up_nobody_else() {
     assert_eq!(cookies_at(domain, "a"), "id=known");
     assert_eq!(cookies_at(domain, "b"), "id=known");
     assert_eq!(calls(domain), 1);
+}
+
+/// Otherwise the page that leads there could see for which websites there is something.
+#[test]
+fn only_a_page_that_was_chosen_waits_for_the_person() {
+    let (is_asked, person) = waits_for_the_person("chosen.example");
+    let chosen = start(page("chosen.example", ""));
+    is_asked.recv_timeout(LONG).unwrap();
+    let domain = "led.example";
+    when_asked(domain, || Load::Locked);
+    let led = start(page_by_itself(domain, "a"));
+    assert!(led.recv_timeout(LONG).unwrap());
+    person.send(Load::Nothing).unwrap();
+    assert!(chosen.recv_timeout(LONG).unwrap());
+
+    // The question isn't lost.
+    is_signed_in(domain);
+    assert_eq!(visit(domain, "b"), "id=known");
+    assert_eq!(may_ask(domain), [false, true]);
+    assert_eq!(may_ask("chosen.example"), [true]);
+}
+
+#[test]
+fn a_slow_answer_does_not_bring_back_what_is_gone() {
+    let domain = "slow.example";
+    let bytes = saved(domain, SIGNED_IN);
+    let (is_asked, person) = waits_for_the_person(domain);
+    let chosen = start(page(domain, "a"));
+    is_asked.recv_timeout(LONG).unwrap();
+    let same = bytes.clone();
+    when_asked(domain, move || Load::Saved(same.clone().into()));
+    let led = start(page_by_itself(domain, "out?id=;Max-Age=0"));
+    assert!(led.recv_timeout(LONG).unwrap());
+    assert_eq!(cookies_at(domain, "out"), "id=known");
+    person.send(Load::Saved(bytes.into())).unwrap();
+    assert!(chosen.recv_timeout(LONG).unwrap());
+    assert_eq!(cookies_at(domain, "a"), "");
+    assert_eq!(changes_of(domain), [None]);
+}
+
+/// The website itself always gets the one that is only for its main host.
+#[test]
+fn a_subdomain_cannot_replace_the_cookie_of_the_main_host() {
+    let domain = "main.example";
+    let subdomain = format!("www.{domain}");
+    visit(domain, "in?id=own;HttpOnly;Max-Age=1000");
+    visit(
+        &subdomain,
+        &format!("set?id=theirs;Domain={domain};HttpOnly;Max-Age=1000"),
+    );
+    let both = ["id=own", "id=theirs"];
+    assert_eq!(sorted(&visit(domain, "a")), both);
+    let kept = last_change(domain).unwrap().unwrap();
+    let kept: Vec<Saved> = postcard::from_bytes(&kept).unwrap();
+    let kept: Vec<_> = kept.iter().map(|cookie| cookie.host_only).collect();
+    assert_eq!(kept, [false, true]);
 }
 
 #[test]

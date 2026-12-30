@@ -444,15 +444,18 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
 
     /// Corrects a load that a page starts with what the browser knows, before it's checked.
     fn complete_load(
-        &self,
+        &mut self,
         process: ScriptEventLoopId,
         source: PipelineId,
         message: &mut ScriptToConstellationMessage,
     ) {
+        let mut is_frame = false;
         let (load_data, flags) = match message {
             // The source is the page that is replaced.
             ScriptToConstellationMessage::LoadUrl(load_data, _, params) => {
                 params.sandboxing_flags |= self.flags_for_next_page(source);
+                is_frame = (self.pipelines.get(&source))
+                    .is_some_and(|page| page.browsing_context_id != page.webview_id);
                 // The page has added its own rules to these since, and will do that again.
                 if load_data.reload_navigation
                     && matches!(load_data.url.scheme(), "blob" | "data")
@@ -468,6 +471,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     // This is about to be replaced with the real load.
                     return;
                 }
+                is_frame = true;
                 let flags = &mut load.info.target_snapshot_params.sandboxing_flags;
                 *flags |= self.sandboxing_flags(load.info.parent_pipeline_id);
                 (&mut load.load_data, *flags)
@@ -490,8 +494,17 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let event_loop = self.event_loop(process);
         let no_site = Site::default();
         let site = event_loop.as_deref().map_or(&no_site, EventLoop::site);
-        let is_activated = self.person_input.is_activated(process, Instant::now());
-        clean_load(load_data, site, is_activated, |page| {
+        let person_input = &mut self.person_input;
+        let is_chosen = || {
+            let now = Instant::now();
+            // Frames get no saved sign-ins, so they leave the choice for a page.
+            if is_frame {
+                person_input.has_chosen(process, now)
+            } else {
+                person_input.take_choice(process, now)
+            }
+        };
+        clean_load(load_data, site, is_chosen, |page| {
             self.pipelines.contains_key(&page)
         });
     }
@@ -1030,7 +1043,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let opener = pipeline.opener;
         let target_snapshot_params = pipeline.target_snapshot_params;
         let cross_site_redirects = pipeline.cross_site_redirects + 1;
-        let load_data = redirect.load_data.clone();
+        let mut load_data = redirect.load_data.clone();
+        // The person has chosen where a link leads to. More would let a server try one website after
+        // the other, and see at which ones the vault asks before the next request comes.
+        load_data.has_transient_activation &= cross_site_redirects <= 1;
 
         let Some(change) = self.webviews.get(&webview_id).and_then(|webview| {
             webview

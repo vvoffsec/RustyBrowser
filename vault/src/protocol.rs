@@ -96,8 +96,8 @@ pub enum Request {
         site: String,
     },
     /// Asks for the master password if the sign-ins are locked. That doesn't open the passwords.
-    /// The person is asked only once: if they don't want to, or it fails, the answer is `Paused`
-    /// until they unlock the vault for something else. The same goes for very many sites.
+    /// The person is asked only once: if they don't want to, or it fails, the answer is `Paused` for
+    /// all sites until they unlock the vault for something else. The same goes for very many sites.
     LoadSignIn {
         site: String,
     },

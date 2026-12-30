@@ -1601,10 +1601,19 @@ fn looking_for_many_sign_ins_needs_the_password() {
     let answer = setup.session.handle(load("https://example.org"));
     assert_eq!(answer, Answer::Refused(Reason::Paused));
     assert_eq!(setup.questions(), 1);
-    assert_eq!(setup.session.handle(load(SITE)), cookies);
+    // Neither does a browser that was taken over, for any website, however long it waits.
     setup.wait(5 * MINUTE);
-    let answer = setup.session.handle(load("https://example.org"));
-    assert_eq!(answer, Answer::SignIn(None));
+    for request in [load(SITE), hint(SITE), load("https://example.org")] {
+        let answer = setup.session.handle(request);
+        assert_eq!(answer, Answer::Refused(Reason::Paused));
+    }
+    assert_eq!(setup.questions(), 0);
+    let answer = setup.session.handle(save_sign_in(SITE, b"new"));
+    assert_eq!(answer, all_saved());
+    setup.person.password.replace(Some(PASSWORD));
+    setup.unlock();
+    let cookies = Answer::SignIn(Some(b"new"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
 }
 
 /// The browser asks again for each page, and a website could measure how long that takes.

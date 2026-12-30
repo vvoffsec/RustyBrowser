@@ -1601,7 +1601,11 @@ async fn http_network_or_cache_fetch(
         if http_request.mode == RequestMode::Navigate &&
             http_request.destination == Destination::Document
         {
-            let settled = settle(&context.state.cookie_jar, &current_url);
+            let settled = settle(
+                &context.state.cookie_jar,
+                &current_url,
+                http_request.user_activation,
+            );
             let is_cancelled = context
                 .cancellation_listener
                 .run_until_cancelled(settled)

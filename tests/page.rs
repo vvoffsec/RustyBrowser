@@ -5994,6 +5994,114 @@ fn click(browser: &Browser, x: i16, y: i16) {
     }
 }
 
+/// The vault only asks about the sign-in of a website because of a page that the person chose. The
+/// header `Sec-Fetch-User` says the same to servers.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn each_choice_of_the_person_is_good_for_one_page() {
+    // The keys are letters like in a text.
+    const PAGE: &str = r#"<!DOCTYPE html><iframe></iframe><script>
+        let isReady = false, isFirst = true;
+        onclick = () => {
+            if (!isReady) {
+                fetch("/clicked");
+            } else if (isFirst) {
+                isFirst = false;
+                frames[0].location = "/in_frame";
+                location = "/first";
+            } else {
+                location = "/replaced";
+                location = "/last";
+            }
+        };
+        onkeydown = ({ key }) => {
+            if (key === "1") {
+                isReady = true;
+                fetch("/ready");
+            } else if (key === "2") {
+                location = "/second";
+            }
+        };
+        fetch("/loaded");
+        </script>"#;
+    let (port, server) = listen();
+    let (sender, requests) = channel();
+    handle_connections(server, move |mut connection| {
+        let lines = BufReader::new(connection.try_clone().unwrap()).lines();
+        let lines: Vec<_> = lines
+            .map_while(Result::ok)
+            .take_while(|line| !line.is_empty())
+            .collect();
+        // Browsers may open a connection and not use it.
+        let Some(path) = lines.first().and_then(|line| line.split(' ').nth(1)) else {
+            return;
+        };
+        let is_chosen = lines
+            .iter()
+            .any(|line| line.eq_ignore_ascii_case("sec-fetch-user: ?1"));
+        let _ = sender.send((path.to_owned(), is_chosen));
+        let next = match path {
+            "/link" => format!("302 Found\r\nLocation: http://127.0.0.1:{port}/on"),
+            "/on" => format!("302 Found\r\nLocation: http://localhost:{port}/"),
+            "/" => "200 OK".into(),
+            // The page stays open.
+            _ => "200 OK\r\nContent-Disposition: attachment".into(),
+        };
+        let _ = write!(
+            connection,
+            "HTTP/1.1 {next}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+            PAGE.len()
+        );
+    });
+    let asked_for = |path: &str, time| {
+        let end = Instant::now() + time;
+        while let Ok((asked, is_chosen)) = requests.recv_timeout(end - Instant::now()) {
+            if asked == path {
+                return Some(is_chosen);
+            }
+        }
+        None
+    };
+    let long = Duration::from_secs(60);
+
+    let temporary = temporary_folder("choices");
+    let browser = Browser::open(&format!("http://localhost:{port}/link"), &temporary);
+    assert_eq!(asked_for("/link", long), Some(true));
+    assert_eq!(asked_for("/on", long), Some(true));
+    assert_eq!(asked_for("/", long), Some(false));
+    asked_for("/loaded", long).unwrap();
+    // It may not be drawn yet.
+    let mut tries = 0..60;
+    while asked_for("/clicked", Duration::from_secs(1)).is_none() {
+        tries.next().expect("the page gets no clicks");
+        click(&browser, 700, 500);
+    }
+    type_keys(&browser, &[10]);
+    asked_for("/ready", long).unwrap();
+
+    click(&browser, 700, 500);
+    assert_eq!(asked_for("/first", long), Some(true));
+    type_keys(&browser, &[11]);
+    assert_eq!(asked_for("/second", long), Some(false));
+    // The first of two addresses may be faster than the second, and then it has the click.
+    let is_last_chosen = (0..5).any(|_| {
+        click(&browser, 700, 500);
+        asked_for("/last", long).unwrap()
+    });
+    assert!(is_last_chosen);
+    // F5 loads the page again.
+    type_keys(&browser, &[71]);
+    assert_eq!(asked_for("/", long), Some(true));
+    write(&browser, CONTROL, "l");
+    let address = format!("http://localhost:{port}/written\n");
+    write(&browser, &[], &address);
+    assert_eq!(asked_for("/written", long), Some(true));
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+}
+
 /// Always tries to get the keyboard, and shows in its title what it got.
 #[cfg(target_os = "linux")]
 const PAGE_THAT_LISTENS: &str = r#"<input><script>SAY

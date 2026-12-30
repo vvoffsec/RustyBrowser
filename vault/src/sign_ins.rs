@@ -23,9 +23,10 @@
 //! domain gets only a small part of the space. It's encrypted once more, or anyone could see which
 //! addresses belong together.
 //!
-//! Someone who can write files could put back an older copy of one site's cookies, or take them
-//! away. That would be noticed only with a key in hand, which `remove` doesn't have, and it gives
-//! them nothing: the cookies stay unreadable, and belong to the same site.
+//! Someone who can write files could put back an older copy of this file, or of one site's cookies,
+//! or take them away. An older copy brings back a sign-in that was removed since, if the website
+//! still accepts it. A sealed list of all entries would only stop those who put back a single one,
+//! and not a whole file, so there is none. The cookies stay unreadable, and belong to the same site.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

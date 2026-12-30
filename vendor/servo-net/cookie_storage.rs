@@ -26,7 +26,7 @@ use servo_base::id::CookieStoreId;
 use servo_url::ServoUrl;
 
 use crate::cookie::ServoCookie;
-use crate::sign_ins::Domain;
+use crate::sign_ins::{Domain, is_same};
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct CookieStorage {
@@ -133,11 +133,7 @@ impl CookieStorage {
         }
 
         // Step 11.1
-        let position = cookies.iter().position(|c| {
-            c.cookie.domain() == cookie.cookie.domain() &&
-                c.cookie.path() == cookie.cookie.path() &&
-                c.cookie.name() == cookie.cookie.name()
-        });
+        let position = cookies.iter().position(|c| is_same(c, cookie));
 
         if let Some(ind) = position {
             // Step 11.4

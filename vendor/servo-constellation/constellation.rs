@@ -1526,6 +1526,7 @@ where
             // If there is already a pending page (self.pending_changes), this one replaces it.
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
+                load_data.has_transient_activation = true;
 
                 if !url_request.headers.is_empty() {
                     load_data.headers.extend(url_request.headers);
@@ -3857,7 +3858,8 @@ where
     ) {
         let pipeline_id = PipelineId::new();
         let browsing_context_id = BrowsingContextId::from(webview_id);
-        let load_data = LoadData::new_for_new_unrelated_webview(url);
+        let mut load_data = LoadData::new_for_new_unrelated_webview(url);
+        load_data.has_transient_activation = true;
         let is_private = false;
 
         // Register this new top-level browsing context id as a webview and set
@@ -4707,7 +4709,7 @@ where
         if !self.pipelines.contains_key(&source_id) {
             return warn!("{source_id}: Tried to navigate after closure");
         }
-        let navigation = PendingApprovalNavigation {
+        let mut navigation = PendingApprovalNavigation {
             load_data,
             history_behaviour: history_handling,
             target_snapshot_params,
@@ -4715,7 +4717,13 @@ where
             before: None,
         };
         match self.pending_approval_navigations.get_mut(&source_id) {
-            Some(pending) => pending.next = Some(Box::new(navigation)),
+            Some(pending) => {
+                // Only one of them loads, and the person may have chosen it with the same click.
+                let older = pending.next.as_deref().unwrap_or(pending);
+                navigation.load_data.has_transient_activation |=
+                    older.load_data.has_transient_activation;
+                pending.next = Some(Box::new(navigation));
+            },
             None => self.ask_for_approval(webview_id, source_id, navigation),
         }
     }
@@ -5560,6 +5568,8 @@ where
                 // Step 8. Otherwise, if entry's document state's ever populated is true, then set request's history-navigation flag.
                 load_data.history_navigation = true;
                 load_data.reload_navigation = false;
+                // Pages can go back too.
+                load_data.has_transient_activation = false;
 
                 // Going back must not send a form again, and what it held is gone after the first
                 // load. The server would wait for it, and the tab with it.
@@ -5830,6 +5840,11 @@ where
                 return warn!("{}: Got reload event after closure", browsing_context_id);
             },
         };
+
+        // The page does this itself, and the person has chosen it.
+        if let Some(page) = self.pipelines.get(&pipeline_id) {
+            (self.person_input).chose(page.event_loop.id(), Instant::now());
+        }
 
         self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
         if !self.send_message_to_pipeline(

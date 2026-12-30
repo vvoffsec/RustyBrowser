@@ -24,6 +24,10 @@ const COOKIE: &str = "made-up-cookie-7f3a";
 /// Asks for something with the cookies that the browser has after this page.
 const PAGE: &str = "<!DOCTYPE html><script>fetch('/after')</script>";
 
+/// Leads to the website by itself.
+const LEADS: &str =
+    "<!DOCTYPE html><script>location = `http://localhost:${location.port}/`</script>";
+
 /// A folder with both programs, and another one for everything that they write.
 struct Computer {
     folder: PathBuf,
@@ -134,7 +138,7 @@ fn has_cookie(data: &[u8]) -> bool {
 /// The path of a request, and whether it has the cookie.
 type Seen = (String, bool);
 
-/// `/sign_in` and `/sign_out` do what they say. Everything else only shows a page.
+/// `/sign_in`, `/sign_out` and `/lead` do what they say. Everything else only shows a page.
 fn serve() -> (u16, Receiver<Seen>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
@@ -168,10 +172,11 @@ fn answer(mut connection: std::net::TcpStream, seen: &Sender<Seen>) {
         "/sign_out" => "Set-Cookie: id=; HttpOnly; Max-Age=0\r\n".into(),
         _ => String::new(),
     };
+    let page = if path == "/lead" { LEADS } else { PAGE };
     let _ = write!(
         connection,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
-        PAGE.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        page.len()
     );
 }
 
@@ -298,6 +303,11 @@ fn people_stay_signed_in() {
     browser.close(&computer, None);
     assert!(signed_in == computer.saved(), "a no changed something");
     computer.person_knows(PASSWORD);
+    // They would say yes now, but nobody asks because of a page that another one leads to.
+    let browser = Browser::open(&computer, &format!("http://127.0.0.1:{port}/lead"));
+    assert_eq!(seen.recv_timeout(LONG).unwrap(), ("/lead".into(), false));
+    assert_eq!(next_two(), [false, false]);
+    browser.close(&computer, None);
     let browser = open("/");
     assert_eq!(next_two(), [true, true]);
     browser.close(&computer, None);

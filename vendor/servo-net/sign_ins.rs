@@ -31,8 +31,10 @@ use crate::http_loader::is_name_too_long;
 /// Where sign-ins are kept while the browser is closed.
 pub trait SignIns: Send + Sync {
     /// The cookies of a registrable domain, as [`changes`] gave them out. May ask the person, and
-    /// block for minutes. There is one call at a time.
-    fn load(&self, domain: &str) -> Load;
+    /// block for minutes. There is one such call at a time. Without `may_ask`, it's
+    /// quick once the place has started, and takes the same time whether something is saved or not,
+    /// unless the sign-ins are open.
+    fn load(&self, domain: &str, may_ask: bool) -> Load;
 }
 
 pub enum Load {
@@ -137,12 +139,20 @@ pub(crate) fn keep(mut jar: CookieStorage) -> Arc<RwLock<CookieStorage>> {
 /// Has to come before every page of a tab. It waits until the cookies that were saved for the
 /// address are there, or can't be had now. Everything else on a page takes those that are there.
 ///
+/// Only a page that the person chose is worth a question. Another page can lead the tab somewhere
+/// and stay open itself, and would see at which websites it has to wait.
+///
 /// It can be dropped at any time. A question that is open stays open then, and the answer counts.
-pub(crate) async fn settle(jar: &Arc<RwLock<CookieStorage>>, url: &ServoUrl) {
+pub(crate) async fn settle(jar: &Arc<RwLock<CookieStorage>>, url: &ServoUrl, is_chosen: bool) {
     if jar.read().is_settled(url) {
         return;
     }
-    let turn = LOADING.lock().await;
+    let turn = if is_chosen {
+        Some(LOADING.lock().await)
+    } else {
+        // It doesn't wait for the question about another one either.
+        None
+    };
     // Another page may have settled it meanwhile.
     if jar.read().is_settled(url) {
         return;
@@ -152,7 +162,7 @@ pub(crate) async fn settle(jar: &Arc<RwLock<CookieStorage>>, url: &ServoUrl) {
     let load = spawn_blocking(move || {
         let _turn = turn;
         if let Some(place) = PLACE.get() {
-            let load = place.load(&domain);
+            let load = place.load(&domain, is_chosen);
             jar.write().join(&domain, load);
         }
     });
@@ -166,10 +176,13 @@ fn is_kept(domain: &str) -> bool {
     domain.parse::<IpAddr>().is_err()
 }
 
-fn is_same(one: &ServoCookie, other: &ServoCookie) -> bool {
+/// Whether one of them replaces the other. A subdomain can set a cookie for the whole domain, but
+/// never the one that is for the main host alone.
+pub(crate) fn is_same(one: &ServoCookie, other: &ServoCookie) -> bool {
     one.cookie.name() == other.cookie.name() &&
         one.cookie.domain() == other.cookie.domain() &&
-        one.cookie.path() == other.cookie.path()
+        one.cookie.path() == other.cookie.path() &&
+        one.host_only == other.host_only
 }
 
 impl CookieStorage {
@@ -209,6 +222,10 @@ impl CookieStorage {
         let Some(known) = self.domain(domain) else {
             return;
         };
+        // Another page was faster, and what has changed since then counts.
+        if known.is_settled {
+            return;
+        }
         let saved = match load {
             Load::Nothing => {
                 known.is_settled = true;
@@ -297,7 +314,7 @@ fn encode(cookies: &[ServoCookie]) -> Option<Zeroizing<Vec<u8>>> {
         return None;
     }
     // Setting a cookie again changes its place, but nothing that has to be saved.
-    saved.sort_unstable_by_key(|cookie| (cookie.domain, cookie.path, cookie.name));
+    saved.sort_unstable_by_key(|cookie| (cookie.domain, cookie.path, cookie.name, cookie.host_only));
 
     // The size comes first, because a buffer that grows leaves cookies behind.
     let size = postcard::experimental::serialized_size(&saved).ok()?;

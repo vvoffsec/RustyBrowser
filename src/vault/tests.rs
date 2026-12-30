@@ -102,7 +102,7 @@ fn text(load: &Load) -> String {
 /// Loads on a thread of its own, like the browser.
 fn loading(vault: &'static Vault, domain: &str) -> JoinHandle<String> {
     let domain = domain.to_owned();
-    thread::spawn(move || text(&vault.load(&domain)))
+    thread::spawn(move || text(&vault.load(&domain, true)))
 }
 
 fn change(domain: &str, cookies: Option<&[u8]>) -> Change {
@@ -199,6 +199,34 @@ fn the_person_can_allow_more_websites() {
     assert_eq!(page.join().unwrap(), "cookies");
 }
 
+/// The page that leads there would see how long the person thinks, and with it whether there is
+/// something.
+#[test]
+fn nobody_is_asked_because_of_a_page_that_they_did_not_choose() {
+    let (vault, other_end) = MadeUpVault::start();
+    let led = || thread::spawn(move || text(&vault.load("example.com", false)));
+    // Locked: the vault doesn't even hear which website it is.
+    let page = led();
+    other_end.plays(&[status(true, false)]);
+    assert_eq!(page.join().unwrap(), "locked");
+    other_end.got_nothing_else();
+    // Too many websites.
+    let page = led();
+    let too_many = Answer::Refused(Reason::Locked);
+    other_end.plays(&[status(true, true), (might("example.com"), too_many)]);
+    assert_eq!(page.join().unwrap(), "locked");
+    other_end.got_nothing_else();
+    // Open, so it doesn't need to ask.
+    let page = led();
+    let cookies = Answer::SignIn(Some(b"cookies"[..].into()));
+    other_end.plays(&[
+        status(true, true),
+        (might("example.com"), YES),
+        (load("example.com"), cookies),
+    ]);
+    assert_eq!(page.join().unwrap(), "cookies");
+}
+
 #[test]
 fn a_vault_that_ends_holds_up_nobody() {
     let steps = [
@@ -222,7 +250,7 @@ fn a_vault_that_ends_holds_up_nobody() {
             assert_eq!(asking.join().unwrap(), "locked");
             assert_eq!(waiting.join().unwrap(), "locked");
 
-            assert_eq!(text(&vault.load("example.com")), "locked");
+            assert_eq!(text(&vault.load("example.com", true)), "locked");
             vault.save(|| panic!("they would be lost"), |_| ());
             vault.show_window();
             vault.finish();
@@ -305,7 +333,7 @@ fn nobody_waits_for_the_question_about_a_new_sign_in() {
     other_end.says(&status(true, false).1);
     other_end.gets(&load("example.com"));
     assert_eq!(early.join().unwrap(), "locked");
-    assert_eq!(text(&vault.load("example.net")), "locked");
+    assert_eq!(text(&vault.load("example.net", true)), "locked");
     vault.finish();
     other_end.got_nothing_else();
     other_end.says(&Answer::Refused(Reason::Declined));
