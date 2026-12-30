@@ -5624,6 +5624,52 @@ fn pictures_go_when_nothing_shows_them() {
     assert!(megabytes < 1000, "{megabytes} MB");
 }
 
+/// Each of these boxes needs a picture of its own, as large as the window, and all sites share that
+/// memory. So many aren't drawn, but a normal number is, also afterwards.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn effects_have_a_limit_for_memory() {
+    let page = r#"<style>
+        * { margin: 0 }
+        div { position: fixed; inset: 0 }
+        .normal { background: red; opacity: .5 }
+        .many { STYLE }
+        </style><script>SAY
+        const add = (kind, count) => {
+            const boxes = [...Array(count)].map((_, i) => {
+                const box = document.createElement("div");
+                box.className = kind;
+                box.style.setProperty("--i", i);
+                return box;
+            });
+            document.body.replaceChildren(...boxes);
+        };
+        onload = () => {
+            add("many", 1000);
+            setTimeout(() => add("normal", 20), 3000);
+            setTimeout(() => say("end"), 4000);
+        };</script><body>"#;
+    for style in [
+        "background: rgb(255 0 0 / .01); opacity: .9",
+        "background: rgb(255 0 0 / .01); filter: blur(1px)",
+        "background: linear-gradient(45deg, #f001, #0f01); clip-path: circle(calc(300px + var(--i) * .1px))",
+    ] {
+        let page: &str = page.replace("STYLE", style).leak();
+        let pages = vec![("/", "Content-Type: text/html", page)].leak();
+        let (_, megabytes) = say_and_look("effects", pages, |browser| {
+            wait_for_color(browser, RED);
+            let status = std::fs::read_to_string(format!("/proc/{}/status", browser.0.id()));
+            let status = status.unwrap();
+            let most = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            let kilobytes = most.unwrap().trim().trim_end_matches(" kB");
+            kilobytes.parse::<usize>().unwrap() / 1024
+        });
+        println!("{style}: {megabytes} MB");
+        assert!(megabytes < 1500, "{style}: {megabytes} MB");
+    }
+}
+
 /// Together they are larger than what the page keeps without a use for it.
 #[test]
 #[ignore = "opens a browser window"]

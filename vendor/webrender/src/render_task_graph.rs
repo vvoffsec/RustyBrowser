@@ -45,11 +45,21 @@ const TEXTURE_DIMENSION_MASK: i32 = 0xFF;
 /// render tasks.
 pub struct RenderTaskAllocation<'a> {
     pub alloc: Allocation<'a, RenderTask>,
+    pixels: &'a mut i64,
 }
+
+/// Every effect, such as opacity or a blur, draws to textures of its own, and all of them can exist
+/// at the same time. A page can have any number of effects, and all pages share this memory. This is
+/// for 512 MB, or 64 pictures as large as a window of 1920 x 1080. Above that, the rest isn't drawn.
+const MOST_PIXELS: i64 = 1 << 27;
+
 
 impl<'l> RenderTaskAllocation<'l> {
     #[inline(always)]
     pub fn init(self, value: RenderTask) -> RenderTaskId {
+        if let RenderTaskLocation::Unallocated { size } = value.location {
+            *self.pixels += size.to_i64().area();
+        }
         RenderTaskId::from_index(self.alloc.init(value))
     }
 }
@@ -287,6 +297,9 @@ pub struct RenderTaskGraphBuilder {
     /// Current frame id, used for debug validation
     frame_id: FrameId,
 
+    /// How many pixels this frame's tasks draw together
+    pixels: i64,
+
     /// A list of texture surfaces that can be freed at the end of a pass. Retained
     /// here to reduce heap allocations.
     textures_to_free: FastHashSet<CacheTextureId>,
@@ -311,6 +324,7 @@ impl RenderTaskGraphBuilder {
             sub_rects: Vec::new(),
             roots: FastHashSet::default(),
             frame_id: FrameId::INVALID,
+            pixels: 0,
             textures_to_free: FastHashSet::default(),
             freed_tasks: FastHashSet::default(),
             active_surfaces: FastHashMap::default(),
@@ -325,6 +339,12 @@ impl RenderTaskGraphBuilder {
     pub fn begin_frame(&mut self, frame_id: FrameId) {
         self.frame_id = frame_id;
         self.roots.clear();
+        self.pixels = 0;
+    }
+
+    /// Whether this frame has to do without further effects
+    pub fn is_full(&self) -> bool {
+        self.pixels >= MOST_PIXELS
     }
 
     /// Get immutable access to a task
@@ -356,6 +376,7 @@ impl RenderTaskGraphBuilder {
 
         RenderTaskAllocation {
             alloc: self.tasks.alloc(),
+            pixels: &mut self.pixels,
         }
     }
 

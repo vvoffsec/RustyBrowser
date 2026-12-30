@@ -819,6 +819,10 @@ impl PictureInstance {
                     None => return None,
                 };
 
+                if frame_state.rg_builder.is_full() {
+                    return None;
+                }
+
                 if let PictureCompositeMode::IntermediateSurface = raster_config.composite_mode {
                     if !scratch.frame.required_sub_graphs.contains(&pic_index) {
                         return None;

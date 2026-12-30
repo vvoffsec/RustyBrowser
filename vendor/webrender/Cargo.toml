@@ -250,3 +250,6 @@ version = "0.1.14"
 [build-dependencies.webrender_build]
 version = "0.70"
 package = "webrender_build"
+
+[lints.rust]
+deprecated = "allow"

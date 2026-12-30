@@ -261,6 +261,11 @@ fn prepare_prim_for_render(
             .is_none();
     }
 
+    if frame_state.rg_builder.is_full()
+        && scratch.frame.draws[prim_instance_index].clip_chain.needs_mask {
+        return;
+    }
+
     let prim_instance = &mut prim_instances[prim_instance_index];
     let mut use_legacy_path = true;
     if !is_passthrough {
