@@ -3414,7 +3414,7 @@ fn rules_about_self_mean_the_server_of_the_page() {
                     add("srcdoc", page(own, "strayed-srcdoc"), "allow-forms allow-scripts");
                     add("srcdoc", page("", "srcdoc-sandbox"), "allow-forms allow-scripts");
                     add("srcdoc", page(own, "srcdoc"));
-                };</script><body>"#,
+                };</script>"#,
             ),
         ],
     );
@@ -4014,7 +4014,7 @@ fn pages_without_a_server_keep_the_rules_of_their_maker() {
                     add(file(again("blob"), "text/html"));
                     const end = `.then(() => setTimeout(() => fetch("OWN/say?end"), 1000))`;
                     setTimeout(() => location = blob("tab", end), 6000);
-                };</script><body>"#,
+                };</script>"#,
             ),
             (
                 "/plain",
@@ -5164,6 +5164,62 @@ fn pictures_go_when_nothing_shows_them() {
     assert_eq!(said, [""; 0]);
     assert_eq!(row, [[0, 0, 255]; 6]);
     assert!(megabytes < 1000, "{megabytes} MB");
+}
+
+/// Together they are larger than what the page keeps without a use for it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn many_large_drawings_all_appear() {
+    let (said, row) = say_and_look(
+        "drawings",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+            body { margin: 0; background: white }
+            div { position: absolute; top: 0; width: 30px; height: 50px; overflow: hidden }
+            main { margin-top: 100px }
+            </style><body><script>SAY
+            const resize = size => {
+                document.querySelectorAll("img").forEach(image => {
+                    image.width = image.height = size;
+                });
+                // This takes longer than the drawings, which are made at the same time.
+                text.style.fontSize = size / 280 + "px";
+            };
+            (async () => {
+                let images = "";
+                for (let i = 0; i < 12; i++) {
+                    const drawing = encodeURIComponent(
+                        `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9">
+                        <rect width="9" height="9" fill="red" /><!--${i}--></svg>`);
+                    images += `<div style="left: ${i * 40}px">
+                        <img src="data:image/svg+xml,${drawing}"></div>`;
+                }
+                const lines = "<p>Some words that take a while.</p>".repeat(5000);
+                document.body.innerHTML = images + `<main id="text">${lines}</main>`;
+                for (const size of [2800, 2801, 2802]) {
+                    resize(size);
+                    await wait(1500);
+                }
+                await wait(5000);
+                say("end");
+            })();
+            </script>"#,
+        )],
+        |browser| {
+            let (display, root) = browser.1.connect();
+            let window = window_of(&display, root, browser.0.id()).unwrap();
+            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 480, 1, !0);
+            let row = row.unwrap().reply().unwrap().data;
+            (0..12)
+                .map(|i| <[u8; 3]>::try_from(&row[(i * 40 + 15) * 4..][..3]).unwrap())
+                .collect::<Vec<_>>()
+        },
+    );
+    assert_eq!(said, [""; 0]);
+    assert_eq!(row, [[0, 0, 255]; 12]);
 }
 
 /// The page moves only in the second half.

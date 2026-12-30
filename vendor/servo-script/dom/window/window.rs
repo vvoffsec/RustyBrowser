@@ -55,7 +55,7 @@ use layout_api::{
 use malloc_size_of::MallocSizeOf;
 use media::WindowGLContext;
 use net_traits::image_cache::{
-    ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
+    Image, ImageCache, ImageCacheResponseCallback, ImageCacheResponseMessage, ImageLoadListener,
     ImageResponse, PendingImageId, PendingImageResponse, RasterizationCompleteResponse,
 };
 use net_traits::request::{Origin, Referrer, RequestClient, UpgradeInsecureNavigations};
@@ -416,6 +416,11 @@ pub(crate) struct Window {
     /// layout, they also add an etry to [`Self::pending_layout_images`].
     #[no_trace]
     pending_image_callbacks: DomRefCell<FxHashMap<PendingImageId, Vec<PendingImageCallback>>>,
+
+    /// Images that the next display list can show. Until then, the image cache would be free to
+    /// drop them if they weren't here.
+    #[no_trace]
+    arrived_images: RefCell<Vec<Image>>,
 
     /// The size of the images that came since the last garbage collection for them.
     new_image_bytes: Cell<usize>,
@@ -884,7 +889,11 @@ impl Window {
 
         match response.response {
             ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(_, _) | ImageResponse::FailedToLoadOrDecode => {
+            ImageResponse::Loaded(image, _) => {
+                nodes.remove();
+                self.arrived_images.borrow_mut().push(image);
+            },
+            ImageResponse::FailedToLoadOrDecode => {
                 nodes.remove();
             },
         }
@@ -3002,6 +3011,12 @@ impl Window {
 
         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
 
+        if reflow_result
+            .reflow_phases_run
+            .contains(ReflowPhasesRun::BuiltDisplayList)
+        {
+            self.arrived_images.borrow_mut().clear();
+        }
         self.handle_pending_images_post_reflow(
             cx,
             reflow_result.pending_images,
@@ -4394,6 +4409,7 @@ impl Window {
             #[cfg(feature = "webxr")]
             webxr_registry,
             pending_image_callbacks: Default::default(),
+            arrived_images: Default::default(),
             new_image_bytes: Default::default(),
             pending_layout_images: Default::default(),
             pending_images_for_rasterization: Default::default(),

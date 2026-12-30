@@ -414,6 +414,8 @@ struct RasterizationTask {
     #[ignore_malloc_size_of = "Fn is difficult to measure"]
     listeners: Vec<(PipelineId, ImageCacheResponseCallback)>,
     result: Option<RasterImage>,
+    /// Comes from the same counter as the ids of loaded images, so that their ages compare.
+    finished: u64,
 }
 
 /// Used for storing images that do not have a `WebRenderImageKey` yet.
@@ -666,11 +668,13 @@ impl ImageCacheStore {
         requested_size: DeviceIntSize,
     ) {
         self.make_room_for(rasterized_image.bytes.len());
+        let finished = self.pending_loads.keygen.next().0;
         let listeners = {
             self.rasterized_vector_images
                 .get_mut(&(pending_image_id, requested_size))
                 .map(|task| {
                     task.result = Some(rasterized_image);
+                    task.finished = finished;
                     std::mem::take(&mut task.listeners)
                 })
                 .unwrap_or_default()
@@ -750,7 +754,7 @@ impl ImageCacheStore {
                 return None;
             };
             (Arc::strong_count(image) == 1 && Arc::strong_count(&image.bytes) == 1)
-                .then(|| (load.id, image.bytes.len(), Unused::Loaded(key.clone())))
+                .then(|| (load.id.0, image.bytes.len(), Unused::Loaded(key.clone())))
         });
         let rasterized = self
             .rasterized_vector_images
@@ -758,10 +762,10 @@ impl ImageCacheStore {
             .filter_map(|((id, size), task)| {
                 let bytes = &task.result.as_ref()?.bytes;
                 (Arc::strong_count(bytes) == 1)
-                    .then(|| (*id, bytes.len(), Unused::Rasterized(*id, *size)))
+                    .then(|| (task.finished, bytes.len(), Unused::Rasterized(*id, *size)))
             });
         let mut unused: Vec<_> = loaded.chain(rasterized).collect();
-        unused.sort_unstable_by_key(|(id, ..)| std::cmp::Reverse(id.0));
+        unused.sort_unstable_by_key(|(age, ..)| std::cmp::Reverse(*age));
 
         let mut kept = 0;
         for (_, bytes, image) in unused {
@@ -1104,13 +1108,11 @@ impl ImageCache for ImageCacheImpl {
                 return;
             };
 
-            let Some(task) = store.rasterized_vector_images.get_mut(&key) else {
-                warn!("Image rasterization task not found in the cache for key {key:?}");
-                return;
-            };
-
-            // If `result` is `None`, the task is still pending.
-            if task.result.is_none() {
+            // If `result` is `None`, the task is still pending. If there's no task, the image was
+            // finished and dropped already, and layout has to ask for it again.
+            if let Some(task) = store.rasterized_vector_images.get_mut(&key) &&
+                task.result.is_none()
+            {
                 task.listeners.push((pipeline_id, callback));
                 return;
             }
