@@ -73,7 +73,6 @@ pub(crate) struct ScrollResult {
     /// Note that this is an inclusive ancestor of `external_scroll_id` in
     /// [`Self::hit_test_result`].
     pub external_scroll_id: ExternalScrollId,
-    pub offset: LayoutVector2D,
 }
 
 #[derive(Debug, PartialEq)]
@@ -943,7 +942,7 @@ impl WebViewRenderer {
                     scroll_location,
                     scroll_type,
                 );
-                if let Some((external_scroll_id, offset)) = scroll_result {
+                if let Some((external_scroll_id, _)) = scroll_result {
                     // We would like to cache the hit test for the node that that actually scrolls
                     // while panning, which we don't know until right now (as some nodes
                     // might be at the end of their scroll area). In particular, directionality of
@@ -956,7 +955,6 @@ impl WebViewRenderer {
                     return Some(ScrollResult {
                         hit_test_result,
                         external_scroll_id,
-                        offset,
                     });
                 }
             }
@@ -994,7 +992,7 @@ impl WebViewRenderer {
         };
 
         let remaining = remaining / device_pixels_per_page_pixel;
-        let Some((external_scroll_id, offset)) = root_pipeline.scroll_tree.scroll_node_or_ancestor(
+        let Some((external_scroll_id, _)) = root_pipeline.scroll_tree.scroll_node_or_ancestor(
             ExternalScrollId(0, root_pipeline_id.into()),
             ScrollLocation::Delta(remaining.cast_unit()),
             // These are initiated only by keyboard events currently.
@@ -1020,7 +1018,6 @@ impl WebViewRenderer {
         let scroll_result = ScrollResult {
             hit_test_result,
             external_scroll_id,
-            offset,
         };
         (pinch_zoom_result, vec![scroll_result])
     }

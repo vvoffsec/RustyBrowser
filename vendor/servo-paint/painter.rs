@@ -51,7 +51,7 @@ use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
     DocumentId, DynamicProperties, Epoch as WebRenderEpoch, ExternalScrollId, FontInstanceFlags,
     FontInstanceKey, FontInstanceOptions, FontInstancePlatformOptions, FontKey, FontVariation,
-    ImageData, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
+    ImageData, ImageDescriptor, ImageKey, NativeFontHandle, PipelineId as WebRenderPipelineId, PropertyBinding,
     PropertyBindingKey, PropertyValue, ReferenceFrameKind, RenderReasons, SampledScrollOffset,
     SpaceAndClipInfo, SpatialId, TransformStyle,
 };
@@ -91,6 +91,12 @@ pub(crate) struct Painter {
 
     /// The number of frames pending to receive from WebRender.
     pub(crate) pending_frames: Cell<usize>,
+
+    /// What the next frame will contain.
+    waiting: Waiting,
+
+    /// How many of the pending frames have to arrive before the page that should be shown is in one.
+    frames_until_page: Cell<usize>,
 
     /// The [`BaseRefreshDriver`] which manages the painting of `WebView`s during animations.
     refresh_driver: Rc<BaseRefreshDriver>,
@@ -283,6 +289,8 @@ impl Painter {
             rendering_context,
             needs_repaint: Cell::default(),
             pending_frames: Default::default(),
+            waiting: Default::default(),
+            frames_until_page: Default::default(),
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
@@ -362,9 +370,12 @@ impl Painter {
 
     /// Whether or not the renderer is waiting on a frame, either because it has been sent
     /// to WebRender and is not ready yet or because the [`FrameDelayer`] is delaying a frame
-    /// waiting for asynchronous (canvas) image updates to complete.
+    /// waiting for asynchronous (canvas) image updates to complete, or because WebRender is still
+    /// busy with earlier ones.
     pub(crate) fn has_pending_frames(&self) -> bool {
-        self.pending_frames.get() != 0 || self.frame_delayer.pending_frame
+        self.pending_frames.get() != 0 ||
+            self.frame_delayer.pending_frame ||
+            !self.waiting.reasons.is_empty()
     }
 
     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
@@ -432,7 +443,10 @@ impl Painter {
                 // Paint the scene.
                 // TODO(gw): Take notice of any errors the renderer returns!
                 self.clear_background();
-                if let Some(renderer) = self.webrender_renderer.as_mut() {
+                // Rather nothing than a page that is no longer there.
+                let is_page_ready =
+                    self.frames_until_page.get() == 0 && !self.waiting.shows_other_page;
+                if is_page_ready && let Some(renderer) = self.webrender_renderer.as_mut() {
                     let size = self.rendering_context.size2d().to_i32();
                     renderer.render(size, 0 /* buffer_age */).ok();
                 }
@@ -606,10 +620,54 @@ impl Painter {
         }
     }
 
-    /// Queue a new frame in the transaction and increase the pending frames count.
-    pub(crate) fn generate_frame(&self, transaction: &mut Transaction, reason: RenderReasons) {
-        transaction.generate_frame(0, true /* present */, false /* tracked */, reason);
+    fn request_frame(&mut self, reason: RenderReasons) {
+        self.waiting.reasons |= reason;
+        self.send_waiting();
+    }
+
+    /// Sends what waits to WebRender, unless that is still busy with earlier frames. Its queue has no
+    /// limit: pages that are slow to draw would fill it, and the next page would only be shown after
+    /// all of their pictures.
+    pub(crate) fn send_waiting(&mut self) {
+        if self.pending_frames.get() >= MOST_PENDING_FRAMES || self.waiting.reasons.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.waiting);
+        let mut transaction = Transaction::new();
+        for (key, image) in waiting.images {
+            if image.is_new {
+                transaction.add_image(key, image.descriptor, image.data, None);
+            } else {
+                transaction.update_image(key, image.descriptor, image.data, &DirtyRect::All);
+            }
+        }
+        let has_new_lists = !waiting.display_lists.is_empty() || waiting.has_new_root;
+        for (pipeline_id, (epoch, display_list)) in waiting.display_lists {
+            transaction.set_display_list(epoch, (pipeline_id, display_list));
+        }
+        if waiting.has_new_root {
+            self.add_root_pipeline_display_list_to_transaction(&mut transaction);
+        }
+        if has_new_lists || !waiting.scrolled_nodes.is_empty() {
+            self.update_transaction_with_all_scroll_offsets(
+                &mut transaction,
+                &waiting.scrolled_nodes,
+            );
+        }
+        if waiting.has_new_properties || waiting.has_new_root {
+            self.add_dynamic_properties_to_transaction(&mut transaction);
+        }
+        transaction.generate_frame(
+            0,
+            true,  /* present */
+            false, /* tracked */
+            waiting.reasons,
+        );
         self.pending_frames.set(self.pending_frames.get() + 1);
+        if waiting.shows_other_page {
+            self.frames_until_page.set(self.pending_frames.get());
+        }
+        self.send_transaction(transaction);
     }
 
     pub(crate) fn hit_test_at_point_with_api_and_document(
@@ -671,7 +729,7 @@ impl Painter {
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
-    fn send_root_pipeline_display_list_in_transaction(&self, transaction: &mut Transaction) {
+    fn add_root_pipeline_display_list_to_transaction(&self, transaction: &mut Transaction) {
         // Every display list needs a pipeline, but we'd like to choose one that is unlikely
         // to conflict with our content pipelines, which start at (1, 1). (0, 0) is WebRender's
         // dummy pipeline, so we choose (0, 1).
@@ -737,18 +795,14 @@ impl Painter {
         // be an issue. WebRender will still update the scene and generate a new
         // frame even though the epoch hasn't changed.
         transaction.set_display_list(WebRenderEpoch(0), built_display_list);
-        self.update_transaction_with_all_scroll_offsets(transaction);
-        self.add_dynamic_properties_to_transaction(transaction);
     }
 
     /// Set the root pipeline for our WebRender scene to a display list that consists of an iframe
     /// for each visible top-level browsing context, applying a transformation on the root for
     /// pinch zoom, page zoom, and HiDPI scaling.
     fn send_root_pipeline_display_list(&mut self) {
-        let mut transaction = Transaction::new();
-        self.send_root_pipeline_display_list_in_transaction(&mut transaction);
-        self.generate_frame(&mut transaction, RenderReasons::SCENE);
-        self.send_transaction(transaction);
+        self.waiting.has_new_root = true;
+        self.request_frame(RenderReasons::SCENE);
     }
 
     /// Update the given transaction with the scroll offsets of all active scroll nodes in
@@ -759,7 +813,11 @@ impl Painter {
     ///
     /// TODO(mrobinson): Could we only send offsets for the branch being modified
     /// and not the entire scene?
-    fn update_transaction_with_all_scroll_offsets(&self, transaction: &mut Transaction) {
+    fn update_transaction_with_all_scroll_offsets(
+        &self,
+        transaction: &mut Transaction,
+        scrolled_nodes: &FxHashSet<ExternalScrollId>,
+    ) {
         for webview_renderer in self.webview_renderers.values() {
             for details in webview_renderer.pipelines.values() {
                 for node in details.scroll_tree.nodes.iter() {
@@ -768,7 +826,7 @@ impl Painter {
                         continue;
                     };
                     // Skip scroll offsets that are zero, as they are the default.
-                    if offset == LayoutVector2D::zero() {
+                    if offset == LayoutVector2D::zero() && !scrolled_nodes.contains(&external_id) {
                         continue;
                     }
                     transaction.set_scroll_offsets(
@@ -792,26 +850,12 @@ impl Painter {
             return;
         }
 
-        let mut transaction = Transaction::new();
-        if dynamic_properties_updated {
-            self.add_dynamic_properties_to_transaction(&mut transaction);
-        }
-
-        for update in scroll_offset_updates {
-            transaction.set_scroll_offsets(
-                update.external_scroll_id,
-                vec![SampledScrollOffset {
-                    offset: update.offset,
-                    generation: 0,
-                }],
-            );
-        }
-
-        self.generate_frame(
-            &mut transaction,
-            RenderReasons::ANIMATED_PROPERTY | RenderReasons::APZ,
-        );
-        self.send_transaction(transaction);
+        self.waiting.has_new_properties |= dynamic_properties_updated;
+        let scrolled_nodes = scroll_offset_updates.iter();
+        self.waiting
+            .scrolled_nodes
+            .extend(scrolled_nodes.map(|update| update.external_scroll_id));
+        self.request_frame(RenderReasons::ANIMATED_PROPERTY | RenderReasons::APZ);
     }
 
     pub(crate) fn toggle_webrender_debug(&mut self, option: WebRenderDebugOption) {
@@ -831,13 +875,19 @@ impl Painter {
         flags.toggle(flag);
         renderer.set_debug_flags(flags);
 
-        let mut txn = Transaction::new();
-        self.generate_frame(&mut txn, RenderReasons::TESTING);
-        self.send_transaction(txn);
+        self.request_frame(RenderReasons::TESTING);
     }
 
     pub(crate) fn decrement_pending_frames(&self) {
         self.pending_frames.set(self.pending_frames.get() - 1);
+        match self.frames_until_page.get() {
+            0 => {},
+            1 => {
+                self.frames_until_page.set(0);
+                self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
+            },
+            frames => self.frames_until_page.set(frames - 1),
+        }
     }
 
     pub(crate) fn report_memory(&self) -> MemoryReport {
@@ -880,7 +930,13 @@ impl Painter {
             return;
         };
 
+        let old_page = webview_renderer.root_pipeline_id;
         webview_renderer.set_frame_tree(frame_tree);
+        if old_page != webview_renderer.root_pipeline_id {
+            self.waiting.shows_other_page = true;
+            // Otherwise, the old page would stay in the window until the next frame arrives.
+            self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
+        }
         self.send_root_pipeline_display_list();
     }
 
@@ -926,6 +982,7 @@ impl Painter {
         // entry per navigation for the lifetime of the process.
         if fully_exited {
             let mut transaction = Transaction::new();
+            self.waiting.display_lists.remove(&pipeline_id.into());
             transaction.remove_pipeline(pipeline_id.into());
             self.send_transaction(transaction);
         }
@@ -944,11 +1001,9 @@ impl Painter {
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         details.display_list_epoch = Some(starting_epoch);
 
-        let mut txn = Transaction::new();
-        txn.set_display_list(starting_epoch.into(), (pipeline_id, Default::default()));
-
-        self.generate_frame(&mut txn, RenderReasons::SCENE);
-        self.send_transaction(txn);
+        let empty = (starting_epoch.into(), Default::default());
+        self.waiting.display_lists.insert(pipeline_id, empty);
+        self.request_frame(RenderReasons::SCENE);
     }
 
     pub(crate) fn scroll_node_by_delta(
@@ -967,31 +1022,23 @@ impl Painter {
             return;
         };
 
-        let Some(offset) = pipeline_details
+        if pipeline_details
             .scroll_tree
             .set_scroll_offset_for_node_with_external_scroll_id(
                 external_scroll_id,
                 offset,
                 ScrollType::Script,
             )
-        else {
+            .is_none()
+        {
             // The renderer should be fully up-to-date with script at this point and script
             // should never try to scroll to an invalid location.
             warn!("Could not scroll node with id: {external_scroll_id:?}");
             return;
-        };
+        }
 
-        let mut transaction = Transaction::new();
-        transaction.set_scroll_offsets(
-            external_scroll_id,
-            vec![SampledScrollOffset {
-                offset,
-                generation: 0,
-            }],
-        );
-
-        self.generate_frame(&mut transaction, RenderReasons::APZ);
-        self.send_transaction(transaction);
+        self.waiting.scrolled_nodes.insert(external_scroll_id);
+        self.request_frame(RenderReasons::APZ);
     }
 
     pub(crate) fn scroll_viewport_by_delta(
@@ -1104,16 +1151,14 @@ impl Painter {
             &self.web_content_animator,
         );
 
-        let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
-            self.send_root_pipeline_display_list_in_transaction(&mut transaction);
+            self.waiting.has_new_root = true;
         }
 
-        transaction.set_display_list(epoch, (pipeline_id, built_display_list));
-
-        self.update_transaction_with_all_scroll_offsets(&mut transaction);
-        self.send_transaction(transaction);
+        // The page asks for a frame when all of its display lists are here.
+        let display_list = (epoch, built_display_list);
+        self.waiting.display_lists.insert(pipeline_id, display_list);
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
@@ -1123,9 +1168,7 @@ impl Painter {
             return;
         }
 
-        let mut transaction = Transaction::new();
-        self.generate_frame(&mut transaction, RenderReasons::SCENE);
-        self.send_transaction(transaction);
+        self.request_frame(RenderReasons::SCENE);
 
         let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
 
@@ -1163,19 +1206,23 @@ impl Painter {
         for update in updates {
             match update {
                 ImageUpdate::AddImage(key, description, data, is_animated_image) => {
-                    txn.add_image(
+                    let data = self.serializable_image_data_to_image_data_maybe_caching(
                         key,
-                        description,
-                        self.serializable_image_data_to_image_data_maybe_caching(
-                            key,
-                            data,
-                            is_animated_image,
-                        ),
-                        None,
+                        data,
+                        is_animated_image,
                     );
+                    let image = WaitingImage {
+                        descriptor: description,
+                        data,
+                        is_new: true,
+                    };
+                    self.waiting.images.insert(key, image);
                 },
                 ImageUpdate::DeleteImage(key) => {
-                    txn.delete_image(key);
+                    let waiting = self.waiting.images.remove(&key);
+                    if !waiting.is_some_and(|image| image.is_new) {
+                        txn.delete_image(key);
+                    }
                     self.frame_delayer.delete_image(key);
                     self.animation_image_cache.remove(&key);
                 },
@@ -1183,26 +1230,26 @@ impl Painter {
                     if let Some(epoch) = epoch {
                         self.frame_delayer.update_image(key, epoch);
                     }
-                    txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                    self.update_image(key, desc, data.into());
                 },
                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                     let Some(image) = self.animation_image_cache.get(&image_key) else {
                         error!("Could not find image key in image cache.");
                         continue;
                     };
-                    txn.update_image(
-                        image_key,
-                        desc,
-                        ImageData::new_shared(image.clone()),
-                        &DirtyRect::All,
-                    );
+                    let data = ImageData::new_shared(image.clone());
+                    self.update_image(image_key, desc, data);
                 },
             }
         }
 
+        if !txn.is_empty() {
+            self.send_transaction(txn);
+        }
+
         if self.frame_delayer.needs_new_frame() {
             self.frame_delayer.set_pending_frame(false);
-            self.generate_frame(&mut txn, RenderReasons::SCENE);
+            self.request_frame(RenderReasons::SCENE);
             let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
 
             self.send_to_constellation(
@@ -1214,8 +1261,17 @@ impl Painter {
             self.screenshot_taker
                 .prepare_screenshot_requests_for_render(&*self);
         }
+    }
 
-        self.send_transaction(txn);
+    fn update_image(&mut self, key: ImageKey, descriptor: ImageDescriptor, data: ImageData) {
+        let earlier = self.waiting.images.get(&key);
+        let is_new = earlier.is_some_and(|image| image.is_new);
+        let image = WaitingImage {
+            descriptor,
+            data,
+            is_new,
+        };
+        self.waiting.images.insert(key, image);
     }
 
     pub(crate) fn delay_new_frames_for_canvas(
@@ -1336,10 +1392,12 @@ impl Painter {
 
         let mut transaction = Transaction::new();
         for pipeline_id in webview_renderer.pipelines.keys() {
+            self.waiting.display_lists.remove(&pipeline_id.into());
             transaction.remove_pipeline(pipeline_id.into());
         }
         self.send_transaction(transaction);
 
+        self.waiting.shows_other_page = true;
         self.send_root_pipeline_display_list();
     }
 
@@ -1359,6 +1417,7 @@ impl Painter {
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
         }
+        self.waiting.shows_other_page = true;
         self.send_root_pipeline_display_list();
         Ok(())
     }
@@ -1589,6 +1648,31 @@ impl Painter {
             .map(|renderer| renderer.scroll_trees_memory_usage(ops))
             .sum::<usize>()
     }
+}
+
+/// One is drawn while the scene of the other is built.
+const MOST_PENDING_FRAMES: usize = 2;
+
+/// Everything that is newer than the last frame that WebRender was asked for. Of each thing, only
+/// the newest version matters.
+#[derive(Default)]
+struct Waiting {
+    display_lists: FxHashMap<WebRenderPipelineId, (WebRenderEpoch, BuiltDisplayList)>,
+    images: FxHashMap<ImageKey, WaitingImage>,
+    scrolled_nodes: FxHashSet<ExternalScrollId>,
+    has_new_root: bool,
+    has_new_properties: bool,
+    /// Whether another page is shown now, or none.
+    shows_other_page: bool,
+    /// Why a frame is needed. Empty if none is.
+    reasons: RenderReasons,
+}
+
+struct WaitingImage {
+    descriptor: ImageDescriptor,
+    data: ImageData,
+    /// Whether WebRender doesn't know the image yet.
+    is_new: bool,
 }
 
 /// A struct that is reponsible for delaying frame requests until all new canvas images

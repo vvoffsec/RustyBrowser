@@ -5283,3 +5283,74 @@ fn type_keys(browser: &Browser, keys: &[u8]) {
         }
     }
 }
+
+/// Each of these pages asks for pictures faster than they can be drawn.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_next_page_does_not_wait_for_old_pictures() {
+    let (_, (old_until, late)) = say_and_look(
+        "old-pictures",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body style="background: #00f"><script>SAY
+                for (let i = 0; i < 5; i++) {
+                    const frame = document.createElement("iframe");
+                    // Each one gets a process of its own.
+                    frame.sandbox = "allow-scripts";
+                    frame.src = "/busy";
+                    document.body.append(frame);
+                }
+                wait(10000).then(async () => { await say("end"); location = "FAR/next"; });
+                </script>"#,
+            ),
+            (
+                "/busy",
+                "Content-Type: text/html",
+                r#"<style>
+                div { overflow: hidden; border-radius: 1px; width: 200px; height: 100px }
+                i, b { position: absolute; overflow: hidden; width: 3px; height: 3px; background: red }
+                </style>
+                <b id="dot"></b><script>
+                let around = document.body;
+                for (let i = 0; i < 100; i++) {
+                    around = around.appendChild(document.createElement("div"));
+                }
+                for (let i = 0; i < 1000; i++) {
+                    const part = around.appendChild(document.createElement("i"));
+                    part.style.left = `${i % 200}px`;
+                    part.innerHTML = "<b></b>";
+                }
+                let steps = 0;
+                setInterval(() => { dot.style.left = `${steps++ % 50}px`; }, 16);
+                </script>"#,
+            ),
+            (
+                "/next",
+                "Content-Type: text/html",
+                r#"<title>next</title><body style="background: #0f0">"#,
+            ),
+        ],
+        |browser| {
+            Titles::new(browser).wait_for(|title| title.contains("next"));
+            let start = Instant::now();
+            let (display, root) = browser.1.connect();
+            let mut old_until = Duration::ZERO;
+            while start.elapsed() < Duration::from_secs(60) {
+                let pixel = display.get_image(ImageFormat::Z_PIXMAP, root, 700, 500, 1, 1, !0);
+                // Blue, green, red and an unused byte.
+                match pixel.unwrap().reply().unwrap().data[..3] {
+                    [255, 0, 0] => old_until = start.elapsed(),
+                    [0, 255, 0] => break,
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (old_until, start.elapsed())
+        },
+    );
+    assert!(old_until < Duration::from_secs(1), "{old_until:?}");
+    assert!(late < Duration::from_secs(5), "{late:?}");
+}

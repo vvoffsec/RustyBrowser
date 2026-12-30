@@ -5150,9 +5150,10 @@ where
             self.update_pipeline_history_state(pipeline_id, history_state_id, url);
         }
 
-        self.notify_history_changed(webview_id);
         self.trim_history(webview_id);
         self.set_frame_tree_for_webview(webview_id);
+        // Last, so that the window hardly ever has the new address before the new page.
+        self.notify_history_changed(webview_id);
 
         // The traversal finishes immediately when we are traversing within the same document
         // or between already live pipelines. Note that the script event loop may still be
@@ -6147,8 +6148,9 @@ where
 
         self.notify_focus_state(change.new_pipeline_id);
 
-        self.notify_history_changed(change.webview_id);
         self.set_frame_tree_for_webview(change.webview_id);
+        // Last, as in the function for the history.
+        self.notify_history_changed(change.webview_id);
     }
 
     /// Puts a new page in the place of `replaced` in the history, and removes the history states
