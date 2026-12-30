@@ -10,6 +10,7 @@ pub use super::send_queue::{
     Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
 };
 use super::send_queue::{self, TrySendError};
+use super::ACCEPT_PAUSE;
 use crate::ipc::IpcMessage;
 use postcard;
 use serde_core;
@@ -63,7 +64,7 @@ use windows::{
                 PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_MESSAGE,
             },
             Threading::{
-                CreateEventA, GetCurrentProcess, OpenProcess, ResetEvent, INFINITE,
+                CreateEventA, GetCurrentProcess, OpenProcess, INFINITE,
                 PROCESS_DUP_HANDLE,
             },
             IO::{
@@ -695,10 +696,8 @@ impl MessageReader {
     /// will need to wait using `fetch_async_result()`.
     /// (Or `fetch_iocp_result()` for readers in a set.)
     ///
-    /// The only exception is if the kernel indicates
-    /// that no operation was actually outstanding at this point.
-    /// In that case, the `async` data is released immediately;
-    /// and the caller should not attempt waiting for completion.
+    /// That is also necessary if the operation was already done,
+    /// because it may have received a message.
     fn issue_async_cancel(&mut self) {
         unsafe {
             let result = CancelIoEx(
@@ -716,18 +715,11 @@ impl MessageReader {
                 // since that would affect further operations;
                 // and the caller definitely must not free the aliased data in that case!
                 //
-                // Sometimes `CancelIoEx()` fails with `ERROR_NOT_FOUND` though,
-                // meaning there is actually no async operation outstanding at this point.
-                // (Specifically, this is triggered by the `receiver_set_big_data()` test.)
-                // Not sure why that happens -- but I *think* it should be benign...
-                //
-                // In that case, we can safely free the async data right now;
-                // and the caller should not attempt to wait for completion.
+                // The exception is `ERROR_NOT_FOUND`:
+                // the operation completed just before.
+                // The `async` data stays in place,
+                // so that the caller gets the result like any other.
                 assert!(error.code() == ERROR_NOT_FOUND.to_hresult());
-
-                let async_data = self.r#async.take().unwrap().into_inner();
-                self.handle = async_data.handle;
-                self.read_buf = async_data.buf;
             }
         }
     }
@@ -749,9 +741,8 @@ impl MessageReader {
             // if the operation actually completed in the mean time.
             // We don't really care either way --
             // we just want to be certain there is no operation in flight any more.
-            if self.r#async.is_some() {
-                let _ = self.fetch_async_result(BlockingMode::Blocking);
-            }
+            // A message that was received stays in `read_buf` for the next call.
+            let _ = self.fetch_async_result(BlockingMode::Blocking);
         }
     }
 
@@ -970,15 +961,8 @@ impl MessageReader {
                 timeout,
                 false,
             );
-            let _ = ResetEvent(
-                self.r#async
-                    .as_mut()
-                    .unwrap()
-                    .alias_mut()
-                    .ov
-                    .deref_mut()
-                    .hEvent,
-            );
+            // The event stays as it is, because each read has its own. If the read completes just after
+            // the time was up, `cancel_io()` still waits for it.
             let io_result = if result.is_err() {
                 let err = GetLastError();
                 if blocking_mode != BlockingMode::Blocking && err == ERROR_IO_INCOMPLETE {
@@ -1239,7 +1223,7 @@ impl OsIpcReceiver {
     /// Do a pipe connect.
     ///
     /// Only used for one-shot servers.
-    fn accept(&self) -> Result<(), WinError> {
+    fn accept(&self, mut keep_waiting: impl FnMut() -> bool) -> Result<(), WinError> {
         unsafe {
             let reader_borrow = self.reader.borrow();
             let handle = &reader_borrow.handle;
@@ -1270,12 +1254,28 @@ impl OsIpcReceiver {
                 // the connect is pending; wait for it to complete
                 ERROR_IO_PENDING => {
                     let mut nbytes: u32 = 0;
-                    GetOverlappedResult(
-                        handle.as_raw(),
-                        ov.alias_mut().deref_mut(),
-                        &mut nbytes,
-                        true,
-                    )
+                    loop {
+                        let result = GetOverlappedResultEx(
+                            handle.as_raw(),
+                            ov.alias_mut().deref_mut(),
+                            &mut nbytes,
+                            ACCEPT_PAUSE.as_millis() as u32,
+                            false,
+                        );
+                        match result {
+                            Err(error) if error.code() == HRESULT::from_win32(WAIT_TIMEOUT.0) => {
+                                if !keep_waiting() {
+                                    // The kernel still uses `ov`, until the result says that this
+                                    // was canceled.
+                                    let _ = CancelIoEx(
+                                        handle.as_raw(),
+                                        Some(&**ov.alias_mut() as *const _),
+                                    );
+                                }
+                            },
+                            result => break result,
+                        }
+                    }
                 },
 
                 // Anything else signifies some actual I/O error.
@@ -1468,7 +1468,7 @@ impl<'a> OutgoingMessage<'a> {
 
         let shared: usize = shared_memory_regions
             .iter()
-            .map(|region| region.length)
+            .map(|region| region.0.length)
             .sum();
         message.weight += shared;
         // Each handle takes less than 32 bytes.
@@ -1494,8 +1494,8 @@ impl<'a> OutgoingMessage<'a> {
 
         for shmem in &shared_memory_regions {
             // shmem.handle, shmem.length
-            let handle = export(dup_handle(&shmem.handle)?)?;
-            oob.shmem_handles.push((handle, shmem.length as u64));
+            let handle = export(dup_handle(&shmem.0.handle)?)?;
+            oob.shmem_handles.push((handle, shmem.0.length as u64));
         }
 
         for port in ports {
@@ -1517,7 +1517,7 @@ impl<'a> OutgoingMessage<'a> {
             let mut memory = OsIpcSharedMemory::new(data.len().max(1))?;
             // SAFETY: nothing else has this memory yet.
             unsafe { memory.deref_mut()[..data.len()].copy_from_slice(data) };
-            let handle = export(dup_handle(&memory.handle)?)?;
+            let handle = export(dup_handle(&memory.0.handle)?)?;
             oob.big_data_handle = Some((handle, data.len() as u64));
             &PADDING[..]
         } else {
@@ -2007,17 +2007,21 @@ impl OsIpcSelectionResult {
     }
 }
 
+/// All copies in this process share one mapping. A new one for each could fail.
+#[derive(Clone, Debug)]
+pub struct OsIpcSharedMemory(Arc<Mapping>);
+
 #[derive(Debug)]
-pub struct OsIpcSharedMemory {
+struct Mapping {
     handle: WinHandle,
     view_handle: MEMORY_MAPPED_VIEW_ADDRESS,
     length: usize,
 }
 
-unsafe impl Send for OsIpcSharedMemory {}
-unsafe impl Sync for OsIpcSharedMemory {}
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
 
-impl Drop for OsIpcSharedMemory {
+impl Drop for Mapping {
     fn drop(&mut self) {
         unsafe {
             let result = UnmapViewOfFile(self.view_handle);
@@ -2026,15 +2030,9 @@ impl Drop for OsIpcSharedMemory {
     }
 }
 
-impl Clone for OsIpcSharedMemory {
-    fn clone(&self) -> OsIpcSharedMemory {
-        OsIpcSharedMemory::from_handle(dup_handle(&self.handle).unwrap(), self.length).unwrap()
-    }
-}
-
 impl PartialEq for OsIpcSharedMemory {
     fn eq(&self, other: &OsIpcSharedMemory) -> bool {
-        self.handle == other.handle
+        self.0.handle == other.0.handle
     }
 }
 
@@ -2043,8 +2041,8 @@ impl Deref for OsIpcSharedMemory {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        assert!(!self.view_handle.Value.is_null() && self.handle.is_valid());
-        unsafe { slice::from_raw_parts(self.view_handle.Value as _, self.length) }
+        assert!(!self.0.view_handle.Value.is_null() && self.0.handle.is_valid());
+        unsafe { slice::from_raw_parts(self.0.view_handle.Value as _, self.0.length) }
     }
 }
 
@@ -2056,8 +2054,8 @@ impl OsIpcSharedMemory {
     /// and serializing/deserializing only once.
     #[inline]
     pub unsafe fn deref_mut(&mut self) -> &mut [u8] {
-        assert!(!self.view_handle.Value.is_null() && self.handle.is_valid());
-        unsafe { slice::from_raw_parts_mut(self.view_handle.Value as _, self.length) }
+        assert!(!self.0.view_handle.Value.is_null() && self.0.handle.is_valid());
+        unsafe { slice::from_raw_parts_mut(self.0.view_handle.Value as _, self.0.length) }
     }
 
     pub fn take(self) -> Option<Vec<u8>> {
@@ -2094,7 +2092,7 @@ impl OsIpcSharedMemory {
         // SAFETY: `information` has the size that the call gets.
         unsafe {
             VirtualQuery(
-                Some(memory.view_handle.Value),
+                Some(memory.0.view_handle.Value),
                 &mut information,
                 mem::size_of::<MEMORY_BASIC_INFORMATION>(),
             );
@@ -2118,11 +2116,11 @@ impl OsIpcSharedMemory {
                 return Err(WinError::from_thread());
             }
 
-            Ok(OsIpcSharedMemory {
+            Ok(OsIpcSharedMemory(Arc::new(Mapping {
                 handle,
                 view_handle: address,
                 length,
-            })
+            })))
         }
     }
 
@@ -2130,7 +2128,7 @@ impl OsIpcSharedMemory {
         unsafe {
             // panic if we can't create it
             let mem = OsIpcSharedMemory::new(length).unwrap();
-            for element in slice::from_raw_parts_mut(mem.view_handle.Value as _, mem.length) {
+            for element in slice::from_raw_parts_mut(mem.0.view_handle.Value as _, mem.0.length) {
                 *element = byte;
             }
             mem
@@ -2141,7 +2139,7 @@ impl OsIpcSharedMemory {
         unsafe {
             // panic if we can't create it
             let mem = OsIpcSharedMemory::new(bytes.len()).unwrap();
-            ptr::copy_nonoverlapping(bytes.as_ptr(), mem.view_handle.Value as _, bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), mem.0.view_handle.Value as _, bytes.len());
             mem
         }
     }
@@ -2161,28 +2159,37 @@ impl OsIpcOneShotServer {
 
     pub fn accept(self) -> Result<(OsIpcReceiver, IpcMessage), WinIpcError> {
         let receiver = self.receiver;
-        receiver.accept()?;
+        receiver.accept(|| true)?;
         let ipc_message = receiver.recv()?;
         Ok((receiver, ipc_message))
     }
 
     /// Accepts only the process with this id. It's the one that opened the pipe, also if another
     /// process has inherited the handle and uses it.
-    pub fn accept_from(self, process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), WinIpcError> {
+    pub fn accept_from(
+        self,
+        process_id: u32,
+        mut keep_waiting: impl FnMut() -> bool,
+    ) -> Result<(OsIpcReceiver, IpcMessage), WinIpcError> {
         let receiver = self.receiver;
-        loop {
-            receiver.accept()?;
+        while keep_waiting() {
+            receiver.accept(&mut keep_waiting)?;
             let handle = receiver.reader.borrow().handle.as_raw();
             let mut client = 0;
             // SAFETY: `client` can hold the result.
             let result = unsafe { GetNamedPipeClientProcessId(handle, &mut client) };
             if result.is_ok() && client == process_id {
-                let ipc_message = receiver.recv()?;
-                return Ok((receiver, ipc_message));
+                while keep_waiting() {
+                    match receiver.try_recv_timeout(ACCEPT_PAUSE) {
+                        Err(WinIpcError::NoData) => {},
+                        ipc_message => return Ok((receiver, ipc_message?)),
+                    }
+                }
             }
             // SAFETY: the call gets no pointers.
             unsafe { DisconnectNamedPipe(handle)? };
         }
+        Err(WinIpcError::NoData)
     }
 }
 

@@ -3,22 +3,30 @@
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use headers::{HeaderMapExt, SecWebsocketAccept, SecWebsocketKey};
+use http::HeaderMap;
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
-use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+use x11rb::protocol::xproto::{
+    AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, GetPropertyReply,
+};
 
 /// Uses fonts, compiled JavaScript, time zones, cookies, storage, an image from another site and
 /// messages, then reports to the server it came from.
 ///
 /// The page sends a port to its frame, which is from another site and so in another process. The
-/// frame sends another port back through that one, and both sides use it.
+/// frame sends another port back through that one, and both sides use it. A large message has to
+/// wait until the first port has arrived.
 const PAGE: &str = r#"<!DOCTYPE html>
 <span id="narrow">iiiiiiiiii</span><br><span id="wide">WWWWWWWWWW</span>
 <script>
@@ -34,14 +42,17 @@ const ports = new Promise(done => onmessage = ({ data, origin, source, ports: [p
     const channel = new MessageChannel();
     if (data === "ready") {
         source.postMessage("port", origin, [channel.port2]);
+        channel.port1.postMessage(new Uint8Array(8e6));
         channel.port1.onmessage = ({ ports: [inner] }) => {
-            inner.onmessage = ({ data }) => done(origin === "http://OTHER_SITE" && data === "back");
+            inner.onmessage = event =>
+                done(origin === "http://OTHER_SITE" && event.data === "back" && event.origin === "");
             inner.postMessage("there");
         };
     } else {
-        channel.port1.onmessage = ({ data }) => {
+        const large = new Promise(done => port.onmessage = ({ data }) => done(data.length === 8e6));
+        channel.port1.onmessage = async ({ data }) => {
             channel.port1.postMessage("back");
-            done(origin === "http://OTHER_SITE" && data === "there");
+            done(origin === "http://OTHER_SITE" && data === "there" && await large);
         };
         port.postMessage("inner", [channel.port2]);
     }
@@ -62,6 +73,37 @@ Promise.all([ports, broadcast, loaded]).then(([ports, broadcast]) => fetch("/rep
     ports,
     broadcast,
 })));
+</script>
+"#;
+
+/// Sends copies of requests, and then a form to an address that wants a password.
+const PAGE_THAT_SENDS_BODIES: &str = r#"<!DOCTYPE html>
+<form method=post action="http://name:password@HOST/body?form"><input name=name value=value></form>
+<script>
+const stream = new ReadableStream({ start(controller) {
+    controller.enqueue(new Uint8Array(1000));
+    controller.enqueue(new Uint8Array(2000));
+    controller.close();
+} });
+(async () => {
+    const bodies = { text: "some text", blob: new Blob([new Uint8Array(3e6)]), stream, moved: "text" };
+    for (const [name, body] of Object.entries(bodies)) {
+        const request = new Request("/body?" + name, { method: "POST", body, duplex: "half" });
+        const clone = request.clone();
+        for (const copy of [request, clone.clone(), clone]) await fetch(copy).catch(() => {});
+    }
+    const cancelled = new AbortController();
+    const start = new ReadableStream({ start: controller => controller.enqueue(new Uint8Array(1000)) });
+    setTimeout(() => cancelled.abort(), 1000);
+    await fetch("/body?cancelled", { method: "POST", body: start, duplex: "half", signal: cancelled.signal })
+        .catch(() => {});
+    // These keep their bytes in the first Blob until someone reads them.
+    const part = new Blob(["0123456789"]).slice(2, 8);
+    await part.text();
+    for (const [name, body] of [["moved", part], ["small", part.slice(0, 2)]])
+        await fetch("/body?" + name, { method: "POST", body }).catch(() => {});
+    document.querySelector("form").submit();
+})();
 </script>
 "#;
 
@@ -105,6 +147,24 @@ frame.onload = () => {
     };
     setTimeout(send, 3000);
 };
+</script>
+"#;
+
+/// Removes a frame from another site that never does anything else again. When the time of its
+/// process is up, opens a new one from that site.
+#[cfg(target_os = "linux")]
+const PAGE_AROUND_BUSY: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/busy"></iframe>
+<script>
+onload = () => setTimeout(() => {
+    document.querySelector("iframe").remove();
+    fetch("/report/" + location.hostname + "?removed");
+    setTimeout(() => {
+        const frame = document.createElement("iframe");
+        frame.src = "http://OTHER_SITE/opened";
+        document.body.append(frame);
+    }, 10000);
+}, 3000);
 </script>
 "#;
 
@@ -163,6 +223,18 @@ onpageshow = () => {
         setTimeout(() => wait(5000), 30);
     }, 1000);
 };
+</script>
+"#;
+
+/// Fills the history with addresses of `SIZE` characters, and then changes the last one very often.
+#[cfg(target_os = "linux")]
+const PAGE_WITH_LONG_HISTORY: &str = r#"<!DOCTYPE html>
+<script>
+onload = () => setTimeout(() => {
+    for (let i = 0; i < 45; i++) location.hash = i + "x".repeat(SIZE);
+    for (let i = 0; i < 3000; i++) history.replaceState(null, "", CHANGED);
+    fetch("/report/history?" + history.length);
+});
 </script>
 "#;
 
@@ -329,6 +401,238 @@ const SCRIPT: &str = r#"<body><script>
 onload = () => location = "javascript:'<body onload=parent.postMessage(\"script\",\"*\")>'";
 </script>"#;
 
+/// Sends too much to a port that is on its way inside a message that nobody has read yet.
+const PAGE_WITH_TOO_MUCH_WAITING: &str = r#"
+const [outer, inner, last] = Array.from({ length: 3 }, () => new MessageChannel());
+outer.port1.postMessage("port", [inner.port2]);
+for (let i = 0; i < 5; i++) inner.port1.postMessage(new Uint8Array(40 << 20));
+inner.port1.postMessage("end");
+let large = 0;
+last.port2.onmessage = () => outer.port2.onmessage = ({ ports: [port] }) =>
+    port.onmessage = ({ data }) => {
+        if (data !== "end") large++;
+        else fetch("/report/waiting?" + large);
+    };
+last.port1.postMessage("");
+"#;
+
+/// Sends a port and a message for it to a frame from another site, gets the port back while the
+/// frame is still busy, and sends it there again. That's before the frame has returned the message,
+/// or while it is on its way here.
+const PAGE_AROUND_PORT: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/sends_port_back"></iframe>
+<script>
+const channel = new MessageChannel();
+const frame = document.querySelector("iframe").contentWindow;
+onload = () => {
+    frame.postMessage("first", "*", [channel.port2]);
+    channel.port1.postMessage("kept");
+};
+onmessage = ({ ports: [port] }) => setTimeout(() => {
+    for (const end = Date.now() + +location.search.slice(1); Date.now() < end;);
+    frame.postMessage("second", "*", [port]);
+    channel.port1.postMessage("arrived");
+}, 300);
+</script>
+"#;
+
+const SENDS_PORT_BACK: &str = r#"
+const got = [];
+onmessage = ({ data, ports: [port] }) => {
+    if (data === "second")
+        return port.onmessage = ({ data }) => {
+            if (got.push(data) === 2) fetch("/report/port?" + got.join("-"));
+        };
+    setTimeout(() => {
+        parent.postMessage("", "*", [port]);
+        for (const end = Date.now() + 2500; Date.now() < end;);
+    });
+};
+"#;
+
+/// Gets a port back from a frame or worker that ends before it has returned the port's messages.
+const PAGE_WITH_PORT_BACK: &str = r#"
+const channel = new MessageChannel();
+const gotBack = ({ ports: [port] }) => {
+    document.querySelector("iframe")?.remove();
+    port.onmessage = ({ data }) => fetch("/report/port?" + data);
+    channel.port1.postMessage("arrived");
+};
+if (location.search === "?worker") {
+    const worker = new Worker(URL.createObjectURL(new Blob([`
+        onmessage = ({ ports }) => setTimeout(() => {
+            postMessage("", ports);
+            for (const end = Date.now() + 500; Date.now() < end;);
+            close();
+        });`])));
+    worker.onmessage = gotBack;
+    worker.postMessage("", [channel.port2]);
+} else {
+    onmessage = gotBack;
+    const frame = document.createElement("iframe");
+    frame.src = "http://OTHER_SITE/stays_busy";
+    frame.onload = () => frame.contentWindow.postMessage("", "*", [channel.port2]);
+    document.body.append(frame);
+}
+"#;
+
+/// Sends a port to a worker or a frame, gets it back, and sends it there again, while that is still
+/// busy and hasn't got what waited for the port the first time.
+const PAGE_WITH_QUICK_PORTS: &str = r#"
+const script = `
+    const busy = () => { for (const end = Date.now() + 100; Date.now() < end;); };
+    const send = (data, ports) =>
+        self.document ? parent.postMessage(data, "*", ports) : postMessage(data, ports);
+    let first = true;
+    onmessage = ({ ports: [port] }) => {
+        if (first) {
+            const own = new MessageChannel();
+            own.port2.onmessage = () => {
+                send("back", [port]);
+                if (!self.document) busy();
+            };
+            own.port1.postMessage("");
+        } else port.onmessage = ({ data }) => send(data, []);
+        first = !first;
+    };`;
+const isFrame = location.search === "?frame";
+let target;
+let channel;
+let rounds = 0;
+const next = () => {
+    channel = new MessageChannel();
+    send(channel.port2);
+};
+const send = port => isFrame ? target.postMessage("", "*", [port]) : target.postMessage("", [port]);
+const got = ({ data, ports: [port] }) => {
+    if (data === "back") {
+        send(port);
+        channel.port1.postMessage("arrived");
+        if (isFrame) for (const end = Date.now() + 100; Date.now() < end;);
+    } else if (++rounds < 30) next();
+    else fetch("/report/ports?" + rounds);
+};
+if (isFrame) {
+    onmessage = got;
+    const frame = document.createElement("iframe");
+    frame.srcdoc = "<body><script>" + script + "</" + "script>";
+    frame.onload = () => {
+        target = frame.contentWindow;
+        next();
+    };
+    document.body.append(frame);
+} else {
+    target = new Worker(URL.createObjectURL(new Blob([script])));
+    target.onmessage = got;
+    next();
+}
+"#;
+
+/// Lets 80 MB wait for a port that nobody gets, because the frame shows another site by then. Then
+/// sends a large message to a port on its way.
+const PAGE_WITH_LOST_PORT: &str = r#"
+const frame = document.querySelector("iframe");
+const lost = new MessageChannel();
+frame.contentWindow.postMessage("", "http://nobody.example", [lost.port2]);
+for (let i = 0; i < 2; i++) lost.port1.postMessage(new Uint8Array(40 << 20));
+const [outer, inner, last] = Array.from({ length: 3 }, () => new MessageChannel());
+outer.port1.postMessage("port", [inner.port2]);
+inner.port1.postMessage(new Uint8Array(40 << 20));
+inner.port1.postMessage("end");
+let large = 0;
+last.port2.onmessage = () => outer.port2.onmessage = ({ ports: [port] }) =>
+    port.onmessage = ({ data }) => {
+        if (data !== "end") large++;
+        else fetch("/report/waiting?" + large);
+    };
+last.port1.postMessage("");
+"#;
+
+/// Leaves many ports behind a few times, then waits for a port from another site.
+const PAGE_AFTER_MANY_PORTS: &str = r#"
+const round = +location.search.slice(1);
+if (round < 3) {
+    for (let i = 0; i < 9000; i++) new MessageChannel();
+    setTimeout(() => location.replace("?" + (round + 1)), 1000);
+} else {
+    onmessage = ({ ports }) => fetch("/report/ports?" + ports.length);
+    document.body.append(Object.assign(document.createElement("iframe"), {
+        src: "http://OTHER_SITE/sends_port" }));
+    onload = () => setTimeout(() => fetch("/report/ports?none"), 5000);
+}
+"#;
+
+/// Looks how long the browser process takes to answer while a frame from another site sends large
+/// messages or storage events to many pages.
+const PAGE_AROUND_BROADCASTS: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/broadcastsQUERY"></iframe>
+<script>
+let longest = 0;
+onmessage = () => {
+    const start = performance.now();
+    setInterval(() => {
+        const asked = performance.now();
+        history.length;
+        longest = Math.max(longest, performance.now() - asked);
+    }, 10);
+    onmessage = () => {
+        const all = performance.now() - start;
+        console.log(`The longest answer took ${longest} of ${all} ms`);
+        fetch("/report/quick?" + (longest < all / 4));
+    };
+};
+</script>
+"#;
+
+const BROADCASTS: &str = r#"
+const channel = new BroadcastChannel("name");
+let loaded = 0;
+let left = 100;
+for (let i = 0; i < 20; i++) {
+    const frame = document.createElement("iframe");
+    frame.src = "/gets_broadcasts";
+    frame.onload = () => {
+        if (++loaded < 20) return;
+        parent.postMessage("start", "*");
+        for (let i = 0; i < 5; i++) {
+            if (location.search === "?storage") localStorage.key = String(i).repeat(4 << 20);
+            else channel.postMessage(new Uint8Array(4 << 20));
+        }
+    };
+    document.body.append(frame);
+}
+onmessage = () => { if (!--left) parent.postMessage("end", "*"); };
+"#;
+
+/// Puts a page with ports into its frame again each time the process of the frame has ended.
+#[cfg(target_os = "linux")]
+const PAGE_AROUND_ENDING: &str = r#"<!DOCTYPE html>
+<iframe src="http://OTHER_SITE/leaves_ports"></iframe>
+<script>
+const frame = document.querySelector("iframe");
+let ended = false;
+frame.onload = () => {
+    if (ended) frame.src = "http://OTHER_SITE/leaves_ports";
+    else frame.contentWindow.postMessage("", "*");
+    ended = !ended;
+};
+</script>
+"#;
+
+/// Uses ports and broadcast channels in several workers, and lets 80 MB wait for a port. Only says
+/// so once the page around it knows that it has loaded, because its process ends right after that.
+#[cfg(target_os = "linux")]
+const LEAVES_PORTS: &str = r#"
+const [outer, inner] = [new MessageChannel(), new MessageChannel()];
+outer.port1.postMessage("port", [inner.port2]);
+for (let i = 0; i < 2; i++) inner.port1.postMessage(new Uint8Array(40 << 20));
+const script = URL.createObjectURL(new Blob([
+    "self.kept = [new MessageChannel(), new BroadcastChannel('name')]; postMessage('')"]));
+const workers = Array.from({ length: 5 }, () => new Worker(script));
+Promise.all([self, ...workers].map(sender => new Promise(done => sender.onmessage = done)))
+    .then(() => setTimeout(() => fetch("/report/ports?left"), 200));
+"#;
+
 const PAGE_THAT_GOES_BACK: &str = r#"<!DOCTYPE html>
 <title>second words</title>
 <script>setTimeout(() => history.back(), 1000)</script>
@@ -347,6 +651,7 @@ const PAGE_AROUND_FILES: &str = r#"<!DOCTYPE html>
 <iframe src="http://OTHER_SITE/file?saved"></iframe>
 <iframe src="http://OTHER_SITE/file?unknown"></iframe>
 <iframe src="/file?saved"></iframe>
+<iframe src="/file?text"></iframe>
 <script>
 onload = () => setTimeout(() => fetch("/report/" + location.hostname + "?waited"), 3000);
 </script>
@@ -661,6 +966,151 @@ fn pages_get_back_what_the_browser_keeps_for_them() {
 
 #[test]
 #[ignore = "opens a browser window"]
+fn a_page_from_a_file_loads_no_other_file() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("file");
+    let picture = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#;
+    std::fs::write(temporary.join("picture.svg"), picture).unwrap();
+    let page = format!(
+        r#"<script>
+        const load = src => new Promise(done => {{
+            const image = new Image();
+            image.onload = () => done(true);
+            image.onerror = () => done(false);
+            image.src = src;
+        }});
+        (async () => {{
+            const inside = await load(`data:image/svg+xml,{picture}`);
+            const beside = await load("picture.svg");
+            const own = await fetch(location, {{ mode: "no-cors" }}).then(() => true, () => false);
+            const said = new URLSearchParams({{ inside, beside, own }});
+            fetch("http://localhost:{port}/report/file?" + said, {{ mode: "no-cors" }});
+        }})();</script>"#
+    );
+    let path = temporary.join("page.html");
+    std::fs::write(&path, page).unwrap();
+    let address = servo_url::ServoUrl::from_file_path(path).unwrap();
+    let browser = Browser::open(address.as_str(), &temporary);
+    let results = wait_for_reports(&reports, 1);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert_eq!(results["file"], "inside=true&beside=false&own=true");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn only_so_much_waits_for_a_port_on_its_way() {
+    let results = open_and_report("/too_much_waiting", "waiting", 1);
+    assert_eq!(results["waiting"], "2");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_port_can_be_sent_on_before_it_has_arrived() {
+    for path in ["/around_port?0", "/around_port?4000"] {
+        let results = open_and_report(path, "port", 1);
+        assert_eq!(results["port"], "kept-arrived", "{path}");
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_port_still_works_if_its_last_page_ends_too_early() {
+    for path in ["/port_back?worker", "/port_back?frame"] {
+        let results = open_and_report(path, "port-back", 1);
+        assert_eq!(results["port"], "arrived", "{path}");
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_port_can_come_back_at_once() {
+    for path in ["/quick_ports?worker", "/quick_ports?frame"] {
+        let results = open_and_report(path, "quick-ports", 1);
+        assert_eq!(results["ports"], "30", "{path}");
+    }
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_lost_port_leaves_room_for_others() {
+    let results = open_and_report("/lost_port", "lost-port", 1);
+    assert_eq!(results["waiting"], "1");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn ports_of_closed_pages_make_room_for_new_ones() {
+    let results = open_and_report("/many_ports?0", "ports", 1);
+    assert_eq!(results["ports"], "1");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn large_broadcasts_only_hold_up_their_own_site() {
+    for path in ["/around_broadcasts", "/around_broadcasts?storage"] {
+        let results = open_and_report(path, "broadcasts", 1);
+        assert_eq!(results["quick"], "true", "{path}");
+    }
+}
+
+/// The server is much faster than the page can take the answer.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_fast_server_does_not_fill_the_browser() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("fast-server");
+    let browser = Browser::open(&format!("http://localhost:{port}/reads_much"), &temporary);
+    let results = wait_for_reports(&reports, 1);
+    let status = std::fs::read_to_string(format!("/proc/{}/status", browser.0.id())).unwrap();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    // The page may get an error if it's too slow, but it has to get to know.
+    assert_eq!(results["read"], "all");
+    let most = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+    let kilobytes = most.unwrap().trim().trim_end_matches(" kB");
+    assert!(kilobytes.parse::<usize>().unwrap() < 600 * 1024, "{most:?}");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn ports_go_with_their_process() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("ending");
+    let address = format!("http://localhost:{port}/around_ending");
+    let mut browser = Browser::open(&address, &temporary);
+    let _ = browser.crashes();
+    let id = browser.0.id();
+    let mut sizes = vec![];
+    for _ in 0..10 {
+        if reports.recv_timeout(Duration::from_secs(120)).is_err() {
+            break;
+        }
+        let open_files = std::fs::read_dir(format!("/proc/{id}/fd")).unwrap().count();
+        let status = std::fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+        let memory = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        let kilobytes = memory.unwrap().trim().trim_end_matches(" kB");
+        sizes.push((open_files, kilobytes.parse::<usize>().unwrap() / 1024));
+        // The process of the frame started last.
+        let children = Command::new("pgrep")
+            .args(["-n", "-P", &id.to_string()])
+            .output()
+            .unwrap();
+        let frame = String::from_utf8(children.stdout).unwrap();
+        assert!(send("-KILL", frame.trim()));
+    }
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert_eq!(sizes.len(), 10, "a page didn't open");
+    let (files, megabytes) = sizes[9];
+    assert!(files < sizes[1].0 + 30, "files stay open: {sizes:?}");
+    assert!(megabytes < 600, "memory stays in use: {sizes:?}");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
 fn a_crashed_frame_leaves_the_page_around_it_alone() {
     let (port, reports) = serve();
     let temporary = temporary_folder("frame");
@@ -741,6 +1191,45 @@ fn a_page_that_stops_reading_is_replaced() {
     assert!(!still_there.success(), "the process was still there");
 }
 
+/// Hacked processes don't end by themselves either.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_busy_process_ends_after_its_last_page() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("busy");
+    let mut browser = Browser::open(&format!("http://localhost:{port}/around_busy"), &temporary);
+    let crashes = browser.crashes();
+    let next_report = || reports.recv_timeout(Duration::from_secs(120));
+    let opened = next_report();
+    // The process of the frame started last.
+    let children = Command::new("pgrep")
+        .args(["-n", "-P", &browser.0.id().to_string()])
+        .output()
+        .unwrap();
+    let frame = String::from_utf8(children.stdout).unwrap();
+    // While these are open, the browser doesn't see that the process has ended. The new frame must
+    // not get into the old process then.
+    let files = open_files(frame.trim());
+    let removed = next_report();
+    let was_there = send("-0", frame.trim());
+    let opened_again = next_report();
+    drop(files);
+    let start = Instant::now();
+    while send("-0", frame.trim()) && start.elapsed() < Duration::from_secs(60) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let is_there = send("-0", frame.trim());
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert_eq!(opened, Ok(("127.0.0.1".to_owned(), "opened".to_owned())));
+    assert_eq!(removed, Ok(("localhost".to_owned(), "removed".to_owned())));
+    assert!(was_there, "the process ended at once");
+    assert_eq!(opened_again, opened);
+    assert!(!is_there, "the process was still there");
+    assert_eq!(crashes.iter().count(), 0);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn the_last_of_two_quick_loads_in_a_frame_wins() {
@@ -777,7 +1266,46 @@ fn a_form_is_only_sent_as_far_as_the_servers_want() {
 
 #[test]
 #[ignore = "opens a browser window"]
-fn files_to_save_do_not_run_as_pages() {
+fn requests_are_sent_with_their_whole_body_each_time() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("bodies");
+    let browser = Browser::open(&format!("http://localhost:{port}/sends_bodies"), &temporary);
+    let expected = [
+        "text 9 of 9",
+        "text 9 of 9",
+        "text 9 of 9",
+        "blob 3000000 of 3000000",
+        "blob 3000000 of 3000000",
+        "blob 3000000 of 3000000",
+        "stream 3000 in chunks",
+        "stream 3000 in chunks",
+        "stream 3000 in chunks",
+        "moved 4 of 4",
+        "again 4 of 4",
+        "moved 4 of 4",
+        "again 4 of 4",
+        "moved 4 of 4",
+        "again 4 of 4",
+        "cancelled broke off",
+        "moved 6 of 6",
+        "again 6 of 6",
+        "small 2 of 2",
+        "form 10 of 10",
+        "form 10 of 10 with a password",
+    ];
+    let bodies: Vec<String> = expected
+        .iter()
+        .map_while(|_| reports.recv_timeout(Duration::from_secs(60)).ok())
+        .map(|(_, report)| report)
+        .collect();
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert_eq!(bodies, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn files_to_save_and_text_do_not_run_as_pages() {
     let results = open_and_report("/around_files", "files", 1);
     let expected = [("localhost".to_owned(), "waited".to_owned())];
     assert_eq!(results, BTreeMap::from(expected));
@@ -968,7 +1496,9 @@ fn a_site_loads_from_its_own_cache() {
     assert_eq!(end.as_deref(), Some(second), "{requests:#?}");
     requests.sort();
     let expected = [
+        // Loads that the site didn't start itself have stored answers of their own.
         "first cross-site",
+        "first same-origin",
         "font same-origin",
         "in_worker same-origin",
         "page cross-site",
@@ -987,6 +1517,52 @@ fn open_and_report(path: &str, name: &str, count: usize) -> BTreeMap<String, Str
     drop(browser);
     let _ = std::fs::remove_dir_all(&temporary);
     results
+}
+
+/// The window gets to know about every change of the history.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_long_history_does_not_freeze_the_window() {
+    // The first is a frame with longer addresses than the history takes.
+    for (path, entries) in [("/around_long_history", "1"), ("/long_history?6e4", "46")] {
+        let (port, reports) = serve();
+        let temporary = temporary_folder("history");
+        let address = format!("http://localhost:{port}{path}");
+        let mut browser =
+            Browser::start(Browser::command(&address, &temporary).env_remove("WAYLAND_DISPLAY"));
+        let _ = browser.crashes();
+        let report = wait_for_reports(&reports, 1);
+        close_window(browser.0.id());
+        let start = Instant::now();
+        while browser.0.try_wait().unwrap().is_none() && start.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let closed_after = start.elapsed();
+        drop(browser);
+        let _ = std::fs::remove_dir_all(&temporary);
+        assert!(
+            closed_after < Duration::from_secs(10),
+            "{path}: {closed_after:?}"
+        );
+        assert_eq!(report["history"], entries, "{path}");
+    }
+}
+
+/// Does what the window's close button does.
+#[cfg(target_os = "linux")]
+fn close_window(process: u32) {
+    let (display, screen) = x11rb::connect(None).unwrap();
+    let root = display.setup().roots[screen].root;
+    let window = window_of(&display, root, process).unwrap();
+    let [protocols, close] =
+        [&b"WM_PROTOCOLS"[..], b"WM_DELETE_WINDOW"].map(|name| atom(&display, name).unwrap());
+    let event = ClientMessageEvent::new(32, window, protocols, [close, 0, 0, 0, 0]);
+    display
+        .send_event(false, window, EventMask::NO_EVENT, event)
+        .unwrap()
+        .check()
+        .unwrap();
 }
 
 #[test]
@@ -1126,6 +1702,23 @@ fn send(signal: &str, process: &str) -> bool {
         .success()
 }
 
+/// Copies of all files and channels that a process has open.
+#[cfg(target_os = "linux")]
+fn open_files(process: &str) -> Vec<OwnedFd> {
+    let id: libc::pid_t = process.parse().unwrap();
+    // SAFETY: the calls get no pointers, and nothing else owns what they return.
+    unsafe {
+        let process = OwnedFd::from_raw_fd(libc::syscall(libc::SYS_pidfd_open, id, 0) as _);
+        let files: Vec<_> = (0..1024)
+            .map(|file| libc::syscall(libc::SYS_pidfd_getfd, process.as_raw_fd(), file, 0))
+            .filter(|&copy| copy >= 0)
+            .map(|copy| OwnedFd::from_raw_fd(copy as _))
+            .collect();
+        assert!(!files.is_empty(), "{}", std::io::Error::last_os_error());
+        files
+    }
+}
+
 /// Collects the titles that a program's window has, one after the other.
 #[cfg(target_os = "linux")]
 struct Titles(Receiver<String>);
@@ -1169,21 +1762,30 @@ impl Titles {
 }
 
 #[cfg(target_os = "linux")]
-fn title_of_window(display: &impl Connection, root: u32, process: u32) -> Option<String> {
-    let atom = |name: &[u8]| {
-        let reply = display.intern_atom(false, name).ok()?.reply().ok()?;
-        Some(reply.atom)
-    };
-    let (process_id, name) = (atom(b"_NET_WM_PID")?, atom(b"_NET_WM_NAME")?);
-    let property = |window, name| {
-        let request = display.get_property(false, window, name, AtomEnum::ANY, 0, 10_000);
-        request.ok()?.reply().ok()
-    };
+fn atom(display: &impl Connection, name: &[u8]) -> Option<u32> {
+    let reply = display.intern_atom(false, name).ok()?.reply().ok()?;
+    Some(reply.atom)
+}
+
+#[cfg(target_os = "linux")]
+fn property(display: &impl Connection, window: u32, name: u32) -> Option<GetPropertyReply> {
+    let request = display.get_property(false, window, name, AtomEnum::ANY, 0, 10_000);
+    request.ok()?.reply().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn window_of(display: &impl Connection, root: u32, process: u32) -> Option<u32> {
+    let process_id = atom(display, b"_NET_WM_PID")?;
     let windows = display.query_tree(root).ok()?.reply().ok()?.children;
-    let window = windows.into_iter().find(|window| {
-        property(*window, process_id).and_then(|id| id.value32()?.next()) == Some(process)
-    })?;
-    String::from_utf8(property(window, name)?.value).ok()
+    windows.into_iter().find(|window| {
+        property(display, *window, process_id).and_then(|id| id.value32()?.next()) == Some(process)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn title_of_window(display: &impl Connection, root: u32, process: u32) -> Option<String> {
+    let window = window_of(display, root, process)?;
+    String::from_utf8(property(display, window, atom(display, b"_NET_WM_NAME")?)?.value).ok()
 }
 
 /// What the server of [`follow_steps`] answers when a page is asked for.
@@ -1191,6 +1793,9 @@ fn title_of_window(display: &impl Connection, root: u32, process: u32) -> Option
 enum Step {
     /// A page that runs this once it has loaded.
     Page(&'static str),
+    /// The same, but in a sandbox, like sites do with files from other people. It has the address of
+    /// its site, but not its origin.
+    Sandboxed(&'static str),
     /// Sends the browser on to another address.
     Moved(&'static str),
 }
@@ -1206,8 +1811,8 @@ fn follow_steps(
     steps: &[Step],
     count: usize,
 ) -> Vec<String> {
-    let servers = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-    let [first, other] = [0, 1].map(|i| servers[i].local_addr().unwrap().port());
+    let servers = [(); 2].map(|()| listen());
+    let [first, other] = [0, 1].map(|i| servers[i].0);
     let origins = [
         ("FIRST", format!("http://localhost:{first}")),
         ("OTHER", format!("http://{other_host}:{other}")),
@@ -1221,67 +1826,64 @@ fn follow_steps(
     };
     let steps = Arc::new(Mutex::new((1..).zip(steps.to_vec()).collect::<Vec<_>>()));
     let (sender, reports) = channel();
-    for server in servers {
+    for (_, server) in servers {
         let (steps, sender) = (steps.clone(), sender.clone());
         let with_origins = with_origins.clone();
-        std::thread::spawn(move || {
-            for connection in server.incoming() {
-                let (steps, sender) = (steps.clone(), sender.clone());
-                let with_origins = with_origins.clone();
-                std::thread::spawn(move || {
-                    let mut connection = connection.unwrap();
-                    let mut reader = BufReader::new(connection.try_clone().unwrap());
-                    let lines = reader.by_ref().lines();
-                    let headers: Vec<_> = lines
-                        .map_while(Result::ok)
-                        .take_while(|line| !line.is_empty())
-                        .collect();
-                    // Like real servers, wait for all of a form.
-                    let length = headers.iter().find_map(|line| {
-                        let (name, value) = line.split_once(": ")?;
-                        name.eq_ignore_ascii_case("content-length")
-                            .then(|| value.parse().unwrap())
-                    });
-                    let _ = reader.read_exact(&mut vec![0; length.unwrap_or(0)]);
-                    let path = headers.first().and_then(|line| line.split(' ').nth(1));
-                    let (mut status, mut body) = ("200 OK".to_owned(), String::new());
-                    match path {
-                        Some("/around") => body = r#"<iframe src="/page/first"></iframe>"#.into(),
-                        Some(path) if path.starts_with("/page/") => {
-                            let mut steps = steps.lock().unwrap();
-                            if steps.is_empty() {
-                                let _ = sender.send(format!("asked for {path} too"));
-                            } else {
-                                match steps.remove(0) {
-                                    (number, Step::Page(script)) => {
-                                        body = STEP
-                                            .replace("NUMBER", &number.to_string())
-                                            .replace("SCRIPT", script)
-                                            .replace("CRASH", CRASH);
-                                    }
-                                    (_, Step::Moved(to)) => {
-                                        status = format!("302 Found\r\nLocation: {to}");
-                                    }
-                                }
+        handle_connections(server, move |mut connection| {
+            let mut reader = BufReader::new(connection.try_clone().unwrap());
+            let lines = reader.by_ref().lines();
+            let headers: Vec<_> = lines
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect();
+            // Like real servers, wait for all of a form.
+            let length = headers.iter().find_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.parse().unwrap())
+            });
+            let _ = reader.read_exact(&mut vec![0; length.unwrap_or(0)]);
+            let path = headers.first().and_then(|line| line.split(' ').nth(1));
+            let (mut status, mut body) = ("200 OK".to_owned(), String::new());
+            match path {
+                Some("/around") => body = r#"<iframe src="/page/first"></iframe>"#.into(),
+                Some(path) if path.starts_with("/page/") => {
+                    let mut steps = steps.lock().unwrap();
+                    if steps.is_empty() {
+                        let _ = sender.send(format!("asked for {path} too"));
+                    } else {
+                        let (number, step) = steps.remove(0);
+                        if let Step::Sandboxed(_) = step {
+                            status += "\r\nContent-Security-Policy: sandbox allow-scripts";
+                        }
+                        match step {
+                            Step::Page(script) | Step::Sandboxed(script) => {
+                                body = STEP
+                                    .replace("NUMBER", &number.to_string())
+                                    .replace("SCRIPT", script)
+                                    .replace("CRASH", CRASH);
+                            }
+                            Step::Moved(to) => {
+                                status = format!("302 Found\r\nLocation: {to}");
                             }
                         }
-                        Some(path) => {
-                            if let Some(said) = path.strip_prefix("/say?") {
-                                let _ = sender.send(said.to_owned());
-                            }
-                        }
-                        // Browsers may open a connection and not use it.
-                        None => return,
                     }
-                    let (status, body) = (with_origins(status), with_origins(body));
-                    let _ = write!(
-                        connection,
-                        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                });
+                }
+                Some(path) => {
+                    if let Some(said) = path.strip_prefix("/say?") {
+                        let _ = sender.send(said.to_owned());
+                    }
+                }
+                // Browsers may open a connection and not use it.
+                None => return,
             }
+            let (status, body) = (with_origins(status), with_origins(body));
+            let _ = write!(
+                connection,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
         });
     }
 
@@ -1314,7 +1916,8 @@ onload = () => setTimeout(async () => { SCRIPT });
 
 /// Goes back, and says its address again if it is still there long after that. The wait has to be
 /// longer than the slowest machine needs for a page.
-const SAY_AND_GO_BACK: Step = Step::Page("await say(); history.back(); await wait(60000); say();");
+const SAY_AND_GO_BACK: Step = Step::Page(GO_BACK);
+const GO_BACK: &str = "await say(); history.back(); await wait(60000); say();";
 const SAY: Step = Step::Page("say()");
 
 /// Checks steps with another origin of the same site and with another site, on their own and in a
@@ -1389,6 +1992,47 @@ fn a_page_that_moved_does_not_pass_its_history_on() {
         "5,FIRST/page/first,3,null",
     ];
     check_steps("back", &steps, &expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_sandboxed_page_shares_no_history_with_its_site() {
+    // Each page has the address that the first one has made up. Going back once more must load the
+    // first one again, and not tell the page in between about its other entry.
+    let add = "history.pushState('private', '', '/page/1'); history.pushState(2, '', '/page/2');
+         onbeforeunload = () => {}; location = '/page/next';";
+    let expected = [
+        "2,FIRST/page/next,4,null",
+        "3,FIRST/page/2,4,null",
+        "4,FIRST/page/1,4,null",
+    ];
+    let reload = "history.pushState('private', '', '/page/1'); location.reload();";
+    let expected_after_reload = ["2,FIRST/page/1,2,null", "3,FIRST/page/first,2,null"];
+    let [page, sandboxed]: [fn(_) -> _; 2] = [Step::Page, Step::Sandboxed];
+    for (name, from, to) in [
+        ("from-sandbox", sandboxed, page),
+        ("to-sandbox", page, sandboxed),
+        ("two-sandboxes", sandboxed, sandboxed),
+    ] {
+        for in_frame in [false, true] {
+            let steps = [from(add), SAY_AND_GO_BACK, to(GO_BACK), SAY];
+            let said = follow_steps(name, "localhost", in_frame, &steps, 3);
+            assert_eq!(said, expected, "{name}, in a frame: {in_frame}");
+            let steps = [from(reload), to(GO_BACK), SAY];
+            let said = follow_steps(name, "localhost", in_frame, &steps, 2);
+            assert_eq!(
+                said, expected_after_reload,
+                "{name}, in a frame: {in_frame}"
+            );
+        }
+    }
+
+    // Here the page around the frame puts it into the sandbox, and not the server.
+    let around = "const frame = document.createElement('iframe'); frame.src = '/page/frame';
+         frame.setAttribute('sandbox', 'allow-scripts'); document.body.append(frame);";
+    let steps = [around, reload, GO_BACK, "say()"].map(Step::Page);
+    let said = follow_steps("sandboxed-frame", "localhost", false, &steps, 2);
+    assert_eq!(said, ["3,FIRST/page/1,2,null", "4,FIRST/page/frame,2,null"]);
 }
 
 #[test]
@@ -1482,16 +2126,35 @@ fn frames_take_their_history_along_when_their_page_is_replaced() {
 
 /// Starts a web server. Returns its port and what pages report to it.
 fn serve() -> (u16, Receiver<(String, String)>) {
+    let (port, server) = listen();
+    let (sender, reports) = channel();
+    handle_connections(server, move |connection| answer(connection, port, &sender));
+    (port, reports)
+}
+
+/// Listens at all addresses of `localhost`, and returns the port. Windows takes a while to tell
+/// that nobody listens at one of them, and some tests can't wait that long.
+fn listen() -> (u16, Vec<TcpListener>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
-    let (sender, reports) = channel();
-    std::thread::spawn(move || {
-        for connection in server.incoming() {
-            let sender = sender.clone();
-            std::thread::spawn(move || answer(connection.unwrap(), port, &sender));
-        }
-    });
-    (port, reports)
+    let other = TcpListener::bind(("::1", port)).ok();
+    (port, [server].into_iter().chain(other).collect())
+}
+
+/// Handles each connection on a thread of its own.
+fn handle_connections(
+    servers: Vec<TcpListener>,
+    handle: impl Fn(TcpStream) + Clone + Send + 'static,
+) {
+    for server in servers {
+        let handle = handle.clone();
+        std::thread::spawn(move || {
+            for connection in server.incoming() {
+                let handle = handle.clone();
+                std::thread::spawn(move || handle(connection.unwrap()));
+            }
+        });
+    }
 }
 
 fn temporary_folder(name: &str) -> PathBuf {
@@ -1569,6 +2232,26 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
         return answer_by_cookie(connection, &request, path, &headers, reports);
     }
 
+    if path == "/much" {
+        let head = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+        let _ = connection.write_all(head.as_bytes());
+        // Two GB, but only a few MB on their way here.
+        let mut body = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        let mut add_16_mb = || {
+            body.write_all(&vec![0; 16 << 20]).unwrap();
+            body.flush().unwrap();
+            std::mem::take(body.get_mut())
+        };
+        let _ = connection.write_all(&add_16_mb());
+        // The same again, as often as needed.
+        let part = add_16_mb();
+        let _ = (1..128).try_for_each(|_| connection.write_all(&part));
+        return;
+    }
+    if let Some(name) = path.strip_prefix("/body?") {
+        return count_body(connection, reader, name, &headers, reports);
+    }
+
     // What a form sends goes to `/sent`, to another address of that site, and on to the next site.
     let next = match path {
         "/sent" => Some((307, "/again".to_owned())),
@@ -1622,8 +2305,27 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
         body = PAGE_AROUND_CRASH.replace("OTHER_SITE", &other_site);
     }
     #[cfg(target_os = "linux")]
+    if path == "/around_long_history" {
+        body = format!("<iframe src=\"http://{other_site}/long_history?2e6\"></iframe>");
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(size) = path.strip_prefix("/long_history?") {
+        let changed = if size == "2e6" {
+            "\"#\" + i"
+        } else {
+            "\"#\" + i + \"x\".repeat(SIZE)"
+        };
+        body = PAGE_WITH_LONG_HISTORY
+            .replace("CHANGED", changed)
+            .replace("SIZE", size);
+    }
+    #[cfg(target_os = "linux")]
     if path == "/around_stopped" {
         body = PAGE_AROUND_STOPPED.replace("OTHER_SITE", &other_site);
+    }
+    #[cfg(target_os = "linux")]
+    if path == "/around_busy" {
+        body = PAGE_AROUND_BUSY.replace("OTHER_SITE", &other_site);
     }
     if path == "/around_quick" || path == "/around_quick_own" {
         let own_load = "frame.src = 'http://OTHER_SITE/opened_by_page'";
@@ -1687,6 +2389,8 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
             .to_owned();
         if path == "/file?saved" {
             more_headers = "Content-Disposition: attachment; filename=a.html\r\n";
+        } else if path == "/file?text" {
+            content_type = r#"text/plain; name="a\"b.txt""#;
         } else {
             content_type = "unknown/unknown";
             more_headers = "X-Content-Type-Options: nosniff\r\n";
@@ -1699,8 +2403,86 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/opened" {
         body = format!("<body><script>{report}</script>");
     }
+    if path == "/busy" {
+        // The page around it waits until this one has loaded.
+        body = format!(
+            "<body><script>
+            onload = () => setTimeout(() => {report}.then(() => {{ for (;;); }}));
+            </script>"
+        );
+    }
     if path == "/kept" {
         body = format!("<body><script>{KEPT_BY_THE_BROWSER}</script>");
+    }
+    if path == "/too_much_waiting" {
+        body = format!("<body><script>{PAGE_WITH_TOO_MUCH_WAITING}</script>");
+    }
+    if path.starts_with("/around_port?") {
+        body = PAGE_AROUND_PORT.replace("OTHER_SITE", &other_site);
+    }
+    if path == "/sends_port_back" {
+        body = format!("<body><script>{SENDS_PORT_BACK}</script>");
+    }
+    if path.starts_with("/port_back?") {
+        let script = PAGE_WITH_PORT_BACK.replace("OTHER_SITE", &other_site);
+        body = format!("<body><script>{script}</script>");
+    }
+    if path.starts_with("/quick_ports?") {
+        body = format!("<body><script>{PAGE_WITH_QUICK_PORTS}</script>");
+    }
+    if path == "/lost_port" {
+        let frame = format!("<iframe src='http://{other_site}/gets_broadcasts'></iframe>");
+        body = format!("<body>{frame}<script>onload = () => {{ {PAGE_WITH_LOST_PORT} }}</script>");
+    }
+    if path == "/stays_busy" {
+        body = "<body><script>
+            onmessage = ({ ports }) => setTimeout(() => {
+                parent.postMessage('', '*', ports);
+                for (;;);
+            });
+            </script>"
+            .to_owned();
+    }
+    if path.starts_with("/many_ports?") {
+        let script = PAGE_AFTER_MANY_PORTS.replace("OTHER_SITE", &other_site);
+        body = format!("<body><script>{script}</script>");
+    }
+    if path == "/reads_much" {
+        body = "<body><script type=module>
+            setTimeout(() => fetch('/report/read?part'), 100000);
+            const reader = (await fetch('/much')).body.getReader();
+            try { while (!(await reader.read()).done); } catch {}
+            fetch('/report/read?all');
+            </script>"
+            .to_owned();
+    }
+    if path == "/sends_port" {
+        body = "<body><script>parent.postMessage('', '*', [new MessageChannel().port2])</script>"
+            .to_owned();
+    }
+    if let Some(query) = path.strip_prefix("/around_broadcasts") {
+        body = PAGE_AROUND_BROADCASTS
+            .replace("OTHER_SITE", &other_site)
+            .replace("QUERY", query);
+    }
+    if path.starts_with("/broadcasts") {
+        body = format!("<body><script>{BROADCASTS}</script>");
+    }
+    if path == "/gets_broadcasts" {
+        body = "<body><script>
+            const report = () => parent.postMessage('', '*');
+            new BroadcastChannel('name').onmessage = report;
+            onstorage = report;
+            </script>"
+            .to_owned();
+    }
+    #[cfg(target_os = "linux")]
+    if path == "/around_ending" {
+        body = PAGE_AROUND_ENDING.replace("OTHER_SITE", &other_site);
+    }
+    #[cfg(target_os = "linux")]
+    if path == "/leaves_ports" {
+        body = format!("<body><script>{LEAVES_PORTS}</script>");
     }
     if path == "/crash" {
         body = format!("<body><script>{report}.then(() => {{ {CRASH} }})</script>");
@@ -1734,6 +2516,9 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     if path == "/with_and_without_cookies" {
         body = PAGE_WITH_AND_WITHOUT_COOKIES.replace("OTHER_SITE", &other_site);
     }
+    if path == "/sends_bodies" {
+        body = PAGE_THAT_SENDS_BODIES.replace("HOST", &format!("localhost:{port}"));
+    }
     if path == "/on_shared_domain" {
         body = PAGE_ON_SHARED_DOMAIN.to_owned();
     }
@@ -1751,6 +2536,56 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
         connection,
         "HTTP/1.1 200 OK\r\n{more_headers}Content-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
+    );
+}
+
+/// Reports how much of the announced body really comes.
+fn count_body(
+    mut connection: TcpStream,
+    mut reader: BufReader<TcpStream>,
+    name: &str,
+    headers: &str,
+    reports: &Sender<(String, String)>,
+) {
+    // Otherwise it waits forever for what is missing.
+    let _ = connection.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut count = |length: u64| {
+        std::io::copy(&mut reader.by_ref().take(length), &mut std::io::sink()).unwrap_or(0)
+    };
+    let announced = headers
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: ")?.parse().ok());
+    let mut report = if let Some(announced) = announced {
+        format!("{name} {} of {announced}", count(announced))
+    } else {
+        let mut sum = 0;
+        loop {
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let length = u64::from_str_radix(line.trim(), 16).unwrap_or(0);
+            let mut chunk = vec![0; length as usize + 2];
+            if reader.read_exact(&mut chunk).is_err() {
+                break format!("{name} broke off");
+            }
+            if length == 0 {
+                break format!("{name} {sum} in chunks");
+            }
+            sum += length;
+        }
+    };
+    let has_password = headers.contains("authorization: basic");
+    if has_password {
+        report += " with a password";
+    }
+    let _ = reports.send(("body".to_owned(), report));
+    let answer = match name {
+        "moved" => "307 Moved\r\nLocation: /body?again",
+        "form" if !has_password => "401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"",
+        _ => "200 OK",
+    };
+    let _ = write!(
+        connection,
+        "HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
     );
 }
 
@@ -1870,4 +2705,1947 @@ fn answer_for_site(
         body.len()
     );
     let _ = connection.write_all(&body);
+}
+
+/// Opens the first of these pages, and returns what the pages `say`, sorted, until one says `end`.
+///
+/// Each page has a path, headers and a body. `OWN` stands for the origin of the first one, `NEAR`
+/// for another origin of the same site, and `FAR` for another site. All of them have all pages.
+/// Pages with `slow` in their path take a second. What comes after `PAUSE` in a page arrives later.
+fn visit(name: &str, pages: &'static [(&str, &str, &str)]) -> Vec<String> {
+    let mut said = say_in_order(name, pages);
+    said.sort();
+    said
+}
+
+fn say_in_order(name: &str, pages: &'static [(&str, &str, &str)]) -> Vec<String> {
+    say_and_look(name, pages, |_| ()).0
+}
+
+/// Also looks at the browser just before it's closed.
+fn say_and_look<T>(
+    name: &str,
+    pages: &'static [(&str, &str, &str)],
+    look: impl FnOnce(&Browser) -> T,
+) -> (Vec<String>, T) {
+    let servers = [(); 2].map(|()| listen());
+    let [own, other] = [0, 1].map(|i| servers[i].0);
+    let (sender, reports) = channel();
+    let heard = Arc::new(Mutex::new(String::new()));
+    for (_, server) in servers {
+        let sender = sender.clone();
+        let heard = heard.clone();
+        handle_connections(server, move |mut connection| {
+            let mut reader = BufReader::new(connection.try_clone().unwrap());
+            let lines = reader.by_ref().lines().map_while(Result::ok);
+            let headers: Vec<_> = lines.take_while(|line| !line.is_empty()).collect();
+            let Some(path) = headers.first().and_then(|line| line.split(' ').nth(1)) else {
+                return;
+            };
+            if let Some(said) = path.strip_prefix("/say?") {
+                let said = said.trim_end_matches('&');
+                heard.lock().unwrap().push_str(said);
+                let _ = sender.send(said.to_owned());
+            }
+            if path.contains("slow") {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            if let Some(key) = headers.iter().find_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                name.eq_ignore_ascii_case("sec-websocket-key")
+                    .then_some(value)
+            }) {
+                return flood(connection, reader, key, path, &sender);
+            }
+            let path = path.split('?').next();
+            let page = pages.iter().find(|page| Some(page.0) == path);
+            let heard = heard.lock().unwrap().clone();
+            // Pages can ask for what was said so far.
+            let (headers, body) = page.map_or(("Content-Type: text/html", &*heard), |page| {
+                (page.1, page.2)
+            });
+            let say = "let said = Promise.resolve();
+                        const say = name => said = said.then(() =>
+                            fetch('OWN/say?' + name, { mode: 'no-cors' }));
+                        const wait = time => new Promise(done => setTimeout(done, time));";
+            let [headers, body] = [headers, body].map(|text| {
+                text.replace("SAY", say)
+                    .replace("OWN", &format!("http://localhost:{own}"))
+                    .replace("NEAR", &format!("http://localhost:{other}"))
+                    .replace("FAR", &format!("http://127.0.0.1:{other}"))
+            });
+            let status = if headers.contains("Location:") {
+                "302 Found"
+            } else {
+                "200 OK"
+            };
+            let (body, rest) = body.split_once("PAUSE").unwrap_or((&body, ""));
+            let _ = write!(
+                connection,
+                "HTTP/1.1 {status}\r\n{headers}\r\nCache-Control: no-store\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len() + rest.len()
+            );
+            if !rest.is_empty() {
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = connection.write_all(rest.as_bytes());
+            }
+        });
+    }
+    let temporary = temporary_folder(name);
+    let address = format!("http://localhost:{own}{}", pages[0].0);
+    let browser = Browser::open(&address, &temporary);
+    let mut said = Vec::new();
+    // Some pages never stop.
+    let end = Instant::now() + Duration::from_secs(180);
+    while let Ok(text) = reports.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        if text == "end" {
+            break;
+        }
+        said.push(text);
+    }
+    let seen = look(&browser);
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    (said, seen)
+}
+
+/// Sends one message after another through a WebSocket until the browser closes it. If the path has
+/// `stubborn` in it, that changes nothing. If it has `upload` in it, this takes 300 MB instead, and
+/// needs a moment for each.
+fn flood(
+    mut connection: TcpStream,
+    mut reader: BufReader<TcpStream>,
+    key: &str,
+    path: &str,
+    sender: &Sender<String>,
+) {
+    let mut headers = HeaderMap::new();
+    headers.insert("sec-websocket-key", key.parse().unwrap());
+    let key: SecWebsocketKey = headers.typed_get().unwrap();
+    headers.typed_insert(SecWebsocketAccept::from(key));
+    let accept = headers["sec-websocket-accept"].to_str().unwrap();
+    let _ = write!(
+        connection,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Accept: {accept}\r\n\r\n"
+    );
+    if path.contains("upload") {
+        for _ in 0..300 {
+            let mut part = reader.by_ref().take(1_000_000);
+            if std::io::copy(&mut part, &mut std::io::sink()).ok() != Some(1_000_000) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = sender.send("arrived".to_owned());
+        let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        return;
+    }
+    let is_closed = Arc::new(AtomicBool::new(false));
+    let (closed, sender, path) = (is_closed.clone(), sender.clone(), path.to_owned());
+    std::thread::spawn(move || {
+        // The pages send no messages, so this is the start of the one that closes it.
+        if reader.read_exact(&mut [0]).is_ok() {
+            let _ = sender.send(format!("told-{path}"));
+            closed.store(!path.contains("stubborn"), Ordering::SeqCst);
+            let _ = std::io::copy(&mut reader, &mut std::io::sink());
+        }
+    });
+    let mut message = vec![0x82, 127];
+    message.extend(1_000_000_u64.to_be_bytes());
+    message.resize(message.len() + 1_000_000, 0);
+    while !is_closed.load(Ordering::SeqCst) {
+        if connection.write_all(&message).is_err() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // "Going away", the same as the browser said.
+    let _ = connection.write_all(&[0x88, 2, 3, 0xe9]);
+}
+
+/// The ids of the page processes.
+#[cfg(target_os = "linux")]
+fn page_processes(browser: &Browser) -> Vec<String> {
+    let children = Command::new("pgrep")
+        .args(["-P", &browser.0.id().to_string()])
+        .output()
+        .unwrap();
+    let children = String::from_utf8(children.stdout).unwrap();
+    children.lines().map(str::to_owned).collect()
+}
+
+/// Files that a site keeps for other people, with types that can't be shown or that say little.
+#[test]
+#[ignore = "opens a browser window"]
+fn files_of_other_people_do_not_get_the_origin_of_their_site() {
+    const FILE: &str = "<body><script>SAY say(location.search.slice(1) + '-' + origin)</script>";
+    let said = visit(
+        "types",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/unknown?unknown"></iframe>
+                <iframe src="/unknown_in_sandbox?unknown_in_sandbox"></iframe>
+                <iframe src="/unclear?unclear"></iframe>
+                <iframe src="/feed?feed"></iframe>
+                <iframe name="text" src="/text"></iframe>
+                <iframe src="/xhtml?xhtml"></iframe>
+                <iframe src="/odd_sandbox?odd_sandbox"></iframe>
+                <iframe src="/two_sandboxes?two_sandboxes"></iframe>
+                <iframe src="/in_sandbox?in_sandbox"></iframe>
+                <script>SAY onload = async () => {
+                    say(frames.text.document.body.textContent);
+                    await wait(3000);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/unknown",
+                "Content-Type: a/b;c=\"<script>fetch('OWN/say?unknown')</script>\"",
+                "",
+            ),
+            (
+                "/unknown_in_sandbox",
+                "Content-Type: a/b;c=\"<script>fetch('OWN/say?unknown')</script>\"\r\n\
+                 Content-Security-Policy: sandbox allow-scripts",
+                "",
+            ),
+            (
+                "/text",
+                "Content-Type: text/plain; charset=utf-8\r\nX-Content-Type-Options: nosniff",
+                "shown",
+            ),
+            ("/unclear", "Content-Type: text/plain charset=utf-8", FILE),
+            (
+                "/feed",
+                "Content-Type: application/rss+xml",
+                "<body xmlns='http://www.w3.org/1999/xhtml'><script>SAY say('feed')</script></body>",
+            ),
+            (
+                "/xhtml",
+                "Content-Type: application/xhtml+xml",
+                "<body xmlns='http://www.w3.org/1999/xhtml'><script><![CDATA[SAY say('xhtml')]]>\
+                 </script></body>",
+            ),
+            (
+                "/odd_sandbox",
+                "Content-Type: text/html\r\n\
+                 Content-Security-Policy: sandbox allow-scripts; é",
+                FILE,
+            ),
+            (
+                "/two_sandboxes",
+                "Content-Type: text/html\r\nContent-Security-Policy: \
+                 sandbox allow-scripts allow-same-origin, sandbox allow-scripts",
+                FILE,
+            ),
+            (
+                "/in_sandbox",
+                "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts",
+                r#"<script>SAY say("in_sandbox-" + origin);
+                const page = "<script>fetch('OWN/say?written-' + origin)<\/script>";
+                onload = () => location = "javascript:" + JSON.stringify(page);</script>"#,
+            ),
+        ],
+    );
+    let expected = [
+        "in_sandbox-null",
+        "odd_sandbox-null",
+        "shown",
+        "two_sandboxes-null",
+        "written-null",
+        "xhtml",
+    ];
+    assert_eq!(said, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn forms_only_go_where_the_page_allows_it() {
+    let said = visit(
+        "form-action",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: form-action 'self'",
+                r#"<iframe name="a"></iframe><iframe name="b"></iframe><iframe name="c"></iframe>
+                <iframe name="d"></iframe><iframe name="e"></iframe><iframe name="f"></iframe>
+                <iframe src="/moves_too"></iframe>
+                <form target="a" action="NEAR/say"><input type="hidden" name="get"></form>
+                <form target="b" action="NEAR/say?post" method="post"></form>
+                <form target="c" action="/say"><button formaction="FAR/say?button"
+                    formmethod="post"></button></form>
+                <form target="d" action="/moves" method="post"></form>
+                <form target="e" action="/moves"></form>
+                <form target="f" action="/say?allowed" method="post"></form>
+                <form action="FAR/say?whole_tab" method="post"></form>
+                <script>SAY
+                onload = async () => {
+                    for (const form of document.forms) form.requestSubmit(form.elements[0]?.type
+                        === "submit" ? form.elements[0] : null);
+                    await wait(3000);
+                    say("end");
+                };</script>"#,
+            ),
+            ("/moves", "Location: NEAR/say?moved", ""),
+            ("/moves_too", "Location: NEAR/say?no_form", ""),
+        ],
+    );
+    assert_eq!(said, ["allowed", "no_form"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_cannot_replace_their_neighbours_or_the_page_around_them() {
+    const TRIES: &str = r#"<iframe name="inner"></iframe>
+        <script>SAY
+        const from = location.search.slice(1);
+        onload = async () => {
+            await wait(1000);
+            const tries = {
+                location: () => parent.frames.neighbour.location = "OWN/say?location-" + from,
+                replace: () => parent.frames[0].location.replace("OWN/say?replace-" + from),
+                open: () => open("OWN/say?open-" + from, "neighbour"),
+                parent: () => open("OWN/say?parent-" + from, "_parent"),
+                top: () => top.location = "OWN/say?top-" + from,
+                inner: () => open("OWN/say?inner-" + from, "inner"),
+            };
+            for (const attempt of Object.values(tries)) {
+                try { attempt(); } catch {}
+                await wait(100);
+            }
+            for (const target of ["neighbour", "_top"]) {
+                const link = document.createElement("a");
+                link.href = "OWN/say?link-" + from;
+                link.target = target;
+                document.body.append(link);
+                link.click();
+                const form = document.createElement("form");
+                form.action = "OWN/say?form-" + from;
+                form.method = "post";
+                form.target = target;
+                document.body.append(form);
+                form.submit();
+            }
+        };</script>"#;
+    let said = visit(
+        "neighbours",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe name="neighbour" src="NEAR/empty"></iframe>
+                <iframe src="FAR/tries?far"></iframe>
+                <iframe src="/tries_in_sandbox?sandboxed"></iframe>
+                <script>SAY
+                onload = async () => {
+                    await wait(4000);
+                    frames[0].location = "/say?own";
+                    await wait(1000);
+                    say("end");
+                };</script>"#,
+            ),
+            ("/tries", "Content-Type: text/html", TRIES),
+            (
+                "/tries_in_sandbox",
+                "Content-Type: text/html\r\n\
+                 Content-Security-Policy: sandbox allow-scripts allow-forms",
+                TRIES,
+            ),
+        ],
+    );
+    assert_eq!(said, ["inner-far", "inner-sandboxed", "own"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_only_show_what_the_page_around_them_allows() {
+    let said = visit(
+        "frame-src",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: frame-src 'self'",
+                r#"<iframe name="a" src="/empty"></iframe><iframe name="b" src="/empty"></iframe>
+                <iframe name="c" src="/empty"></iframe><iframe name="d" src="/empty"></iframe>
+                <iframe name="e" src="/empty"></iframe><iframe src="/goes_away"></iframe>
+                <iframe src="NEAR/say?address"></iframe>
+                <a target="a" href="FAR/say?link"></a>
+                <script>SAY
+                onload = async () => {
+                    document.links[0].click();
+                    frames.b.location = "NEAR/say?location";
+                    open("FAR/say?open", "c");
+                    frames.d.location = "/moves";
+                    open("/say?allowed", "e");
+                    await wait(3000);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/goes_away",
+                "Content-Type: text/html",
+                r#"<script>onload = () => location = "FAR/say?itself";</script>"#,
+            ),
+            ("/moves", "Location: FAR/say?moved", ""),
+        ],
+    );
+    assert_eq!(said, ["allowed"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn style_sheets_of_other_sites_stay_private() {
+    let said = visit(
+        "style-sheets",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<style>@import "FAR/text"; @import "FAR/untyped"; @import "FAR/sheet";
+                    @import "/own.css";</style>
+                <link rel="stylesheet" href="/own_with_late.css">
+                <link rel="stylesheet" href="FAR/shared" crossorigin>
+                <link rel="stylesheet" href="FAR/untyped">
+                <p style="font-family: other">text</p>
+                <script>SAY
+                const can_read = sheet => { try { return !!sheet.cssRules; } catch {} };
+                const next = (target, name) =>
+                    new Promise(done => target.addEventListener(name, done, { once: true }));
+                onload = async () => {
+                    const style = getComputedStyle(document.documentElement);
+                    for (const name of ["text", "untyped", "sheet", "own", "shared"])
+                        if (style.getPropertyValue("--" + name)) say("applied-" + name);
+
+                    // The import of the first sheet arrives after the second sheet.
+                    const link = document.querySelector("link");
+                    if (can_read(link.sheet)) say("own-sheet");
+                    link.href = "/own_with_late.css?again";
+                    await wait(300);
+                    link.remove();
+                    link.href = "FAR/private.css";
+                    document.head.append(link);
+                    for (let i = 0; i < 20; i++) {
+                        await wait(100);
+                        if (link.sheet && can_read(link.sheet)) say("other-sheet");
+                    }
+                    const other = link.sheet;
+                    link.href = "/own.css";
+                    await next(link, "load");
+                    if (can_read(other) || link.sheet === other) say("other-sheet-later");
+                    if (can_read(link.sheet)) say("own-sheet-again");
+
+                    const names = performance.getEntriesByType("resource").map(entry =>
+                        new URL(entry.name).pathname.slice(1));
+                    for (const name of new Set(names))
+                        if (name.startsWith("hidden") || name.startsWith("own")) say(name);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/text",
+                "Content-Type: text/plain",
+                "{}:root{--text:a secret",
+            ),
+            ("/untyped", "X-Other: 1", "{}:root{--untyped:a secret"),
+            (
+                "/shared",
+                "Access-Control-Allow-Origin: *",
+                ":root { --shared: 1 }",
+            ),
+            ("/sheet", "Content-Type: text/css", ":root { --sheet: 1 }"),
+            (
+                "/own.css",
+                "Content-Type: text/css",
+                "@import '/own_import.css'; :root { --own: 1; background: url(/own.svg) }",
+            ),
+            (
+                "/own_with_late.css",
+                "Content-Type: text/css",
+                "@import '/slow.css';",
+            ),
+            ("/own_import.css", "Content-Type: text/css", ""),
+            ("/slow.css", "Content-Type: text/css", ""),
+            (
+                "/private.css",
+                "Content-Type: text/css",
+                "@import '/hidden.css'; p { background: url(/hidden.svg) }
+                @font-face { font-family: other; src: url(/hidden.woff) }",
+            ),
+            (
+                "/hidden.css",
+                "Content-Type: text/css",
+                "@import '/hidden_too.css';",
+            ),
+            ("/hidden_too.css", "Content-Type: text/css", ""),
+            (
+                "/hidden.svg",
+                "Content-Type: image/svg+xml",
+                "<svg xmlns='http://www.w3.org/2000/svg' width='7' height='7'/>",
+            ),
+        ],
+    );
+    let expected = [
+        "applied-own",
+        "applied-shared",
+        "applied-sheet",
+        "own-sheet",
+        "own-sheet-again",
+        "own.css",
+        "own.svg",
+        "own_import.css",
+        "own_with_late.css",
+    ];
+    assert_eq!(said, expected);
+}
+
+const PAGE_THAT_CHANGES_ITS_STYLE_SHEET: &str = r#"<!DOCTYPE html>
+<script>SAY
+(async () => {
+    UNTIL
+    const link = document.querySelector("link");
+    link.onload = link.onerror = ({ type }) => say(type);
+    link.href = "/slow_new.css";
+    await wait(3000);
+    say(getComputedStyle(document.documentElement).getPropertyValue("--new"));
+    say("end");
+})();</script>
+<link rel="stylesheet" href="/old.css">"#;
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_late_import_does_not_stop_a_page_that_changed_its_style_sheet() {
+    // The import has started by then, or the style sheet has arrived and is read on another thread.
+    let started = "await wait(500);";
+    let arrived = "const { port1, port2 } = new MessageChannel();
+        while (!performance.getEntriesByType('resource').some(({ name }) => name.endsWith('old.css')))
+            await new Promise(next => { port1.onmessage = next; port2.postMessage(''); });
+        for (const start = Date.now(); Date.now() < start + 100;);";
+    for (name, until) in [("started", started), ("arrived", arrived)] {
+        let page = PAGE_THAT_CHANGES_ITS_STYLE_SHEET.replace("UNTIL", until);
+        let pages = [
+            ("/", "Content-Type: text/html", &*page.leak()),
+            (
+                "/old.css",
+                "Content-Type: text/css",
+                "@import '/slow_missing.css';",
+            ),
+            ("/slow_missing.css", "Content-Type: text/html", ""),
+            (
+                "/slow_new.css",
+                "Content-Type: text/css",
+                ":root { --new: applied }",
+            ),
+        ];
+        let said = visit(&format!("late-import-{name}"), pages.to_vec().leak());
+        assert_eq!(said, ["applied", "load"], "{name}");
+    }
+}
+
+/// Text is no HTML, whatever is in it, and rules count before the page has read them.
+#[test]
+#[ignore = "opens a browser window"]
+fn nothing_is_loaded_ahead_of_the_page() {
+    const STRAYS: &str = r#"["<script></script><img src='/say?strayed'>"]"#;
+    let said = visit(
+        "ahead",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/json"></iframe><iframe src="/text"></iframe>
+                <iframe src="/xml"></iframe><iframe src="/with_rules"></iframe>
+                <script>SAY onload = async () => { await wait(1000); say("end"); };</script>"#,
+            ),
+            ("/json", "Content-Type: application/json", STRAYS),
+            ("/text", "Content-Type: text/plain", STRAYS),
+            ("/xml", "Content-Type: text/xml", STRAYS),
+            (
+                "/with_rules",
+                "Content-Type: text/html\r\nContent-Security-Policy: default-src 'none'",
+                STRAYS,
+            ),
+        ],
+    );
+    assert!(said.is_empty(), "{said:?}");
+}
+
+/// In the rules of a page, `'self'` is the server that sent them, whoever starts the load.
+#[test]
+#[ignore = "opens a browser window"]
+fn rules_about_self_mean_the_server_of_the_page() {
+    let said = visit(
+        "self",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: frame-src 'self' FAR",
+                r#"<iframe src="FAR/pay?header"></iframe><iframe src="FAR/strays"></iframe>
+                <iframe src="FAR/bounces"></iframe><iframe src="/with_meta"></iframe>
+                <iframe src="/in_sandbox"></iframe><iframe src="/in_sandbox_with_meta"></iframe>
+                <iframe src="/without_server"></iframe>
+                <script>SAY
+                document.addEventListener("securitypolicyviolation",
+                    ({ originalPolicy }) => say("words-" + originalPolicy.split(" ").length));
+                onload = async () => { await wait(4000); say("end"); };</script>"#,
+            ),
+            (
+                "/with_meta",
+                "Content-Type: text/html",
+                r#"<meta http-equiv="Content-Security-Policy" content="frame-src 'SELF' FAR">
+                <iframe src="FAR/pay?meta"></iframe><iframe src="FAR/strays"></iframe>"#,
+            ),
+            (
+                "/pay",
+                "Content-Type: text/html",
+                r#"<script>onload = () =>
+                    location = "OWN/say?back-" + location.search.slice(1);</script>"#,
+            ),
+            (
+                "/strays",
+                "Content-Type: text/html",
+                r#"<script>onload = () => location = "NEAR/say?strayed";</script>"#,
+            ),
+            ("/bounces", "Location: OWN/say?bounced", ""),
+            (
+                "/in_sandbox",
+                "Content-Type: text/html\r\n\
+                 Content-Security-Policy: sandbox allow-forms allow-scripts; form-action 'self'",
+                r#"<iframe name="a"></iframe><iframe name="b"></iframe>
+                <form target="a" action="/say?form-header" method="post"></form>
+                <form target="b" action="NEAR/say?form-strayed" method="post"></form>
+                <script>for (const form of document.forms) form.submit();</script>"#,
+            ),
+            (
+                "/in_sandbox_with_meta",
+                "Content-Type: text/html\r\n\
+                 Content-Security-Policy: sandbox allow-forms allow-scripts",
+                r#"<meta http-equiv="Content-Security-Policy" content="form-action 'self'">
+                <iframe name="a"></iframe><iframe name="b"></iframe>
+                <form target="a" action="/say?form-meta" method="post"></form>
+                <form target="b" action="NEAR/say?form-strayed" method="post"></form>
+                <script>for (const form of document.forms) form.submit();</script>"#,
+            ),
+            (
+                "/without_server",
+                "Content-Type: text/html",
+                r#"<script>
+                const page = (rules, name) =>
+                    `<meta http-equiv="Content-Security-Policy" content="${rules}">
+                    <form action="OWN/say?${name}" method="post"></form>
+                    <script>document.forms[0].submit()<\/script>`;
+                const add = (name, value, sandbox) => {
+                    const frame = document.createElement("iframe");
+                    if (sandbox) frame.sandbox = sandbox;
+                    frame[name] = value;
+                    document.body.append(frame);
+                };
+                onload = () => {
+                    const own = "form-action 'self'";
+                    add("src", "data:text/html," + escape(page(own, "strayed-data")));
+                    add("src", "data:text/html," + escape(page("", "data")));
+                    add("srcdoc", page(own, "strayed-srcdoc"), "allow-forms allow-scripts");
+                    add("srcdoc", page("", "srcdoc-sandbox"), "allow-forms allow-scripts");
+                    add("srcdoc", page(own, "srcdoc"));
+                };</script><body>"#,
+            ),
+        ],
+    );
+    let expected = [
+        "back-header",
+        "back-meta",
+        "bounced",
+        "data",
+        "form-header",
+        "form-meta",
+        "srcdoc",
+        "srcdoc-sandbox",
+        // The report shows the rules as the server sent them.
+        "words-3",
+    ];
+    assert_eq!(said, expected);
+}
+
+/// A page in a sandbox has no origin that rules could name.
+#[test]
+#[ignore = "opens a browser window"]
+fn pages_with_rules_open_in_a_sandbox() {
+    let said = visit(
+        "rules-in-sandbox",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe sandbox="allow-scripts" src="/around"></iframe>
+                <script>SAY setTimeout(() => say("end"), 4000);</script>"#,
+            ),
+            (
+                "/around",
+                "Content-Type: text/html",
+                r#"<iframe src="/open?own"></iframe><iframe src="FAR/open?far"></iframe>
+                <iframe src="/closed?own"></iframe><iframe src="FAR/closed?far"></iframe>"#,
+            ),
+            (
+                "/open",
+                "Content-Type: text/html\r\nContent-Security-Policy: img-src *",
+                "<script>SAY say(location.search.slice(1));</script>",
+            ),
+            (
+                "/closed",
+                "Content-Type: text/html\r\nContent-Security-Policy: frame-ancestors 'self'",
+                "<script>SAY say('closed-' + location.search.slice(1));</script>",
+            ),
+        ],
+    );
+    assert_eq!(said, ["far", "own"]);
+}
+
+/// The frames are still loading when the forms are sent to them.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_refused_form_does_not_hold_up_its_target() {
+    const PAGE: &str = r#"<iframe name="target" src="/still_loading"></iframe>
+        <form target="target" action="NEAR/say?sent" method="post"></form>
+        <script>SAY const name = location.search.slice(1);
+        onload = () => say("page-" + name);
+        document.querySelector("iframe").onload = () => say("frame-" + name);
+        setTimeout(() => document.forms[0].submit(), 400);</script>"#;
+    let said = visit(
+        "refused-form",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/with_rules?rules"></iframe><iframe src="/without?free"></iframe>
+                <iframe src="/around"></iframe>
+                <script>SAY setTimeout(() => say("end"), 5000);</script>"#,
+            ),
+            (
+                "/with_rules",
+                "Content-Type: text/html\r\nContent-Security-Policy: form-action 'self'",
+                PAGE,
+            ),
+            ("/without", "Content-Type: text/html", PAGE),
+            (
+                "/around",
+                "Content-Type: text/html",
+                r#"<iframe name="neighbour" src="/still_loading"></iframe>
+                <iframe src="NEAR/pushes"></iframe>
+                <script>SAY onload = () => say("page-around");
+                document.querySelector("iframe").onload = () => say("frame-around");</script>"#,
+            ),
+            (
+                "/pushes",
+                "Content-Type: text/html",
+                r#"<form target="neighbour" action="OWN/say?pushed" method="post"></form>
+                <script>setTimeout(() => document.forms[0].submit(), 400);</script>"#,
+            ),
+            (
+                "/still_loading",
+                "Content-Type: text/html",
+                r#"<img src="/slow">"#,
+            ),
+        ],
+    );
+    let expected = [
+        "frame-around",
+        "frame-free",
+        "frame-rules",
+        "page-around",
+        "page-free",
+        "page-rules",
+        "sent",
+    ];
+    assert_eq!(said, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn shared_workers_without_a_script_end() {
+    let (said, workers) = say_and_look(
+        "shared-workers",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY (async () => {
+                    new SharedWorker("/works.js");
+                    for (const name of ["missing", "missing", "broken", "module"]) {
+                        const options = name === "module" ? { type: "module" } : {};
+                        const worker = new SharedWorker("/" + name + ".js", options);
+                        await new Promise(done => worker.onerror = done);
+                        say(name);
+                    }
+                    await wait(1000);
+                    say("end");
+                })();</script>"#,
+            ),
+            ("/works.js", "Content-Type: text/javascript", ""),
+            ("/broken.js", "Content-Type: text/javascript", "}"),
+        ],
+        |browser| {
+            let mut names = vec![];
+            for id in page_processes(browser) {
+                for thread in std::fs::read_dir(format!("/proc/{id}/task")).unwrap() {
+                    let name = std::fs::read_to_string(thread.unwrap().path().join("comm"));
+                    names.extend(name.into_iter().filter(|name| name.starts_with("SWW:")));
+                }
+            }
+            names
+        },
+    );
+    assert_eq!(said, ["missing", "missing", "broken", "module"]);
+    assert_eq!(workers.len(), 1, "{workers:?}");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_large_file_waits_in_its_page_until_a_server_takes_it() {
+    let said = say_in_order(
+        "upload",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<script>SAY
+            const socket = new WebSocket("OWN/upload");
+            socket.onclose = () => say("closed");
+            socket.onopen = async () => {
+                const part = new Uint8Array(1_000_000);
+                for (let sent = 0; sent < 300; sent++) socket.send(part);
+                socket.close();
+                await wait(500);
+                if (socket.bufferedAmount > 100_000_000) say("waiting");
+                while (socket.bufferedAmount) await wait(100);
+                await wait(1000);
+                say("end");
+            };</script>"#,
+        )],
+    );
+    assert_eq!(said, ["waiting", "arrived"]);
+}
+
+/// Opens a WebSocket, and another one when it's closed.
+const WORKER_WITH_SOCKET: &str = r#"SAY
+    const name = location.search.slice(1);
+    const connect = () => {
+        const socket = new WebSocket("OWN/socket?" + name);
+        socket.binaryType = "arraybuffer";
+        socket.onopen = () => say("open-" + name);
+        socket.onclose = ({ code }) => { say("closed-" + name + "-" + code); connect(); };
+    };
+    connect();"#;
+
+#[test]
+#[ignore = "opens a browser window"]
+fn sockets_of_workers_close_while_their_page_is_in_the_history() {
+    let said = say_in_order(
+        "sockets",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                let opened = false;
+                onpageshow = async () => {
+                    if (!opened) {
+                        new Worker("/worker.js?own");
+                        new SharedWorker("/worker.js?shared");
+                    }
+                    await wait(2000);
+                    if (opened) return say("end");
+                    opened = true;
+                    location = "FAR/after";
+                };</script>"#,
+            ),
+            (
+                "/worker.js",
+                "Content-Type: text/javascript\r\nContent-Security-Policy: connect-src 'self'",
+                WORKER_WITH_SOCKET,
+            ),
+            (
+                "/after",
+                "Content-Type: text/html",
+                r#"<script>SAY onload = async () => {
+                    await wait(2000);
+                    await say("back");
+                    history.back();
+                };</script>"#,
+            ),
+        ],
+    );
+    let mut parts: Vec<_> = said
+        .split(|said| said == "back")
+        .map(<[_]>::to_vec)
+        .collect();
+    parts.iter_mut().for_each(|part| part.sort());
+    let before = [
+        "open-own",
+        "open-shared",
+        "told-/socket?own",
+        "told-/socket?shared",
+    ];
+    let after = [
+        "closed-own-1001",
+        "closed-shared-1001",
+        "open-own",
+        "open-shared",
+    ];
+    assert_eq!(parts, [before, after]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn paused_workers_do_not_collect_messages() {
+    let (said, kilobytes) = say_and_look(
+        "paused-sockets",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>
+                new Worker("/worker.js?own");
+                new Worker("/worker.js?stubborn");
+                setTimeout(() => location = "FAR/after", 2000);</script>"#,
+            ),
+            (
+                "/worker.js",
+                "Content-Type: text/javascript",
+                WORKER_WITH_SOCKET,
+            ),
+            (
+                "/after",
+                "Content-Type: text/html",
+                r#"<script>SAY setTimeout(() => say("end"), 12000);</script>"#,
+            ),
+        ],
+        |browser| {
+            let used = page_processes(browser).into_iter().map(|id| {
+                let status = std::fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+                let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+                let kilobytes = line.unwrap().trim().trim_end_matches(" kB");
+                kilobytes.parse::<u64>().unwrap()
+            });
+            used.max().unwrap()
+        },
+    );
+    assert!(
+        said.contains(&"told-/socket?stubborn".to_owned()),
+        "{said:?}"
+    );
+    assert!(kilobytes < 400_000, "{kilobytes} kB");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn workers_wait_while_their_page_is_in_the_history() {
+    let said = say_in_order(
+        "workers",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe></iframe><script>SAY
+                const { Worker: OldWorker, SharedWorker: OldSharedWorker } = frames[0];
+                let opened = false;
+                onpageshow = async () => {
+                    if (opened) {
+                        await wait(1000);
+                        return say("end");
+                    }
+                    opened = true;
+                    document.querySelector("iframe").remove();
+                    for (const Kept of [OldWorker, OldSharedWorker])
+                        try { new Kept("/beats.js?kept"); } catch ({ name }) { say(name); }
+                    new Worker("/beats.js?dedicated");
+                    new Worker("/beats.js?busy");
+                    new Worker("/outer.js");
+                    new SharedWorker("/beats.js?shared");
+                    await wait(1000);
+                    location = "FAR/after";
+                };</script>"#,
+            ),
+            (
+                "/beats.js",
+                "Content-Type: text/javascript",
+                r#"SAY
+                const name = location.search.slice(1);
+                if (name === "busy") for (;;) {
+                    fetch("/say?busy");
+                    for (const end = Date.now() + 100; Date.now() < end;);
+                }
+                setInterval(() => say(name), 100);"#,
+            ),
+            (
+                "/outer.js",
+                "Content-Type: text/javascript",
+                "new Worker('/beats.js?inner');",
+            ),
+            (
+                "/after",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                onload = async () => {
+                    await wait(1000);
+                    say("left");
+                    await wait(1500);
+                    await say("back");
+                    history.back();
+                };</script>"#,
+            ),
+        ],
+    );
+    let place = |name| said.iter().position(|said| said == name);
+    let (Some(left), Some(back)) = (place("left"), place("back")) else {
+        panic!("{said:?}");
+    };
+    let beats = |said: &[String]| {
+        let mut names = said.to_vec();
+        names.sort();
+        names.dedup();
+        names
+    };
+    let all = ["busy", "dedicated", "inner", "shared"];
+    let refused = ["InvalidAccessError"];
+    assert_eq!(beats(&said[..left]), [&refused[..], &all].concat());
+    assert_eq!(back, left + 1, "{said:?}");
+    assert_eq!(beats(&said[back + 1..]), all);
+}
+
+/// Finer steps help to measure what a page may not know.
+#[test]
+#[ignore = "opens a browser window"]
+fn every_clock_moves_in_steps() {
+    let said = visit(
+        "clocks",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<!DOCTYPE html><script>SAY
+                const check = (name, ...times) => {
+                    const fine = time => Math.abs(time * 10 - Math.round(time * 10)) > 1e-4;
+                    say(name + (times.length ? times.some(fine) ? "-fine" : "" : "-missing"));
+                };
+                const several = read => Array.from({ length: 50 }, read);
+                onload = async () => {
+                    check("now", ...several(() => performance.now()));
+                    check("origin", performance.timeOrigin);
+                    check("event", ...several(() => new Event("a").timeStamp));
+                    check("timeline", ...several(() => new DocumentTimeline().currentTime));
+                    check("document", document.timeline.currentTime);
+                    check("frame", await new Promise(requestAnimationFrame));
+                    check("measure", ...several(() => {
+                        performance.mark("a");
+                        for (let i = 0; i < 1e4; i++);
+                        return performance.measure("b", "a").duration;
+                    }));
+                    await wait(500);
+                    check("entries", ...performance.getEntries().flatMap(
+                        ({ startTime, duration }) => [startTime, duration]));
+                    const url = URL.createObjectURL(new Blob([
+                        "postMessage(Array.from({ length: 50 }, () => performance.now()))"]));
+                    const { data } = await new Promise(done => new Worker(url).onmessage = done);
+                    check("worker", ...data);
+                    say("end");
+                };</script>"#,
+        )],
+    );
+    let expected = [
+        "document", "entries", "event", "frame", "measure", "now", "origin", "timeline", "worker",
+    ];
+    assert_eq!(said, expected);
+}
+
+/// The attributes for these are on `body`, but the handlers belong to the window.
+#[test]
+#[ignore = "opens a browser window"]
+fn handlers_for_the_window_need_the_permission_of_the_page() {
+    // The rules come from here on one page, and from the server on the other.
+    macro_rules! page {
+        ($meta:literal) => {
+            concat!($meta, r#"<script nonce="a">SAY
+        const names = ["afterprint", "beforeprint", "beforeunload", "error", "focus",
+            "hashchange", "languagechange", "load", "message", "messageerror", "offline", "online",
+            "pagehide", "pageshow", "popstate", "rejectionhandled", "resize", "scroll", "storage",
+            "unhandledrejection", "unload"].map(name => "on" + name);
+        const check = (way, window) => {
+            const set = names.filter(name => window[name]);
+            say(`${location.search.slice(1)}-${way}-${set.length === names.length || set}`);
+        };
+        const text = `<body ${names.map(name => name + '="1"').join(" ")}>`;
+        const add = (way, srcdoc) => new Promise(done => {
+            const frame = document.createElement("iframe");
+            frame.onload = () => done(check(way, frame.contentWindow));
+            frame.srcdoc = srcdoc;
+            document.body.append(frame);
+        });
+        onload = async () => {
+            onload = null;
+            await add("source", text);
+            await add("second", "<body>" + text);
+            const body = document.createElement("body");
+            names.forEach(name => body.setAttribute(name, "1"));
+            check("set", window);
+            names.forEach(name => window[name] = null);
+            await said;
+            parent.postMessage("done", "*");
+        };</script><body>"#)
+        };
+    }
+    let said = visit(
+        "handlers",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY let left = 3;
+                onmessage = () => --left || say("end");</script>
+                <iframe src="/free?free"></iframe><iframe src="/header?header"></iframe>
+                <iframe src="/meta?meta"></iframe>"#,
+            ),
+            ("/free", "Content-Type: text/html", page!("")),
+            (
+                "/header",
+                "Content-Type: text/html\r\n\
+                 Content-Security-Policy: default-src 'none'; connect-src *; script-src 'nonce-a'",
+                page!(""),
+            ),
+            (
+                "/meta",
+                "Content-Type: text/html",
+                page!(
+                    r#"<meta http-equiv="Content-Security-Policy" content="script-src 'nonce-a'">"#
+                ),
+            ),
+        ],
+    );
+    let expected = [
+        "free-second-true",
+        "free-set-true",
+        "free-source-true",
+        "header-second-",
+        "header-set-",
+        "header-source-",
+        "meta-second-",
+        "meta-set-",
+        "meta-source-",
+    ];
+    assert_eq!(said, expected);
+}
+
+/// They have no server that could send any, so they get those of the page that made them.
+#[test]
+#[ignore = "opens a browser window"]
+fn pages_without_a_server_keep_the_rules_of_their_maker() {
+    let said = visit(
+        "inherited-rules",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: default-src 'none'; \
+                 connect-src *; frame-src * blob: data:; script-src 'nonce-a'",
+                r#"<iframe name="plain" src="/plain"></iframe><script nonce="a">
+                const page = (name, then = "") => `<script>fetch("OWN/say?bad-${name}")<\/script>
+                    <script nonce="a">fetch("OWN/say?${name}", { mode: "no-cors" })${then}<\/script>`;
+                const file = (text, type) => URL.createObjectURL(new Blob([text], { type }));
+                const blob = (...text) => file(page(...text), "text/html");
+                const xhtml = `<html xmlns="http://www.w3.org/1999/xhtml">${page("xhtml")}</html>`;
+                const add = (src, sandbox) => {
+                    const frame = document.createElement("iframe");
+                    if (sandbox) frame.sandbox = sandbox;
+                    frame.src = src;
+                    document.body.append(frame);
+                    return frame;
+                };
+                onload = async () => {
+                    // The browser only knows the makers of the newest addresses. It shows others
+                    // without scripts.
+                    const old = blob("old");
+                    for (let i = 0; i < 4096; i++) file("", "text/plain");
+                    add(old).onload = ({ target }) =>
+                        fetch(`OWN/say?shown-${target.contentDocument.scripts.length}`,
+                            { mode: "no-cors" });
+                    add(blob("blob"));
+                    add(blob("sandboxed"), "allow-scripts");
+                    add("data:text/html," + escape(page("data")));
+                    add(file(xhtml, "application/xhtml+xml"));
+                    // The browser makes the page around a picture itself.
+                    const picture = await new Promise(done =>
+                        document.createElement("canvas").toBlob(done));
+                    add(URL.createObjectURL(picture)).onload = ({ target }) =>
+                        fetch(`OWN/say?picture-${target.contentDocument.images[0].width}`,
+                            { mode: "no-cors" });
+                    frames.plain.postMessage(blob("other"), "*");
+                    // Their own rules come after their script, also when they load again.
+                    const again = name => `<script nonce="a">
+                        const times = location.hash.length;
+                        fetch("OWN/say?${name}-" + times, { mode: "no-cors" }).then(() => {
+                            if (times < 3) { location.hash += "x"; location.reload(); }
+                        });<\/script><meta http-equiv="Content-Security-Policy"
+                            content="script-src 'none'; frame-src 'none'">`;
+                    add("data:text/html," + escape(again("data")));
+                    add(file(again("blob"), "text/html"));
+                    const end = `.then(() => setTimeout(() => fetch("OWN/say?end"), 1000))`;
+                    setTimeout(() => location = blob("tab", end), 6000);
+                };</script><body>"#,
+            ),
+            (
+                "/plain",
+                "Content-Type: text/html",
+                r#"<iframe src="FAR/leaves"></iframe><iframe name="empty"></iframe>
+                <iframe name="near"></iframe>
+                <script>
+                let url;
+                onmessage = ({ data }) => {
+                    if (data) frames.near.location = "NEAR/revokes#" + (url = data);
+                    else frames.empty.location = url;
+                };</script>"#,
+            ),
+            (
+                // The address belongs to another origin, so this changes nothing.
+                "/revokes",
+                "Content-Type: text/html",
+                r#"<script>URL.revokeObjectURL(location.hash.slice(1));
+                parent.postMessage("", "*");</script>"#,
+            ),
+            (
+                "/leaves",
+                "Content-Type: text/html\r\nContent-Security-Policy: default-src 'self'; \
+                 connect-src *; script-src 'nonce-a'",
+                r#"<script nonce="a">
+                const page = `<script>fetch("OWN/say?bad-left")<\/script>
+                    <script nonce="a">fetch("OWN/say?left", { mode: "no-cors" })<\/script>`;
+                onload = () => location = "data:text/html," + escape(page);</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        said,
+        [
+            "blob",
+            "blob-0",
+            "blob-2",
+            "blob-3",
+            "data",
+            "data-0",
+            "data-2",
+            "data-3",
+            "left",
+            "other",
+            "picture-300",
+            "sandboxed",
+            "shown-2",
+            "tab",
+            "xhtml"
+        ]
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_sandbox_of_a_server_ends_with_its_page() {
+    let said = visit(
+        "sandbox-ends",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts",
+                r#"<script>SAY
+                const next = `<script>fetch("OWN/say?result-" + origin, { mode: "no-cors" })
+                    .then(() => location = "FAR/next")<\/script>`;
+                onload = async () => {
+                    await say("first-" + origin);
+                    location = "javascript:next";
+                };</script>"#,
+            ),
+            (
+                "/next",
+                "Content-Type: text/html",
+                r#"<iframe src="OWN/in_frame"></iframe><script>SAY
+                say("next-" + (origin === "FAR"));
+                onmessage = async ({ data, origin }) => {
+                    await say("frame-" + data + "-" + (origin === "NEAR"));
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/in_frame",
+                "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts",
+                r#"<script>onload = () => location = "NEAR/last";</script>"#,
+            ),
+            (
+                "/last",
+                "Content-Type: text/html",
+                r#"<script>parent.postMessage(origin === "NEAR", "*");</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(
+        said,
+        ["first-null", "frame-true-true", "next-true", "result-null"]
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_survives_frames_with_half_a_type() {
+    let said = visit(
+        "half-a-type",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/none"></iframe><iframe src="/space"></iframe>
+                <script>SAY onload = () => { say("loaded"); say("end"); };</script>"#,
+            ),
+            ("/none", "Content-Type: text/", "text"),
+            ("/space", "Content-Type: text/ html", "text"),
+        ],
+    );
+    assert_eq!(said, ["loaded"]);
+}
+
+/// A frame of another site doesn't stop arriving when the page around it is left.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_that_was_left_while_it_arrived_is_whole_later() {
+    let said = visit(
+        "left-early",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="FAR/frame"></iframe>
+                <a href="/next"></a>
+                <script>onmessage = () => document.querySelector("a").click();</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<body><script>SAY say("first"); parent.postMessage("", "*");
+                onload = () => setTimeout(() => say("end"), 1000);</script>
+                PAUSE<iframe src="/say?inner"></iframe>"#,
+            ),
+            (
+                "/next",
+                "Content-Type: text/html",
+                "<script>SAY say('next'); setTimeout(() => history.back(), 3000);</script>",
+            ),
+        ],
+    );
+    assert_eq!(said, ["first", "inner", "next"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_part_of_a_blob_keeps_the_whole() {
+    let said = say_in_order(
+        "part-of-blob",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<body><script>SAY
+            onload = async () => {
+                const part = new Blob(["abcdef"]).slice(1, 3);
+                const read = async () => (await fetch(URL.createObjectURL(part))).text();
+                say("first-" + await read());
+                // The engine clears up what nothing uses.
+                for (let i = 0; i < 60; i++) {
+                    Array.from({ length: 200000 }, (_, i) => ({ i }));
+                    new ArrayBuffer(20 << 20);
+                    await wait(30);
+                }
+                say("second-" + await read());
+                say("end");
+            };</script>"#,
+        )],
+    );
+    assert_eq!(said, ["first-bc", "second-bc"]);
+}
+
+/// The page is in the history when its frame arrives.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_frame_that_arrives_too_late_does_not_change_the_history() {
+    let said = say_in_order(
+        "late-frame",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="FAR/frame"></iframe><script>SAY
+                onmessage = () => setTimeout(() => location = "/next", 300);
+                onpageshow = ({ persisted }) => { if (persisted) say("back").then(() => say("end")); };
+                </script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<script>onload = () => setTimeout(() => {
+                    location = "/slow";
+                    parent.postMessage("", "*");
+                }, 500);</script>"#,
+            ),
+            (
+                "/slow",
+                "Content-Type: text/html",
+                "<script>SAY say('late');</script>",
+            ),
+            (
+                "/next",
+                "Content-Type: text/html",
+                "<script>SAY say('next'); setTimeout(() => history.back(), 3000);</script>",
+            ),
+        ],
+    );
+    // The script of a page that arrives in the history doesn't always run.
+    let said: Vec<_> = said.iter().filter(|said| *said != "late").collect();
+    assert_eq!(said, ["next", "back"]);
+}
+
+/// Loads that are only a hint need the permission of the page like all others.
+#[test]
+#[ignore = "opens a browser window"]
+fn links_follow_the_rules_of_their_page() {
+    let said = visit(
+        "links",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: default-src 'none'; \
+                 connect-src OWN; frame-src OWN; script-src 'nonce-a'",
+                r#"<link rel="prefetch" href="NEAR/say?bad-prefetch">
+                <link rel="preload" as="image" href="NEAR/say?bad-preload">
+                <iframe src="/open"></iframe><body><script nonce="a">SAY
+                const links = way => `<link rel="prefetch" href="NEAR/say?bad-prefetch-${way}">
+                    <link rel="preload" as="image" href="NEAR/say?bad-preload-${way}">
+                    <link rel="modulepreload" href="NEAR/say?bad-module-${way}">`;
+                onload = async () => {
+                    const add = () => document.body.appendChild(document.createElement("div"));
+                    add().innerHTML = links("inner");
+                    add().insertAdjacentHTML("beforeend", links("adjacent"));
+                    add().append(document.createRange().createContextualFragment(links("range")));
+                    new DOMParser().parseFromString(links("parser"), "text/html");
+                    await wait(2000);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/open",
+                "Content-Type: text/html\r\nContent-Security-Policy: default-src 'self'; \
+                 script-src 'nonce-a' FAR; img-src 'none'\r\n\
+                 Content-Security-Policy-Report-Only: default-src 'none'; script-src 'nonce-a'",
+                r#"<link rel="prefetch" href="/say?prefetch">
+                <link rel="prefetch" href="FAR/say?prefetch-script">
+                <link rel="prefetch" href="NEAR/say?bad-prefetch-near"><body><script nonce="a">SAY
+                addEventListener("securitypolicyviolation", event => {
+                    const { disposition, blockedURI } = event;
+                    if (blockedURI.endsWith("prefetch-inner")) say("violation-" + disposition);
+                });
+                document.body.innerHTML = `<link rel="prefetch" href="/say?prefetch-inner">`;
+                </script>"#,
+            ),
+        ],
+    );
+    let expected = [
+        "prefetch",
+        "prefetch-inner",
+        "prefetch-script",
+        "violation-report",
+    ];
+    assert_eq!(said, expected);
+}
+
+/// What is in them loads once a page takes it over.
+#[test]
+#[ignore = "opens a browser window"]
+fn documents_without_a_tab_load_nothing() {
+    let said = visit(
+        "without-tab",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<body><script>SAY
+            const parts = name => `<img src="/say?${name}-image">
+                <video src="/say?${name}-video" poster="/say?${name}-poster"></video>
+                <audio><source src="/say?${name}-audio"></audio>
+                <video><track default src="/say?${name}-track"></video>
+                <style>@import "/say?${name}-import";</style>
+                <link rel="stylesheet" href="/say?${name}-sheet">
+                <link rel="preload" as="image" href="/say?${name}-preload">
+                <link rel="icon" href="/say?${name}-icon">`;
+            const parse = (name, type = "text/html") =>
+                new DOMParser().parseFromString(`<html xmlns="http://www.w3.org/1999/xhtml"><body>
+                    ${parts(name)}</body></html>`, type);
+            onload = async () => {
+                parse("bad");
+                document.createElement("template").innerHTML = parts("bad");
+                document.implementation.createHTMLDocument().body.innerHTML = parts("bad");
+                const taken = parse("taken");
+                await wait(1000);
+                document.body.append(...taken.body.children);
+                await wait(2000);
+                say("end");
+            };</script>"#,
+        )],
+    );
+    let expected = [
+        "taken-audio",
+        "taken-icon",
+        "taken-image",
+        "taken-import",
+        "taken-poster",
+        "taken-preload",
+        "taken-sheet",
+        "taken-track",
+        "taken-video",
+    ];
+    // Media can ask for a part again.
+    let said: std::collections::BTreeSet<_> = said.iter().map(String::as_str).collect();
+    assert_eq!(said.into_iter().collect::<Vec<_>>(), expected);
+}
+
+/// Another page has kept hold of one that was left, and has it act.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_in_the_history_leaves_the_others_alone() {
+    let said = visit(
+        "left-page",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe name="far" src="FAR/hears"></iframe><iframe name="near" src="/left"></iframe>
+                <script>SAY
+                onload = async () => {
+                    const { post, move } = frames.near;
+                    post("shown");
+                    await wait(500);
+                    frames.near.location = "/next";
+                    await wait(1500);
+                    post("bad-left");
+                    move("OWN/say?bad-moved");
+                    await wait(1500);
+                    say("next-" + frames.near.location.pathname);
+                    // It isn't gone, and can act again when it's shown.
+                    history.back();
+                    await wait(1500);
+                    post("back");
+                    await wait(500);
+                    move("OWN/say?moved");
+                    await wait(1000);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/left",
+                "Content-Type: text/html",
+                r#"<script>
+                const post = text => parent.frames.far.postMessage(text, "*");
+                // By name, it would be the one of the page that is shown.
+                const own = location;
+                const move = address => own.href = address;
+                Object.assign(window, { post, move });</script>"#,
+            ),
+            ("/next", "Content-Type: text/html", "next"),
+            (
+                "/hears",
+                "Content-Type: text/html",
+                r#"<script>onmessage = ({ data }) =>
+                    fetch("OWN/say?heard-" + data, { mode: "no-cors" });</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["heard-back", "heard-shown", "moved", "next-/next"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn blobs_end_with_their_address_or_their_page() {
+    let said = say_in_order(
+        "blobs",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+                // Eight of them are as much as a process can have.
+                var blob = new Blob([new Uint8Array(64 << 20)]);
+                const make = () => URL.createObjectURL(blob);
+                const works = url => fetch(url).then(() => "works", () => "fails");
+                onload = async () => {
+                    const text = new Blob(["abcdef"]);
+                    const part = await fetch(URL.createObjectURL(text.slice(1, 3)));
+                    say(`text-${await text.text()}-${await part.text()}`);
+
+                    for (let i = 0; i < 9; i++) URL.revokeObjectURL(make());
+                    say("ended-" + await works(make()));
+
+                    for (let i = 0; i < 8; i++) {
+                        const frame = document.createElement("iframe");
+                        frame.src = "/frame";
+                        const made = new Promise(done => onmessage = done);
+                        document.body.append(frame);
+                        await made;
+                        frame.remove();
+                    }
+                    say("frames-" + await works(make()));
+
+                    let last;
+                    for (let i = 0; i < 7; i++) last = make();
+                    say("many-" + await works(last));
+                    say("blob-" + (await blob.slice(0, 5).arrayBuffer()).byteLength);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                "<script>URL.createObjectURL(parent.blob); parent.postMessage('')</script>",
+            ),
+        ],
+    );
+    assert_eq!(
+        said,
+        [
+            "text-abcdef-bc",
+            "ended-works",
+            "frames-works",
+            "many-fails",
+            "blob-5"
+        ]
+    );
+}
+
+/// The frames in the frame are of the site of the page, and arrive just when what is around them goes.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_frame_does_not_end_the_page_around_it() {
+    let said = say_in_order(
+        "moving-frames",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="FAR/frame"></iframe><script>SAY
+                setTimeout(() => { say("alive"); say("end"); }, 20000);</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<body><script>
+                const add = () => {
+                    const middle = document.createElement("iframe");
+                    middle.src = "/middle";
+                    document.body.append(middle);
+                    setTimeout(() => middle.remove(), 3000);
+                };
+                setInterval(add, 150);</script>"#,
+            ),
+            (
+                "/middle",
+                "Content-Type: text/html",
+                r#"<iframe src="OWN/slow"></iframe><script>
+                setTimeout(() => location = "about:blank", 950 + Math.random() * 150);</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["alive"]);
+}
+
+/// Its page never does anything else again, while a page of the outer site opens in it.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_busy_frame_does_not_hold_up_the_page_around_it() {
+    let said = say_in_order(
+        "busy-frame",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="FAR/frame" referrerpolicy="no-referrer"></iframe><script>SAY
+                setTimeout(() => { say("alive"); say("end"); }, 6000);</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<body><script>onload = () => {
+                    const frame = document.createElement("iframe");
+                    frame.src = "OWN/slow";
+                    document.body.append(frame);
+                    setTimeout(() => { for (;;); }, 500);
+                };</script>"#,
+            ),
+            (
+                "/slow",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                const around = [...location.ancestorOrigins].join(" ");
+                say(around === "FAR null" ? "right" : encodeURIComponent(around));</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["right", "alive"]);
+}
+
+/// Another page on the same site has the address.
+#[test]
+#[ignore = "opens a browser window"]
+fn only_its_own_origin_loads_what_is_behind_a_blob_address() {
+    const PAGE: &str = r#"<body><script>SAY
+        const load = (from, name, address) => new Promise(done => {
+            const element = document.createElement(name);
+            element.onload = () => done(say(`${from}-${name}-works`));
+            element.onerror = () => done(say(`${from}-${name}-fails`));
+            element.rel = "stylesheet";
+            element[name === "img" ? "src" : "href"] = address;
+            document.body.append(element);
+        });
+        const image = `<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>`;
+        onload = async () => {
+            if (parent !== window) return parent.postMessage("", "*");
+            const addresses = [[image, "image/svg+xml"], ["a {}", "text/css"]].map(
+                ([text, type]) => URL.createObjectURL(new Blob([text], { type })));
+            await load("own", "img", addresses[0]);
+            await load("own", "link", addresses[1]);
+            onmessage = () => frames[0].postMessage(addresses, "*");
+            const frame = document.createElement("iframe");
+            frame.src = "NEAR/";
+            document.body.append(frame);
+        };
+        onmessage = async ({ data }) => {
+            await load("near", "img", data[0]);
+            await load("near", "link", data[1]);
+            say("end");
+        };</script>"#;
+    let said = say_in_order("blob-origin", &[("/", "Content-Type: text/html", PAGE)]);
+    assert_eq!(
+        said,
+        [
+            "own-img-works",
+            "own-link-works",
+            "near-img-fails",
+            "near-link-fails"
+        ]
+    );
+}
+
+/// The other site is asked first, and by the time it answers, the frame is gone.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_request_with_keepalive_goes_on_after_its_page() {
+    let said = visit(
+        "keepalive",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/frame"></iframe><script>SAY
+                onmessage = async () => {
+                    await wait(300);
+                    document.querySelector("iframe").remove();
+                    await wait(3000);
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<script>
+                for (const keepalive of [true, false]) {
+                    fetch("FAR/say?slow-" + keepalive, { keepalive, headers: { "x-own": "1" } });
+                }
+                parent.postMessage("", "*");</script>"#,
+            ),
+            (
+                "/say",
+                "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: x-own",
+                "",
+            ),
+        ],
+    );
+    assert_eq!(said, ["slow-false", "slow-true", "slow-true"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_that_is_left_does_not_take_its_tab_back() {
+    let said = say_in_order(
+        "taken-back",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>
+                onpagehide = () => open("OWN/say?bad-open", "_self");
+                onload = () => setTimeout(() => location = "NEAR/second", 500);</script>"#,
+            ),
+            (
+                "/second",
+                "Content-Type: text/html",
+                r#"<form action="OWN/say?bad-form" method="post"></form><script>SAY
+                say("second");
+                onpagehide = () => document.forms[0].submit();
+                onload = () => setTimeout(() => location = "OWN/third", 1500);</script>"#,
+            ),
+            (
+                "/third",
+                "Content-Type: text/html",
+                "<script>SAY say('third'); setTimeout(() => say('end'), 1500);</script>",
+            ),
+        ],
+    );
+    assert_eq!(said, ["second", "third"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_damaged_answer_does_not_end_the_page() {
+    let said = say_in_order(
+        "damaged",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                onload = async () => {
+                    const integrity = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+                    await fetch("/damaged", { integrity }).catch(() => say("refused"));
+                    const { body } = await fetch("/damaged");
+                    await body.cancel();
+                    say("cancelled");
+                    await wait(3000);
+                    say("alive");
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/damaged",
+                "Content-Type: text/plain\r\nContent-Encoding: gzip",
+                "PAUSEdamaged",
+            ),
+        ],
+    );
+    assert_eq!(said, ["refused", "cancelled", "alive"]);
+}
+
+/// The page is busy while the frame sends more than can wait.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_flood_does_not_delete_the_messages_of_others() {
+    let said = say_in_order(
+        "flood",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="FAR/frame"></iframe><script>SAY
+                const { port1, port2 } = new MessageChannel();
+                // The browser keeps what is sent to the port until this has ended.
+                onmessage = ({ ports: [port] }) => {
+                    if (!port) return;
+                    port.onmessage = ({ data }) => say(data);
+                    frames[0].postMessage("", "*", [port1]);
+                    let heard = "";
+                    while (heard !== "flooded") {
+                        const request = new XMLHttpRequest();
+                        request.open("GET", "/heard", false);
+                        request.send();
+                        heard = request.responseText;
+                    }
+                    const start = Date.now();
+                    while (Date.now() - start < 1000);
+                    setTimeout(() => say("end"), 3000);
+                };
+                onload = () => {
+                    port1.postMessage("kept");
+                    postMessage("", "*", [port2]);
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                onmessage = ({ ports: [port] }) => {
+                    port.postMessage("lost");
+                    for (let i = 0; i < 2; i++) {
+                        const own = new MessageChannel();
+                        parent.postMessage("", "http://nobody.example", [own.port2]);
+                        for (let i = 0; i < 2; i++) own.port1.postMessage(new Uint8Array(30 << 20));
+                    }
+                    say("flooded");
+                };</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["flooded", "kept"]);
+}
+
+/// Only the pages that need a new process then don't load.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_browser_goes_on_after_it_had_no_files_left() {
+    let limit_files = |browser: &Browser, limit| {
+        let mut limits = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        let id = browser.0.id() as libc::pid_t;
+        // SAFETY: the pointers are to a local variable.
+        unsafe {
+            let old = &mut limits;
+            assert_eq!(
+                libc::prlimit(id, libc::RLIMIT_NOFILE, std::ptr::null(), old),
+                0
+            );
+            let old = std::mem::replace(&mut limits.rlim_cur, limit);
+            let new = &limits;
+            assert_eq!(
+                libc::prlimit(id, libc::RLIMIT_NOFILE, new, std::ptr::null_mut()),
+                0
+            );
+            old
+        }
+    };
+    let (_, has_opened) = say_and_look(
+        "no-files",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<body>text<script>SAY
+            const open = async src => {
+                const frame = document.createElement("iframe");
+                frame.src = src;
+                document.body.append(frame);
+                await wait(1000);
+            };
+            onload = async () => {
+                // Afterwards a new frame needs no other files in the browser than its process.
+                await open("/frame");
+                await say("end");
+                await wait(1000);
+                for (;;) await open("FAR/frame");
+            };</script>"#,
+        )],
+        |browser| {
+            let before = page_processes(browser).len();
+            let limit = limit_files(browser, 3);
+            std::thread::sleep(Duration::from_secs(5));
+            assert_eq!(page_processes(browser).len(), before);
+            limit_files(browser, limit);
+            let start = Instant::now();
+            while page_processes(browser).len() == before
+                && start.elapsed() < Duration::from_secs(20)
+            {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            page_processes(browser).len() > before
+        },
+    );
+    assert!(has_opened, "no page of another site opens any more");
 }

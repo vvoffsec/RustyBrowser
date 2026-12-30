@@ -75,12 +75,14 @@ use crate::dom::bindings::root::{Dom, DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::trace::HashMapTracedValues;
 use crate::dom::bindings::utils::define_all_exposed_interfaces;
+use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::crypto::Crypto;
 use crate::dom::csp::{GlobalCspReporting, Violation, parse_csp_list_from_metadata};
 use crate::dom::css::fontfaceset::FontFaceSet;
 #[cfg(feature = "devtools")]
 use crate::dom::debugger::debuggerglobalscope::DebuggerGlobalScope;
 use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerGlobalScope;
+use crate::dom::document::websocket::WebSocket;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::htmlscriptelement::{SCRIPT_JS_MIMES, Script};
 use crate::dom::idbfactory::IDBFactory;
@@ -364,6 +366,8 @@ pub(crate) struct WorkerGlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#timers>
     timers: OnceCell<OneshotTimers>,
 
+    websockets: DOMTracker<WebSocket>,
+
     #[no_trace]
     insecure_requests_policy: InsecureRequestsPolicy,
 
@@ -471,6 +475,7 @@ impl WorkerGlobalScope {
             performance: Default::default(),
             timer_scheduler: RefCell::default(),
             timers: Default::default(),
+            websockets: DOMTracker::new(),
             insecure_requests_policy,
             trusted_types: Default::default(),
             reporting_observer_list: Default::default(),
@@ -604,6 +609,18 @@ impl WorkerGlobalScope {
             .set_referrer_policy(referrer_policy);
     }
 
+    pub(crate) fn track_websocket(&self, websocket: &WebSocket) {
+        self.websockets.track(websocket);
+    }
+
+    /// Nothing reads what these receive while the worker is paused, so it would pile up. When the
+    /// worker goes on, it sees that they were closed, and can open new ones.
+    pub(crate) fn close_outstanding_websockets(&self) {
+        self.websockets.for_each(|websocket| {
+            websocket.make_disappear();
+        });
+    }
+
     pub(crate) fn append_reporting_observer(&self, reporting_observer: &ReportingObserver) {
         self.reporting_observer_list
             .borrow_mut()
@@ -682,7 +699,7 @@ impl WorkerGlobalScope {
             return;
         }
         // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
-        self.set_csp_list(parse_csp_list_from_metadata(&metadata.headers));
+        self.set_csp_list(parse_csp_list_from_metadata(metadata));
         // Step 5. Set result's referrer policy to the result of parsing the `Referrer-Policy`
         // header given response. [REFERRERPOLICY]
         let referrer_policy = metadata
@@ -707,6 +724,7 @@ impl WorkerGlobalScope {
                     dedicated.forward_simple_error_at_worker();
                 } else if let Some(shared) = self.downcast::<SharedWorkerGlobalScope>() {
                     shared.forward_simple_error_at_worker();
+                    self.close();
                 }
 
                 // TODO Step 1.2. Run the environment discarding steps for inside settings.
@@ -1292,6 +1310,12 @@ unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
     let Some(worker) = global.downcast::<WorkerGlobalScope>() else {
         return false;
     };
+
+    if let Some(worker) = global.downcast::<DedicatedWorkerGlobalScope>() {
+        worker.handle_waiting_control_messages();
+    } else if let Some(worker) = global.downcast::<SharedWorkerGlobalScope>() {
+        worker.handle_waiting_control_messages();
+    }
 
     // A false response causes the script to terminate.
     !worker.is_closing()

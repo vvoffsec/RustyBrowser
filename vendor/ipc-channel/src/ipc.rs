@@ -944,9 +944,14 @@ where
     }
 
     /// Like [`Self::accept`], but only for the process with this id. Others that know the name and
-    /// connect are turned away.
-    pub fn accept_from(self, process_id: u32) -> Result<(IpcReceiver<T>, T), IpcError> {
-        Self::accepted(self.os_server.accept_from(process_id)?)
+    /// connect are turned away. It may never connect, so this asks a few times each second whether
+    /// to keep waiting.
+    pub fn accept_from(
+        self,
+        process_id: u32,
+        keep_waiting: impl FnMut() -> bool,
+    ) -> Result<(IpcReceiver<T>, T), IpcError> {
+        Self::accepted(self.os_server.accept_from(process_id, keep_waiting)?)
     }
 
     fn accepted(

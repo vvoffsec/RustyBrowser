@@ -82,15 +82,12 @@ pub(crate) struct BlobInfo {
     /// The data and logic backing the DOM object.
     #[no_trace]
     pub(super) blob_impl: BlobImpl,
-    /// Whether this blob has an outstanding URL,
-    /// <https://w3c.github.io/FileAPI/#url>.
-    pub(super) has_url: bool,
 }
 
 /// The result of looking-up the data for a Blob,
 /// containing either the in-memory bytes,
 /// or the file-id.
-pub(super) enum BlobResult {
+pub(crate) enum BlobResult {
     Bytes(Vec<u8>),
     File(Uuid, usize),
 }

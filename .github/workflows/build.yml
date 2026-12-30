@@ -42,7 +42,7 @@ jobs:
       - name: Test
         env:
           GH_TOKEN: ${{ github.token }}
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       # Only its macOS code reads messages that no other test sends.
       - name: Test the channels on macOS

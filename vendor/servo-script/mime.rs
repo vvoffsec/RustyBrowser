@@ -21,7 +21,11 @@ pub(crate) trait MimeExt {
     fn clone(&self) -> Self;
 
     /// Build a Mime from the value of a Content-Type header.
-    fn from_ct(ct: ContentType) -> Self;
+    ///
+    /// None for a value like `text/`, which `ContentType` lets through.
+    fn from_ct(ct: ContentType) -> Option<Self>
+    where
+        Self: Sized;
 }
 
 impl MimeExt for Mime {
@@ -37,7 +41,7 @@ impl MimeExt for Mime {
         }
     }
 
-    fn from_ct(ct: ContentType) -> Self {
-        ct.to_string().parse().unwrap()
+    fn from_ct(ct: ContentType) -> Option<Self> {
+        ct.to_string().parse().ok()
     }
 }

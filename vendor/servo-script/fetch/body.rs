@@ -80,20 +80,60 @@ pub(crate) fn clone_body_stream_for_dom_body(
     Ok(())
 }
 
+/// Clones `body`, the part of a request's body that is sent, together with its stream.
+/// Each body gives its bytes only once, so the clone gets one of its own.
+pub(crate) fn clone_request_body(
+    cx: &mut js::context::JSContext,
+    body: &mut RequestBody,
+    body_stream: &MutNullableDom<ReadableStream>,
+    cloned_body_stream: &MutNullableDom<ReadableStream>,
+) -> Fallible<Option<RequestBody>> {
+    let Some(stream) = body_stream.get() else {
+        return Ok(None);
+    };
+    let total_bytes = body.len();
+    let source = if body.source_is_null() {
+        BodySource::Null
+    } else {
+        BodySource::Object
+    };
+    let mut new_body = |cx: &mut JSContext, stream| {
+        let body = ExtractedBody {
+            stream,
+            source: source.clone(),
+            total_bytes,
+            content_type: None,
+        };
+        body.into_net_request_body(cx).0
+    };
+
+    if let Some(bytes) = stream.get_in_memory_bytes(cx) {
+        let clone = stream_from_body_init_bytes(cx, &stream.global(), bytes.to_vec())?;
+        cloned_body_stream.set(Some(&clone));
+        return Ok(Some(new_body(cx, clone)));
+    }
+
+    // The original stream is locked from here on, so both get a new one.
+    clone_body_stream_for_dom_body(cx, body_stream, cloned_body_stream)?;
+    let [original, clone] = [body_stream, cloned_body_stream]
+        .map(|stream| new_body(cx, stream.get().expect("was just set")));
+    *body = original;
+    Ok(Some(clone))
+}
+
 /// The Dom object, or ReadableStream, that is the source of a body.
 /// <https://fetch.spec.whatwg.org/#concept-body-source>
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone)]
 pub(crate) enum BodySource {
     /// A ReadableStream comes with a null-source.
     Null,
-    /// Another Dom object as source,
-    /// TODO: store the actual object
-    /// and re-extract a stream on re-direct.
+    /// A Blob, which may be too large to have in memory.
+    Blob(DomRoot<Blob>),
+    /// Another Dom object as source, whose bytes are all in the stream.
     Object,
 }
 
 /// A body sent via [`TransmitBodyConnectHandler`]. Either in-memory or streamed.
-#[derive(Clone)]
 enum SendableBody {
     InMemory {
         data: GenericSharedMemory,
@@ -102,7 +142,8 @@ enum SendableBody {
     Stream {
         stream: Trusted<ReadableStream>,
         task_source: SendableTaskSource,
-        source: BodySource,
+        /// Where the stream comes from, to read it again for a re-direct.
+        blob: Option<Trusted<Blob>>,
     },
 }
 
@@ -111,7 +152,6 @@ enum SendableBody {
 /// This route runs in the script process,
 /// and will queue tasks to perform operations
 /// on the stream and transmit body chunks over IPC.
-#[derive(Clone)]
 struct TransmitBodyConnectHandler {
     body: SendableBody,
     bytes_sender: Option<IpcSender<BodyChunkResponse>>,
@@ -125,65 +165,49 @@ impl TransmitBodyConnectHandler {
         }
     }
 
-    /// Reset the `done` flag when this is an in-memory body, called when a stream is
-    /// re-extracted from the source to support a re-direct.
-    fn reset_in_memory_done(&mut self) {
-        if let SendableBody::InMemory { done, .. } = &mut self.body {
-            *done = false;
-        }
-    }
-
-    /// Re-extract the source to support streaming it again for a re-direct.
-    /// TODO: actually re-extract the source, instead of just cloning data, to support Blob.
-    fn re_extract(&mut self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
-        let mut body_handler = self.clone();
-        body_handler.reset_in_memory_done();
-
+    /// Answers what `net` asks on this channel.
+    fn serve(mut self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
         ROUTER.add_typed_route(
             chunk_request_receiver,
-            Box::new(move |message| {
-                let request = message.unwrap();
-                match request {
-                    BodyChunkRequest::Connect(sender) => {
-                        body_handler.start_reading(sender);
-                    },
-                    BodyChunkRequest::Extract(receiver) => {
-                        body_handler.re_extract(receiver);
-                    },
-                    BodyChunkRequest::Chunk => body_handler.transmit_source(),
-                }
+            Box::new(move |message| match message.unwrap() {
+                BodyChunkRequest::Connect(sender) => self.start_reading(sender),
+                BodyChunkRequest::Extract(receiver) => self.re_extract(receiver),
+                BodyChunkRequest::Chunk => self.transmit_body_chunk(),
             }),
         );
     }
 
-    /// In case of re-direct, and of a source available in memory,
-    /// send it all in one chunk.
-    ///
-    /// TODO: this method should be deprecated
-    /// in favor of making `re_extract` actually re-extract a stream from the source.
-    /// See #26686
-    fn transmit_source(&mut self) {
-        match &mut self.body {
-            SendableBody::InMemory { done: true, .. } => {
-                // Step 5.1.3
-                self.stop_reading();
+    /// Re-extract the source to support streaming it again for a re-direct.
+    /// If that's not possible, the channel closes, and the request fails.
+    fn re_extract(&self, chunk_request_receiver: IpcReceiver<BodyChunkRequest>) {
+        match &self.body {
+            SendableBody::InMemory { data, .. } => {
+                let data = data.clone();
+                Self::new(SendableBody::InMemory { data, done: false })
+                    .serve(chunk_request_receiver);
             },
-            SendableBody::InMemory { data, done } => {
-                // The memoized bytes are sent so we mark it as done again
-                *done = true;
-                let _ = self
-                    .bytes_sender
-                    .as_ref()
-                    .expect("No bytes sender to transmit source.")
-                    .send(BodyChunkResponse::Chunk(data.clone()));
+            SendableBody::Stream {
+                task_source,
+                blob: Some(blob),
+                ..
+            } => {
+                let blob = blob.clone();
+                let new_task_source = task_source.clone();
+                task_source.queue(task!(re_extract_blob: move |cx| {
+                    let Ok(stream) = blob.root().get_stream(cx) else {
+                        return;
+                    };
+                    Self::new(SendableBody::Stream {
+                        stream: Trusted::new(&*stream),
+                        task_source: new_task_source,
+                        blob: Some(blob),
+                    })
+                    .serve(chunk_request_receiver);
+                }));
             },
-            SendableBody::Stream { source, .. } => {
-                assert_ne!(
-                    *source,
-                    BodySource::Null,
-                    "ReadableStream(Null) sources should not re-direct."
-                );
-                warn!("Re-directs for file-based Blobs not supported yet.");
+            // A copy of a request only has a stream, also if the original has a Blob.
+            SendableBody::Stream { blob: None, .. } => {
+                warn!("This request body can't be sent again.");
             },
         }
     }
@@ -195,9 +219,9 @@ impl TransmitBodyConnectHandler {
 
         // If we're using an actual ReadableStream, acquire a reader for it.
         if let SendableBody::Stream {
-            source: BodySource::Null,
             stream,
             task_source,
+            ..
         } = &self.body
         {
             let stream = stream.clone();
@@ -308,8 +332,7 @@ impl Callback for TransmitBodyPromiseHandler {
             Ok(is_done) => is_done,
             Err(_) => {
                 // Step 5.5, the "otherwise" steps.
-                // TODO: terminate fetch.
-                let _ = self.bytes_sender.send(BodyChunkResponse::Done);
+                let _ = self.bytes_sender.send(BodyChunkResponse::Error);
                 return self.stream.stop_reading(cx);
             },
         };
@@ -317,7 +340,13 @@ impl Callback for TransmitBodyPromiseHandler {
         if is_done {
             // Step 5.3, the "done" steps.
             // TODO: queue a fetch task on request to process request end-of-body.
-            let _ = self.bytes_sender.send(BodyChunkResponse::Done);
+            // A cancelled stream is done too, but the server must not take it for complete.
+            let end = if self.stream.is_cancelled() {
+                BodyChunkResponse::Error
+            } else {
+                BodyChunkResponse::Done
+            };
+            let _ = self.bytes_sender.send(end);
             return self.stream.stop_reading(cx);
         }
 
@@ -411,9 +440,10 @@ impl ExtractedBody {
             }
         });
 
-        let net_source = match source {
-            BodySource::Null => NetBodySource::Null,
-            BodySource::Object => NetBodySource::Object,
+        let (net_source, blob) = match source {
+            BodySource::Null => (NetBodySource::Null, None),
+            BodySource::Object => (NetBodySource::Object, None),
+            BodySource::Blob(blob) => (NetBodySource::Object, Some(Trusted::new(&*blob))),
         };
 
         let body = match in_memory {
@@ -425,24 +455,12 @@ impl ExtractedBody {
                 SendableBody::Stream {
                     stream: Trusted::new(&*stream),
                     task_source,
-                    source,
+                    blob,
                 }
             },
         };
 
-        let mut body_handler = TransmitBodyConnectHandler::new(body);
-        ROUTER.add_typed_route(
-            chunk_request_receiver,
-            Box::new(move |message| match message.unwrap() {
-                BodyChunkRequest::Connect(sender) => {
-                    body_handler.start_reading(sender);
-                },
-                BodyChunkRequest::Extract(receiver) => {
-                    body_handler.re_extract(receiver);
-                },
-                BodyChunkRequest::Chunk => body_handler.transmit_body_chunk(),
-            }),
-        );
+        TransmitBodyConnectHandler::new(body).serve(chunk_request_receiver);
 
         // Return `components::net` view into this request body,
         // which can be used by `net` to transmit it over the network.
@@ -582,7 +600,7 @@ impl Extractable for Blob {
             stream,
             total_bytes: Some(total_bytes),
             content_type,
-            source: BodySource::Object,
+            source: BodySource::Blob(DomRoot::from_ref(self)),
         })
     }
 }

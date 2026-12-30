@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
 
@@ -30,7 +31,6 @@ use servo_constellation_traits::BlobImpl;
 use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::dom::bindings::buffer_source::create_buffer_source;
-use crate::dom::bindings::codegen::Bindings::BlobBinding::BlobMethods;
 use crate::dom::bindings::codegen::Bindings::WebSocketBinding::{BinaryType, WebSocketMethods};
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::StringOrStringSequence;
@@ -48,9 +48,16 @@ use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::window::Window;
+use crate::dom::workerglobalscope::WorkerGlobalScope;
 use crate::fetch::fetch::RequestWithGlobalScope;
 use crate::tasks::task::TaskOnce;
 use crate::tasks::task_source::SendableTaskSource;
+
+/// How many bytes can be on their way to the server. The rest waits here, in the page's own process.
+const MOST_ON_THE_WAY: usize = 4 * 1024 * 1024;
+
+/// What a message counts for besides its data.
+const MESSAGE_SIZE: usize = 1024;
 
 #[derive(Clone, Copy, Debug, JSTraceable, MallocSizeOf, PartialEq)]
 enum WebSocketRequestState {
@@ -108,7 +115,12 @@ pub(crate) struct WebSocket {
     url: ServoUrl,
     ready_state: Cell<WebSocketRequestState>,
     buffered_amount: Cell<u64>,
-    clearing_buffer: Cell<bool>, // Flag to tell if there is a running thread to clear buffered_amount
+    /// The sizes of the messages that the network code has, but hasn't sent yet.
+    on_the_way: DomRefCell<VecDeque<usize>>,
+    bytes_on_the_way: Cell<usize>,
+    /// What comes after them.
+    #[no_trace]
+    waiting: DomRefCell<VecDeque<WebSocketDomAction>>,
     #[no_trace]
     callback: LazyCallback<WebSocketDomAction>,
     binary_type: Cell<BinaryType>,
@@ -122,7 +134,9 @@ impl WebSocket {
             url,
             ready_state: Cell::new(WebSocketRequestState::Connecting),
             buffered_amount: Cell::new(0),
-            clearing_buffer: Cell::new(false),
+            on_the_way: Default::default(),
+            bytes_on_the_way: Cell::new(0),
+            waiting: Default::default(),
             callback,
             binary_type: Cell::new(BinaryType::Blob),
             protocol: Default::default(),
@@ -144,6 +158,8 @@ impl WebSocket {
         );
         if let Some(window) = global.downcast::<Window>() {
             window.Document().track_websocket(&websocket);
+        } else if let Some(worker) = global.downcast::<WorkerGlobalScope>() {
+            worker.track_websocket(&websocket);
         }
         websocket
     }
@@ -160,28 +176,41 @@ impl WebSocket {
             WebSocketRequestState::Closing | WebSocketRequestState::Closed => true,
         };
 
-        let address = Trusted::new(self);
-
         match data_byte_len.checked_add(self.buffered_amount.get()) {
             None => panic!(),
             Some(new_amount) => self.buffered_amount.set(new_amount),
         };
 
-        if return_after_buffer {
-            return Ok(false);
+        Ok(!return_after_buffer)
+    }
+
+    /// Sends this as soon as there's space for it and everything before it.
+    fn send_later(&self, action: WebSocketDomAction) {
+        self.waiting.borrow_mut().push_back(action);
+        self.send_waiting();
+    }
+
+    fn send_waiting(&self) {
+        loop {
+            let mut waiting = self.waiting.borrow_mut();
+            let is_message = matches!(waiting.front(), Some(WebSocketDomAction::SendMessage(..)));
+            if is_message && self.bytes_on_the_way.get() >= MOST_ON_THE_WAY {
+                return;
+            }
+            let Some(action) = waiting.pop_front() else {
+                return;
+            };
+            if let WebSocketDomAction::SendMessage(message) = &action {
+                let size = match message {
+                    MessageData::Text(text) => text.len(),
+                    MessageData::Binary(data) => data.len(),
+                };
+                self.on_the_way.borrow_mut().push_back(size);
+                self.bytes_on_the_way
+                    .set(self.bytes_on_the_way.get() + size + MESSAGE_SIZE);
+            }
+            let _ = self.callback.send(action);
         }
-
-        if !self.clearing_buffer.get() && self.ready_state.get() == WebSocketRequestState::Open {
-            self.clearing_buffer.set(true);
-
-            // TODO(mrobinson): Should this task be cancellable?
-            self.global()
-                .task_manager()
-                .websocket_task_source()
-                .queue_unconditionally(BufferedAmountTask { address });
-        }
-
-        Ok(true)
     }
 
     pub(crate) fn origin(&self) -> ImmutableOrigin {
@@ -208,7 +237,7 @@ impl WebSocket {
 
     /// <https://datatracker.ietf.org/doc/html/rfc6455#section-7.1.2>
     fn start_the_websocket_closing_handshake(&self, code: Option<u16>, reason: Option<String>) {
-        let _ = self.callback.send(WebSocketDomAction::Close(code, reason));
+        self.send_later(WebSocketDomAction::Close(code, reason));
         // Once studown starts, another cleanup call can not restart it, this make the WS teardown
         // idempotent prevents duplicate shutdown actions and tasks.
         self.ready_state.set(WebSocketRequestState::Closing);
@@ -217,6 +246,9 @@ impl WebSocket {
     /// <https://websockets.spec.whatwg.org/#make-disappear>
     /// Returns true if any action was taken.
     pub(crate) fn make_disappear(&self) -> bool {
+        // Nothing can wait any more, because this may not hear when there's space. A close that
+        // waits comes after a message, and would tell the server that it has everything.
+        self.waiting.borrow_mut().clear();
         match self.ready_state.get() {
             WebSocketRequestState::Connecting => {
                 // If the WebSocket connection is not yet established: Fail the WebSocket connection.
@@ -231,7 +263,13 @@ impl WebSocket {
                 self.start_the_websocket_closing_handshake(Some(close_code::GOING_AWAY), None);
                 true
             },
-            WebSocketRequestState::Closing | WebSocketRequestState::Closed => {
+            WebSocketRequestState::Closing => {
+                // The network code only waits a moment for the server once it knows this.
+                let close = WebSocketDomAction::Close(Some(close_code::GOING_AWAY), None);
+                let _ = self.callback.send(close);
+                false
+            },
+            WebSocketRequestState::Closed => {
                 // Otherwise: Do nothing.
                 false
             },
@@ -342,6 +380,12 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         let task_source = global.task_manager().websocket_task_source().to_sendable();
         let resource_event_sender =
             ProfileGenericCallback::new(move |message| match message.unwrap() {
+                // The network code says this way that it has sent a message.
+                WebSocketNetworkEvent::ReportCSPViolations(violations) if violations.is_empty() => {
+                    task_source.queue(MessageSentTask {
+                        address: address.clone(),
+                    });
+                },
                 WebSocketNetworkEvent::ReportCSPViolations(violations) => {
                     let task = ReportCSPViolationTask {
                         websocket: address.clone(),
@@ -431,9 +475,7 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         let send_data = self.send_impl(data_byte_len)?;
 
         if send_data {
-            let _ = self
-                .callback
-                .send(WebSocketDomAction::SendMessage(MessageData::Text(data.0)));
+            self.send_later(WebSocketDomAction::SendMessage(MessageData::Text(data.0)));
         }
 
         Ok(())
@@ -441,18 +483,11 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-websocket-send>
     fn Send_(&self, blob: &Blob) -> ErrorResult {
-        /* As per https://html.spec.whatwg.org/multipage/#websocket
-           the buffered amount needs to be clamped to u32, even though Blob.Size() is u64
-           If the buffer limit is reached in the first place, there are likely other major problems
-        */
-        let data_byte_len = blob.Size();
-        let send_data = self.send_impl(data_byte_len)?;
+        let bytes = blob.get_bytes().unwrap_or_default();
+        let send_data = self.send_impl(bytes.len() as u64)?;
 
         if send_data {
-            let bytes = blob.get_bytes().unwrap_or_default();
-            let _ = self
-                .callback
-                .send(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
+            self.send_later(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
         }
 
         Ok(())
@@ -465,9 +500,7 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         let send_data = self.send_impl(data_byte_len as u64)?;
 
         if send_data {
-            let _ = self
-                .callback
-                .send(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
+            self.send_later(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
         }
         Ok(())
     }
@@ -479,9 +512,7 @@ impl WebSocketMethods<crate::DomTypeHolder> for WebSocket {
         let send_data = self.send_impl(data_byte_len as u64)?;
 
         if send_data {
-            let _ = self
-                .callback
-                .send(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
+            self.send_later(WebSocketDomAction::SendMessage(MessageData::Binary(bytes)));
         }
         Ok(())
     }
@@ -568,21 +599,23 @@ impl TaskOnce for ConnectionEstablishedTask {
     }
 }
 
-struct BufferedAmountTask {
+struct MessageSentTask {
     address: Trusted<WebSocket>,
 }
 
-impl TaskOnce for BufferedAmountTask {
+impl TaskOnce for MessageSentTask {
     // See https://html.spec.whatwg.org/multipage/#dom-websocket-bufferedamount
-    //
-    // To be compliant with standards, we need to reset bufferedAmount only when the event loop
-    // reaches step 1.  In our implementation, the bytes will already have been sent on a background
-    // thread.
     fn run_once(self, _cx: &mut JSContext) {
         let ws = self.address.root();
 
-        ws.buffered_amount.set(0);
-        ws.clearing_buffer.set(false);
+        let Some(size) = ws.on_the_way.borrow_mut().pop_front() else {
+            return;
+        };
+        ws.buffered_amount
+            .set(ws.buffered_amount.get().saturating_sub(size as u64));
+        ws.bytes_on_the_way
+            .set(ws.bytes_on_the_way.get().saturating_sub(size + MESSAGE_SIZE));
+        ws.send_waiting();
     }
 }
 
@@ -607,6 +640,7 @@ impl TaskOnce for CloseTask {
 
         // Step 1.
         ws.ready_state.set(WebSocketRequestState::Closed);
+        ws.waiting.borrow_mut().clear();
 
         // Step 2.
         if self.failed {

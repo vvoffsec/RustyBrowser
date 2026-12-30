@@ -4,7 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::hash_map::HashMap;
-use std::convert::TryFrom;
+use std::convert::{Infallible, TryFrom};
 use std::error::Error;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -24,9 +24,11 @@ use hyper_util::client::legacy::connect::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use log::warn;
+use net_traits::request::Request;
 use parking_lot::Mutex;
+use quick_cache::sync::Cache;
 use rustls::client::danger::ServerCertVerifier;
-use rustls::client::{ClientConnection, EchStatus};
+use rustls::client::{ClientConnection, EchStatus, Resumption};
 use rustls::crypto::CryptoProvider;
 use rustls::{CipherSuite, ClientConfig, NamedGroup, ProtocolVersion};
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
@@ -36,6 +38,8 @@ use tower::Service;
 
 use crate::async_runtime::spawn_task;
 use crate::hosts::replace_host;
+use crate::http_cache::CachePartition;
+use crate::http_loader::request_includes_credentials;
 
 pub const BUF_SIZE: usize = 32768;
 
@@ -665,9 +669,50 @@ impl Service<Destination> for ProxyConnector {
     }
 }
 
-pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, BoxedBody>;
+/// The errors are those of the body, before it's sent.
+type RequestBody = BoxBody<Bytes, io::Error>;
 
-pub fn create_http_client(tls_config: TlsConfig) -> ServoClient {
+pub type ServoClient = Client<InstrumentedConnector<ProxyConnector>, RequestBody>;
+
+/// A client for each part of the web cache, and one for requests with and one for those without
+/// credentials. Each client has its own connections and TLS sessions, so these requests never share
+/// one.
+pub struct ServoClients {
+    tls_config: TlsConfig,
+    clients: Cache<(CachePartition, bool), ServoClient>,
+}
+
+impl ServoClients {
+    /// Dropping a client only closes its idle connections.
+    const MAX_CLIENTS: usize = 256;
+
+    pub fn new(tls_config: TlsConfig) -> Self {
+        Self {
+            tls_config,
+            clients: Cache::new(Self::MAX_CLIENTS),
+        }
+    }
+
+    pub(crate) fn get(&self, request: &Request) -> ServoClient {
+        let create = || {
+            let mut tls_config = self.tls_config.clone();
+            // The clone would share its TLS sessions, and a server can recognise those.
+            tls_config.resumption = Resumption::default();
+            create_http_client(tls_config)
+        };
+        // Without a partition, a request shares nothing, as in the cache.
+        let Some(partition) = CachePartition::new(request) else {
+            return create();
+        };
+        let key = (partition, request_includes_credentials(request));
+        let Ok(client) = self
+            .clients
+            .get_or_insert_with(&key, || Ok::<_, Infallible>(create()));
+        client
+    }
+}
+
+fn create_http_client(tls_config: TlsConfig) -> ServoClient {
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(tls_config)
         .https_or_http()

@@ -5,7 +5,9 @@
 use std::borrow::{Cow, ToOwned};
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use content_security_policy::NavigationCheckType;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use dom_struct::dom_struct;
 use encoding_rs::{Encoding, UTF_8};
@@ -15,6 +17,7 @@ use http::Method;
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
 use mime::{self, Mime};
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::Referrer;
 use rand::random;
 use rustc_hash::FxBuildHasher;
@@ -83,12 +86,13 @@ use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeFlags, NodeTraits, UnbindContext, VecPreOrderInsertionHelper};
 use crate::dom::nodelist::{NodeList, RadioListMode};
 use crate::dom::radionodelist::RadioNodeList;
+use crate::dom::security::csp::CspReporting;
 use crate::dom::submitevent::SubmitEvent;
 use crate::dom::types::{DocumentFragment, HTMLIFrameElement};
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::body::Extractable;
-use crate::navigation::navigate;
+use crate::navigation::{may_navigate, navigate};
 
 /// <https://html.spec.whatwg.org/multipage/#the-form-element>
 #[dom_struct]
@@ -946,7 +950,13 @@ impl HTMLFormElement {
                 load_data
                     .headers
                     .typed_insert(ContentType::from(mime::APPLICATION_WWW_FORM_URLENCODED));
-                self.mutate_action_url(&mut form_data, load_data, target_window, history_handling);
+                self.mutate_action_url(
+                    cx,
+                    &mut form_data,
+                    load_data,
+                    target_window,
+                    history_handling,
+                );
             },
             // https://html.spec.whatwg.org/multipage/#submit-body
             ("http", FormMethod::Post) | ("https", FormMethod::Post) => {
@@ -967,7 +977,7 @@ impl HTMLFormElement {
             ("data", FormMethod::Post) |
             ("ftp", _) |
             ("javascript", _) => {
-                self.plan_to_navigate(load_data, target_window, history_handling);
+                self.plan_to_navigate(cx, load_data, target_window, history_handling);
             },
             ("mailto", FormMethod::Post) => {
                 // TODO: Mail as body
@@ -984,6 +994,7 @@ impl HTMLFormElement {
     /// <https://html.spec.whatwg.org/multipage/#submit-mutate-action>
     fn mutate_action_url(
         &self,
+        cx: &mut JSContext,
         form_data: &mut [FormDatum],
         mut load_data: LoadData,
         target: &Window,
@@ -999,7 +1010,7 @@ impl HTMLFormElement {
             }),
         );
 
-        self.plan_to_navigate(load_data, target, history_handling);
+        self.plan_to_navigate(cx, load_data, target, history_handling);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#submit-body>
@@ -1074,7 +1085,7 @@ impl HTMLFormElement {
             .0;
         load_data.data = Some(request_body);
 
-        self.plan_to_navigate(load_data, target, history_handling);
+        self.plan_to_navigate(cx, load_data, target, history_handling);
     }
 
     fn set_url_query_pairs<T>(
@@ -1095,6 +1106,7 @@ impl HTMLFormElement {
     /// [Planned navigation](https://html.spec.whatwg.org/multipage/#planned-navigation)
     fn plan_to_navigate(
         &self,
+        cx: &mut JSContext,
         mut load_data: LoadData,
         target: &Window,
         history_handling: NavigationHistoryBehavior,
@@ -1115,6 +1127,24 @@ impl HTMLFormElement {
         self.planned_navigation
             .set(self.planned_navigation.get().wrapping_add(1));
         let planned_navigation = self.planned_navigation.get();
+
+        // A form that may not go there must not change anything in its target. The `load` event of a
+        // frame would wait for it.
+        let global = self.owner_global();
+        if !may_navigate(document.window(), target, &load_data.url) ||
+            global
+                .policy_container()
+                .csp_list
+                .should_navigation_request_be_blocked(
+                    cx,
+                    &global,
+                    &mut load_data,
+                    Some(element),
+                    NavigationCheckType::FormSubmission,
+                )
+        {
+            return;
+        }
 
         // Note: we start to use the beginnings of an `ongoing_navigation` concept, to
         // cancel planned navigations as part of
@@ -1162,6 +1192,17 @@ impl HTMLFormElement {
             // see https://github.com/whatwg/html/issues/11562
             if ongoing_navigation != window.root().ongoing_navigation() {
                 return;
+            }
+
+            let policy_container = form.root().owner_global().policy_container();
+            // The browser needs these rules if a server sends the form on. The others aren't about
+            // forms, and a blank page inherits all of them.
+            if load_data.policy_container.is_none() {
+                let mut policy_container = PolicyContainer::clone(&policy_container);
+                for policy in policy_container.csp_list.iter_mut().flat_map(|list| &mut list.0) {
+                    policy.directive_set.retain(|directive| directive.name == "form-action");
+                }
+                load_data.policy_container = Some(Arc::new(policy_container));
             }
 
             // 4.2 Navigate targetNavigable to url

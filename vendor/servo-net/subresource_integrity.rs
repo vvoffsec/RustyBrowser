@@ -7,10 +7,10 @@ use std::str::Split;
 use std::sync::LazyLock;
 
 use base64::Engine;
-use net_traits::response::{Response, ResponseBody, ResponseType};
-use parking_lot::MutexGuard;
+use net_traits::response::{Response, ResponseType};
 use regex::Regex;
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::digest::DynDigest;
+use sha2::{Sha256, Sha384, Sha512};
 
 type StaticCharVec = &'static [char];
 /// A "space character" according to:
@@ -139,67 +139,45 @@ pub fn get_strongest_metadata<'a>(integrity_metadata_list: Vec<SriEntry<'a>>) ->
     result
 }
 
-/// <https://w3c.github.io/webappsec-subresource-integrity/#apply-algorithm-to-response>
-fn apply_algorithm_to_response(body: MutexGuard<ResponseBody>, algorithm: Algorithm) -> String {
-    if let ResponseBody::Done(ref vec) = *body {
-        match algorithm {
-            Algorithm::Sha256 => {
-                let mut hasher = Sha256::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-            Algorithm::Sha384 => {
-                let mut hasher = Sha384::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-            Algorithm::Sha512 => {
-                let mut hasher = Sha512::default();
-                hasher.update(vec);
-                base64::engine::general_purpose::STANDARD.encode(hasher.finalize())
-            },
-        }
-    } else {
-        unreachable!("Tried to calculate digest of incomplete response body")
-    }
-}
-
 /// <https://w3c.github.io/webappsec-subresource-integrity/#is-response-eligible>
-fn is_eligible_for_integrity_validation(response: &Response) -> bool {
+pub(crate) fn is_eligible_for_integrity_validation(response: &Response) -> bool {
     matches!(
         response.response_type,
         ResponseType::Basic | ResponseType::Default | ResponseType::Cors
     )
 }
 
+/// Hashes a body while it arrives, because the cache doesn't always keep it.
 /// <https://w3c.github.io/webappsec-subresource-integrity/#does-response-match-metadatalist>
-pub fn is_response_integrity_valid(integrity_metadata: &str, response: &Response) -> bool {
-    let parsed_metadata_list: Vec<SriEntry> = parsed_metadata(integrity_metadata);
+pub(crate) struct IntegrityCheck<'a> {
+    metadata: Vec<SriEntry<'a>>,
+    hasher: Box<dyn DynDigest + Send>,
+}
 
-    // Step 2 & 4
-    if parsed_metadata_list.is_empty() {
-        return true;
-    }
-
-    // Step 3
-    if !is_eligible_for_integrity_validation(response) {
-        return false;
-    }
-
-    // Step 5
-    let metadata: Vec<SriEntry> = get_strongest_metadata(parsed_metadata_list);
-    for item in metadata {
-        let body = response.body.lock();
-        let digest = item.val;
-
-        let hashed = apply_algorithm_to_response(body, item.algorithm);
-
-        if hashed == digest {
-            return true;
+impl<'a> IntegrityCheck<'a> {
+    /// Returns None if this names no valid hash, because then every body is right.
+    pub(crate) fn new(integrity_metadata: &'a str) -> Option<Self> {
+        let metadata = parsed_metadata(integrity_metadata);
+        if metadata.is_empty() {
+            return None;
         }
+        let metadata = get_strongest_metadata(metadata);
+        let hasher: Box<dyn DynDigest + Send> = match metadata[0].algorithm {
+            Algorithm::Sha256 => Box::new(Sha256::default()),
+            Algorithm::Sha384 => Box::new(Sha384::default()),
+            Algorithm::Sha512 => Box::new(Sha512::default()),
+        };
+        Some(Self { metadata, hasher })
     }
 
-    false
+    pub(crate) fn update(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+    }
+
+    pub(crate) fn is_valid(self) -> bool {
+        let hash = base64::engine::general_purpose::STANDARD.encode(self.hasher.finalize());
+        self.metadata.iter().any(|entry| entry.val == hash)
+    }
 }
 
 pub fn split_html_space_chars(s: &str) -> Filter<Split<'_, StaticCharVec>, fn(&&str) -> bool> {

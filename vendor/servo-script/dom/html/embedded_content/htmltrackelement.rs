@@ -474,6 +474,11 @@ impl MicrotaskRunnable for TrackElementMicrotask {
         match self {
             // https://html.spec.whatwg.org/multipage/#start-the-track-processing-model
             TrackElementMicrotask::ProcessingModel { element } => {
+                // A document without a tab loads nothing.
+                if element.owner_document().browsing_context().is_none() {
+                    element.is_running_processing_model_algorithm.set(false);
+                    return;
+                }
                 // Not specced, but required for browser compatibility:
                 // https://github.com/whatwg/html/issues/12796
                 if element.readiness_state.get() == TextTrackReadinessState::Loaded &&

@@ -108,11 +108,15 @@ impl Drop for AutoWorkerReset<'_> {
 }
 
 /// Messages sent from the owning global.
+#[derive(Clone, Copy)]
 pub(crate) enum DedicatedWorkerControlMsg {
     /// Shutdown the worker.
     Exit,
     AnimationFrameProviderUnsupported,
     SetNetworkOnlineState(bool),
+    /// Run nothing until `Resume`, because the page isn't active.
+    Pause,
+    Resume,
 }
 
 #[derive(MallocSizeOf)]
@@ -977,23 +981,7 @@ impl DedicatedWorkerGlobalScope {
                 self.handle_script_event(msg, cx);
             },
             MixedMessage::Worker(DedicatedWorkerScriptMsg::WakeUp) => {},
-            MixedMessage::Control(DedicatedWorkerControlMsg::Exit) => {
-                return false;
-            },
-            MixedMessage::Control(DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported) => {
-                self.clear_animation_frame_callbacks_and_unregister();
-                self.upcast::<GlobalScope>()
-                    .disable_owned_worker_animation_frame_providers();
-            },
-            MixedMessage::Control(DedicatedWorkerControlMsg::SetNetworkOnlineState(online)) => {
-                if self
-                    .upcast::<WorkerGlobalScope>()
-                    .set_network_online_state(online)
-                {
-                    self.upcast::<GlobalScope>()
-                        .set_network_online_state_on_dedicated_workers(online);
-                }
-            },
+            MixedMessage::Control(msg) => return self.handle_control_message(msg),
             MixedMessage::AnimationFrameTick(_) => {
                 // Step 6.1.2. Run the animation frame callbacks for that
                 // DedicatedWorkerGlobalScope, passing in now as the timestamp.
@@ -1002,6 +990,51 @@ impl DedicatedWorkerGlobalScope {
             MixedMessage::Timer => {},
         }
         true
+    }
+
+    /// Returns false if the worker has to end.
+    fn handle_control_message(&self, msg: DedicatedWorkerControlMsg) -> bool {
+        let global = self.upcast::<GlobalScope>();
+        match msg {
+            DedicatedWorkerControlMsg::Exit => return false,
+            DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported => {
+                self.clear_animation_frame_callbacks_and_unregister();
+                global.disable_owned_worker_animation_frame_providers();
+            },
+            DedicatedWorkerControlMsg::SetNetworkOnlineState(online) => {
+                if self
+                    .upcast::<WorkerGlobalScope>()
+                    .set_network_online_state(online)
+                {
+                    global.set_network_online_state_on_dedicated_workers(online);
+                }
+            },
+            DedicatedWorkerControlMsg::Pause => {
+                self.upcast::<WorkerGlobalScope>()
+                    .close_outstanding_websockets();
+                global.suspend();
+                loop {
+                    match self.control_receiver.recv() {
+                        Ok(DedicatedWorkerControlMsg::Resume) => break,
+                        Ok(DedicatedWorkerControlMsg::Pause) => {},
+                        Ok(msg) if self.handle_control_message(msg) => {},
+                        _ => return false,
+                    }
+                }
+                global.resume();
+            },
+            DedicatedWorkerControlMsg::Resume => {},
+        }
+        true
+    }
+
+    /// Handles these messages while a script runs, so that a busy worker can be paused too.
+    pub(crate) fn handle_waiting_control_messages(&self) {
+        while let Ok(msg) = self.control_receiver.try_recv() {
+            if !self.handle_control_message(msg) {
+                return;
+            }
+        }
     }
 
     /// Step 7.2 of <https://html.spec.whatwg.org/multipage/#report-an-exception>

@@ -5,25 +5,37 @@
 //! The page loads that the browser gave to a process. A process can only ask the network for
 //! these pages, in the way that the browser knows, and only follow redirects that a server sent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use http::header::{ACCEPT, ACCEPT_LANGUAGE};
+use content_security_policy::sandboxing_directive::{
+    SandboxingFlagSet, parse_a_sandboxing_directive,
+};
+use http::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_SECURITY_POLICY};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::RequestPolicyContainer;
 use net_traits::request::{InsecureRequestsPolicy, Origin, RequestBuilder};
 use net_traits::response::ResponseInit;
-use net_traits::{FetchResponseMsg, NetworkError};
+use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError};
 use servo_base::id::PipelineId;
 use servo_constellation_traits::{LoadData, LoadOrigin};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 
-use crate::page_loads::follow;
+use crate::page_loads::{follow, form_may_go_to};
+use crate::private_answers::cannot_be_shown;
 use crate::site::{Site, is_blank_or_srcdoc};
 
 /// The constellation adds the loads, and the checkpoint of the process uses them up.
 #[derive(Clone, Default)]
-pub(crate) struct GivenLoads(Arc<Mutex<HashMap<PipelineId, GivenLoad>>>);
+pub(crate) struct GivenLoads(Arc<Mutex<Loads>>);
+
+#[derive(Default)]
+struct Loads {
+    running: HashMap<PipelineId, GivenLoad>,
+    /// The pages that don't have the origin of their address, because their server put them into a
+    /// sandbox, or because the browser shows a page of its own instead of them.
+    sandboxed: HashSet<PipelineId>,
+}
 
 struct GivenLoad {
     load_data: LoadData,
@@ -54,7 +66,7 @@ pub(crate) enum Redirect {
 const NOT_GIVEN: &str = "the browser didn't ask for this page";
 
 impl GivenLoads {
-    fn loads(&self) -> MutexGuard<'_, HashMap<PipelineId, GivenLoad>> {
+    fn loads(&self) -> MutexGuard<'_, Loads> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -70,11 +82,18 @@ impl GivenLoads {
             is_tainted: false,
             step: Step::New,
         };
-        self.loads().insert(page, load);
+        self.loads().running.insert(page, load);
     }
 
     pub(crate) fn forget(&self, page: PipelineId) {
-        self.loads().remove(&page);
+        let mut loads = self.loads();
+        loads.running.remove(&page);
+        loads.sandboxed.remove(&page);
+    }
+
+    /// Whether this page has an origin of its own because of the server's answer.
+    pub(crate) fn is_sandboxed(&self, page: PipelineId) -> bool {
+        self.loads().sandboxed.contains(&page)
     }
 
     /// Makes `request` the one for the page that it says it's for.
@@ -82,7 +101,7 @@ impl GivenLoads {
         let mut loads = self.loads();
         let load = request
             .pipeline_id
-            .and_then(|page| loads.get_mut(&page))
+            .and_then(|page| loads.running.get_mut(&page))
             .filter(|load| matches!(load.step, Step::New))
             .ok_or(NOT_GIVEN)?;
         load.fill_in(request)?;
@@ -95,8 +114,11 @@ impl GivenLoads {
         let FetchResponseMsg::ProcessResponse(_, answer) = message else {
             return;
         };
+        let is_sandboxed = answer
+            .as_ref()
+            .is_ok_and(|answer| is_put_into_sandbox(answer) || cannot_be_shown(answer.metadata()));
         let mut loads = self.loads();
-        let Some(load) = loads.get_mut(&page) else {
+        let Some(load) = loads.running.get_mut(&page) else {
             return;
         };
         let is_web = |url: &ServoUrl| matches!(url.scheme(), "http" | "https");
@@ -107,7 +129,10 @@ impl GivenLoads {
             .map(|answer| answer.metadata())
             .filter(|answer| matches!(&answer.location_url, Some(Ok(url)) if is_web(url)));
         let Some(redirect) = redirect else {
-            loads.remove(&page);
+            loads.running.remove(&page);
+            if is_sandboxed {
+                loads.sandboxed.insert(page);
+            }
             return;
         };
         // The network can have changed it to https.
@@ -135,7 +160,7 @@ impl GivenLoads {
     ) -> Result<Redirect, &'static str> {
         let mut loads = self.loads();
         let page = request.pipeline_id.ok_or(NOT_GIVEN)?;
-        let load = loads.get_mut(&page).ok_or(NOT_GIVEN)?;
+        let load = loads.running.get_mut(&page).ok_or(NOT_GIVEN)?;
         let Step::Redirected(answer) = &load.step else {
             return Err("no server sent this page somewhere else");
         };
@@ -143,6 +168,10 @@ impl GivenLoads {
         let Some(Ok(location)) = answer.location_url.clone() else {
             return Err("there's no address to go to");
         };
+        if !form_may_go_to(&load.load_data, &location) {
+            loads.running.remove(&page);
+            return Ok(Redirect::Failed(NetworkError::ContentSecurityPolicy));
+        }
 
         if site.may_show(&location) {
             // The network code follows the redirect itself, so it needs the load from before.
@@ -158,7 +187,7 @@ impl GivenLoads {
             mut load_data,
             is_tainted,
             ..
-        }) = loads.remove(&page)
+        }) = loads.running.remove(&page)
         else {
             return Err(NOT_GIVEN);
         };
@@ -175,6 +204,36 @@ impl GivenLoads {
         }
         Ok(Redirect::Away(Box::new(load_data)))
     }
+}
+
+/// Whether this answer opens a page that has an origin of its own, and not that of its address:
+/// <https://html.spec.whatwg.org/multipage/#csp-derived-sandboxing-flags>.
+fn is_put_into_sandbox(answer: &FetchMetadata) -> bool {
+    let Some(headers) = &answer.metadata().headers else {
+        return false;
+    };
+    // Finds the same as the code of the page: the first of these directives in each policy counts,
+    // and those that aren't ASCII don't. But `CspList` takes seconds for a long header, and here
+    // every site would have to wait.
+    let mut policies = headers
+        .get_all(CONTENT_SECURITY_POLICY)
+        .iter()
+        .flat_map(|policies| policies.as_bytes().split(|byte| *byte == b','));
+    policies.any(|policy| {
+        policy
+            .split(|byte| *byte == b';')
+            .filter(|directive| directive.is_ascii())
+            .filter_map(|directive| str::from_utf8(directive).ok())
+            .find_map(|directive| {
+                let mut words = directive.split_ascii_whitespace();
+                let is_sandbox = words.next()?.eq_ignore_ascii_case("sandbox");
+                is_sandbox.then(|| words.map(str::to_owned).collect::<Vec<_>>())
+            })
+            .is_some_and(|words| {
+                parse_a_sandboxing_directive(&words)
+                    .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
+            })
+    })
 }
 
 impl GivenLoad {
@@ -236,5 +295,104 @@ impl GivenLoad {
         }
         follow(&mut self.load_data, answer, location.clone());
         self.addresses.push(location.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use http::HeaderValue;
+    use http::header::{CONTENT_SECURITY_POLICY_REPORT_ONLY, CONTENT_TYPE, HeaderName};
+    use net_traits::Metadata;
+    use servo_base::id::TEST_PIPELINE_ID;
+
+    use super::*;
+
+    const RULES: HeaderName = CONTENT_SECURITY_POLICY;
+
+    fn answer(headers: &[(HeaderName, &str)]) -> FetchMetadata {
+        let mut answer = Metadata::default(ServoUrl::parse("https://a.example").unwrap());
+        let headers = headers.iter().map(|(name, value)| {
+            (
+                name.clone(),
+                HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+            )
+        });
+        answer.headers = Some(hyper_serde::Serde(headers.collect()));
+        FetchMetadata::Unfiltered(answer)
+    }
+
+    fn is_put(headers: &[(HeaderName, &str)]) -> bool {
+        is_put_into_sandbox(&answer(headers))
+    }
+
+    #[test]
+    fn a_server_can_put_its_page_into_a_sandbox() {
+        let same_origin = "sandbox allow-scripts allow-same-origin";
+        assert!(is_put(&[(RULES, "sandbox")]));
+        assert!(is_put(&[(
+            RULES,
+            "default-src 'self'; Sandbox allow-scripts"
+        )]));
+        assert!(is_put(&[(RULES, "default-src 'self', sandbox")]));
+        assert!(is_put(&[
+            (RULES, "img-src *"),
+            (RULES, "sandbox"),
+            (RULES, same_origin)
+        ]));
+        assert!(!is_put(&[]));
+        assert!(!is_put(&[(
+            RULES,
+            "default-src 'self'; report-uri sandbox"
+        )]));
+        // Every policy counts, but only the first of these directives in each one.
+        assert!(is_put(&[(RULES, same_origin), (RULES, "sandbox")]));
+        assert!(is_put(&[(RULES, &format!("{same_origin}, sandbox"))]));
+        assert!(!is_put(&[(RULES, &format!("{same_origin}; sandbox"))]));
+        assert!(!is_put(&[(RULES, same_origin), (RULES, same_origin)]));
+        // Only the directive with the odd character is left out.
+        assert!(is_put(&[(RULES, "sandbox; report-uri /é")]));
+        assert!(is_put(&[(RULES, "sandbox é; sandbox")]));
+        assert!(!is_put(&[(RULES, "sandbox é")]));
+        assert!(!is_put(&[(CONTENT_SECURITY_POLICY_REPORT_ONLY, "sandbox")]));
+    }
+
+    #[test]
+    fn a_page_of_the_browser_itself_has_its_own_origin() {
+        let has_own_origin = |headers: &[_]| {
+            let loads = GivenLoads::default();
+            let address = ServoUrl::parse("https://a.example").unwrap();
+            let load_data = LoadData::new_for_new_unrelated_webview(address);
+            loads.give(TEST_PIPELINE_ID, &load_data);
+            let answer = FetchResponseMsg::ProcessResponse(Default::default(), Ok(answer(headers)));
+            loads.answered(TEST_PIPELINE_ID, &answer);
+            loads.is_sandboxed(TEST_PIPELINE_ID)
+        };
+        for shown in [
+            "text/html",
+            "text/plain",
+            "image/png",
+            "application/gpx+xml",
+        ] {
+            assert!(!has_own_origin(&[(CONTENT_TYPE, shown)]), "{shown}");
+        }
+        assert!(!has_own_origin(&[]));
+        for unknown in ["application/pdf", "application/x-notes; a=b", "font/woff2"] {
+            assert!(has_own_origin(&[(CONTENT_TYPE, unknown)]), "{unknown}");
+        }
+        assert!(has_own_origin(&[(RULES, "sandbox")]));
+    }
+
+    #[test]
+    fn long_rules_hold_nobody_up() {
+        let numbers = || 0..100_000;
+        let directives: String = numbers().map(|number| format!("a{number};")).collect();
+        let policies: String = numbers().map(|number| format!("a{number},")).collect();
+        for rules in [directives, policies] {
+            let start = Instant::now();
+            assert!(is_put(&[(RULES, &(rules + "sandbox"))]));
+            assert!(start.elapsed() < Duration::from_secs(2));
+        }
     }
 }

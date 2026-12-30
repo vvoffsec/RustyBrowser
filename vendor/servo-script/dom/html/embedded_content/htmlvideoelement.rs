@@ -226,8 +226,10 @@ impl HTMLVideoElement {
         // Step 2. If the poster attribute's value is the empty string or
         // if the attribute is absent, then there is no poster frame; return.
         *self.poster_url.safe_borrow_mut(cx.no_gc()) = None;
-        let Some(url) = poster_attribute.filter(|poster_attribute| !poster_attribute.is_empty())
-        else {
+        // A document without a tab loads nothing.
+        let Some(url) = poster_attribute.filter(|poster_attribute| {
+            !poster_attribute.is_empty() && self.owner_document().browsing_context().is_some()
+        }) else {
             self.htmlmediaelement.set_poster_frame(cx.no_gc(), None);
             return;
         };
@@ -445,6 +447,17 @@ impl VirtualMethods for HTMLVideoElement {
                 self.update_poster_frame(cx, None)
             }
         };
+    }
+
+    fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
+        self.super_type().unwrap().adopting_steps(cx, old_doc);
+
+        if old_doc.browsing_context().is_none() {
+            let poster = self
+                .upcast::<Element>()
+                .get_attribute_string_value(&local_name!("poster"));
+            self.update_poster_frame(cx, poster.as_deref());
+        }
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {

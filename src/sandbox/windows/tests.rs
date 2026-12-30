@@ -11,7 +11,7 @@ use std::sync::Once;
 use std::time::Duration;
 
 use ipc_channel::ipc::{IpcOneShotServer, IpcReceiverSet, IpcSender, IpcSharedMemory, channel};
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -21,7 +21,8 @@ use windows_sys::Win32::System::Memory::{
     VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_VM_READ, WaitForSingleObject,
 };
 
 /// A name, and a function that says whether it worked.
@@ -307,6 +308,24 @@ fn channels_and_shared_memory_cross_the_sandbox() {
     assert!(copy == content);
     assert_eq!(&*memory, b"new");
     assert!(child.wait().unwrap().success());
+}
+
+/// The browser only knows the launcher, which has ended by then.
+#[test]
+fn the_browser_can_end_a_page_process() {
+    let (page, token) = IpcOneShotServer::<(u32, IpcSender<()>)>::new().unwrap();
+    let mut launcher = start("waiting_probe", &format!("{token}|"));
+    let (_, (id, _keep_waiting)) = page.accept().unwrap();
+    assert!(launcher.wait().unwrap().success());
+    // SAFETY: the calls take no pointers, and the handle has no other owner.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, id);
+        assert!(!process.is_null());
+        super::broker::end_process(launcher.id());
+        let result = WaitForSingleObject(process, 60_000);
+        CloseHandle(process);
+        assert_eq!(result, WAIT_OBJECT_0);
+    }
 }
 
 /// This used to panic. See the third change in `docs/sandbox-plan.md`.

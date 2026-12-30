@@ -5166,9 +5166,12 @@ dependencies = [
  "bytes",
  "content-security-policy",
  "crossbeam-channel",
+ "encoding_rs",
  "env_logger",
  "euclid",
+ "flate2",
  "fontsan",
+ "h2",
  "headers",
  "http",
  "ipc-channel",
@@ -5176,6 +5179,7 @@ dependencies = [
  "landlock",
  "libc",
  "log",
+ "mime",
  "mozangle",
  "rustls",
  "seccompiler",
@@ -5187,12 +5191,16 @@ dependencies = [
  "servo-embedder-traits",
  "servo-fonts",
  "servo-hyper-serde",
+ "servo-malloc-size-of",
  "servo-net",
  "servo-net-traits",
  "servo-paint-api",
+ "servo-pixels",
  "servo-profile-traits",
  "servo-storage-traits",
  "servo-url",
+ "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "webrender_api",
@@ -5695,6 +5703,7 @@ dependencies = [
  "ipc-channel",
  "keyboard-types",
  "log",
+ "mime",
  "parking_lot",
  "rand 0.10.5",
  "rustc-hash",
@@ -5710,6 +5719,7 @@ dependencies = [
  "servo-embedder-traits",
  "servo-fonts",
  "servo-layout-api",
+ "servo-malloc-size-of",
  "servo-media-thread",
  "servo-net",
  "servo-net-traits",
@@ -6409,7 +6419,6 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
- "tokio-stream",
  "tokio-util",
  "tower",
  "tungstenite",
@@ -7811,17 +7820,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9cc2678c2cdd569ef8215e2afd7954ada2ae20b4fdd2c5fe6139a3b02d105db"
 dependencies = [
  "rustls",
- "tokio",
-]
-
-[[package]]
-name = "tokio-stream"
-version = "0.1.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a3d06f0b082ba57c26b79407372e57cf2a1e28124f78e9479fe80322cf53420b"
-dependencies = [
- "futures-core",
- "pin-project-lite",
  "tokio",
 ]
 

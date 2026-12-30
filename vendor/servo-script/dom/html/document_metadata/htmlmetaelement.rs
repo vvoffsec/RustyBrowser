@@ -22,6 +22,7 @@ use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
+use crate::dom::csp::add_own_origin;
 use crate::dom::document::Document;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
@@ -237,8 +238,16 @@ impl HTMLMetaElement {
                 "report-uri" | "frame-ancestors" | "sandbox"
             )
         });
+        let document = self.owner_document();
+        let url = document.url();
+        let own = match url.scheme() {
+            // The page can be in a sandbox.
+            "http" | "https" => url.origin(),
+            _ => document.origin().immutable().clone(),
+        };
+        add_own_origin(&mut policy, &own);
         // Step 5. Enforce the policy policy.
-        self.owner_document().enforce_csp_policy(policy);
+        document.enforce_csp_policy(policy);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#shared-declarative-refresh-steps>

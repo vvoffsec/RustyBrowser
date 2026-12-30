@@ -196,7 +196,7 @@ impl Performance {
         &self,
         instant: CrossProcessInstant,
     ) -> DOMHighResTimeStamp {
-        (instant - self.time_origin).to_dom_high_res_time_stamp()
+        (coarse(instant) - coarse(self.time_origin)).to_dom_high_res_time_stamp()
     }
 
     pub(crate) fn maybe_to_dom_high_res_time_stamp(
@@ -765,13 +765,13 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
                     } else {
                         // Step 2.4 Otherwise, let end time be the value that would be returned by the
                         // Performance object’s now() method.
-                        CrossProcessInstant::now()
+                        coarse(CrossProcessInstant::now())
                     }
                 },
                 _ => {
                     // Step 2.4 Otherwise, let end time be the value that would be returned by the
                     // Performance object’s now() method.
-                    CrossProcessInstant::now()
+                    coarse(CrossProcessInstant::now())
                 },
             }
         };
@@ -883,6 +883,17 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
     );
 }
 
+/// The steps in which a page sees time pass, as in other browsers for pages that aren't isolated.
+const CLOCK_STEP: Duration = Duration::microseconds(100);
+
+/// The start of the step that this moment is in. All pages and workers share the same steps, so
+/// that comparing their clocks doesn't give a finer one.
+pub(crate) fn coarse(instant: CrossProcessInstant) -> CrossProcessInstant {
+    let since_epoch = instant - CrossProcessInstant::epoch();
+    let since_step = since_epoch.whole_nanoseconds() % CLOCK_STEP.whole_nanoseconds();
+    instant - Duration::nanoseconds(since_step as i64)
+}
+
 pub(crate) trait ToDOMHighResTimeStamp {
     fn to_dom_high_res_time_stamp(&self) -> DOMHighResTimeStamp;
 }
@@ -890,11 +901,7 @@ pub(crate) trait ToDOMHighResTimeStamp {
 impl ToDOMHighResTimeStamp for Duration {
     fn to_dom_high_res_time_stamp(&self) -> DOMHighResTimeStamp {
         // https://www.w3.org/TR/hr-time-2/#clock-resolution
-        // We need a granularity no finer than 5 microseconds. 5 microseconds isn't an
-        // exactly representable f64 so WPT tests might occasionally corner-case on
-        // rounding.  web-platform-tests/wpt#21526 wants us to use an integer number of
-        // microseconds; the next divisor of milliseconds up from 5 microseconds is 10.
-        let microseconds_rounded = (self.whole_microseconds() as f64 / 10.).floor() * 10.;
-        Finite::wrap(microseconds_rounded / 1000.)
+        let steps = self.whole_nanoseconds().div_euclid(CLOCK_STEP.whole_nanoseconds());
+        Finite::wrap(steps as f64 / 10.)
     }
 }

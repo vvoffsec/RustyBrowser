@@ -10,6 +10,8 @@ use servo as _;
 mod answers;
 #[path = "../vendor/servo-constellation/blob_tokens.rs"]
 mod blob_tokens;
+#[path = "../vendor/servo-constellation/broadcastchannel.rs"]
+mod broadcastchannel;
 #[path = "../vendor/servo-constellation/claims.rs"]
 mod claims;
 #[path = "../vendor/servo-constellation/display_lists.rs"]
@@ -36,6 +38,8 @@ mod ports;
 mod posted_data;
 #[path = "../vendor/servo-constellation/private_answers.rs"]
 mod private_answers;
+#[path = "../vendor/servo-constellation/process_manager.rs"]
+mod process_manager;
 #[path = "../vendor/servo-constellation/session_history.rs"]
 mod session_history;
 #[path = "../vendor/servo-constellation/site.rs"]

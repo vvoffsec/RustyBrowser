@@ -10,15 +10,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
+use std::mem::take;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use servo_base::id::{Index, NamespaceIndex, PipelineNamespaceId};
-use servo_constellation_traits::StructuredSerializedData;
+use malloc_size_of::MallocSizeOf;
+use profile_traits::mem::perform_memory_report;
+use servo_base::id::{Index, MessagePortId, NamespaceIndex, PipelineNamespaceId};
+use servo_constellation_traits::{
+    PortMessageTask, SerializableImageBitmap, StructuredSerializedData,
+};
 
 type Refused = &'static str;
 
 const UNKNOWN: Refused = "the data has a part that isn't known";
 const CUT_OFF: Refused = "the data is cut off";
 const NOT_THERE: Refused = "the data is about an object that isn't there";
+const WRONG_SIZE: Refused = "the data has a picture of another size than it says";
+
+/// What each shared memory counts for besides its length. It keeps a file open, and there can only
+/// be a limited number of those.
+const WEIGHT_OF_SHARED_MEMORY: usize = 64 * 1024;
 
 // SpiderMonkey's names, without `SCTAG_`.
 const FLOAT_MAX: u32 = 0xFFF0_0000;
@@ -79,6 +90,9 @@ const CRYPTO_KEY: u32 = 0xFFFF_8015;
 type RawId = (u32, u32);
 
 pub(crate) fn check(data: &StructuredSerializedData) -> Result<(), Refused> {
+    if !pictures(data).all(has_all_pixels) {
+        return Err(WRONG_SIZE);
+    }
     let mut words = Words(&data.serialized);
     if words.pair()?.0 != HEADER {
         return Err(UNKNOWN);
@@ -162,6 +176,52 @@ pub(crate) fn check(data: &StructuredSerializedData) -> Result<(), Refused> {
         }
     }
     Ok(())
+}
+
+/// How many bytes a message takes, with the messages in the ports inside it, but without shared
+/// memory.
+pub(crate) fn heap_size(data: &mut StructuredSerializedData) -> usize {
+    // It was received in a buffer that can be twice as large.
+    data.serialized.shrink_to_fit();
+    // Some systems give out more memory than asked for, so this isn't measured.
+    let serialized = take(&mut data.serialized);
+    let mut size = size_of::<PortMessageTask>() + serialized.len();
+    perform_memory_report(|ops| size += data.size_of(ops));
+    data.serialized = serialized;
+    size
+}
+
+/// How much shared memory is in the data itself. Only images use it.
+pub(crate) fn shared_size(data: &StructuredSerializedData) -> usize {
+    pictures(data)
+        .map(|image| WEIGHT_OF_SHARED_MEMORY + image.bitmap_data.shared_memory().len())
+        .sum()
+}
+
+fn pictures(data: &StructuredSerializedData) -> impl Iterator<Item = &SerializableImageBitmap> {
+    [&data.image_bitmaps, &data.transferred_image_bitmaps]
+        .into_iter()
+        .flatten()
+        .flat_map(HashMap::values)
+}
+
+fn has_all_pixels(image: &SerializableImageBitmap) -> bool {
+    let size = image.bitmap_data.size();
+    let length = u128::from(size.width) * u128::from(size.height) * 4;
+    // This panics if the picture isn't within its shared memory.
+    catch_unwind(AssertUnwindSafe(|| image.bitmap_data.data().len()))
+        .is_ok_and(|found| found as u128 == length)
+}
+
+/// The ports in the data, but not the ones inside those.
+pub(crate) fn ports(data: &StructuredSerializedData) -> Vec<MessagePortId> {
+    let streams = data.transform_streams.iter().flat_map(HashMap::values);
+    data.ports
+        .iter()
+        .flat_map(HashMap::keys)
+        .copied()
+        .chain(streams.flat_map(|stream| [stream.readable.0, stream.writable.0]))
+        .collect()
 }
 
 /// Checks the objects that move to the other page. Returns how many of them are ports, if any.
@@ -260,7 +320,12 @@ impl Words<'_> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use servo_base::id::{DomPointId, DomRectId, MessagePortId};
+    use std::ops::Range;
+    use std::sync::Arc;
+
+    use euclid::default::Size2D;
+    use pixels::{Snapshot, SnapshotAlphaMode, SnapshotPixelFormat};
+    use servo_base::id::{DomPointId, DomRectId, ImageBitmapId, MessagePortId};
     use servo_constellation_traits::{DomPoint, DomRect, MessagePortImpl};
 
     use super::*;
@@ -286,6 +351,13 @@ pub(crate) mod tests {
         }
         data.push((UNDEFINED, 0));
         words(&data)
+    }
+
+    /// Text that takes this many bytes.
+    pub(crate) fn text(length: u32) -> Vec<u8> {
+        let mut data = words(&[(HEADER, 2), (STRING, 1 << 31 | length)]);
+        data.resize(data.len() + length.next_multiple_of(8) as usize, 0);
+        data
     }
 
     fn id<T>(number: u32) -> NamespaceIndex<T> {
@@ -415,6 +487,57 @@ pub(crate) mod tests {
             assert_eq!(send(value), Err(CUT_OFF));
         }
         assert!(check(&StructuredSerializedData::default()).is_err());
+    }
+
+    #[test]
+    fn pictures_have_all_their_pixels() {
+        let send = |width, height, range: Range<usize>| {
+            let picture = Snapshot::from_arc_vec(
+                Size2D::new(width, height),
+                SnapshotPixelFormat::RGBA,
+                SnapshotAlphaMode::Opaque,
+                Arc::new(vec![0; 32]),
+                range,
+            );
+            let picture = SerializableImageBitmap {
+                bitmap_data: picture.into_shared(),
+            };
+            let picture_id: ImageBitmapId = id(1);
+            let pictures = Some([(picture_id, picture)].into_iter().collect());
+            let copied = check(&StructuredSerializedData {
+                serialized: words(&[(HEADER, 2), (IMAGE_BITMAP, 0), (7, 1)]),
+                image_bitmaps: pictures.clone(),
+                ..Default::default()
+            });
+            let moved = check(&StructuredSerializedData {
+                serialized: words(&[
+                    (HEADER, 2),
+                    (TRANSFER_MAP_HEADER, 0),
+                    (0, 1),
+                    (IMAGE_BITMAP, 4),
+                    (0, 0),
+                    (1, 7),
+                    (UNDEFINED, 0),
+                ]),
+                transferred_image_bitmaps: pictures,
+                ..Default::default()
+            });
+            assert_eq!(copied, moved);
+            copied
+        };
+        send(4, 2, 0..32).unwrap();
+        send(2, 2, 16..32).unwrap();
+        send(0, 5, 0..0).unwrap();
+        for (width, height, range) in [
+            (4, 2, 0..16),
+            (1, 1, 0..32),
+            (4, 2, 16..48),
+            (0, 0, 40..40),
+            (u32::MAX, u32::MAX, 0..32),
+            (u32::MAX, u32::MAX, 16..48),
+        ] {
+            assert_eq!(send(width, height, range), Err(WRONG_SIZE));
+        }
     }
 
     #[test]

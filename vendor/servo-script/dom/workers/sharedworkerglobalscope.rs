@@ -65,7 +65,7 @@ use crate::dom::workerglobalscope::{
 };
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::runtime::script_runtime::ScriptThreadEventCategory::WorkerEvent;
-use crate::runtime::script_runtime::{IntroductionType, Runtime};
+use crate::runtime::script_runtime::{IntroductionType, Runtime, ThreadSafeJSContext};
 use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 use crate::tasks::task_source::TaskSourceName;
@@ -77,10 +77,13 @@ pub(crate) enum SharedWorkerScriptMsg {
     WakeUp,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum SharedWorkerControlMsg {
-    #[expect(dead_code)]
     Exit,
     SetNetworkOnlineState(bool),
+    /// Run nothing until `Resume`, because no page that uses this worker is active.
+    Pause,
+    Resume,
 }
 
 pub(crate) enum MixedMessage {
@@ -377,7 +380,7 @@ impl SharedWorkerGlobalScope {
         image_cache: Arc<dyn ImageCache>,
         #[cfg(feature = "webgpu")] gpu_id_hub: Arc<IdentityHub>,
         control_receiver: Receiver<SharedWorkerControlMsg>,
-        setup_sender: Sender<bool>,
+        setup_sender: Sender<(bool, ThreadSafeJSContext)>,
         registration_receiver: Receiver<()>,
         registration_id: Uuid,
         credentials: CredentialsMode,
@@ -439,6 +442,7 @@ impl SharedWorkerGlobalScope {
                 // It is OK to have it separated of runtime here,
                 // because it will never outlive it (runtime destruction happens at the end of this function)
                 let mut cx = unsafe { runtime.cx() };
+                let context_for_interrupt = runtime.thread_safe_js_context();
                 let cx = &mut cx;
 
                 #[cfg(feature = "devtools")]
@@ -534,7 +538,10 @@ impl SharedWorkerGlobalScope {
                     );
                 }
 
-                if setup_sender.send(worker_is_secure_context).is_err() {
+                if setup_sender
+                    .send((worker_is_secure_context, context_for_interrupt))
+                    .is_err()
+                {
                     return;
                 }
 
@@ -802,17 +809,47 @@ impl SharedWorkerGlobalScope {
             MixedMessage::SharedWorker(msg) => {
                 self.handle_script_event(msg, cx);
             },
-            MixedMessage::Control(SharedWorkerControlMsg::Exit) => {
-                return false;
-            },
-            MixedMessage::Control(SharedWorkerControlMsg::SetNetworkOnlineState(online)) => {
-                self.upcast::<WorkerGlobalScope>()
-                    .set_network_online_state(online);
-            },
+            MixedMessage::Control(msg) => return self.handle_control_message(msg),
             MixedMessage::Timer => {},
         }
 
         true
+    }
+
+    /// Returns false if the worker has to end.
+    fn handle_control_message(&self, msg: SharedWorkerControlMsg) -> bool {
+        match msg {
+            SharedWorkerControlMsg::Exit => return false,
+            SharedWorkerControlMsg::SetNetworkOnlineState(online) => {
+                self.upcast::<WorkerGlobalScope>()
+                    .set_network_online_state(online);
+            },
+            SharedWorkerControlMsg::Pause => {
+                self.upcast::<WorkerGlobalScope>()
+                    .close_outstanding_websockets();
+                self.upcast::<GlobalScope>().suspend();
+                loop {
+                    match self.control_receiver.recv() {
+                        Ok(SharedWorkerControlMsg::Resume) => break,
+                        Ok(SharedWorkerControlMsg::Pause) => {},
+                        Ok(msg) if self.handle_control_message(msg) => {},
+                        _ => return false,
+                    }
+                }
+                self.upcast::<GlobalScope>().resume();
+            },
+            SharedWorkerControlMsg::Resume => {},
+        }
+        true
+    }
+
+    /// Handles these messages while a script runs, so that a busy worker can be paused too.
+    pub(crate) fn handle_waiting_control_messages(&self) {
+        while let Ok(msg) = self.control_receiver.try_recv() {
+            if !self.handle_control_message(msg) {
+                return;
+            }
+        }
     }
 }
 

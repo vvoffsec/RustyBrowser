@@ -24,7 +24,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, RawHandle},
     },
     ptr,
-    sync::{Mutex, OnceLock},
+    sync::{LazyLock, Mutex, OnceLock},
     thread,
     time::Duration,
 };
@@ -44,11 +44,14 @@ use windows::{
         },
         System::{
             Pipes::{
-                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeInfo, WaitNamedPipeW,
-                NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-                PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
+                ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, GetNamedPipeInfo,
+                WaitNamedPipeW, NAMED_PIPE_MODE, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
             },
-            Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE},
+            Threading::{
+                GetCurrentProcess, OpenProcess, TerminateProcess, PROCESS_ACCESS_RIGHTS,
+                PROCESS_DUP_HANDLE, PROCESS_TERMINATE,
+            },
         },
     },
 };
@@ -57,6 +60,9 @@ use super::{make_pipe_name, WinHandle, PIPE_BUFFER_SIZE};
 
 /// What this process does. Not set in programs that don't use a broker.
 static ROLE: OnceLock<Role> = OnceLock::new();
+
+/// The sandboxed processes that can be ended, by the id of their launcher.
+static PROCESSES: LazyLock<Mutex<HashMap<u32, WinHandle>>> = LazyLock::new(Mutex::default);
 
 enum Role {
     /// The handles waiting for their receiver, by ticket.
@@ -343,7 +349,7 @@ fn serve(mut pipe: &File) {
         let answer = match (message[0], &process) {
             // The launcher says this before the sandboxed process starts to run, so that process
             // can't pass off another one as itself.
-            (INTRODUCE, None) => open_process(value as u32).map(|opened| {
+            (INTRODUCE, None) => introduced(pipe, value as u32).map(|opened| {
                 process = Some(opened);
                 1
             }),
@@ -366,9 +372,28 @@ fn serve(mut pipe: &File) {
     }
 }
 
-fn open_process(id: u32) -> Result<WinHandle, WinError> {
+/// Opens a new process, and keeps a handle for `end_process`.
+fn introduced(pipe: &File, id: u32) -> Result<WinHandle, WinError> {
+    let mut launcher = 0;
+    // SAFETY: `launcher` can hold the result.
+    unsafe { GetNamedPipeClientProcessId(HANDLE(pipe.as_raw_handle()), &mut launcher)? };
+    let process = open_process(PROCESS_TERMINATE, id)?;
+    PROCESSES.lock().unwrap().insert(launcher, process);
+    open_process(PROCESS_DUP_HANDLE, id)
+}
+
+/// Ends the sandboxed process that this launcher has started, if it is still there. Call this once
+/// for each launcher, before giving up the handle to it, because Windows uses ids again.
+pub fn end_process(launcher: u32) {
+    if let Some(process) = PROCESSES.lock().unwrap().remove(&launcher) {
+        // SAFETY: the call takes no pointers.
+        let _ = unsafe { TerminateProcess(process.as_raw(), 1) };
+    }
+}
+
+fn open_process(access: PROCESS_ACCESS_RIGHTS, id: u32) -> Result<WinHandle, WinError> {
     // SAFETY: the call takes no pointers, and the new handle has no other owner.
-    unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, id).map(WinHandle::new) }
+    unsafe { OpenProcess(access, false, id).map(WinHandle::new) }
 }
 
 /// Moves a handle out of a sandboxed process, which may not be telling the truth about it.

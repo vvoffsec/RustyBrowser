@@ -75,7 +75,7 @@ impl EventLoop {
         site: Site,
     ) -> Result<Rc<Self>, SendError> {
         let (script_chan, script_port) =
-            servo_base::generic_channel::channel().expect("Pipeline script chan");
+            servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
 
         let resource_threads = if is_private {
             constellation.private_resource_threads.clone()
@@ -109,6 +109,7 @@ impl EventLoop {
                 claims: constellation.claims.clone(),
                 pages: constellation.paint_rules.clone(),
                 is_private,
+                running: constellation.running_requests.clone(),
                 resources: resource_threads,
                 storage: storage_threads,
                 constellation: constellation.gate_sender.clone(),
@@ -240,9 +241,9 @@ impl EventLoop {
         let id = initial_script_state.id;
 
         let (background_hand_monitor_sender, backgrond_hand_monitor_receiver) =
-            servo_base::generic_channel::channel().expect("Sampler chan");
+            servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
         let (lifeline_sender, lifeline_receiver) =
-            servo_base::generic_channel::channel().expect("Failed to create lifeline channel");
+            servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
 
         let process = crate::sandboxing::spawn_multiprocess(
             crate::UnprivilegedContent::ScriptEventLoop(NewScriptEventLoopProcessInfo {
@@ -287,6 +288,10 @@ impl EventLoop {
     /// Send a message to the event loop.
     pub fn send(&self, msg: ScriptThreadMessage) -> Result<(), SendError> {
         self.script_chan.send(msg)
+    }
+
+    pub(crate) fn sender(&self) -> GenericSender<ScriptThreadMessage> {
+        self.script_chan.clone()
     }
 
     /// If this is [`EventLoop`] is in another process, send a message to its `BackgroundHangMonitor`,

@@ -5,6 +5,7 @@
 use std::cmp::PartialEq;
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 
 use embedder_traits::ViewportDetails;
 use log::debug;
@@ -13,7 +14,6 @@ use servo_constellation_traits::LoadData;
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::NewBrowsingContextInfo;
-use crate::page_loads::change_address;
 
 /// Represents the joint session history
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
@@ -60,19 +60,19 @@ impl JointSessionHistory {
 
     /// Puts a new document in the place of the one that `replaced` stands for. The new one only
     /// gets the current entry. The other entries of the old document hold its addresses, so they
-    /// stay with it, and `load_data` loads it again when someone goes there.
+    /// stay with it, and `closed` loads it again when someone goes there.
     pub fn replace_document(
         &mut self,
         browsing_context_id: BrowsingContextId,
         replaced: &NeedsToReload,
-        load_data: &LoadData,
+        closed: &ClosedPage,
         new_pipeline_id: PipelineId,
     ) {
         for (diffs, is_past) in [(&mut self.past, true), (&mut self.future, false)] {
             // The document can be on both sides of the new one. They're loaded one at a time, so
             // each side gets an id of its own.
             let old_id = PipelineId::new();
-            let mut load_data = load_data.clone();
+            let mut closed = closed.clone();
             // What the entry shows that is next to `diff`, on the side of the new document.
             let mut nearer = NeedsToReload::No(new_pipeline_id);
             for diff in diffs.iter_mut().rev() {
@@ -95,9 +95,8 @@ impl JointSessionHistory {
                 if pipeline_reloader != replaced {
                     continue;
                 }
-                let url = if is_past { old_url } else { new_url };
-                change_address(&mut load_data, url.clone());
-                let farther = NeedsToReload::Yes(old_id, load_data.clone());
+                closed.url = if is_past { old_url } else { new_url }.clone();
+                let farther = NeedsToReload::Yes(old_id, closed.clone());
                 if nearer.alive_pipeline_id().is_none() {
                     *pipeline_reloader = farther.clone();
                 } else {
@@ -206,15 +205,25 @@ pub struct SessionHistoryChange {
 }
 
 /// Represents a pipeline or discarded pipeline in a history entry.
-// FIXME: https://github.com/servo/servo/issues/34591
-#[expect(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum NeedsToReload {
     /// Represents a pipeline that has not been discarded
     No(PipelineId),
     /// Represents a pipeline that has been discarded and must be reloaded with the given `LoadData`
     /// if ever traversed to.
-    Yes(PipelineId, LoadData),
+    Yes(PipelineId, ClosedPage),
+}
+
+/// A page that is loaded again when someone goes back to it.
+#[derive(Clone, Debug)]
+pub struct ClosedPage {
+    /// All entries of the page share this, because it can be large. It has the address of the first
+    /// load.
+    pub load_data: Arc<LoadData>,
+    /// The address to load.
+    pub url: ServoUrl,
+    /// Whether it had an origin of its own and not that of its address, like every sandboxed page.
+    pub is_sandboxed: bool,
 }
 
 impl fmt::Display for NeedsToReload {
@@ -252,8 +261,6 @@ impl PartialEq for NeedsToReload {
 }
 
 /// Represents a the difference between two adjacent session history entries.
-// FIXME: https://github.com/servo/servo/issues/34591
-#[expect(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum SessionHistoryDiff {
     /// Represents a diff where the active pipeline of an entry changed.
@@ -423,7 +430,7 @@ mod tests {
     fn describe(diffs: &[SessionHistoryDiff], names: &[(PipelineId, &str)]) -> Vec<String> {
         let describe = |entry: &NeedsToReload| match entry {
             NeedsToReload::No(id) => names.iter().find(|(page, _)| page == id).unwrap().1.into(),
-            NeedsToReload::Yes(_, load_data) => load_data.url.path().to_owned(),
+            NeedsToReload::Yes(_, closed) => closed.url.path().to_owned(),
         };
         diffs
             .iter()
@@ -478,9 +485,13 @@ mod tests {
             push(old, (4, "/4"), (5, "/5")),
             push(old, (3, "/3"), (4, "/4")),
         ];
-        let load_data = LoadData::new_for_new_unrelated_webview(url("/3"));
+        let closed = ClosedPage {
+            load_data: Arc::new(LoadData::new_for_new_unrelated_webview(url("/3"))),
+            url: url("/3"),
+            is_sandboxed: false,
+        };
         let replaced = NeedsToReload::No(old);
-        history.replace_document(TEST_BROWSING_CONTEXT_ID, &replaced, &load_data, new);
+        history.replace_document(TEST_BROWSING_CONTEXT_ID, &replaced, &closed, new);
 
         assert_eq!(
             describe(&history.past, &names),
@@ -495,6 +506,8 @@ mod tests {
             describe(&history.future, &names),
             ["/5 to after", "/5: /4 to /5", "new to /4"]
         );
+        // `closed` and the six places above that name an address of the old page share one load.
+        assert_eq!(Arc::strong_count(&closed.load_data), 7);
         assert_eq!(
             history.history_states(),
             HashSet::from([1, 2, 4, 5].map(state))

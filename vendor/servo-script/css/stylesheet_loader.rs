@@ -81,9 +81,6 @@ pub(crate) trait StylesheetOwner {
     /// Returns None if there are still pending loads, or whether any load has
     /// failed since the loads started.
     fn load_finished(&self, successful: bool) -> Option<bool>;
-
-    /// Sets origin_clean flag.
-    fn set_origin_clean(&self, cx: &mut JSContext, origin_clean: bool);
 }
 
 pub(crate) enum StylesheetContextSource {
@@ -108,8 +105,11 @@ struct StylesheetContext {
     document: Trusted<Document>,
     shadow_root: Option<Trusted<ShadowRoot>>,
     origin_clean: bool,
+    /// Whether the page may know what is loaded here. It may not if a sheet asked for it
+    /// that the page can't read.
+    is_listed: bool,
     /// A token which must match the generation id of the `HTMLLinkElement` for it to load the stylesheet.
-    /// This is ignored for `HTMLStyleElement` and imports.
+    /// This is ignored for `HTMLStyleElement`.
     request_generation_id: Option<RequestGenerationId>,
     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
     is_script_blocking: bool,
@@ -206,15 +206,10 @@ impl StylesheetContext {
         // Whether or not this `StylesheetContext` is for a `<link>` element that comes
         // from a previous generation. This prevents processing of earlier stylsheet URLs
         // when the URL has changed.
-        //
-        // TODO(mrobinson): Shouldn't we also exit early if this is an import that was originally
-        // imported from a `<link>` element that has advanced a generation as well?
-        if !matches!(&self.source, StylesheetContextSource::LinkElement) {
-            return true;
-        }
-        let link = element.downcast::<HTMLLinkElement>().unwrap();
-        self.request_generation_id
-            .is_none_or(|generation| generation == link.get_request_generation_id())
+        element.downcast::<HTMLLinkElement>().is_none_or(|link| {
+            self.request_generation_id
+                .is_none_or(|generation| generation == link.get_request_generation_id())
+        })
     }
 
     /// <https://html.spec.whatwg.org/multipage/#contributes-a-script-blocking-style-sheet>
@@ -272,22 +267,21 @@ impl StylesheetContext {
             .as_stylesheet_owner()
             .expect("Stylesheet not loaded by <style> or <link> element!");
 
+        // If the link has a newer load, that one has reset the counter, and this one doesn't count.
+        if element.downcast::<HTMLLinkElement>().is_some_and(|link| {
+            self.request_generation_id
+                .is_some_and(|generation| generation != link.get_request_generation_id())
+        }) {
+            self.decrement_blockers_and_finish_load(&document, cx);
+            return;
+        }
+
         match &self.source {
             // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
             StylesheetContextSource::LinkElement => {
                 let link = element
                     .downcast::<HTMLLinkElement>()
                     .expect("Should be HTMLinkElement due to StylesheetContextSource");
-                // For failed requests, we should bail out if it is from a previous generation.
-                // Since we can reissue another failed request, which resets the pending load counter
-                // in a link element.
-                if self
-                    .request_generation_id
-                    .is_some_and(|generation| generation != link.get_request_generation_id())
-                {
-                    self.decrement_blockers_and_finish_load(&document, cx);
-                    return;
-                }
                 // https://html.spec.whatwg.org/multipage/#link-type-stylesheet
                 // > When the disabled attribute of a link element with a stylesheet keyword is set,
                 // > disable the associated CSS style sheet.
@@ -301,6 +295,7 @@ impl StylesheetContext {
                 // Note that even in the failure case, we should create an empty stylesheet.
                 // That's why `set_stylesheet` also removes the previous stylesheet
                 link.set_stylesheet(cx.no_gc(), stylesheet);
+                link.set_origin_clean(cx, self.origin_clean);
             },
             StylesheetContextSource::Import(import_rule) => {
                 let mut guard = document.style_shared_author_lock().write();
@@ -313,7 +308,6 @@ impl StylesheetContext {
         } else {
             document.invalidate_stylesheets(cx.no_gc());
         }
-        owner.set_origin_clean(cx, self.origin_clean);
 
         // Remaining steps are a combination of
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet%3Aprocess-the-linked-resource
@@ -376,7 +370,9 @@ impl FetchResponseListener for StylesheetContext {
         status: Result<(), NetworkError>,
         timing: ResourceFetchTiming,
     ) {
-        network_listener::submit_timing(cx, global, &self, &status, &timing);
+        if self.is_listed {
+            network_listener::submit_timing(cx, global, &self, &status, &timing);
+        }
 
         let document = self.document.root();
         let Some(metadata) = self.metadata.as_ref() else {
@@ -388,26 +384,32 @@ impl FetchResponseListener for StylesheetContext {
         let element = self.element.root();
 
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:process-the-linked-resource
-        if element.is::<HTMLLinkElement>() {
-            // Step 1. If the resource's Content-Type metadata is not text/css, then set success to false.
-            let is_css = MimeClassifier::is_css(
+        // Step 1. If the resource's Content-Type metadata is not text/css, then set success to false.
+        // An imported sheet is held to the same rule.
+        let is_own = document.origin().immutable().clone() == metadata.final_url.origin();
+        let is_css = if document.quirks_mode() == QuirksMode::Quirks && is_own {
+            // From <https://html.spec.whatwg.org/multipage/#link-type-stylesheet>:
+            // > Quirk: If the document has been set to quirks mode, has the same origin as
+            // > the URL of the external resource, and the Content-Type metadata of the
+            // > external resource is not a supported style sheet type, the user agent must
+            // > instead assume it to be text/css.
+            true
+        } else if !self.origin_clean && metadata.content_type.is_none() {
+            // Without a type it could be anything, so another site has to name or share it.
+            self.data.is_empty()
+        } else {
+            MimeClassifier::is_css(
                 &metadata.resource_content_type_metadata(LoadContext::Style, &self.data),
-            ) || (
-                // From <https://html.spec.whatwg.org/multipage/#link-type-stylesheet>:
-                // > Quirk: If the document has been set to quirks mode, has the same origin as
-                // > the URL of the external resource, and the Content-Type metadata of the
-                // > external resource is not a supported style sheet type, the user agent must
-                // > instead assume it to be text/css.
-                document.quirks_mode() == QuirksMode::Quirks &&
-                    document.origin().immutable().clone() == metadata.final_url.origin()
-            );
+            )
+        };
 
-            if !is_css {
-                let empty_stylesheet = self.empty_stylesheet(&document);
-                self.do_post_parse_tasks(false, empty_stylesheet, cx);
-                return;
-            }
+        if !is_css {
+            let empty_stylesheet = self.empty_stylesheet(&document);
+            self.do_post_parse_tasks(false, empty_stylesheet, cx);
+            return;
+        }
 
+        if element.is::<HTMLLinkElement>() {
             // Step 2. If el no longer creates an external resource link that contributes to the styling processing model,
             // or if, since the resource in question was fetched, it has become appropriate to fetch it again, then:
             if !self.contributes_to_the_styling_processing_model(&element) {
@@ -427,9 +429,15 @@ impl FetchResponseListener for StylesheetContext {
         self.unminify_css(&document, metadata.final_url.clone());
 
         let loader = if pref!(dom_parallel_css_parsing_enabled) {
-            ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader::new(&element))
+            ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader::new(
+                &element,
+                self.is_listed && self.origin_clean,
+            ))
         } else {
-            ElementStylesheetLoader::Synchronous { element: &element }
+            ElementStylesheetLoader::Synchronous {
+                element: &element,
+                lists_imports: self.is_listed && self.origin_clean,
+            }
         };
         loader.parse(self, &element, &document, cx);
     }
@@ -458,13 +466,20 @@ impl ResourceTimingListener for StylesheetContext {
 }
 
 pub(crate) enum ElementStylesheetLoader<'a> {
-    Synchronous { element: &'a HTMLElement },
+    Synchronous {
+        element: &'a HTMLElement,
+        /// See `StylesheetContext::is_listed`.
+        lists_imports: bool,
+    },
     Asynchronous(AsynchronousStylesheetLoader),
 }
 
 impl<'a> ElementStylesheetLoader<'a> {
     pub(crate) fn new(element: &'a HTMLElement) -> Self {
-        ElementStylesheetLoader::Synchronous { element }
+        ElementStylesheetLoader::Synchronous {
+            element,
+            lists_imports: true,
+        }
     }
 }
 
@@ -477,14 +492,13 @@ impl ElementStylesheetLoader<'_> {
         url: ServoUrl,
         cors_setting: Option<CorsSettings>,
         integrity_metadata: String,
+        is_listed: bool,
     ) {
         let document = element.owner_document();
         let shadow_root = element
             .containing_shadow_root()
             .map(|shadow_root| Trusted::new(&*shadow_root));
-        let generation = element
-            .downcast::<HTMLLinkElement>()
-            .map(HTMLLinkElement::get_request_generation_id);
+        let generation = generation_of(element);
         let mut context = StylesheetContext {
             id: StylesheetContextId::next(),
             element: Trusted::new(element),
@@ -496,6 +510,7 @@ impl ElementStylesheetLoader<'_> {
             document: Trusted::new(&*document),
             shadow_root,
             origin_clean: true,
+            is_listed,
             request_generation_id: generation,
             is_script_blocking: false,
             is_render_blocking: false,
@@ -604,8 +619,15 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         supports: Option<ImportSupportsCondition>,
         layer: ImportLayer,
     ) -> Arc<Locked<ImportRule>> {
+        // A document without a tab loads nothing. Only links load asynchronously, and only in tabs.
+        let is_in_tab = match self {
+            ElementStylesheetLoader::Synchronous { element, .. } => {
+                element.owner_document().browsing_context().is_some()
+            },
+            ElementStylesheetLoader::Asynchronous(_) => true,
+        };
         // Ensure the supports conditions for this @import are true, if not, refuse to load
-        if supports.as_ref().is_some_and(|s| !s.enabled) {
+        if !is_in_tab || supports.as_ref().is_some_and(|s| !s.enabled) {
             return Arc::new(lock.wrap(ImportRule {
                 url,
                 stylesheet: ImportSheet::new_refused(),
@@ -641,7 +663,10 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
         let source = StylesheetContextSource::Import(import_rule.clone());
 
         match self {
-            ElementStylesheetLoader::Synchronous { element } => {
+            ElementStylesheetLoader::Synchronous {
+                element,
+                lists_imports,
+            } => {
                 // TODO: https://github.com/servo/servo/issues/44685
                 #[expect(unsafe_code)]
                 let mut cx = unsafe { script_bindings::script_runtime::temp_cx() };
@@ -653,22 +678,33 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
                     resolved_url.into(),
                     None,
                     String::new(),
+                    *lists_imports,
                 );
             },
             ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader {
                 element,
+                lists_imports,
+                generation,
                 task_source,
             }) => {
                 let element = element.clone();
+                let lists_imports = *lists_imports;
+                let generation = *generation;
                 task_source.queue(task!(load_import_stylesheet_on_main_thread: move |cx| {
+                    let element = element.root();
+                    // The link has a newer load, and this import doesn't belong to that.
+                    if generation != generation_of(&element) {
+                        return;
+                    }
                     Self::load_with_element(
                         cx,
-                        &element.root(),
+                        &element,
                         source,
                         media,
                         resolved_url.into(),
                         None,
                         String::new(),
+                        lists_imports,
                     );
                 }));
             },
@@ -680,14 +716,18 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
 
 pub(crate) struct AsynchronousStylesheetLoader {
     element: Trusted<HTMLElement>,
+    lists_imports: bool,
+    generation: Option<RequestGenerationId>,
     task_source: SendableTaskSource,
 }
 
 impl AsynchronousStylesheetLoader {
-    pub(crate) fn new(element: &HTMLElement) -> Self {
+    pub(crate) fn new(element: &HTMLElement, lists_imports: bool) -> Self {
         let window = element.owner_window();
         Self {
             element: Trusted::new(element),
+            lists_imports,
+            generation: generation_of(element),
             task_source: window
                 .as_global_scope()
                 .task_manager()
@@ -695,4 +735,10 @@ impl AsynchronousStylesheetLoader {
                 .into(),
         }
     }
+}
+
+fn generation_of(element: &HTMLElement) -> Option<RequestGenerationId> {
+    element
+        .downcast::<HTMLLinkElement>()
+        .map(HTMLLinkElement::get_request_generation_id)
 }

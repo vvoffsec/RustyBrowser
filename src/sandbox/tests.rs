@@ -5,6 +5,8 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::os::fd::{AsFd, OwnedFd};
 #[cfg(target_os = "linux")]
 use std::os::unix::net::UnixDatagram;
@@ -111,6 +113,28 @@ const ESCAPES: &[Attempt] = &[
     #[cfg(target_os = "linux")]
     ("get a socket that can reach any service", |_| {
         UnixDatagram::pair().is_ok()
+    }),
+    #[cfg(target_os = "linux")]
+    ("send urgent data", |_| {
+        let (sender, _receiver) = UnixStream::pair().unwrap();
+        // SAFETY: the call reads one byte.
+        unsafe { libc::send(sender.as_raw_fd(), [1u8].as_ptr().cast(), 1, libc::MSG_OOB) == 1 }
+    }),
+    #[cfg(target_os = "linux")]
+    ("ask for urgent data", |_| {
+        let (_sender, receiver) = UnixStream::pair().unwrap();
+        // There is none, which is another error than not being allowed to ask.
+        // SAFETY: there is space for one byte.
+        let result = unsafe {
+            libc::recv(
+                receiver.as_raw_fd(),
+                [0u8].as_mut_ptr().cast(),
+                1,
+                libc::MSG_OOB,
+            )
+        };
+        let error = std::io::Error::last_os_error();
+        result < 0 && error.raw_os_error() == Some(libc::EINVAL)
     }),
     ("start a program", |_| Command::new("true").status().is_ok()),
     ("copy its own process", |_| {

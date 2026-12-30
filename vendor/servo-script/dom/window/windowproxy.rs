@@ -947,6 +947,10 @@ impl WindowProxy {
         self.opener.is_some()
     }
 
+    pub(crate) fn opener_id(&self) -> Option<BrowsingContextId> {
+        self.opener
+    }
+
     pub(crate) fn discard_browsing_context(&self) {
         self.discarded.set(true);
     }
@@ -1029,7 +1033,7 @@ impl WindowProxy {
             ))
         } else if let Some(parent_proxy) = self.parent() {
             // Step 4. Assert: parentDoc is fully active.
-            assert!(parent_proxy.currently_active().is_some());
+            // It can have been left while this page was on its way. Then this returns None.
             parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
         } else {
             None

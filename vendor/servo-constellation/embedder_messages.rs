@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 
 use embedder_traits::{
     AllowOrDeny, ClipboardAction, EmbedderControlRequest, EmbedderMsg, GeolocationError,
-    InputEvent, InputEventAndId, InputEventId, SimpleDialogRequest,
+    InputEvent, InputEventAndId, InputEventId, MouseButtonAction, SimpleDialogRequest,
+    TouchEventType,
 };
-use keyboard_types::{Modifiers, ShortcutMatcher};
+use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use servo_base::id::{PipelineId, ScriptEventLoopId, WebViewId};
+use servo_config::pref;
 
 type Refused = &'static str;
 
@@ -54,6 +56,8 @@ pub(crate) enum Decision {
 pub(crate) struct PersonInput {
     /// The events that the process hasn't answered yet.
     events: HashMap<InputEventId, (ScriptEventLoopId, WebViewId)>,
+    /// When the person last clicked, tapped or pressed a key.
+    activations: HashMap<ScriptEventLoopId, Instant>,
     /// When the person last pressed the keys for copying or cutting.
     copies: HashMap<ScriptEventLoopId, Instant>,
     /// Each time that the person pressed the keys for pasting, until the page has pasted.
@@ -69,6 +73,9 @@ impl PersonInput {
         now: Instant,
     ) {
         self.events.insert(event.id, (to, tab));
+        if is_activation(&event.event) {
+            self.activations.insert(to, now);
+        }
         match clipboard_action(&event.event) {
             Some(ClipboardAction::Copy | ClipboardAction::Cut) => {
                 self.copies.insert(to, now);
@@ -85,8 +92,18 @@ impl PersonInput {
     pub(crate) fn keep_only(&mut self, running: &HashSet<ScriptEventLoopId>) {
         self.events
             .retain(|_, (process, _)| running.contains(process));
+        self.activations
+            .retain(|process, _| running.contains(process));
         self.copies.retain(|process, _| running.contains(process));
         self.pastes.retain(|(process, _)| running.contains(process));
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#transient-activation>, for all pages of a process.
+    pub(crate) fn is_activated(&self, process: ScriptEventLoopId, now: Instant) -> bool {
+        let time = pref!(dom_transient_activation_duration_ms).max(0) as u64;
+        self.activations.get(&process).is_some_and(|activated| {
+            now.saturating_duration_since(*activated) < Duration::from_millis(time)
+        })
     }
 
     fn may_copy(&self, process: ScriptEventLoopId, now: Instant) -> bool {
@@ -107,6 +124,19 @@ impl PersonInput {
 
 fn is_recent(pressed: Instant, now: Instant) -> bool {
     now.saturating_duration_since(pressed) < CLIPBOARD_TIME
+}
+
+/// Whether Servo's pages count this as a sign that the person wants something:
+/// <https://html.spec.whatwg.org/multipage/#activation-triggering-input-event>.
+fn is_activation(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Keyboard(event) => {
+            event.event.state == KeyState::Down && event.event.key != Key::Named(NamedKey::Escape)
+        }
+        InputEvent::MouseButton(event) => matches!(event.action, MouseButtonAction::Down),
+        InputEvent::Touch(event) => matches!(event.event_type, TouchEventType::Up),
+        _ => false,
+    }
 }
 
 /// These are the keys that Servo's pages use the clipboard for.
@@ -257,10 +287,11 @@ pub(crate) fn refuse(message: EmbedderMsg) {
 mod tests {
     use embedder_traits::{
         AlertResponse, Cursor, EmbedderControlId, FilePickerRequest, InputEventOutcome,
-        KeyboardEvent, LoadStatus, PermissionFeature, PipelineRect, TooltipRequest,
+        KeyboardEvent, LoadStatus, MouseButton, MouseButtonEvent, PermissionFeature, PipelineRect,
+        TooltipRequest, TouchEvent, TouchId, TouchPointerType, WebViewPoint,
     };
     use euclid::Rect;
-    use keyboard_types::{Code, Key, KeyState, Location};
+    use keyboard_types::{Code, Location};
     use servo_base::Epoch;
     use servo_base::generic_channel::{self, GenericCallback, GenericReceiver};
     use servo_base::id::{
@@ -533,6 +564,44 @@ mod tests {
             assert!(write(&mut input, start) && write(&mut input, start));
             assert!(!write(&mut input, start + CLIPBOARD_TIME));
         }
+    }
+
+    #[test]
+    fn only_real_input_shows_that_the_person_is_there() {
+        let process = ScriptEventLoopId::new();
+        let start = Instant::now();
+        let is_activated_by = |event: InputEventAndId, now| {
+            let mut input = PersonInput::default();
+            input.sent(process, TEST_WEBVIEW_ID, &event, start);
+            assert!(!input.is_activated(ScriptEventLoopId::new(), now));
+            input.is_activated(process, now)
+        };
+        assert!(!PersonInput::default().is_activated(process, start));
+
+        let point = WebViewPoint::Page(Default::default());
+        let mouse = |action| {
+            InputEvent::MouseButton(MouseButtonEvent::new(action, MouseButton::Primary, point))
+                .into()
+        };
+        let touch = |kind| {
+            let kind = TouchEvent::new(kind, TouchId(1), point, TouchPointerType::Touch);
+            InputEvent::Touch(kind).into()
+        };
+        let mut escape = press("a", Modifiers::empty());
+        if let InputEvent::Keyboard(event) = &mut escape.event {
+            event.event.key = Key::Named(NamedKey::Escape);
+        }
+        assert!(is_activated_by(press("a", Modifiers::empty()), start));
+        assert!(is_activated_by(mouse(MouseButtonAction::Down), start));
+        assert!(is_activated_by(touch(TouchEventType::Up), start));
+        assert!(!is_activated_by(escape, start));
+        assert!(!is_activated_by(mouse(MouseButtonAction::Up), start));
+        assert!(!is_activated_by(touch(TouchEventType::Move), start));
+
+        let click = || mouse(MouseButtonAction::Down);
+        let time = Duration::from_millis(pref!(dom_transient_activation_duration_ms) as u64);
+        assert!(is_activated_by(click(), start + time / 2));
+        assert!(!is_activated_by(click(), start + time));
     }
 
     #[test]

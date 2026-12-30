@@ -25,6 +25,12 @@ use crate::event_loop::document_loader::LoadType;
 use crate::fetch::fetch::RequestWithGlobalScope;
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
 
+/// Whether the page may know about an image or a font that a style sheet asked for. It isn't
+/// known here which sheet that was, and the page may not know what the sheets of other sites load.
+pub(crate) fn is_listed(global: &GlobalScope, url: &ServoUrl) -> bool {
+    url.origin() == *global.origin().immutable()
+}
+
 struct LayoutImageContext {
     id: PendingImageId,
     cache: Arc<dyn ImageCache>,
@@ -72,7 +78,9 @@ impl FetchResponseListener for LayoutImageContext {
             self.id,
             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
         );
-        network_listener::submit_timing(cx, global, &self, &response, &timing);
+        if is_listed(global, &self.url) {
+            network_listener::submit_timing(cx, global, &self, &response, &timing);
+        }
         self.doc.root().finish_load(LoadType::Image(self.url), cx);
     }
 

@@ -131,6 +131,7 @@ use crate::dom::readablestream::{CrossRealmTransformReadable, ReadableStream};
 use crate::dom::serviceworker::ServiceWorker;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
+use crate::dom::sharedworker::SharedWorker;
 use crate::dom::sharedworkerglobalscope::SharedWorkerGlobalScope;
 use crate::dom::stream::underlyingsourcecontainer::UnderlyingSourceType;
 use crate::dom::stream::writablestream::CrossRealmTransformWritable;
@@ -153,6 +154,7 @@ use crate::event_loop::timers::{
 use crate::fetch::fetch::FetchGroup;
 use crate::fetch::network_listener::{FetchResponseListener, NetworkListener};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
+use crate::navigation::forget_blob_policy;
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
 use crate::runtime::script_runtime::ThreadSafeJSContext;
@@ -184,6 +186,10 @@ pub(crate) struct GlobalScope {
 
     /// The blobs managed by this global, if any.
     blob_state: DomRefCell<HashMapTracedValues<BlobId, BlobInfo, FxBuildHasher>>,
+
+    /// The ids in the `blob:` addresses that this global made and nobody has ended yet.
+    #[no_trace]
+    blob_urls: DomRefCell<HashSet<Uuid>>,
 
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
@@ -430,6 +436,7 @@ impl GlobalScope {
             broadcast_channel_state: DomRefCell::new(BroadcastChannelState::UnManaged),
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
+            blob_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -482,12 +489,15 @@ impl GlobalScope {
         }
     }
 
-    /// Is this global managing a given port?
+    /// Is this global managing a given port? Not yet if the port has only just come in, because
+    /// the messages that arrive with it now are from the last time.
     pub(super) fn is_managing_port(&self, port_id: &MessagePortId) -> bool {
         if let MessagePortState::Managed(_router_id, message_ports) =
             &*self.message_port_state.borrow()
         {
-            return message_ports.contains_key(port_id);
+            return message_ports
+                .get(port_id)
+                .is_some_and(|port| !port.pending);
         }
         false
     }
@@ -690,7 +700,8 @@ impl GlobalScope {
         {
             if let Some(managed_port) = message_ports.get_mut(&port_id) {
                 if managed_port.pending {
-                    unreachable!("CompleteDisentanglement msg received for a pending port.");
+                    // As below, this completes along with the transfer.
+                    return;
                 }
                 let port_impl = managed_port
                     .port_impl
@@ -727,11 +738,14 @@ impl GlobalScope {
         self.perform_an_abort_signal_garbage_collection_checkpoint();
     }
 
-    /// Remove the routers for ports and broadcast-channels.
+    /// Remove the routers for ports and broadcast-channels, and end the `blob:` addresses.
     /// Drain the list of workers.
     pub(crate) fn remove_web_messaging_and_dedicated_workers_infra(&self) {
         self.remove_message_ports_router();
         self.remove_broadcast_channel_router();
+        for id in self.blob_urls.take() {
+            self.revoke_blob_url(id);
+        }
 
         // Drop each ref to a worker explicitly now,
         // which will send a shutdown signal,
@@ -740,6 +754,9 @@ impl GlobalScope {
             .borrow_mut()
             .drain(0..)
             .for_each(drop);
+        if self.is::<Window>() {
+            SharedWorker::page_changed(self.pipeline_id(), None);
+        }
     }
 
     /// Update our state to un-managed,
@@ -1198,7 +1215,7 @@ impl GlobalScope {
         // Note: we are in the task, and running the relevant steps.
 
         // Let finalTargetPort be the MessagePort in whose port message queue the task now finds itself.
-        if let Some((dom_port, PortMessageTask { origin, data })) = should_dispatch {
+        if let Some((dom_port, PortMessageTask { data, .. })) = should_dispatch {
             // Let messageEventTarget be finalTargetPort's message event target.
             let message_event_target = dom_port.upcast();
 
@@ -1247,12 +1264,13 @@ impl GlobalScope {
                         // using MessageEvent,
                         // with the data attribute initialized to messageClone
                         // and the ports attribute initialized to newPorts.
+                        // It has no origin. The browser process couldn't vouch for that.
                         MessageEvent::dispatch_jsval(
                             cx,
                             message_event_target,
                             self,
                             message_clone.handle(),
-                            Some(origin.ascii_serialization().as_ref()),
+                            None,
                             None,
                             ports,
                         );
@@ -1315,7 +1333,7 @@ impl GlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#ports-and-garbage-collection>
     pub(crate) fn perform_a_message_port_garbage_collection_checkpoint(&self) {
-        let is_empty = if let MessagePortState::Managed(_id, message_ports) =
+        if let MessagePortState::Managed(_id, message_ports) =
             &mut *self.message_port_state.borrow_mut()
         {
             let to_be_removed: Vec<MessagePortId> = message_ports
@@ -1334,12 +1352,8 @@ impl GlobalScope {
             // Note: ports are only removed throught explicit closure by script in this global.
             // TODO: #25772
             // TODO: remove ports when we can be sure their port message queue is empty(via the constellation).
-            message_ports.is_empty()
-        } else {
-            false
-        };
-        if is_empty {
-            self.remove_message_ports_router();
+            // The router stays until the page or worker closes. Messages of a port that was sent on
+            // can still arrive here, and then they have to go back.
         }
     }
 
@@ -1542,7 +1556,6 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::Blob(WeakRef::new(dom_blob)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
@@ -1555,23 +1568,31 @@ impl GlobalScope {
         let blob_info = BlobInfo {
             blob_impl,
             tracker: BlobTracker::File(WeakRef::new(file)),
-            has_url: false,
         };
 
         self.track_blob_info(blob_info, blob_id);
     }
 
-    /// Clean-up any file or blob that is unreachable from script,
-    /// unless it has an oustanding blob url.
+    /// Clean-up any file or blob that is unreachable from script.
+    /// The browser keeps what an outstanding blob url leads to.
     /// <https://w3c.github.io/FileAPI/#lifeTime>
     fn perform_a_blob_garbage_collection_checkpoint(&self) {
         let mut blob_state = self.blob_state.borrow_mut();
-        blob_state.0.retain(|_id, blob_info| {
+        // A part only has the id of its whole blob.
+        let needed: HashSet<BlobId> = blob_state
+            .0
+            .values()
+            .filter_map(|blob_info| match blob_info.blob_impl.blob_data() {
+                BlobData::Sliced(whole, _) => Some(*whole),
+                _ => None,
+            })
+            .collect();
+        blob_state.0.retain(|id, blob_info| {
             let garbage_collected = match &blob_info.tracker {
                 BlobTracker::File(weak) => weak.root().is_none(),
                 BlobTracker::Blob(weak) => weak.root().is_none(),
             };
-            if garbage_collected && !blob_info.has_url {
+            if garbage_collected && !needed.contains(id) {
                 if let BlobData::File(f) = blob_info.blob_impl.blob_data() {
                     self.decrement_file_ref(f.get_id());
                 }
@@ -1668,7 +1689,7 @@ impl GlobalScope {
     /// Note: this is almost a duplicate of `get_blob_bytes`,
     /// tweaked for integration with streams.
     /// TODO: merge with `get_blob_bytes` by way of broader integration with blob streams.
-    fn get_blob_bytes_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
+    pub(crate) fn get_blob_bytes_or_file_id(&self, blob_id: &BlobId) -> BlobResult {
         let parent = {
             match *self.get_blob_data(blob_id) {
                 BlobData::Sliced(parent, rel_pos) => Some((parent, rel_pos)),
@@ -1683,7 +1704,7 @@ impl GlobalScope {
                         let range = rel_pos.to_abs_range(bytes.len());
                         BlobResult::Bytes(bytes.index(range).to_vec())
                     },
-                    res => res,
+                    res => self.get_blob_bytes(blob_id).map_or(res, BlobResult::Bytes),
                 }
             },
             None => self.get_blob_bytes_non_sliced_or_file_id(blob_id),
@@ -1742,152 +1763,66 @@ impl GlobalScope {
         }
     }
 
+    /// The id for a new address of a blob. It leads nowhere if the browser can't keep the blob.
     pub(crate) fn get_blob_url_id(&self, blob_id: &BlobId) -> Uuid {
-        let mut blob_state = self.blob_state.borrow_mut();
-        let parent = {
-            let blob_info = blob_state
-                .get_mut(blob_id)
-                .expect("get_blob_url_id called for a unknown blob.");
-
-            // Keep track of blobs with outstanding URLs.
-            blob_info.has_url = true;
-
-            match blob_info.blob_impl.blob_data() {
-                BlobData::Sliced(parent, rel_pos) => Some((*parent, *rel_pos)),
-                _ => None,
-            }
+        let is_sliced = matches!(*self.get_blob_data(blob_id), BlobData::Sliced(..));
+        let blob = if is_sliced {
+            self.get_blob_bytes(blob_id).map(BlobResult::Bytes)
+        } else {
+            Ok(self.get_blob_bytes_non_sliced_or_file_id(blob_id))
         };
-        match parent {
-            Some((parent_id, rel_pos)) => {
-                let parent_info = blob_state
-                    .get_mut(&parent_id)
-                    .expect("Parent of blob whose url is requested is unknown.");
-                let parent_file_id = self.promote(parent_info, /* set_valid is */ false);
-                let parent_size = match parent_info.blob_impl.blob_data() {
-                    BlobData::File(f) => f.get_size(),
-                    BlobData::Memory(v) => v.len() as u64,
-                    BlobData::Sliced(_, _) => panic!("Blob ancestry should be only one level."),
-                };
-                let parent_size = rel_pos.to_abs_range(parent_size as usize).len() as u64;
-                let blob_info = blob_state
-                    .get_mut(blob_id)
-                    .expect("Blob whose url is requested is unknown.");
-                self.create_sliced_url_id(blob_info, &parent_file_id, &rel_pos, parent_size)
+        match blob {
+            Ok(BlobResult::Bytes(bytes)) => {
+                self.promote_memory(self.get_blob_type_string(blob_id), bytes)
             },
-            None => {
-                let blob_info = blob_state
-                    .get_mut(blob_id)
-                    .expect("Blob whose url is requested is unknown.");
-                self.promote(blob_info, /* set_valid is */ true)
+            Ok(BlobResult::File(id, _)) => {
+                let origin = self.origin().immutable().clone();
+                let (tx, rx) =
+                    profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+                self.send_to_file_manager(FileManagerThreadMsg::ActivateBlobURL(id, tx, origin));
+                match rx.recv() {
+                    Ok(Ok(())) => id,
+                    _ => Uuid::new_v4(),
+                }
             },
+            Err(()) => Uuid::new_v4(),
         }
     }
 
-    /// Get a FileID representing sliced parent-blob content
-    fn create_sliced_url_id(
-        &self,
-        blob_info: &mut BlobInfo,
-        parent_file_id: &Uuid,
-        rel_pos: &RelativePos,
-        parent_len: u64,
-    ) -> Uuid {
-        let origin = self.origin().immutable().clone();
-
-        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
-        let msg = FileManagerThreadMsg::AddSlicedURLEntry(*parent_file_id, *rel_pos, tx, origin);
-        self.send_to_file_manager(msg);
-        match rx.recv().expect("File manager thread is down.") {
-            Ok(new_id) => {
-                *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-                    new_id,
-                    None,
-                    None,
-                    rel_pos.to_abs_range(parent_len as usize).len() as u64,
-                ));
-
-                // Return the indirect id reference
-                new_id
-            },
-            Err(_) => {
-                // Return dummy id
-                Uuid::new_v4()
-            },
-        }
+    /// The address with this id ends together with this global.
+    pub(crate) fn add_blob_url(&self, id: Uuid) {
+        self.blob_urls.borrow_mut().insert(id);
     }
 
-    /// Send a PromoteMemory message to register a new blob URL entry
-    /// with the file manager for the given byte data.
-    /// Return the generated UUID.
-    fn promote_memory_entry(
-        &self,
-        blob_info: &BlobInfo,
-        blob_bytes: &[u8],
-        set_valid: bool,
-    ) -> Uuid {
+    /// Gives the browser a copy of a blob, which it keeps until the address with the returned id
+    /// ends.
+    fn promote_memory(&self, type_string: String, bytes: Vec<u8>) -> Uuid {
         let origin = self.origin().immutable().clone();
         let blob_buf = BlobBuf {
             filename: None,
-            type_string: blob_info.blob_impl.type_string(),
-            size: blob_bytes.len() as u64,
-            bytes: blob_bytes.to_vec(),
+            type_string,
+            size: bytes.len() as u64,
+            bytes,
         };
         let id = Uuid::new_v4();
-        let msg = FileManagerThreadMsg::PromoteMemory(id, blob_buf, set_valid, origin);
-        self.send_to_file_manager(msg);
+        self.send_to_file_manager(FileManagerThreadMsg::PromoteMemory(
+            id, blob_buf, true, origin,
+        ));
+        // Only the address holds it.
+        self.decrement_file_ref(id);
         id
     }
 
-    /// Promote non-Slice blob:
-    /// 1. Memory-based: The bytes in data slice will be transferred to file manager thread.
-    /// 2. File-based: If set_valid, then activate the FileID so it can serve as URL
-    ///    Depending on set_valid, the returned FileID can be part of
-    ///    valid or invalid Blob URL.
-    pub(crate) fn promote(&self, blob_info: &mut BlobInfo, set_valid: bool) -> Uuid {
-        let mut bytes = vec![];
-
-        match blob_info.blob_impl.blob_data_mut() {
-            BlobData::Sliced(_, _) => {
-                panic!("Sliced blobs should use create_sliced_url_id instead of promote.");
-            },
-            BlobData::File(f) => {
-                if set_valid {
-                    // File blobs with cached byte data (converted from Memory)
-                    // need a unique UUID per URL.createObjectURL call.
-                    if let Some(cached_bytes) = f.get_cache() {
-                        return self.promote_memory_entry(blob_info, &cached_bytes, true);
-                    }
-
-                    let origin = self.origin().immutable().clone();
-                    let (tx, rx) =
-                        profile_generic_channel::channel(self.time_profiler_chan().clone())
-                            .unwrap();
-
-                    let msg = FileManagerThreadMsg::ActivateBlobURL(f.get_id(), tx, origin);
-                    self.send_to_file_manager(msg);
-
-                    match rx.recv().unwrap() {
-                        Ok(_) => return f.get_id(),
-                        // Return a dummy id on error
-                        Err(_) => return Uuid::new_v4(),
-                    }
-                } else {
-                    // no need to activate
-                    return f.get_id();
-                }
-            },
-            BlobData::Memory(bytes_in) => mem::swap(bytes_in, &mut bytes),
-        };
-
-        let id = self.promote_memory_entry(blob_info, &bytes, set_valid);
-
-        *blob_info.blob_impl.blob_data_mut() = BlobData::File(FileBlob::new(
-            id,
-            None,
-            Some(bytes.to_vec()),
-            bytes.len() as u64,
-        ));
-
-        id
+    /// Ends the address with this id.
+    pub(crate) fn revoke_blob_url(&self, id: Uuid) {
+        self.blob_urls.borrow_mut().remove(&id);
+        let origin = self.origin().immutable().clone();
+        let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
+        self.send_to_file_manager(FileManagerThreadMsg::RevokeBlobURL(id, origin, tx));
+        // Only the origin that made the address can end it.
+        if let Ok(Ok(())) = rx.recv() {
+            forget_blob_policy(&id);
+        }
     }
 
     fn send_to_file_manager(&self, msg: FileManagerThreadMsg) {
@@ -2785,10 +2720,26 @@ impl GlobalScope {
 
     pub(crate) fn resume(&self) {
         self.with_timers(|timers| timers.resume());
+        self.let_workers_run(true);
     }
 
     pub(crate) fn suspend(&self) {
         self.with_timers(|timers| timers.suspend());
+        self.let_workers_run(false);
+    }
+
+    fn let_workers_run(&self, run: bool) {
+        for worker in &*self.list_auto_close_worker.borrow() {
+            let _ = worker.control_sender.send(if run {
+                DedicatedWorkerControlMsg::Resume
+            } else {
+                DedicatedWorkerControlMsg::Pause
+            });
+            worker.context.request_interrupt_callback();
+        }
+        if self.is::<Window>() {
+            SharedWorker::page_changed(self.pipeline_id(), Some(run));
+        }
     }
 
     pub(crate) fn slow_down_timers(&self) {

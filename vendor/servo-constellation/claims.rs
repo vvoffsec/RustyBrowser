@@ -10,7 +10,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
-use uuid::Uuid;
+
+use servo_url::ImmutableOrigin;
 
 use crate::site::Site;
 
@@ -19,9 +20,8 @@ use crate::site::Site;
 const MOST_STATES: usize = 1000;
 const MOST_STATE_BYTES: usize = 64 * 1024 * 1024;
 
-/// How often a part of a file can be made from a part of a file. Reading one takes a step for
-/// each of them.
-const MOST_NESTED_SLICES: usize = 16;
+/// For how many origins without a name the browser remembers which process they belong to.
+const MOST_ORIGINS: usize = 10_000;
 
 /// Who a history state belongs to. A page that someone goes back to can be in a new process, so
 /// it belongs to the site, unless there is none.
@@ -53,8 +53,9 @@ struct Lists {
     namespaces: HashMap<PipelineNamespaceId, ScriptEventLoopId>,
     /// The states of each owner with their sizes, the oldest first.
     states: HashMap<StateOwner, VecDeque<(HistoryStateId, usize)>>,
-    /// Which files are parts of other files, and how many steps it is to a whole one.
-    slices: HashMap<Uuid, usize>,
+    /// The origins without a name that each process has used. Others can hear of them, for example
+    /// with a message.
+    origins: HashMap<ScriptEventLoopId, HashSet<ImmutableOrigin>>,
     /// Tabs that a process has just opened from another tab.
     new_tabs: HashSet<(ScriptEventLoopId, WebViewId, WebViewId)>,
 }
@@ -75,6 +76,32 @@ impl Claims {
         id: PipelineNamespaceId,
     ) -> bool {
         self.lists().namespaces.get(&id) == Some(&process)
+    }
+
+    /// Whether `process` may act as `origin`, as far as others have used it before. If nobody has,
+    /// it belongs to `process` from now on. Origins with a name belong to a site instead.
+    pub(crate) fn hold_origin(&self, process: ScriptEventLoopId, origin: &ImmutableOrigin) -> bool {
+        if origin.is_tuple() {
+            return true;
+        }
+        let mut lists = self.lists();
+        if lists
+            .origins
+            .iter()
+            .any(|(other, origins)| *other != process && origins.contains(origin))
+        {
+            return false;
+        }
+        let own = lists.origins.entry(process).or_default();
+        if own.len() < MOST_ORIGINS {
+            own.insert(origin.clone());
+        }
+        true
+    }
+
+    /// The process has ended, and so has everything under its origins.
+    pub(crate) fn forget_origins(&self, process: ScriptEventLoopId) {
+        self.lists().origins.remove(&process);
     }
 
     /// Forgets the processes that have ended.
@@ -159,17 +186,6 @@ impl Claims {
             .collect()
     }
 
-    pub(crate) fn may_slice(&self, file: &Uuid) -> bool {
-        self.lists().steps_to_whole(file) < MOST_NESTED_SLICES
-    }
-
-    /// Notes that `slice` is a part of `file`.
-    pub(crate) fn add_slice(&self, file: &Uuid, slice: Uuid) {
-        let mut lists = self.lists();
-        let steps = lists.steps_to_whole(file) + 1;
-        lists.slices.insert(slice, steps);
-    }
-
     /// Notes that a page of `process` in the tab `opener` has opened the tab `new`.
     pub(crate) fn add_new_tab(
         &self,
@@ -196,10 +212,6 @@ impl Lists {
         self.states
             .get(owner)
             .is_some_and(|states| states.iter().any(|(other, _)| *other == id))
-    }
-
-    fn steps_to_whole(&self, file: &Uuid) -> usize {
-        self.slices.get(file).copied().unwrap_or_default()
     }
 }
 
@@ -257,6 +269,26 @@ mod tests {
     }
 
     #[test]
+    fn an_origin_without_a_name_belongs_to_who_uses_it_first() {
+        let claims = Claims::default();
+        let (first, second) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
+        let origin = ImmutableOrigin::new_opaque();
+        assert!(claims.hold_origin(first, &origin));
+        assert!(claims.hold_origin(first, &origin));
+        assert!(!claims.hold_origin(second, &origin));
+        assert!(claims.hold_origin(second, &ImmutableOrigin::new_opaque()));
+
+        let named = ServoUrl::parse("https://a.example").unwrap().origin();
+        assert!(claims.hold_origin(first, &named) && claims.hold_origin(second, &named));
+
+        // The process has no pages any more, but may still have files.
+        claims.keep_only(&HashSet::from([second]));
+        assert!(!claims.hold_origin(second, &origin));
+        claims.forget_origins(first);
+        assert!(claims.hold_origin(second, &origin));
+    }
+
+    #[test]
     fn pages_without_a_site_keep_states_to_themselves() {
         let claims = Claims::default();
         let (first, second) = (ScriptEventLoopId::new(), ScriptEventLoopId::new());
@@ -288,19 +320,6 @@ mod tests {
             set(3, MOST_STATE_BYTES).map(|given_up| given_up.len()),
             Some(MOST_STATES - 1)
         );
-    }
-
-    #[test]
-    fn parts_of_files_have_a_limit() {
-        let claims = Claims::default();
-        let mut file = Uuid::new_v4();
-        for _ in 0..MOST_NESTED_SLICES {
-            assert!(claims.may_slice(&file));
-            let slice = Uuid::new_v4();
-            claims.add_slice(&file, slice);
-            file = slice;
-        }
-        assert!(!claims.may_slice(&file));
     }
 
     #[test]

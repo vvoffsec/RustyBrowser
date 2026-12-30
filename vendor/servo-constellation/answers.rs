@@ -13,6 +13,7 @@ use std::collections::hash_map::Entry;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use crossbeam_channel::{Sender, unbounded};
 use ipc_channel::ipc;
@@ -41,17 +42,22 @@ const MOST_WAITING: usize = 96 * 1024 * 1024;
 /// What a message takes besides the body, roughly.
 const MESSAGE_SIZE: usize = 1024;
 
+/// How long requests with `keepalive` can go on after their process.
+const TIME_AFTER_PROCESS: Duration = Duration::from_secs(10);
+
 /// A message on its way to the page.
 pub(crate) struct Delivery {
-    page: Page,
+    page: Option<Page>,
     message: FetchResponseMsg,
     waiting: Waiting,
 }
 
 impl Delivery {
     pub(crate) fn send(self) {
-        let _ = self.page.send(self.message);
-        *self.waiting.in_channel.lock().unwrap() = ipc::waiting_after_last_send();
+        if let Some(page) = &self.page {
+            let _ = page.send(self.message);
+            *self.waiting.in_channel.lock().unwrap() = ipc::waiting_after_last_send();
+        }
     }
 }
 
@@ -70,7 +76,8 @@ impl Drop for Waiting {
 
 /// The answer to one request.
 struct Answer {
-    page: Page,
+    /// None if the page doesn't want to hear about it.
+    page: Option<Page>,
     /// If this is a page load, which page it's for.
     page_load: Option<(GivenLoads, PipelineId)>,
     filter: AnswerFilter,
@@ -79,6 +86,23 @@ struct Answer {
     has_started: bool,
     is_stopped: bool,
     outlives_page: bool,
+    _running: Running,
+}
+
+/// Counts a request until it is dropped.
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn new(all: &Arc<AtomicUsize>) -> Self {
+        all.fetch_add(1, Ordering::Relaxed);
+        Self(all.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone)]
@@ -194,6 +218,8 @@ pub(crate) struct Answers {
     queue: Queue,
     known_media: KnownMedia,
     running: Arc<Mutex<HashMap<RequestId, Answer>>>,
+    /// How many run for all page processes.
+    all_running: Arc<AtomicUsize>,
     shared_channel: Page,
 }
 
@@ -203,6 +229,7 @@ impl Answers {
         given_loads: GivenLoads,
         network: CoreResourceThread,
         to_page: Sender<Delivery>,
+        all_running: Arc<AtomicUsize>,
     ) -> Result<Self, SendError> {
         let running: Arc<Mutex<HashMap<RequestId, Answer>>> = Arc::default();
         let answers = running.clone();
@@ -231,30 +258,24 @@ impl Answers {
             },
             known_media: KnownMedia::default(),
             running,
+            all_running,
             shared_channel,
         })
     }
 
-    /// Returns the channel that the network code has to send the answer to, if there can be one.
-    pub(crate) fn expect(&self, request: &RequestBuilder, page: Page) -> Option<Page> {
-        let mut answer = self.answer(request, page);
-        if let Entry::Vacant(place) = self.running.lock().unwrap().entry(request.id) {
-            place.insert(answer);
-            return Some(self.shared_channel.clone());
-        }
-        // A redirected page load keeps its id, and its first answer may not have ended yet.
-        if request.mode != RequestMode::Navigate {
+    /// Returns the channel that the network code has to send the answer to. None if a request with
+    /// the same id is still running. Honest pages use a new id each time, also after a redirect.
+    pub(crate) fn expect(&self, request: &RequestBuilder, page: Option<Page>) -> Option<Page> {
+        let answer = self.answer(request, page);
+        let mut running = self.running.lock().unwrap();
+        let Entry::Vacant(place) = running.entry(request.id) else {
             return None;
-        }
-        GenericCallback::new(move |message| {
-            if let Ok(message) = message {
-                answer.next(message);
-            }
-        })
-        .ok()
+        };
+        place.insert(answer);
+        Some(self.shared_channel.clone())
     }
 
-    fn answer(&self, request: &RequestBuilder, page: Page) -> Answer {
+    fn answer(&self, request: &RequestBuilder, page: Option<Page>) -> Answer {
         let page_load = request
             .pipeline_id
             .filter(|_| request.mode == RequestMode::Navigate)
@@ -273,6 +294,7 @@ impl Answers {
             has_started: false,
             is_stopped: false,
             outlives_page: request.keep_alive,
+            _running: Running::new(&self.all_running),
         }
     }
 
@@ -280,11 +302,36 @@ impl Answers {
         self.running.lock().unwrap().len()
     }
 
-    /// The process has ended. Returns the requests that have to end with it.
+    /// The page has closed. Returns its own load, if that is still running.
+    pub(crate) fn load_of(&self, page: PipelineId) -> Vec<RequestId> {
+        let running = self.running.lock().unwrap();
+        let load = running.iter().filter(|(_, answer)| {
+            let load = answer.page_load.as_ref();
+            load.is_some_and(|(_, id)| *id == page)
+        });
+        load.map(|(id, _)| *id).collect()
+    }
+
+    /// The process has ended. Returns the requests that have to end with it. The others end a
+    /// little later.
     pub(crate) fn end(&self) -> Vec<RequestId> {
         let running = self.running.lock().unwrap();
-        let ended = running.iter().filter(|(_, answer)| !answer.outlives_page);
-        ended.map(|(id, _)| *id).collect()
+        let ids = |outlives_page| -> Vec<_> {
+            let answers = running.iter();
+            let ids = answers.filter(|(_, answer)| answer.outlives_page == outlives_page);
+            ids.map(|(id, _)| *id).collect()
+        };
+        let later = ids(true);
+        if !later.is_empty() {
+            let network = self.queue.network.clone();
+            let _ = thread::Builder::new()
+                .name("EndAnswers".to_owned())
+                .spawn(move || {
+                    thread::sleep(TIME_AFTER_PROCESS);
+                    let _ = network.send(CoreResourceMsg::Cancel(later));
+                });
+        }
+        ids(false)
     }
 
     /// The process wants no more of these.

@@ -37,9 +37,16 @@ pub fn window_title(url: Option<&Url>, page_title: Option<&str>) -> String {
 fn site(url: &Url) -> String {
     // Pages with a `blob:` address belong to the site that made them.
     let Origin::Tuple(scheme, host, port) = url.origin() else {
-        return url.scheme().to_owned();
+        // Any other scheme could look like the name of a site.
+        return match url.scheme() {
+            known @ ("about" | "blob" | "data" | "file") => known,
+            _ => "unknown page",
+        }
+        .to_owned();
     };
     let mut site = match host {
+        // No server can have such a name, and it would take very long to look for its site.
+        Host::Domain(domain) if domain.len() > 254 => "invalid address".to_owned(),
         Host::Domain(domain) => reg_suffix(&domain).to_owned(),
         address => address.to_string(),
     };
@@ -130,10 +137,17 @@ mod tests {
             ("data:text/html,https://bank.test", "data"),
             ("about:blank", "about"),
             ("file:///page.html", "file"),
+            ("bank.test:page", "unknown page"),
         ] {
             let expected = format!("[{site}] Hello - RustyBrowser");
             assert_eq!(title(address, "Hello"), expected);
         }
+    }
+
+    #[test]
+    fn a_name_that_is_too_long_is_not_shown() {
+        let address = format!("https://{}example.com/", "a.".repeat(1000));
+        assert_eq!(title(&address, ""), "[invalid address] RustyBrowser");
     }
 
     #[test]

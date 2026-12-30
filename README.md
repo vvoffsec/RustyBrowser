@@ -18,7 +18,7 @@ There is no address bar, tabs, downloads or settings yet.
 - Each site runs in its own process, separate from the one that owns the window and the network.
 - Those processes are sandboxed: they can't read your personal files, reach the network, start programs or connect to other apps.
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
-- Pages can't open local files. Only a file you name on the command line can open.
+- Pages can't open local files. Only a file you name on the command line can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
 - Pop-up windows don't open.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk.

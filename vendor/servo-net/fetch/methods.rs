@@ -3,7 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use std::{io, mem, str};
 
 use base64::Engine as _;
@@ -42,8 +43,9 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit};
+use tokio::time::sleep;
 
 use crate::connector::CACertificates;
 #[cfg(feature = "devtools")]
@@ -51,20 +53,24 @@ use crate::devtools::{DevtoolsBodyBuffer, body_for_devtools};
 use crate::devtools::{
     send_early_httprequest_to_devtools, send_response_to_devtools, send_security_info_to_devtools,
 };
+use crate::fetch::cors_cache::CorsCacheKey;
 use crate::fetch::fetch_params::{
     ConsumePreloadedResources, FetchParams, SharedPreloadedResources,
 };
+use crate::fetch::headers::clean_content_type;
 use crate::filemanager_thread::FileManager;
-use crate::http_loader::{HttpState, determine_requests_referrer, http_fetch, set_default_accept};
+use crate::http_loader::{
+    HttpState, MOST_ON_THE_WAY, determine_requests_referrer, http_fetch, set_default_accept,
+};
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
 use crate::request_interceptor::RequestInterceptor;
-use crate::subresource_integrity::is_response_integrity_valid;
+use crate::subresource_integrity::{IntegrityCheck, is_eligible_for_integrity_validation};
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
-#[derive(Clone, Deserialize, Serialize)]
 pub enum Data {
-    Payload(bytes::Bytes),
+    /// The permit gives its space back once the bytes are passed on.
+    Payload(bytes::Bytes, Option<OwnedSemaphorePermit>),
     ContentLength(usize),
     Done,
     Cancelled,
@@ -114,20 +120,7 @@ pub struct FetchContext {
     pub in_flight_keep_alive_records: SharedInflightKeepAliveRecords,
 }
 
-#[derive(Default)]
-pub struct CancellationListener {
-    cancelled: AtomicBool,
-}
-
-impl CancellationListener {
-    pub(crate) fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed)
-    }
-}
+pub type CancellationListener = tokio_util::sync::CancellationToken;
 
 /// Closes the current process request body sender state when the net side fetch invocation ends.
 /// Redirect replay for navigation requests happens in a later fetch invocation with a newly
@@ -305,6 +298,10 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
 }
 
 pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::Request> {
+    // No rule says what a whole tab may show. The new page can still get rules from this request.
+    if request.destination == Destination::Document {
+        return None;
+    }
     if request.is_internal_request == InternalRequest::Yes {
         return None;
     }
@@ -342,11 +339,64 @@ pub fn should_request_be_blocked_by_csp(
     csp_request: &csp::Request,
     policy_container: &PolicyContainer,
 ) -> (csp::CheckResult, Vec<csp::Violation>) {
-    policy_container
-        .csp_list
-        .as_ref()
-        .map(|c| c.should_request_be_blocked(csp_request))
-        .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
+    let Some(csp_list) = policy_container.csp_list.as_ref() else {
+        return (csp::CheckResult::Allowed, Vec::new());
+    };
+    if csp_request.initiator == csp::Initiator::Prefetch {
+        let violations = violations_for_prefetch(csp_request, csp_list, |list, request| {
+            list.should_request_be_blocked(request).1
+        });
+        let result = if violations.is_empty() {
+            csp::CheckResult::Allowed
+        } else {
+            csp::CheckResult::Blocked
+        };
+        return (result, violations);
+    }
+    csp_list.should_request_be_blocked(csp_request)
+}
+
+/// Checks a prefetch against each policy with `check`. A policy with a `default-src` allows it if
+/// any of its rules about loads does. The crate takes every other rule as permission too, and never
+/// asks `default-src`. So this asks for each rule as if it was the `default-src`, and the request a
+/// `fetch()`.
+fn violations_for_prefetch(
+    csp_request: &csp::Request,
+    csp_list: &csp::CspList,
+    check: impl Fn(&csp::CspList, &csp::Request) -> Vec<csp::Violation>,
+) -> Vec<csp::Violation> {
+    let csp_request = csp::Request {
+        initiator: csp::Initiator::None,
+        ..csp_request.clone()
+    };
+    let mut violations = Vec::new();
+    for policy in &csp_list.0 {
+        let rules = &policy.directive_set;
+        let Some(default) = rules.iter().find(|rule| rule.name == "default-src") else {
+            continue;
+        };
+        let check = |rule: &csp::Directive| {
+            let mut only_this = policy.clone();
+            only_this.directive_set = vec![csp::Directive {
+                name: default.name.clone(),
+                value: rule.value.clone(),
+            }];
+            check(&csp::CspList(vec![only_this]), &csp_request)
+        };
+        let found = check(default);
+        let is_allowed = rules
+            .iter()
+            .filter(|rule| rule.name.contains("-src"))
+            .any(|rule| check(rule).is_empty());
+        if !is_allowed {
+            violations.extend(found.into_iter().map(|mut violation| {
+                violation.directive = default.clone();
+                violation.policy = policy.clone();
+                violation
+            }));
+        }
+    }
+    violations
 }
 
 /// <https://www.w3.org/TR/CSP/#report-for-request>
@@ -354,11 +404,15 @@ pub fn report_violations_for_request_by_csp(
     csp_request: &csp::Request,
     policy_container: &PolicyContainer,
 ) -> Vec<csp::Violation> {
-    policy_container
-        .csp_list
-        .as_ref()
-        .map(|c| c.report_violations_for_request(csp_request))
-        .unwrap_or_default()
+    let Some(csp_list) = &policy_container.csp_list else {
+        return Vec::new();
+    };
+    if csp_request.initiator == csp::Initiator::Prefetch {
+        return violations_for_prefetch(csp_request, csp_list, |list, request| {
+            list.report_violations_for_request(request)
+        });
+    }
+    csp_list.report_violations_for_request(csp_request)
 }
 
 fn should_response_be_blocked_by_csp(
@@ -625,8 +679,7 @@ pub async fn main_fetch(
                 // Substep 1. Set request’s response tainting to "cors".
                 request.response_tainting = ResponseTainting::CorsTainting;
 
-                let origin = request.origin.clone();
-                let url = request.current_url();
+                let cors_cache_keys = CorsCacheKey::all_for_request(request);
 
                 // Substep 2. Let corsWithPreflightResponse be the result of running override fetch
                 // given "http-fetch", fetchParams, and true.
@@ -634,11 +687,7 @@ pub async fn main_fetch(
                     http_fetch(fetch_params, true, true, false, target, done_chan, context).await;
                 // Substep 3. If corsWithPreflightResponse is a network error, then clear cache entries using request.
                 if cors_with_preflight_response.is_network_error() {
-                    context
-                        .state
-                        .cors_cache
-                        .write()
-                        .clear_entries_for_origin_and_url(&origin, &url);
+                    context.state.cors_cache.clear(&cors_cache_keys);
                 }
                 // Substep 4. Return corsWithPreflightResponse.
                 cors_with_preflight_response
@@ -711,7 +760,10 @@ pub async fn main_fetch(
             should_be_blocked_due_to_mime_type(request.destination, &response.headers);
         let should_replace_with_mixed_content = !response_is_network_error &&
             should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
-        let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
+        let should_replace_with_csp_error = csp_request.is_some_and(|mut csp_request| {
+            // After a redirect, policies don't look at the path, because the page may not know it.
+            csp_request.current_url = request.current_url().into_url();
+            csp_request.redirect_count = request.redirect_count;
             let (check_result, violations) = should_response_be_blocked_by_csp(
                 &csp_request,
                 &response,
@@ -829,23 +881,28 @@ pub async fn main_fetch(
 
     // Step 19. If response is not a network error and any of the following returns blocked
     let mut response_loaded = false;
-    let mut response = if !response.is_network_error() && !request.integrity_metadata.is_empty() {
-        // Step 19.1.
-        wait_for_response(request, &mut response, target, done_chan, context).await;
-        response_loaded = true;
+    if !response.is_network_error() &&
+        let Some(mut check) = IntegrityCheck::new(&request.integrity_metadata)
+    {
+        let is_eligible = is_eligible_for_integrity_validation(&response);
+        if is_eligible {
+            // Step 19.1.
+            let check = &mut check;
+            wait_for_response(request, &mut response, target, done_chan, context, Some(check))
+                .await;
+            response_loaded = true;
+        }
 
         // Step 19.2.
-        let integrity_metadata = &request.integrity_metadata;
-        if response.termination_reason.is_none() &&
-            !is_response_integrity_valid(integrity_metadata, &response)
-        {
-            Response::network_error(NetworkError::SubresourceIntegrity)
-        } else {
-            response
+        if !is_eligible || response.termination_reason.is_none() && !check.is_valid() {
+            response = Response::network_error(NetworkError::SubresourceIntegrity);
         }
-    } else {
-        response
-    };
+    }
+
+    if response.is_network_error() {
+        // Nobody gets the body that belonged to it.
+        *done_chan = None;
+    }
 
     // Step 20.
     if request.synchronous {
@@ -853,7 +910,7 @@ pub async fn main_fetch(
         // by sync fetch, but we overload it here for simplicity
         target.process_response(request, &response);
         if !response_loaded {
-            wait_for_response(request, &mut response, target, done_chan, context).await;
+            wait_for_response(request, &mut response, target, done_chan, context, None).await;
         }
         // overloaded similarly to process_response
         target.process_response_eof(request, &response);
@@ -877,7 +934,7 @@ pub async fn main_fetch(
 
     // Step 23.
     if !response_loaded {
-        wait_for_response(request, &mut response, target, done_chan, context).await;
+        wait_for_response(request, &mut response, target, done_chan, context, None).await;
     }
 
     // Step 24.
@@ -886,12 +943,6 @@ pub async fn main_fetch(
     // This is done after process_response_eof to ensure that the body is fully
     // processed before sending the response to Devtools.
     send_response_to_devtools(request, context, &response, None);
-
-    context
-        .state
-        .http_cache
-        .update_awaiting_consumers(request, &response)
-        .await;
 
     // Steps 25-27.
     // TODO: remove this line when only asynchronous fetches are used
@@ -904,6 +955,7 @@ async fn wait_for_response(
     target: Target<'_>,
     done_chan: &mut DoneChannel,
     context: &FetchContext,
+    mut check: Option<&mut IntegrityCheck<'_>>,
 ) {
     if let Some(ref mut ch) = *done_chan {
         #[cfg(feature = "devtools")]
@@ -916,12 +968,20 @@ async fn wait_for_response(
                 Some(Data::ContentLength(length)) => {
                     target.process_response_length_hint(request, length);
                 },
-                Some(Data::Payload(bytes)) => {
+                Some(Data::Payload(bytes, _space)) => {
+                    if let Some(check) = check.as_mut() {
+                        check.update(&bytes);
+                    }
                     #[cfg(feature = "devtools")]
                     if let Some(body) = devtools_body.as_mut() {
                         body.append_chunk(&bytes);
                     }
                     target.process_response_chunk(request, bytes);
+                    // The channel takes everything at once, and is given up when too much waits in it.
+                    let waiting = ipc::waiting_after_last_send();
+                    while waiting.bytes() > MOST_ON_THE_WAY {
+                        sleep(Duration::from_millis(1)).await;
+                    }
                 },
                 Some(Data::Error(network_error)) => {
                     if network_error == NetworkError::DecompressionError {
@@ -952,6 +1012,9 @@ async fn wait_for_response(
     } else {
         match *response.actual_response().body.lock() {
             ResponseBody::Done(ref vec) if !vec.is_empty() => {
+                if let Some(check) = check.as_mut() {
+                    check.update(vec);
+                }
                 // in case there was no channel to wait for, the body was
                 // obtained synchronously via scheme_fetch for data/file/about/etc
                 // We should still send the body across as a chunk
@@ -1137,7 +1200,11 @@ async fn scheme_fetch(
         },
 
         _ => match context.protocols.get(scheme) {
-            Some(handler) => handler.load(request, done_chan, context).await,
+            Some(handler) => {
+                let mut response = handler.load(request, done_chan, context).await;
+                clean_content_type(&mut response.headers);
+                response
+            },
             None => Response::network_error(NetworkError::UnsupportedScheme),
         },
     }

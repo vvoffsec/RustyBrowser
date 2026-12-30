@@ -19,7 +19,7 @@ use net_traits::request::{CredentialsMode, Referrer};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 #[cfg(feature = "devtools")]
 use servo_base::generic_channel;
-use servo_base::id::WorkerId;
+use servo_base::id::{PipelineId, WorkerId};
 use servo_constellation_traits::{MessagePortImpl, WorkerScriptLoadOrigin};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
@@ -29,6 +29,7 @@ use crate::dom::abstractworker::SimpleWorkerErrorHandler;
 use crate::dom::bindings::codegen::Bindings::SharedWorkerBinding::{
     SharedWorkerMethods, SharedWorkerOptions,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::Bindings::WorkerBinding::WorkerType;
 use crate::dom::bindings::codegen::UnionTypes::{
     StringOrSharedWorkerOptions, TrustedScriptURLOrUSVString,
@@ -49,6 +50,7 @@ use crate::dom::sharedworkerglobalscope::{
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::window::Window;
 use crate::dom::workerglobalscope::prepare_workerscope_init;
+use crate::runtime::script_runtime::ThreadSafeJSContext;
 use crate::tasks::task::TaskOnce;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
@@ -143,6 +145,34 @@ enum SharedWorkerRegistryState {
 struct SharedWorkerRegistryEntry {
     key: SharedWorkerKey,
     state: SharedWorkerRegistryState,
+    /// The pages that use this worker, and whether each is active.
+    owners: Vec<(PipelineId, bool)>,
+}
+
+impl SharedWorkerRegistryEntry {
+    fn add_owner(&mut self, page: PipelineId) {
+        if self.owners.iter().all(|(owner, _)| *owner != page) {
+            self.owners.push((page, true));
+            self.update();
+        }
+    }
+
+    /// The worker only runs while one of its pages is active, and ends with the last one.
+    fn update(&self) {
+        let SharedWorkerRegistryState::Created(worker) = &self.state else {
+            return;
+        };
+        let message = if self.owners.is_empty() {
+            worker.closing.store(true, Ordering::SeqCst);
+            SharedWorkerControlMsg::Exit
+        } else if self.owners.iter().any(|(_, is_active)| *is_active) {
+            SharedWorkerControlMsg::Resume
+        } else {
+            SharedWorkerControlMsg::Pause
+        };
+        let _ = worker.control_sender.send(message);
+        worker.context.request_interrupt_callback();
+    }
 }
 
 // A `SharedWorkerGlobalScope` object has associated constructor origin (an origin), constructor URL (a URL record), and credentials (a credentials mode), and extended lifetime (a boolean).
@@ -155,7 +185,9 @@ struct SharedWorkerRegistration {
     worker_is_secure_context: bool,
     closing: Arc<AtomicBool>,
     sender: Sender<SharedWorkerScriptMsg>,
-    _control_sender: Sender<SharedWorkerControlMsg>,
+    control_sender: Sender<SharedWorkerControlMsg>,
+    /// To interrupt a script of the worker.
+    context: ThreadSafeJSContext,
 }
 
 // A user agent has an associated shared worker manager which is the result of starting a new parallel queue.
@@ -199,7 +231,10 @@ fn find_matching_shared_worker(
 
 /// <https://html.spec.whatwg.org/multipage/#dom-sharedworker>
 /// <https://html.spec.whatwg.org/multipage/#shared-worker-manager>
-fn find_or_claim_shared_worker(key: SharedWorkerKey) -> SharedWorkerClaimResult {
+fn find_or_claim_shared_worker(
+    key: SharedWorkerKey,
+    page: PipelineId,
+) -> SharedWorkerClaimResult {
     let (workers, ready) = &*SHARED_WORKERS;
     let mut workers = workers.lock().expect("SharedWorker registry poisoned");
 
@@ -209,10 +244,12 @@ fn find_or_claim_shared_worker(key: SharedWorkerKey) -> SharedWorkerClaimResult 
         workers.push(SharedWorkerRegistryEntry {
             key,
             state: SharedWorkerRegistryState::Creating { waiters: 0 },
+            owners: vec![(page, true)],
         });
         return SharedWorkerClaimResult::Claimed;
     };
 
+    workers[index].add_owner(page);
     match &mut workers[index].state {
         SharedWorkerRegistryState::Creating { waiters } => *waiters += 1,
         SharedWorkerRegistryState::Created(registration) => {
@@ -276,6 +313,7 @@ fn transition_creating_to_created(
     }
 
     workers[index].state = SharedWorkerRegistryState::Created(registration);
+    workers[index].update();
     ready.notify_all();
     true
 }
@@ -396,6 +434,22 @@ impl SharedWorker {
         global.start_message_port(cx, worker.port.message_port_id());
     }
 
+    /// A page became active or inactive, or is gone (`None`).
+    pub(crate) fn page_changed(page: PipelineId, is_active: Option<bool>) {
+        let (workers, _ready) = &*SHARED_WORKERS;
+        let mut workers = workers.lock().expect("SharedWorker registry poisoned");
+        for entry in workers.iter_mut() {
+            let Some(index) = entry.owners.iter().position(|(owner, _)| *owner == page) else {
+                continue;
+            };
+            match is_active {
+                Some(is_active) => entry.owners[index].1 = is_active,
+                None => _ = entry.owners.swap_remove(index),
+            }
+            entry.update();
+        }
+    }
+
     /// Set online status for all living shared workers.
     pub(crate) fn set_network_online_state(online: bool) {
         let (workers, _ready) = &*SHARED_WORKERS;
@@ -408,7 +462,7 @@ impl SharedWorker {
                 continue;
             }
             let _ = registration
-                ._control_sender
+                .control_sender
                 .send(SharedWorkerControlMsg::SetNetworkOnlineState(online));
         }
     }
@@ -424,6 +478,11 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
         options: StringOrSharedWorkerOptions,
     ) -> Fallible<DomRoot<SharedWorker>> {
         let global = window.upcast::<GlobalScope>();
+
+        // A page that is gone or waits in the history can't start anything.
+        if !window.Document().is_fully_active() {
+            return Err(Error::InvalidAccess(None));
+        }
 
         // Step 1. Let compliantScriptURL be the result of invoking the get trusted type
         // compliant string algorithm with TrustedScriptURL, this's relevant global object,
@@ -504,7 +563,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
         // Servo also atomically records a Creating entry here when no matching
         // scope exists, so another same-key constructor cannot race into the
         // Step 11.6 fresh-worker path.
-        let shared_worker = find_or_claim_shared_worker(shared_worker_key.clone());
+        let shared_worker = find_or_claim_shared_worker(shared_worker_key.clone(), global.pipeline_id());
 
         match shared_worker {
             SharedWorkerClaimResult::Created(registration) => {
@@ -668,7 +727,7 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
         };
 
         // Step 11.5.2. Let workerIsSecureContext be true if insideSettings is a secure context; otherwise, false.
-        let Ok(worker_is_secure_context) = setup_receiver.recv() else {
+        let Ok((worker_is_secure_context, context)) = setup_receiver.recv() else {
             remove_creating_shared_worker(&shared_worker_key);
             SharedWorker::queue_simple_error(global, worker_addr);
             return Ok(worker);
@@ -682,7 +741,8 @@ impl SharedWorkerMethods<crate::DomTypeHolder> for SharedWorker {
             worker_is_secure_context,
             closing,
             sender,
-            _control_sender: control_sender,
+            control_sender,
+            context,
         };
 
         if !transition_creating_to_created(&shared_worker_key, registration.clone()) {

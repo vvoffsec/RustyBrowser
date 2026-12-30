@@ -20,6 +20,7 @@ use crate::dom::bindings::root::{AsHandleValue, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::structuredclone;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::performance::performance::coarse;
 use crate::dom::performance::performanceentry::{EntryType, PerformanceEntry};
 use crate::dom::window::Window;
 
@@ -106,7 +107,7 @@ impl PerformanceMarkMethods<crate::DomTypeHolder> for PerformanceMark {
                     Duration::microseconds(start_time.mul_add(1000.0, 0.0) as i64)
             },
             // Step 5.2. Otherwise, set it to the value that would be returned by the Performance object’s now() method.
-            None => CrossProcessInstant::now(),
+            None => coarse(CrossProcessInstant::now()),
         };
 
         // Step 6. Set entry’s duration attribute to 0.

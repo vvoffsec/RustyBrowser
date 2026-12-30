@@ -51,14 +51,18 @@ impl Page {
 
     /// Hands something over, and returns the ticket for it, or 0.
     fn deposit(&self, handle: OwnedHandle) -> u128 {
+        // The broker closes this handle.
+        let raw = std::mem::ManuallyDrop::new(handle).as_raw_handle();
+        self.deposit_number(raw as usize as u128)
+    }
+
+    fn deposit_number(&self, number: u128) -> u128 {
         const DEPOSIT: u8 = 2;
         // SAFETY: the connection keeps its handle open.
         let mut broker =
             unsafe { std::mem::ManuallyDrop::new(File::from_raw_handle(self.0.handles()[0])) };
         let mut request = vec![DEPOSIT];
-        // The broker closes this handle.
-        let raw = std::mem::ManuallyDrop::new(handle).as_raw_handle();
-        request.extend((raw as usize as u128).to_le_bytes());
+        request.extend(number.to_le_bytes());
         broker.write_all(&request).unwrap();
         let mut ticket = [0; 16];
         broker.read_exact(&mut ticket).unwrap();
@@ -251,6 +255,25 @@ fn only_pipes_with_messages_are_passed_on() {
     }
     let program = File::open(std::env::current_exe().unwrap()).unwrap();
     assert_eq!(page.deposit(program.into()), 0);
+}
+
+/// Some numbers always stand for something, such as the process or the thread that uses them.
+#[test]
+fn special_handles_are_refused() {
+    let (page, receiver) = Page::new::<u8>();
+    // In between are the input and the output of the process, which is also that of the tests here.
+    for number in (0..=9).chain(13..=16) {
+        let number = (-number as isize) as usize;
+        assert_eq!(page.deposit_number(number as u128), 0, "{number:#x}");
+        // Only the lower half of what the page sends is a handle.
+        assert_eq!(page.deposit_number(number as u128 | 1 << 64), 0);
+    }
+    assert_eq!(page.deposit_number(u128::MAX), 0);
+    // The page and the broker go on.
+    let (channel, _sender) = pipe(MESSAGES, 65536, FILE_FLAG_OVERLAPPED);
+    assert_ne!(page.deposit(channel), 0);
+    page.send(&[5], &[]);
+    assert_eq!(receiver.recv().unwrap(), 5);
 }
 
 #[test]

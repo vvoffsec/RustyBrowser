@@ -8,19 +8,21 @@ use std::borrow::Cow;
 pub use content_security_policy::InlineCheckType;
 /// Used to report CSP violations in Fetch handlers
 pub use content_security_policy::Violation;
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use content_security_policy::{
     CheckResult, CspList, Destination, Element as CspElement, Initiator, NavigationCheckType,
-    Origin, ParserMetadata, PolicyDisposition, PolicySource, Request, Response as CspResponse,
-    ViolationResource,
+    Origin, ParserMetadata, Policy, PolicyDisposition, PolicySource, Request,
+    Response as CspResponse, ViolationResource,
 };
 use http::header::{HeaderMap, HeaderValue, ValueIter};
-use hyper_serde::Serde;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::describe_scripted_caller;
 use log::warn;
+use net_traits::Metadata;
 use script_bindings::str::DOMString;
 use servo_constellation_traits::{LoadData, LoadOrigin};
+use servo_url::ImmutableOrigin;
 use url::Url;
 
 use super::csppolicyviolationreport::CSPViolationReportBuilder;
@@ -52,6 +54,7 @@ pub(crate) trait CspReporting {
         global: &GlobalScope,
         load_data: &mut LoadData,
         element: Option<&Element>,
+        check_type: NavigationCheckType,
     ) -> bool;
     fn should_navigation_response_to_navigation_request_be_blocked(
         &self,
@@ -139,6 +142,7 @@ impl CspReporting for Option<CspList> {
         global: &GlobalScope,
         load_data: &mut LoadData,
         element: Option<&Element>,
+        check_type: NavigationCheckType,
     ) -> bool {
         let Some(csp_list) = self else {
             return false;
@@ -159,10 +163,9 @@ impl CspReporting for Option<CspList> {
             integrity_metadata: String::new(),
             parser_metadata: ParserMetadata::None,
         };
-        // TODO: set correct navigation check type for form submission if applicable
         let (result, violations) = csp_list.should_navigation_request_be_blocked(
             &mut request,
-            NavigationCheckType::Other,
+            check_type,
             |script_source| {
                 // Step 4. Let convertedScriptSource be the result of executing
                 // Process value with a default policy algorithm, with the following arguments:
@@ -203,15 +206,7 @@ impl CspReporting for Option<CspList> {
             // Same-origin parents can go via their own script-thread (fast-path)
             if let Some(container_element) = window_proxy.frame_element() {
                 let container_document = container_element.owner_document();
-                let parent_origin = Url::parse(
-                    container_document
-                        .origin()
-                        .immutable()
-                        .ascii_serialization()
-                        .as_ref(),
-                )
-                .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(origin_url(container_document.origin().immutable()));
                 window_proxy = container_document.window().window_proxy();
                 continue;
             }
@@ -222,10 +217,7 @@ impl CspReporting for Option<CspList> {
                 else {
                     break;
                 };
-                let parent_origin = parent_origin.immutable().ascii_serialization();
-                let parent_origin = Url::parse(&parent_origin)
-                    .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(origin_url(parent_origin.immutable()));
                 window_proxy = DomRoot::from_ref(parent_proxy);
                 continue;
             }
@@ -369,6 +361,11 @@ impl CspReporting for Option<CspList> {
     }
 }
 
+/// The origin of a page in a sandbox becomes an address that isn't on any list.
+fn origin_url(origin: &ImmutableOrigin) -> Url {
+    Url::parse(&origin.ascii_serialization()).unwrap_or_else(|_| Url::parse("null:").unwrap())
+}
+
 pub(crate) struct SourcePosition {
     pub(crate) source_file: String,
     pub(crate) line_number: u32,
@@ -449,7 +446,7 @@ fn csp_violation_report_tasks(
                 .resource(resource)
                 .sample(sample)
                 .effective_directive(violation.directive.name)
-                .original_policy(violation.policy.to_string())
+                .original_policy(without_own_origin(violation.policy.clone(), global))
                 .report_only(violation.policy.disposition == PolicyDisposition::Report)
                 .source_file(source_position.source_file.clone())
                 .line_number(source_position.line_number)
@@ -522,6 +519,21 @@ impl GlobalCspReporting for GlobalScope {
     }
 }
 
+/// <https://html.spec.whatwg.org/multipage/#csp-derived-sandboxing-flags>, but every policy counts,
+/// and not only the last one.
+pub(crate) fn get_sandboxing_flag_set(csp_list: &Option<CspList>) -> SandboxingFlagSet {
+    csp_list
+        .iter()
+        .flat_map(|csp_list| &csp_list.0)
+        .filter_map(|policy| {
+            let mut directives = policy.directive_set.iter();
+            directives
+                .find(|directive| directive.name == "sandbox")?
+                .get_sandboxing_flag_set_for_document(policy)
+        })
+        .fold(SandboxingFlagSet::empty(), SandboxingFlagSet::union)
+}
+
 fn parse_and_potentially_append_to_csp_list(
     old_csp_list: Option<CspList>,
     csp_header_iter: ValueIter<HeaderValue>,
@@ -529,31 +541,70 @@ fn parse_and_potentially_append_to_csp_list(
 ) -> Option<CspList> {
     let mut csp_list = old_csp_list;
     for header in csp_header_iter {
-        // This silently ignores the CSP if it contains invalid Unicode.
-        // We should probably report an error somewhere.
-        let new_csp_list = header
-            .to_str()
-            .ok()
-            .map(|value| CspList::parse(value, PolicySource::Header, disposition));
-        csp_list = csp_list.concatenate(new_csp_list);
+        // Each byte is a character. Only the directives with characters that aren't ASCII are
+        // left out then.
+        let value: String = header.as_bytes().iter().copied().map(char::from).collect();
+        let new_csp_list = CspList::parse(&value, PolicySource::Header, disposition);
+        csp_list = csp_list.concatenate(Some(new_csp_list));
     }
     csp_list
 }
 
 /// <https://www.w3.org/TR/CSP/#parse-response-csp>
-pub(crate) fn parse_csp_list_from_metadata(headers: &Option<Serde<HeaderMap>>) -> Option<CspList> {
-    let headers = headers.as_ref()?;
+pub(crate) fn parse_csp_list_from_metadata(metadata: &Metadata) -> Option<CspList> {
+    let headers: &HeaderMap = metadata.headers.as_ref()?;
     let csp_enforce_list = parse_and_potentially_append_to_csp_list(
         None,
         headers.get_all("content-security-policy").iter(),
         PolicyDisposition::Enforce,
     );
 
-    parse_and_potentially_append_to_csp_list(
+    let mut csp_list = parse_and_potentially_append_to_csp_list(
         csp_enforce_list,
         headers
             .get_all("content-security-policy-report-only")
             .iter(),
         PolicyDisposition::Report,
-    )
+    );
+    let own = metadata.final_url.origin();
+    for policy in csp_list.iter_mut().flat_map(|list| &mut list.0) {
+        add_own_origin(policy, &own);
+    }
+    csp_list
+}
+
+/// `'self'` is compared with the origin of whoever starts a load. That can be another page in a
+/// frame, or a page in a sandbox. So this adds the origin that the rules come from. `'self'` stays,
+/// because it covers `ws:` and `wss:` too.
+pub(crate) fn add_own_origin(policy: &mut Policy, own: &ImmutableOrigin) {
+    // Others would be `null`, which would be the name of a server here.
+    if !matches!(own, ImmutableOrigin::Tuple(scheme, ..) if scheme == "http" || scheme == "https") {
+        return;
+    }
+    for directive in &mut policy.directive_set {
+        let has_sources = directive.name.contains("-src") ||
+            matches!(&*directive.name, "base-uri" | "form-action" | "frame-ancestors");
+        let mut values = directive.value.iter();
+        if has_sources && values.any(|value| value.eq_ignore_ascii_case("'self'")) {
+            directive.value.push(own.ascii_serialization().into_owned());
+        }
+    }
+}
+
+/// The rules as the server sent them, without what [`add_own_origin`] added at the end.
+fn without_own_origin(mut policy: Policy, global: &GlobalScope) -> String {
+    let own = match global.get_url().origin() {
+        own @ ImmutableOrigin::Tuple(..) => own,
+        _ => global.origin().immutable().clone(),
+    };
+    let own = own.ascii_serialization();
+    for directive in &mut policy.directive_set {
+        let is_self = |value: &String| value.eq_ignore_ascii_case("'self'");
+        if directive.value.last().is_some_and(|last| *last == own) &&
+            directive.value.iter().any(is_self)
+        {
+            directive.value.pop();
+        }
+    }
+    policy.to_string()
 }

@@ -370,7 +370,6 @@ impl HTMLImageElement {
         };
 
         // https://html.spec.whatwg.org/multipage/#update-the-image-data steps 17-20
-        // This function is also used to prefetch an image in `script::dom::servoparser::prefetch`.
         let global = document.global();
         let mut request = create_a_potential_cors_request(
             Some(window.webview_id()),
@@ -858,6 +857,11 @@ impl HTMLImageElement {
             // TODO Step 1.3. If another instance of this algorithm for this img element was started after
             // this instance (even if it aborted and is no longer running), then return.
             // TODO Step 1.4. Queue a microtask to continue this algorithm.
+            //
+            // Without a tab, that only changes when another document adopts the image.
+            if self.owner_document().browsing_context().is_none() {
+                return;
+            }
         }
 
         // TODO(https://github.com/whatwg/html/issues/8207): Add spec step once spec is aligned

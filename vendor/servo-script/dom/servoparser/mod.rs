@@ -6,7 +6,6 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::mem;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -14,6 +13,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose;
 use bytes::Bytes;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+use content_security_policy::{CspList, PolicyDisposition, PolicySource};
 #[cfg(feature = "devtools")]
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
@@ -47,8 +47,7 @@ use servo_config::pref;
 use servo_constellation_traits::TargetSnapshotParams;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
-use tendril::stream::LossyDecoder;
-use tendril::{ByteTendril, TendrilSink};
+use tendril::TendrilSink;
 
 use crate::dom::SuppressObserver;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
@@ -69,7 +68,7 @@ use crate::dom::bindings::settings_stack::is_execution_stack_empty;
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::characterdata::CharacterData;
 use crate::dom::comment::Comment;
-use crate::dom::csp::parse_csp_list_from_metadata;
+use crate::dom::csp::{get_sandboxing_flag_set, parse_csp_list_from_metadata};
 use crate::dom::customelementregistry::{CustomElementReactionStack, CustomElementRegistry};
 use crate::dom::document::{
     AbortReason, Document, HasBrowsingContext, IsHTMLDocument, SetParserReason,
@@ -101,17 +100,16 @@ use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::event_loop::document_loader::{DocumentLoader, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
-use crate::navigation::determine_the_origin;
+use crate::navigation::{determine_the_origin, inherits_policy};
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
 
 mod async_html;
 pub(crate) mod encoding;
 pub(crate) mod html;
-mod prefetch;
 mod xml;
 
-use encoding::{NetworkDecoderState, NetworkSink};
+use encoding::NetworkDecoderState;
 pub(crate) use html::serialize_html_fragment;
 
 #[dom_struct]
@@ -155,19 +153,6 @@ pub(crate) struct ServoParser {
     stopped: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#script-created-parser>
     script_created_parser: bool,
-    /// A decoder exclusively for input to the prefetch tokenizer.
-    ///
-    /// Unlike the actual decoder, this one takes a best guess at the encoding and starts
-    /// decoding immediately.
-    #[no_trace]
-    prefetch_decoder: RefCell<LossyDecoder<NetworkSink>>,
-    /// We do a quick-and-dirty parse of the input looking for resources to prefetch.
-    // TODO: if we had speculative parsing, we could do this when speculatively
-    // building the DOM. https://github.com/servo/servo/pull/19203
-    prefetch_tokenizer: prefetch::Tokenizer,
-    #[ignore_malloc_size_of = "Defined in html5ever"]
-    #[no_trace]
-    prefetch_input: BufferQueue,
     // The whole input as a string, if needed for the devtools Sources panel.
     // TODO: use a faster type for concatenating strings?
     #[cfg(feature = "devtools")]
@@ -567,12 +552,6 @@ impl ServoParser {
             aborted: Default::default(),
             stopped: Default::default(),
             script_created_parser: kind == ParserKind::ScriptCreated,
-            prefetch_decoder: RefCell::new(LossyDecoder::new_encoding_rs(
-                encoding_hint_from_content_type.unwrap_or(UTF_8),
-                Default::default(),
-            )),
-            prefetch_tokenizer: prefetch::Tokenizer::new(document),
-            prefetch_input: BufferQueue::default(),
             #[cfg(feature = "devtools")]
             content_for_devtools,
         }
@@ -629,31 +608,6 @@ impl ServoParser {
         {
             self.push_tendril_input_chunk(decoded_chunk);
         }
-
-        if self.should_prefetch() {
-            // Push the chunk into the prefetch input stream,
-            // which is tokenized eagerly, to scan for resources
-            // to prefetch. If the user script uses `document.write()`
-            // to overwrite the network input, this prefetching may
-            // have been wasted, but in most cases it won't.
-            let mut prefetch_decoder = self.prefetch_decoder.borrow_mut();
-            prefetch_decoder.process(ByteTendril::from(chunk));
-
-            self.prefetch_input
-                .push_back(mem::take(&mut prefetch_decoder.inner_sink_mut().output));
-            self.prefetch_tokenizer.feed(&self.prefetch_input);
-        }
-    }
-
-    fn should_prefetch(&self) -> bool {
-        // Per https://github.com/whatwg/html/issues/1495
-        // stylesheets should not be loaded for documents
-        // without browsing contexts.
-        // https://github.com/whatwg/html/issues/1495#issuecomment-230334047
-        // suggests that no content should be preloaded in such a case.
-        // We're conservative, and only prefetch for documents
-        // with browsing contexts.
-        self.document.browsing_context().is_some()
     }
 
     fn push_string_input_chunk(&self, chunk: String) {
@@ -1032,6 +986,8 @@ impl ParserContext {
         let Some(policy_container) = policy_container else {
             return;
         };
+        self.navigation_params.final_sandboxing_flag_set |=
+            get_sandboxing_flag_set(&policy_container.csp_list);
         self.navigation_params.policy_container = policy_container;
     }
 
@@ -1050,16 +1006,21 @@ impl ParserContext {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#creating-a-policy-container-from-a-fetch-response>
-    fn create_policy_container_from_fetch_response(metadata: &Metadata) -> PolicyContainer {
-        // TODO Step 1. If response's URL's scheme is "blob", then return a clone of response's
+    fn create_policy_container_from_fetch_response(&self, metadata: &Metadata) -> PolicyContainer {
+        // Step 1. If response's URL's scheme is "blob", then return a clone of response's
         // URL's blob URL entry's environment's policy container.
+        //
+        // `inherited_policy_container` found it when the load started, also for `data:`.
+        if matches!(metadata.final_url.scheme(), "blob" | "data") {
+            return PolicyContainer::clone(&self.navigation_params.policy_container);
+        }
 
         // Step 2. Let result be a new policy container.
         // TODO Step 6. Parse Integrity-Policy headers with response and result.
         // Step 7. Return result.
         PolicyContainer {
             // Step 3. Set result's CSP list to the result of parsing a response's Content Security Policies given response.
-            csp_list: parse_csp_list_from_metadata(&metadata.headers),
+            csp_list: parse_csp_list_from_metadata(metadata),
             // TODO Step 4. If environment is non-null, then set result's embedder policy to the
             // result of obtaining an embedder policy given response and environment.
             // Otherwise, set it to "unsafe-none".
@@ -1136,21 +1097,34 @@ impl ParserContext {
             content_type,
             &self.navigation_params.resource_header,
         );
+        // Only the type itself counts here, not its parameters.
+        let mime_type = mime_type.essence_str().parse().unwrap_or(mime::TEXT_PLAIN);
         // Step 2. If the user agent has been configured to process resources of the given type using
         // some mechanism other than rendering the content in a navigable, then skip this step.
         // Otherwise, if the type is one of the following types:
         let Some(media_type) = MimeClassifier::get_media_type(&mime_type) else {
             let page = format!(
                 "<html><body><p>Unknown content type ({}).</p></body></html>",
-                mime_type,
+                escape(mime_type.essence_str()),
             );
             self.load_inline_unknown_content(
                 cx,
                 parser.expect("Must have a parser for unknown content"),
                 page,
+                WITHOUT_SCRIPTS,
             );
             return;
         };
+        // Nothing in these can run. The browser shows them in a page of its own, which the rules of
+        // the page that made the address aren't for.
+        if inherits_policy(&self.url) &&
+            matches!(
+                media_type,
+                MediaType::Image | MediaType::AudioVideo | MediaType::Json
+            )
+        {
+            self.navigation_params.policy_container = Default::default();
+        }
         match media_type {
             // Return the result of loading an HTML document, given navigationParams.
             MediaType::Html => self.load_html_document(cx, document),
@@ -1177,12 +1151,13 @@ impl ParserContext {
             MediaType::Font => {
                 let page = format!(
                     "<html><body><p>Unable to load font with content type ({}).</p></body></html>",
-                    mime_type,
+                    escape(mime_type.essence_str()),
                 );
                 self.load_inline_unknown_content(
                     cx,
                     parser.expect("Must have a parser for inline unknown"),
                     page,
+                    WITHOUT_SCRIPTS,
                 );
                 return;
             },
@@ -1337,9 +1312,20 @@ impl ParserContext {
         cx: &mut JSContext,
         parser: &ServoParser,
         page: String,
+        rules: &str,
     ) {
         self.is_synthesized_document = true;
         parser.document.mark_as_internal();
+        let rules = CspList::parse(rules, PolicySource::Header, PolicyDisposition::Enforce);
+        parser
+            .document
+            .set_policy_container(Arc::new(PolicyContainer {
+                csp_list: Some(rules),
+                ..Default::default()
+            }));
+        parser
+            .document
+            .set_active_sandboxing_flag_set(self.navigation_params.final_sandboxing_flag_set);
         parser.push_string_input_chunk(page);
         // Step 7. Act as if the user agent had stopped parsing document.
         parser.last_chunk_received.set(true);
@@ -1426,7 +1412,7 @@ impl ParserContext {
                 .as_ref()
                 .map(|metadata| {
                     (
-                        Self::create_policy_container_from_fetch_response(metadata),
+                        self.create_policy_container_from_fetch_response(metadata),
                         ReportingEndpoint::parse_reporting_endpoints_header(
                             &self.url,
                             &metadata.headers,
@@ -1446,11 +1432,7 @@ impl ParserContext {
         // Step 21.10. Set finalSandboxFlags to the union of targetSnapshotParams's
         // sandboxing flags and responsePolicyContainer's CSP list's CSP-derived
         // sandboxing flags.
-        let final_sandboxing_flag_set = policy_container
-            .csp_list
-            .as_ref()
-            .and_then(|csp| csp.get_sandboxing_flag_set_for_document())
-            .unwrap_or(SandboxingFlagSet::empty())
+        let final_sandboxing_flag_set = get_sandboxing_flag_set(&policy_container.csp_list)
             .union(self.target_snapshot_params.sandboxing_flags);
 
         // Step 21.11. Set responseOrigin to the result of determining the origin
@@ -1560,12 +1542,16 @@ impl ParserContext {
         // navigationParams's navigable, navigationParams's id, navigationParams's navigation timing type,
         // and navigationParams's user involvement.
         if let Some(error) = error {
+            let rules = match error {
+                NetworkError::SslValidation(..) | NetworkError::Crash(..) => WITH_OWN_SCRIPTS,
+                _ => WITHOUT_SCRIPTS,
+            };
             let page = match error {
                 NetworkError::SslValidation(reason, bytes) => {
                     let bytes_resource = resources::read_bytes(Resource::BadCertHTML);
                     let page = str::from_utf8(bytes_resource.as_ref())
                         .expect("BadCertHTML Resource not valid utf8");
-                    let page = page.replace("${reason}", &reason);
+                    let page = page.replace("${reason}", &escape(&reason));
                     let encoded_bytes = general_purpose::STANDARD_NO_PAD.encode(bytes);
                     let page = page.replace("${bytes}", encoded_bytes.as_str());
                     page.replace("${secret}", &net_traits::PRIVILEGED_SECRET.to_string())
@@ -1578,12 +1564,13 @@ impl ParserContext {
                     let resource_bytes = resources::read_bytes(Resource::NetErrorHTML);
                     let page = str::from_utf8(resource_bytes.as_ref())
                         .expect("NetErrorHTML Resource not valid utf8");
-                    page.replace("${reason}", &reason)
+                    page.replace("${reason}", &escape(&reason))
                 },
                 NetworkError::Crash(details) => {
                     let resource_bytes = resources::read_bytes(Resource::CrashHTML);
                     let page = str::from_utf8(resource_bytes.as_ref())
                         .expect("CrashHTML Resource not valid utf8");
+                    // These are in a `plaintext` element, which nothing can end.
                     page.replace("${details}", &details)
                 },
                 NetworkError::UnsupportedScheme |
@@ -1611,7 +1598,7 @@ impl ParserContext {
                 NetworkError::ProtocolHandlerSubstitutionError |
                 NetworkError::DecompressionError => {
                     let page = resources::read_string(Resource::NetErrorHTML);
-                    page.replace("${reason}", &format!("{:?}", error))
+                    page.replace("${reason}", &escape(&format!("{:?}", error)))
                 },
                 NetworkError::LoadCancelled => {
                     // The next load will show a page
@@ -1621,7 +1608,7 @@ impl ParserContext {
             let parser = document
                 .get_current_parser()
                 .expect("Must have a parser for errors");
-            self.load_inline_unknown_content(cx, &parser, page);
+            self.load_inline_unknown_content(cx, &parser, page, rules);
         }
     }
 
@@ -1726,6 +1713,16 @@ impl ParserContext {
             self.finish_synchronous_load_for_initial_about_blank(cx, &document);
         }
     }
+}
+
+/// The rules for the browser's own pages. None of them needs anything from the web.
+pub(crate) const WITHOUT_SCRIPTS: &str = "default-src 'none'; style-src 'unsafe-inline'";
+const WITH_OWN_SCRIPTS: &str = "default-src 'none'; script-src 'unsafe-inline'; \
+     style-src 'unsafe-inline'; connect-src chrome:";
+
+/// Makes this show as text in one of the browser's own pages.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
 }
 
 pub(crate) struct FragmentContext<'a> {

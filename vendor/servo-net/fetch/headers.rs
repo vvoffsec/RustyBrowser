@@ -4,8 +4,43 @@
 
 use content_security_policy::Destination;
 use headers::{Error, Header};
-use http::{HeaderName, HeaderValue};
+use http::header::CONTENT_TYPE;
+use http::{HeaderMap, HeaderName, HeaderValue};
+use net_traits::fetch::headers::get_decode_and_split_header_name;
 use net_traits::request::RequestMode;
+
+/// Reading a type takes much longer the more parameters it has.
+pub(crate) const LONGEST_CONTENT_TYPE: usize = 4096;
+
+/// Makes the type of an answer safe to read, here and in the code that gets the answer. A type that
+/// is too long loses its parameters, and bytes that aren't ASCII are replaced.
+pub(crate) fn clean_content_type(headers: &mut HeaderMap) {
+    let values = headers.get_all(CONTENT_TYPE).iter();
+    if values.map(HeaderValue::len).sum::<usize>() > LONGEST_CONTENT_TYPE {
+        let values = get_decode_and_split_header_name(CONTENT_TYPE.as_str(), headers);
+        let short = values
+            .unwrap_or_default()
+            .iter()
+            .map(|value| value.split(';').next().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let short = HeaderValue::from_str(&short)
+            .ok()
+            .filter(|short| short.len() <= LONGEST_CONTENT_TYPE)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+        headers.insert(CONTENT_TYPE, short);
+    }
+    if let http::header::Entry::Occupied(mut entry) = headers.entry(CONTENT_TYPE) {
+        for value in entry.iter_mut().filter(|value| !value.as_bytes().is_ascii()) {
+            let ascii = value
+                .as_bytes()
+                .iter()
+                .map(|byte| if byte.is_ascii() { *byte } else { b'?' })
+                .collect::<Vec<_>>();
+            *value = HeaderValue::from_bytes(&ascii).expect("the other bytes were valid before");
+        }
+    }
+}
 
 static SEC_FETCH_DEST: HeaderName = HeaderName::from_static("sec-fetch-dest");
 

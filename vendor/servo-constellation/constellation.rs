@@ -92,6 +92,7 @@ use std::marker::PhantomData;
 use std::mem::replace;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::thread::JoinHandle;
 use std::time::Instant;
 use std::{process, thread};
@@ -127,7 +128,6 @@ use layout_api::{LayoutFactory, ScriptThreadFactory};
 use log::{debug, error, info, trace, warn};
 use media::WindowGLContext;
 use net::image_cache::ImageCacheFactoryImpl;
-use net_traits::pub_domains::registered_domain_name;
 use net_traits::request::{Destination, UpgradeInsecureNavigations};
 use net_traits::{self, AsyncRuntime, CoreResourceThread, FetchThread, ResourceThreads};
 use paint_api::{
@@ -150,10 +150,10 @@ use servo_base::generic_channel::{
     GenericCallback, GenericSend, GenericSender, RoutedReceiver, SendError,
 };
 use servo_base::id::{
-    BrowsingContextId, CONSTELLATION_PIPELINE_NAMESPACE_ID, FIRST_CONTENT_PIPELINE_NAMESPACE_ID,
-    HistoryStateId, MessagePortId, MessagePortRouterId, PainterId, PipelineId, PipelineNamespace,
-    PipelineNamespaceId, PipelineNamespaceRequest, ScriptEventLoopId, ServiceWorkerId, WebViewId,
-    WorkerId,
+    BroadcastChannelRouterId, BrowsingContextId, CONSTELLATION_PIPELINE_NAMESPACE_ID,
+    FIRST_CONTENT_PIPELINE_NAMESPACE_ID, HistoryStateId, MessagePortId, MessagePortRouterId,
+    PainterId, PipelineId, PipelineNamespace, PipelineNamespaceId, PipelineNamespaceRequest,
+    ScriptEventLoopId, ServiceWorkerId, WebViewId, WorkerId,
 };
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 #[cfg(feature = "bluetooth")]
@@ -163,11 +163,11 @@ use servo_canvas_traits::ConstellationCanvasMsg;
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
 use servo_constellation_traits::{
-    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
-    EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LoadOrigin, LogEntry, MessagePortMsg, NavigationHistoryBehavior,
-    PaintMetricEvent, PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
-    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
+    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, BroadcastChannelMsg,
+    ConstellationInterest, EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo,
+    IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LoadOrigin, LogEntry, MessagePortMsg,
+    NavigationHistoryBehavior, PaintMetricEvent, PortMessageTask, PortTransferInfo,
+    RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
     TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
@@ -196,11 +196,15 @@ use crate::event_loop::EventLoop;
 use crate::gate::GateMessage;
 use crate::paint_messages::PaintRules;
 use crate::pipeline::Pipeline;
-use crate::page_loads::{change_address, is_sandboxed, may_have_address, shorten_referrer};
-use crate::ports::Ports;
+use crate::page_loads::{
+    change_address, is_sandboxed, keep_what_fits, may_have_address, shorten_referrer,
+};
+use crate::ports::{Ports, TransferState, without_senders};
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
-use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
-use crate::site::{Site, is_blank_or_srcdoc};
+use crate::session_history::{
+    ClosedPage, NeedsToReload, SessionHistoryChange, SessionHistoryDiff,
+};
+use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name};
 
 #[path = "page_messages.rs"]
 mod page_messages;
@@ -224,27 +228,10 @@ struct CrashedPage {
 
 type PendingApprovalNavigations = FxHashMap<PipelineId, PendingApprovalNavigation>;
 
-#[derive(Debug)]
-/// The state used by MessagePortInfo to represent the various states the port can be in.
-enum TransferState {
-    /// The port is currently managed by a given global,
-    /// identified by its router id.
-    Managed(MessagePortRouterId),
-    /// The port is currently in-transfer,
-    /// and incoming tasks should be buffered until it becomes managed again.
-    TransferInProgress(VecDeque<PortMessageTask>),
-    /// A global has requested the transfer to be completed,
-    /// it's pending a confirmation of either failure or success to complete the transfer.
-    CompletionInProgress(MessagePortRouterId),
-    /// While a completion of a transfer was in progress, the port was shipped,
-    /// hence the transfer failed to complete.
-    /// We start buffering incoming messages,
-    /// while awaiting the return of the previous buffer from the global
-    /// that failed to complete the transfer.
-    CompletionFailed(VecDeque<PortMessageTask>),
-    /// While a completion failed, another global requested to complete the transfer.
-    /// We are still buffering messages, and awaiting the return of the buffer from the global who failed.
-    CompletionRequested(MessagePortRouterId, VecDeque<PortMessageTask>),
+struct MessagePortRouter {
+    callback: GenericCallback<MessagePortMsg>,
+    /// The ports with this [`TransferState::router`].
+    ports: FxHashSet<MessagePortId>,
 }
 
 #[derive(Debug)]
@@ -371,6 +358,9 @@ pub struct Constellation<STF, SWF> {
 
     /// Which drawing messages of page processes are allowed.
     pub(crate) paint_rules: PaintRules,
+
+    /// How many requests of all page processes are running.
+    pub(crate) running_requests: Arc<AtomicUsize>,
 
     /// What the person did, for messages of page processes that need it.
     person_input: PersonInput,
@@ -499,7 +489,7 @@ pub struct Constellation<STF, SWF> {
     message_ports: FxHashMap<MessagePortId, MessagePortInfo>,
 
     /// A map of router-id to ipc-sender, to route messages to ports.
-    message_port_routers: FxHashMap<MessagePortRouterId, GenericCallback<MessagePortMsg>>,
+    message_port_routers: FxHashMap<MessagePortRouterId, MessagePortRouter>,
 
     /// Bookkeeping for BroadcastChannel functionnality.
     broadcast_channels: BroadcastChannels,
@@ -583,6 +573,10 @@ pub struct Constellation<STF, SWF> {
     /// The process manager.
     #[cfg(feature = "multiprocess")]
     pub(crate) process_manager: crate::process_manager::ProcessManager,
+
+    /// Whether to look for processes that have no open pages anymore.
+    #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
+    pages_changed: bool,
 
     /// The async runtime.
     async_runtime: Box<dyn AsyncRuntime>,
@@ -770,6 +764,7 @@ where
                     relayed_frame_loads: Default::default(),
                     port_rules: Default::default(),
                     paint_rules: PaintRules::new(state.paint_proxy.clone()),
+                    running_requests: Arc::default(),
                     person_input: Default::default(),
                     early_messages: Default::default(),
                     evaluations: Default::default(),
@@ -845,6 +840,7 @@ where
                     broken_image_icon_data: broken_image_icon_data.clone(),
                     #[cfg(feature = "multiprocess")]
                     process_manager: crate::process_manager::ProcessManager::new(),
+                    pages_changed: false,
                     async_runtime: state.async_runtime,
                     event_loop_join_handles: Default::default(),
                     privileged_urls: state.privileged_urls,
@@ -889,7 +885,30 @@ where
             .retain(|event_loop| event_loop.upgrade().is_some());
         if self.event_loops.len() < number_before {
             self.forget_ended_processes();
+            self.empty_given_up_ports();
+            self.pages_changed = true;
         }
+    }
+
+    /// A process without open pages is asked to end, but a busy or hacked one doesn't. Ends those
+    /// whose time is up, and returns when that is for the next one.
+    #[cfg(feature = "multiprocess")]
+    fn end_unused_processes(&mut self) -> Option<Instant> {
+        if replace(&mut self.pages_changed, false) {
+            let used = self
+                .pipelines
+                .values()
+                .filter(|pipeline| !pipeline.is_closing)
+                .map(|pipeline| pipeline.event_loop.id())
+                .collect();
+            self.process_manager.keep_only(&used);
+        }
+        let (killed, next_end) = self.process_manager.kill_unused();
+        // The end is only noticed later, and until then a new page could get into the old process.
+        for event_loop_id in killed {
+            self.handle_event_loop_crash(event_loop_id, "its time was up", None);
+        }
+        next_end
     }
 
     /// The main event loop for the constellation.
@@ -1116,10 +1135,7 @@ where
             None => Destination::Document,
         };
         shorten_referrer(&mut load_data);
-        // Only these have no address of their own. Others could belong to another site.
-        if !is_blank_or_srcdoc(&load_data.url) {
-            load_data.about_base_url = None;
-        }
+        keep_what_fits(&mut load_data);
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
         let (webview_hidden, webview_state) = {
@@ -1170,6 +1186,7 @@ where
         };
 
         self.pipelines.insert(new_pipeline_id, pipeline);
+        self.pages_changed = true;
     }
 
     /// Get an iterator for the fully active browsing contexts in a subtree.
@@ -1301,6 +1318,11 @@ where
             #[cfg_attr(not(feature = "multiprocess"), expect(unused))]
             RemoveProcess(usize),
         }
+        #[cfg(feature = "multiprocess")]
+        let next_end = self.end_unused_processes();
+        #[cfg(not(feature = "multiprocess"))]
+        let next_end = None;
+
         // Get one incoming request.
         // This is one of the few places where `Paint` is
         // allowed to panic. If one of the receiver.recv() calls
@@ -1327,7 +1349,13 @@ where
         let request = {
             let oper = {
                 let _span = profile_traits::trace_span!("handle_request::select").entered();
-                sel.select()
+                match next_end {
+                    Some(next_end) => match sel.select_deadline(next_end) {
+                        Ok(oper) => oper,
+                        Err(_) => return,
+                    },
+                    None => sel.select(),
+                }
             };
             let index = oper.index();
 
@@ -1810,7 +1838,7 @@ where
                 failed,
             ) => {
                 self.handle_message_port_transfer_completed(router_id, succeeded);
-                self.handle_message_port_transfer_failed(failed);
+                self.handle_message_port_transfer_failed(router_id, failed);
             },
             ScriptToConstellationMessage::RerouteMessagePort(port_id, task) => {
                 self.handle_reroute_messageport(port_id, task);
@@ -1845,7 +1873,7 @@ where
                     return warn!("Attempt to add broadcast router from an unexpected origin.");
                 }
                 self.broadcast_channels
-                    .new_broadcast_channel_router(router_id, response_sender);
+                    .new_broadcast_channel_router(router_id, response_sender, origin);
             },
             ScriptToConstellationMessage::NewBroadcastChannelNameInRouter(
                 router_id,
@@ -1859,43 +1887,23 @@ where
                     return warn!("Attempt to add channel name from an unexpected origin.");
                 }
                 self.broadcast_channels
-                    .new_broadcast_channel_name_in_router(router_id, channel_name, origin);
+                    .new_broadcast_channel_name_in_router(router_id, channel_name);
             },
             ScriptToConstellationMessage::RemoveBroadcastChannelNameInRouter(
                 router_id,
                 channel_name,
-                origin,
+                _,
             ) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
-                {
-                    return warn!("Attempt to remove channel name from an unexpected origin.");
-                }
                 self.broadcast_channels
-                    .remove_broadcast_channel_name_in_router(router_id, channel_name, origin);
+                    .remove_broadcast_channel_name_in_router(router_id, channel_name);
             },
-            ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, origin) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &origin)
-                    .is_err()
-                {
-                    return warn!("Attempt to remove broadcast router from an unexpected origin.");
-                }
+            ScriptToConstellationMessage::RemoveBroadcastChannelRouter(router_id, _) => {
                 self.broadcast_channels
                     .remove_broadcast_channel_router(router_id);
             },
             ScriptToConstellationMessage::ScheduleBroadcast(router_id, message) => {
-                if self
-                    .check_origin_against_pipeline(&source_pipeline_id, &message.origin)
-                    .is_err()
-                {
-                    return warn!(
-                        "Attempt to schedule broadcast from an origin not matching the origin of the msg."
-                    );
-                }
-                self.broadcast_channels
-                    .schedule_broadcast(router_id, message);
+                let (receivers, send) = self.broadcast(source_pipeline_id, router_id, message);
+                receivers.into_iter().for_each(send);
             },
             ScriptToConstellationMessage::PipelineExited => {
                 self.handle_pipeline_exited(source_pipeline_id, PipelineExitSource::Constellation);
@@ -2119,11 +2127,7 @@ where
                 pipeline_id,
                 response_sender,
             ) => {
-                self.send_message_to_pipeline(
-                    pipeline_id,
-                    ScriptThreadMessage::GetDocumentOriginDetails(pipeline_id, response_sender),
-                    "Document ancestor origin details retrieval after closure",
-                );
+                let _ = response_sender.send(self.origin_and_ancestors(pipeline_id));
             },
             ScriptToConstellationMessage::ServiceWorkerStateUpdateDone(worker_id, pipeline_id) => {
                 self.handle_service_worker_state_update_done(worker_id, pipeline_id);
@@ -2161,7 +2165,7 @@ where
                 old_value,
                 new_value,
             ) => {
-                self.handle_broadcast_storage_event(
+                let (receivers, send) = self.storage_event(
                     source_pipeline_id,
                     storage,
                     url,
@@ -2169,6 +2173,7 @@ where
                     old_value,
                     new_value,
                 );
+                receivers.into_iter().for_each(send);
             },
             ScriptToConstellationMessage::MediaSessionEvent(pipeline_id, event) => {
                 // Unlikely at this point, but we may receive events coming from
@@ -2419,108 +2424,97 @@ where
             return;
         };
         for port_id in ports.into_iter() {
-            let mut entry = match self.message_ports.entry(port_id) {
-                Entry::Vacant(_) => {
-                    warn!(
-                        "Constellation received a port transfer completed msg for unknown messageport {port_id:?}",
-                    );
-                    continue;
-                },
-                Entry::Occupied(entry) => entry,
+            let Some(info) = self.message_ports.get_mut(&port_id) else {
+                warn!(
+                    "Constellation received a port transfer completed msg for unknown messageport {port_id:?}",
+                );
+                continue;
             };
-            match entry.get().state {
-                TransferState::CompletionInProgress(expected_router_id) => {
+            match info.state {
+                TransferState::CompletionInProgress(expected) if expected == router_id => {
                     // Here, the transfer was normally completed.
-
-                    if expected_router_id != router_id {
-                        return warn!(
-                            "Transfer completed by an unexpected router: {:?}",
-                            router_id
-                        );
-                    }
-                    // Update the state to managed.
-                    let new_info = MessagePortInfo {
-                        state: TransferState::Managed(router_id),
-                        entangled_with: entry.get().entangled_with,
-                    };
-                    entry.insert(new_info);
+                    info.state = TransferState::Managed(router_id);
                 },
-                _ => warn!("Constellation received unexpected port transfer completed message"),
+                // It got the port a second time before the messages came, and keeps them.
+                _ => self.take_back_messages(router_id, port_id, VecDeque::new()),
             }
         }
     }
 
     fn handle_message_port_transfer_failed(
         &mut self,
+        router_id: Option<MessagePortRouterId>,
         ports: FxHashMap<MessagePortId, PortTransferInfo>,
     ) {
-        for (port_id, mut transfer_info) in ports.into_iter() {
-            let Some(entry) = self.message_ports.remove(&port_id) else {
-                warn!(
-                    "Constellation received a port transfer completed msg for unknown messageport {port_id:?}",
-                );
-                continue;
-            };
-            let new_info = match entry.state {
-                TransferState::CompletionFailed(mut current_buffer) => {
-                    // The transfer failed,
-                    // and now the global has returned us the buffer we previously sent.
-                    // So the next update is back to a "normal" transfer in progress.
+        self.empty_given_up_ports();
+        let Some(router_id) = router_id else {
+            return;
+        };
+        for (port_id, transfer_info) in ports {
+            self.take_back_messages(router_id, port_id, transfer_info.port_message_queue);
+        }
+    }
 
-                    // Tasks in the previous buffer are older,
-                    // hence need to be added to the front of the current one.
-                    while let Some(task) = transfer_info.port_message_queue.pop_back() {
-                        current_buffer.push_front(task);
-                    }
-                    // Update the state to transfer-in-progress.
-                    MessagePortInfo {
-                        state: TransferState::TransferInProgress(current_buffer),
-                        entangled_with: entry.entangled_with,
-                    }
-                },
-                TransferState::CompletionRequested(target_router_id, mut current_buffer) => {
-                    // Here, before the global who failed the last transfer could return us the buffer,
-                    // another global already sent us a request to complete a new transfer.
-                    // So we use the returned buffer to update
-                    // the current-buffer(of new incoming messages),
-                    // and we send everything to the global
-                    // who is waiting for completion of the current transfer.
+    /// The page with this router returns the messages that it got with a port.
+    fn take_back_messages(
+        &mut self,
+        router_id: MessagePortRouterId,
+        port_id: MessagePortId,
+        messages: VecDeque<PortMessageTask>,
+    ) {
+        let Some(info) = self.message_ports.get_mut(&port_id) else {
+            return warn!("Messages came back for an unknown messageport {port_id:?}");
+        };
+        let before = info.state.router();
+        let sender = self.port_rules.sender;
+        let messages = messages.into_iter().map(|task| (sender, task)).collect();
+        let next = info.state.take_back(router_id, messages);
+        let disentangled = info.entangled_with.is_none();
+        self.follow_port(port_id, before);
+        let Some((router_id, port_message_queue)) = next else {
+            return;
+        };
+        self.port_rules.stop_waiting(port_id);
+        let Some(router) = self.message_port_routers.get(&router_id) else {
+            // The page that waited for them has closed.
+            self.remove_port(port_id);
+            return self.port_rules.close_port(port_id);
+        };
+        let transfer_info = PortTransferInfo {
+            port_message_queue,
+            disentangled,
+        };
+        // The page answers this, also if it has sent the port on in the meantime.
+        let ports = FxHashMap::from_iter([(port_id, transfer_info)]);
+        if router
+            .callback
+            .send(MessagePortMsg::CompleteTransfer(ports))
+            .is_err()
+        {
+            warn!("Constellation failed to send complete port transfer response.");
+        }
+    }
 
-                    // Tasks in the previous buffer are older,
-                    // hence need to be added to the front of the current one.
-                    while let Some(task) = transfer_info.port_message_queue.pop_back() {
-                        current_buffer.push_front(task);
-                    }
-                    // Forward the buffered message-queue to complete the current transfer.
-                    if let Some(ipc_sender) = self.message_port_routers.get(&target_router_id) {
-                        if ipc_sender
-                            .send(MessagePortMsg::CompletePendingTransfer(
-                                port_id,
-                                PortTransferInfo {
-                                    port_message_queue: current_buffer,
-                                    disentangled: entry.entangled_with.is_none(),
-                                },
-                            ))
-                            .is_err()
-                        {
-                            warn!("Constellation failed to send complete port transfer response.");
-                        }
-                    } else {
-                        warn!("No message-port sender for {:?}", target_router_id);
-                    }
+    /// Keeps the lists of the routers up to date after the state of a port has changed.
+    fn follow_port(&mut self, port_id: MessagePortId, before: Option<MessagePortRouterId>) {
+        let now = self
+            .message_ports
+            .get(&port_id)
+            .and_then(|info| info.state.router());
+        if now == before {
+            return;
+        }
+        if let Some(router) = before.and_then(|id| self.message_port_routers.get_mut(&id)) {
+            router.ports.remove(&port_id);
+        }
+        if let Some(router) = now.and_then(|id| self.message_port_routers.get_mut(&id)) {
+            router.ports.insert(port_id);
+        }
+    }
 
-                    // Update the state to completion-in-progress.
-                    MessagePortInfo {
-                        state: TransferState::CompletionInProgress(target_router_id),
-                        entangled_with: entry.entangled_with,
-                    }
-                },
-                _ => {
-                    warn!("Unexpected port transfer failed message received");
-                    continue;
-                },
-            };
-            self.message_ports.insert(port_id, new_info);
+    fn remove_port(&mut self, port_id: MessagePortId) {
+        if let Some(info) = self.message_ports.remove(&port_id) {
+            self.follow_port(port_id, info.state.router());
         }
     }
 
@@ -2532,31 +2526,30 @@ where
     ) {
         let mut response = FxHashMap::default();
         for port_id in ports.into_iter() {
-            let Some(entry) = self.message_ports.remove(&port_id) else {
+            let Some(info) = self.message_ports.get_mut(&port_id) else {
                 warn!(
                     "Constellation asked to complete transfer for unknown messageport {port_id:?}",
                 );
                 continue;
             };
-            let new_info = match entry.state {
-                TransferState::TransferInProgress(buffer) => {
+            let before = info.state.router();
+            match &mut info.state {
+                TransferState::TransferInProgress(queue) => {
+                    self.port_rules.stop_waiting(port_id);
                     response.insert(
                         port_id,
                         PortTransferInfo {
-                            port_message_queue: buffer,
-                            disentangled: entry.entangled_with.is_none(),
+                            port_message_queue: without_senders(std::mem::take(queue)),
+                            disentangled: info.entangled_with.is_none(),
                         },
                     );
 
                     // If the port was in transfer, and a global is requesting completion,
                     // we note the start of the completion.
-                    MessagePortInfo {
-                        state: TransferState::CompletionInProgress(router_id),
-                        entangled_with: entry.entangled_with,
-                    }
+                    info.state = TransferState::CompletionInProgress(router_id);
                 },
-                TransferState::CompletionFailed(buffer) |
-                TransferState::CompletionRequested(_, buffer) => {
+                TransferState::CompletionFailed(failed, queue) |
+                TransferState::CompletionRequested { failed, queue, .. } => {
                     // If the completion had already failed,
                     // this is a request coming from a global to complete a new transfer,
                     // but we're still awaiting the return of the buffer
@@ -2569,23 +2562,22 @@ where
                     // If another global requests completion in the CompletionRequested state,
                     // we simply swap the target router-id for the new one,
                     // keeping the buffer.
-                    MessagePortInfo {
-                        state: TransferState::CompletionRequested(router_id, buffer),
-                        entangled_with: entry.entangled_with,
-                    }
+                    info.state = TransferState::CompletionRequested {
+                        failed: *failed,
+                        next: router_id,
+                        queue: std::mem::take(queue),
+                    };
                 },
-                _ => {
-                    warn!("Unexpected complete port transfer message received");
-                    continue;
-                },
-            };
-            self.message_ports.insert(port_id, new_info);
+                _ => warn!("Unexpected complete port transfer message received"),
+            }
+            self.follow_port(port_id, before);
         }
 
         if !response.is_empty() {
             // Forward the buffered message-queue.
-            if let Some(ipc_sender) = self.message_port_routers.get(&router_id) {
-                if ipc_sender
+            if let Some(router) = self.message_port_routers.get(&router_id) {
+                if router
+                    .callback
                     .send(MessagePortMsg::CompleteTransfer(response))
                     .is_err()
                 {
@@ -2598,47 +2590,75 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn handle_reroute_messageport(&mut self, port_id: MessagePortId, task: PortMessageTask) {
+    fn handle_reroute_messageport(&mut self, port_id: MessagePortId, mut task: PortMessageTask) {
         let Some(info) = self.message_ports.get_mut(&port_id) else {
             return warn!(
                 "Constellation asked to re-route msg to unknown messageport {:?}",
                 port_id
             );
         };
-        match &mut info.state {
-            TransferState::Managed(router_id) | TransferState::CompletionInProgress(router_id) => {
-                // In both the managed and completion of a transfer case, we forward the message.
-                // Note that in both cases, if the port is transferred before the message is handled,
-                // it will be sent back here and buffered while the transfer is ongoing.
-                if let Some(ipc_sender) = self.message_port_routers.get(router_id) {
-                    let _ = ipc_sender.send(MessagePortMsg::NewTask(port_id, task));
-                } else {
-                    warn!("No message-port sender for {:?}", router_id);
-                }
-            },
-            TransferState::TransferInProgress(queue) => queue.push_back(task),
-            TransferState::CompletionFailed(queue) => queue.push_back(task),
-            TransferState::CompletionRequested(_, queue) => queue.push_back(task),
+        if let TransferState::Managed(router_id) | TransferState::CompletionInProgress(router_id) =
+            &info.state
+        {
+            // In both the managed and completion of a transfer case, we forward the message.
+            // Note that in both cases, if the port is transferred before the message is handled,
+            // it will be sent back here and buffered while the transfer is ongoing.
+            if let Some(router) = self.message_port_routers.get(router_id) {
+                let _ = router.callback.send(MessagePortMsg::NewTask(port_id, task));
+            } else {
+                warn!("No message-port sender for {:?}", router_id);
+            }
+            return;
+        }
+        let size = crate::posted_data::heap_size(&mut task.data);
+        self.port_rules.make_room(port_id, size);
+        self.empty_given_up_ports();
+        if let Err(reason) = self.port_rules.count_waiting(port_id, size) {
+            error!("Refused a message to a port from a page process: {reason}");
+            return;
+        }
+        let sender = self.port_rules.sender;
+        if let Some(info) = self.message_ports.get_mut(&port_id) &&
+            let Some(queue) = info.state.queue()
+        {
+            queue.push_back((sender, task));
+        }
+    }
+
+    fn empty_given_up_ports(&mut self) {
+        for (port_id, process) in std::mem::take(&mut self.port_rules.given_up) {
+            error!("Dropped what a process sent to a port, because too much from it waits");
+            if let Some(info) = self.message_ports.get_mut(&port_id) &&
+                let Some(queue) = info.state.queue()
+            {
+                queue.retain(|(sender, _)| *sender != Some(process));
+            }
         }
     }
 
     #[servo_tracing::instrument(skip_all)]
     fn handle_messageport_shipped(&mut self, port_id: MessagePortId) {
         if let Some(info) = self.message_ports.get_mut(&port_id) {
-            match info.state {
+            let before = info.state.router();
+            match &mut info.state {
                 TransferState::Managed(_) => {
                     // If shipped while managed, note the start of a transfer.
                     info.state = TransferState::TransferInProgress(VecDeque::new());
                 },
-                TransferState::CompletionInProgress(_) => {
+                TransferState::CompletionInProgress(router_id) => {
                     // If shipped while completion of a transfer was in progress,
                     // the completion failed.
                     // This will be followed by a MessagePortTransferFailed message,
                     // containing the buffer we previously sent.
-                    info.state = TransferState::CompletionFailed(VecDeque::new());
+                    info.state = TransferState::CompletionFailed(*router_id, VecDeque::new());
+                },
+                TransferState::CompletionRequested { failed, queue, .. } => {
+                    // The global that asked has sent it on before it got an answer.
+                    info.state = TransferState::CompletionFailed(*failed, std::mem::take(queue));
                 },
                 _ => warn!("Unexpected messageport shipped received"),
             }
+            self.follow_port(port_id, before);
         } else {
             warn!(
                 "Constellation asked to mark unknown messageport as shipped {:?}",
@@ -2650,14 +2670,30 @@ where
     fn handle_new_messageport_router(
         &mut self,
         router_id: MessagePortRouterId,
-        message_port_callbacks: GenericCallback<MessagePortMsg>,
+        callback: GenericCallback<MessagePortMsg>,
     ) {
-        self.message_port_routers
-            .insert(router_id, message_port_callbacks);
+        let router = MessagePortRouter {
+            callback,
+            ports: FxHashSet::default(),
+        };
+        self.message_port_routers.insert(router_id, router);
     }
 
+    /// The page or worker has closed.
     fn handle_remove_messageport_router(&mut self, router_id: MessagePortRouterId) {
-        self.message_port_routers.remove(&router_id);
+        let Some(router) = self.message_port_routers.remove(&router_id) else {
+            return;
+        };
+        for port_id in router.ports {
+            match self.message_ports.get(&port_id).map(|info| &info.state) {
+                Some(TransferState::Managed(_) | TransferState::CompletionInProgress(_)) => {
+                    self.message_ports.remove(&port_id);
+                    self.port_rules.close_port(port_id);
+                },
+                // The port is somewhere else, but this page had its messages, which are lost.
+                _ => self.take_back_messages(router_id, port_id, VecDeque::new()),
+            }
+        }
     }
 
     fn handle_new_messageport(&mut self, router_id: MessagePortRouterId, port_id: MessagePortId) {
@@ -2673,6 +2709,7 @@ where
                     entangled_with: None,
                 };
                 entry.insert(info);
+                self.follow_port(port_id, None);
             },
         }
     }
@@ -2709,7 +2746,7 @@ where
         // Note: If `port2` is some, then this is the first message
         // and `port1` is the initiatorPort, `port2` is the otherPort.
         // We can immediately remove the initiator.
-        let _ = self.message_ports.remove(&port1);
+        self.remove_port(port1);
 
         // Note: the none case is when otherPort sent this message
         // in response to completing its own local disentanglement.
@@ -2727,8 +2764,10 @@ where
                     // and if it has been transfered out by the time the message is received,
                     // it will be ignored,
                     // and disentanglement will be completed as part of the transfer.
-                    if let Some(ipc_sender) = self.message_port_routers.get(router_id) {
-                        let _ = ipc_sender.send(MessagePortMsg::CompleteDisentanglement(port2));
+                    if let Some(router) = self.message_port_routers.get(router_id) {
+                        let _ = router
+                            .callback
+                            .send(MessagePortMsg::CompleteDisentanglement(port2));
                     } else {
                         warn!("No message-port sender for {:?}", router_id);
                     }
@@ -2866,8 +2905,36 @@ where
         }
     }
 
+    /// Finds the pages that get a broadcast. The second part of the answer sends it to one of them.
     #[servo_tracing::instrument(skip_all)]
-    fn handle_broadcast_storage_event(
+    fn broadcast(
+        &self,
+        pipeline_id: PipelineId,
+        router_id: BroadcastChannelRouterId,
+        message: BroadcastChannelMsg,
+    ) -> (
+        Vec<GenericCallback<BroadcastChannelMsg>>,
+        impl Fn(GenericCallback<BroadcastChannelMsg>) + Send + 'static + use<STF, SWF>,
+    ) {
+        let mut receivers = vec![];
+        if self
+            .check_origin_against_pipeline(&pipeline_id, &message.origin)
+            .is_ok()
+        {
+            receivers = self.broadcast_channels.receivers(router_id, &message);
+        }
+        let send = move |receiver: GenericCallback<BroadcastChannelMsg>| {
+            if receiver.send(message.clone()).is_err() {
+                warn!("Failed to broadcast message to a router");
+            }
+        };
+        (receivers, send)
+    }
+
+    /// Finds the pages that get a storage event. The second part of the answer sends it to one of
+    /// them.
+    #[servo_tracing::instrument(skip_all)]
+    fn storage_event(
         &self,
         pipeline_id: PipelineId,
         storage: WebStorageType,
@@ -2875,66 +2942,57 @@ where
         key: Option<String>,
         old_value: Option<String>,
         new_value: Option<String>,
+    ) -> (
+        Vec<(PipelineId, GenericSender<ScriptThreadMessage>)>,
+        impl Fn((PipelineId, GenericSender<ScriptThreadMessage>)) + Send + 'static + use<STF, SWF>,
     ) {
         let origin = url.origin();
-        let Some(source_pipeline) = self.pipelines.get(&pipeline_id) else {
-            warn!("Received storage event broadcast request from closed pipeline.");
-            return;
-        };
-
-        if source_pipeline.url.origin() != origin {
-            return warn!(
-                "Attempt to broadcast storage event from an origin not matching the source pipeline origin."
-            );
+        let source = self
+            .pipelines
+            .get(&pipeline_id)
+            .filter(|source| source.url.origin() == origin);
+        if source.is_none() {
+            warn!("A storage event is from a closed page, or not from the origin of the page.");
         }
-
-        let interested = match self
+        let receivers = self
             .pipeline_interests
             .get(&ConstellationInterest::StorageEvent)
-        {
-            Some(set) => set,
-            None => return,
-        }
-        .iter()
-        .filter_map(|interested_id| self.pipelines.get(interested_id));
-
-        for pipeline in interested {
-            // A sandboxed page has the address of its site, but not its origin.
-            if pipeline.id == pipeline_id ||
-                pipeline.url.origin() != origin ||
-                !pipeline.event_loop.site().may_act_as(&origin)
-            {
-                continue;
-            }
-
-            // https://html.spec.whatwg.org/multipage/#concept-storage-broadcast
-            // "Step 3. Let remoteStorages be all Storage objects excluding storage whose:
-            // type is storage's type
-            // relevant settings object's origin is same origin with storage's relevant settings object's origin
-            // and, if type is "session", whose relevant settings object's associated Document's
-            // node navigable's traversable navigable is thisDocument's node navigable's
-            // traversable navigable."
-            if storage == WebStorageType::Session &&
-                pipeline.webview_id != source_pipeline.webview_id
-            {
-                continue;
-            }
-
-            let msg = ScriptThreadMessage::DispatchStorageEvent(
-                pipeline.id,
+            .into_iter()
+            .flatten()
+            .filter_map(|interested_id| self.pipelines.get(interested_id))
+            .filter(|pipeline| {
+                // https://html.spec.whatwg.org/multipage/#concept-storage-broadcast
+                // "Step 3. Let remoteStorages be all Storage objects excluding storage whose:
+                // type is storage's type
+                // relevant settings object's origin is same origin with storage's relevant settings object's origin
+                // and, if type is "session", whose relevant settings object's associated Document's
+                // node navigable's traversable navigable is thisDocument's node navigable's
+                // traversable navigable."
+                source.is_some_and(|source| {
+                    pipeline.id != pipeline_id &&
+                        pipeline.url.origin() == origin &&
+                        // A sandboxed page has the address of its site, but not its origin.
+                        pipeline.event_loop.site().may_act_as(&origin) &&
+                        (storage != WebStorageType::Session ||
+                            pipeline.webview_id == source.webview_id)
+                })
+            })
+            .map(|pipeline| (pipeline.id, pipeline.event_loop.sender()))
+            .collect();
+        let send = move |(id, page): (PipelineId, GenericSender<ScriptThreadMessage>)| {
+            let message = ScriptThreadMessage::DispatchStorageEvent(
+                id,
                 storage,
                 url.clone(),
                 key.clone(),
                 old_value.clone(),
                 new_value.clone(),
             );
-            if let Err(err) = pipeline.event_loop.send(msg) {
-                warn!(
-                    "{}: Failed to broadcast storage event to pipeline ({:?}).",
-                    pipeline.id, err
-                );
+            if let Err(error) = page.send(message) {
+                warn!("{id}: Failed to broadcast storage event to pipeline ({error:?}).");
             }
-        }
+        };
+        (receivers, send)
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -3266,6 +3324,8 @@ where
         let Some(pipeline) = self.pipelines.remove(&pipeline_id) else {
             return;
         };
+        // Hacked processes can say this about a page that wasn't closed.
+        self.pages_changed = true;
 
         pipeline.event_loop.given_loads().forget(pipeline_id);
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
@@ -3357,7 +3417,7 @@ where
 
         // First close everything, so that the crash page can't end up in the old event loop.
         for pipeline_id in crashed_pipelines {
-            let Some(load_data) = self.refresh_load_data(pipeline_id) else {
+            let Some(closed) = self.closed_page(pipeline_id) else {
                 // This frame has just been closed together with the page around it.
                 continue;
             };
@@ -3372,7 +3432,7 @@ where
             if let Some(webview) = self.webviews.get_mut(&webview_id) {
                 webview.session_history.replace_reloader(
                     NeedsToReload::No(pipeline_id),
-                    NeedsToReload::Yes(pipeline_id, load_data),
+                    NeedsToReload::Yes(pipeline_id, closed),
                 );
             }
         }
@@ -3419,8 +3479,8 @@ where
         let replace = open_page
             .filter(is_crashed)
             .and_then(|open_page| {
-                let load_data = self.refresh_load_data(open_page)?;
-                Some(NeedsToReload::Yes(open_page, load_data))
+                let closed = self.closed_page(open_page)?;
+                Some(NeedsToReload::Yes(open_page, closed))
             })
             .or_else(|| change.replace.clone());
 
@@ -4064,7 +4124,11 @@ where
             return error!("{new_pipeline_id}: The id for a new frame's page is taken");
         }
         let (script_sender, parent_browsing_context_id) =
-            match self.pipelines.get(&parent_pipeline_id) {
+            match self
+                .pipelines
+                .get(&parent_pipeline_id)
+                .filter(|pipeline| !pipeline.is_closing)
+            {
                 Some(pipeline) => (pipeline.event_loop.clone(), pipeline.browsing_context_id),
                 None => {
                     return warn!(
@@ -4169,7 +4233,11 @@ where
         let new_browsing_context_id = BrowsingContextId::from(new_webview_id);
 
         let (script_sender, opener_browsing_context_id) =
-            match self.pipelines.get(&opener_pipeline_id) {
+            match self
+                .pipelines
+                .get(&opener_pipeline_id)
+                .filter(|pipeline| !pipeline.is_closing)
+            {
                 Some(pipeline) => {
                     self.claims.add_new_tab(
                         pipeline.event_loop.id(),
@@ -4240,6 +4308,7 @@ where
             .get(&opener_webview_id)
             .map_or(Theme::Light, |webview| webview.theme());
         new_webview.set_theme(opener_theme);
+        new_webview.popup_sandboxing_flags = sandboxing_flags;
 
         // Per <https://html.spec.whatwg.org/multipage/#initialize-the-navigable>
         // we want to set the session history entry directly instead of adding
@@ -4710,6 +4779,14 @@ where
             },
         };
 
+        if self.get_activity(source_id) != DocumentActivity::FullyActive {
+            // Disregard this load if the navigating pipeline is not actually
+            // active. This could be caused by a delayed navigation (eg. from
+            // a timer) or a race between multiple navigations (such as an
+            // onclick handler on an anchor element).
+            return None;
+        }
+
         load_data.inherited_upgrade_insecure_navigations_set = upgrade_insecure_navigations_set;
 
         #[cfg(feature = "devtools")]
@@ -4741,14 +4818,6 @@ where
                     })
                 {
                     // id that sent load msg is being changed already; abort
-                    return None;
-                }
-
-                if self.get_activity(source_id) == DocumentActivity::Inactive {
-                    // Disregard this load if the navigating pipeline is not actually
-                    // active. This could be caused by a delayed navigation (eg. from
-                    // a timer) or a race between multiple navigations (such as an
-                    // onclick handler on an anchor element).
                     return None;
                 }
 
@@ -5068,10 +5137,10 @@ where
         let pipelines_awaiting_activation: FxHashSet<_> = browsing_context_changes
             .drain()
             .filter_map(|(browsing_context_id, mut pipeline_reloader)| {
-                if let NeedsToReload::Yes(pipeline_id, ref mut load_data) = pipeline_reloader &&
+                if let NeedsToReload::Yes(pipeline_id, ref mut closed) = pipeline_reloader &&
                     let Some(url) = url_to_load.get(&pipeline_id)
                 {
-                    change_address(load_data, url.clone());
+                    closed.url = url.clone();
                 }
                 self.activate_history_entry_in_browsing_context(
                     browsing_context_id,
@@ -5210,7 +5279,9 @@ where
     ) -> Option<PipelineId> {
         let new_pipeline_id = match new_reloader {
             NeedsToReload::No(pipeline_id) => pipeline_id,
-            NeedsToReload::Yes(pipeline_id, mut load_data) => {
+            NeedsToReload::Yes(pipeline_id, closed) => {
+                let mut load_data = LoadData::clone(&closed.load_data);
+                change_address(&mut load_data, closed.url.clone());
                 debug!(
                     "{}: Reloading document {}",
                     browsing_context_id, pipeline_id,
@@ -5249,6 +5320,7 @@ where
                     None => None,
                 };
                 let new_pipeline_id = PipelineId::new();
+                let sandboxing_flags = load_data.creation_sandboxing_flag_set;
                 if parent_pipeline_id.is_none() {
                     // Report the navigation before creating the pipeline.
                     self.send_webdriver_load_status(
@@ -5263,11 +5335,11 @@ where
                     parent_pipeline_id,
                     opener,
                     viewport_details,
-                    load_data.clone(),
+                    load_data,
                     is_private,
                     // The rest of the original parameters isn't kept.
                     TargetSnapshotParams {
-                        sandboxing_flags: load_data.creation_sandboxing_flag_set,
+                        sandboxing_flags,
                         ..Default::default()
                     },
                     None,
@@ -5281,7 +5353,7 @@ where
                     webview_id,
                     browsing_context_id,
                     new_pipeline_id,
-                    replace: Some(NeedsToReload::Yes(pipeline_id, load_data)),
+                    replace: Some(NeedsToReload::Yes(pipeline_id, closed)),
                     // Browsing context must exist at this point.
                     new_browsing_context_info: None,
                     viewport_details,
@@ -5905,122 +5977,35 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
-    fn notify_history_changed(&self, webview_id: WebViewId) {
-        // Send a flat projection of the history to embedder.
-        // The final vector is a concatenation of the URLs of the past
-        // entries, the current entry and the future entries.
-        // URLs of inner frames are ignored and replaced with the URL
-        // of the parent.
-
-        let session_history = match self.webviews.get(&webview_id) {
-            Some(webview) => &webview.session_history,
-            None => {
-                return warn!(
-                    "{}: Session history does not exist for browsing context",
-                    webview_id
-                );
-            },
-        };
-
-        let browsing_context_id = BrowsingContextId::from(webview_id);
-        let Some(browsing_context) = self.browsing_contexts.get(&browsing_context_id) else {
-            return warn!("notify_history_changed error after top-level browsing context closed.");
-        };
-
-        let current_url = match self.pipelines.get(&browsing_context.pipeline_id) {
-            Some(pipeline) => pipeline.url.clone(),
-            None => {
-                return warn!("{}: Refresh after closure", browsing_context.pipeline_id);
-            },
-        };
-
-        // If URL was ignored, use the URL of the previous SessionHistoryEntry, which
-        // is the URL of the parent browsing context.
-        let resolve_url_future =
-            |previous_url: &mut ServoUrl, diff: &SessionHistoryDiff| match *diff {
-                SessionHistoryDiff::BrowsingContext {
-                    browsing_context_id,
-                    ref new_reloader,
-                    ..
-                } => {
-                    if browsing_context_id == webview_id {
-                        let url = match *new_reloader {
-                            NeedsToReload::No(pipeline_id) => {
-                                match self.pipelines.get(&pipeline_id) {
-                                    Some(pipeline) => pipeline.url.clone(),
-                                    None => previous_url.clone(),
-                                }
-                            },
-                            NeedsToReload::Yes(_, ref load_data) => load_data.url.clone(),
-                        };
-                        *previous_url = url.clone();
-                        Some(url)
-                    } else {
-                        Some(previous_url.clone())
-                    }
-                },
-                SessionHistoryDiff::Hash { ref new_url, .. } => {
-                    *previous_url = new_url.clone();
-                    Some(new_url.clone())
-                },
-                _ => Some(previous_url.clone()),
-            };
-
-        let resolve_url_past = |previous_url: &mut ServoUrl, diff: &SessionHistoryDiff| match *diff
-        {
-            SessionHistoryDiff::BrowsingContext {
-                browsing_context_id,
-                ref old_reloader,
-                ..
-            } => {
-                if browsing_context_id == webview_id {
-                    let url = match *old_reloader {
-                        NeedsToReload::No(pipeline_id) => match self.pipelines.get(&pipeline_id) {
-                            Some(pipeline) => pipeline.url.clone(),
-                            None => previous_url.clone(),
-                        },
-                        NeedsToReload::Yes(_, ref load_data) => load_data.url.clone(),
-                    };
-                    *previous_url = url.clone();
-                    Some(url)
-                } else {
-                    Some(previous_url.clone())
-                }
-            },
-            SessionHistoryDiff::Hash { ref old_url, .. } => {
-                *previous_url = old_url.clone();
-                Some(old_url.clone())
-            },
-            _ => Some(previous_url.clone()),
-        };
-
-        let mut entries: Vec<ServoUrl> = session_history
-            .past
-            .iter()
-            .rev()
-            .scan(current_url.clone(), &resolve_url_past)
-            .collect();
-
-        entries.reverse();
-
-        let current_index = entries.len();
-
-        entries.push(current_url.clone());
-
-        entries.extend(
-            session_history
-                .future
-                .iter()
-                .rev()
-                .scan(current_url, &resolve_url_future),
-        );
+    fn notify_history_changed(&mut self, webview_id: WebViewId) {
         // First, so that the window never has a new address with an old title.
         self.notify_title(webview_id);
+
+        let tab = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id));
+        let Some(page) = tab.and_then(|tab| self.pipelines.get(&tab.pipeline_id)) else {
+            return warn!("{webview_id}: The history changed after the page closed");
+        };
+        let Some(webview) = self.webviews.get_mut(&webview_id) else {
+            return warn!("{webview_id}: The history changed after the tab closed");
+        };
+        let history = &webview.session_history;
+        let shown = (page.url.clone(), history.past.len(), history.future.len());
+        if webview.shown_history.as_ref() == Some(&shown) {
+            return;
+        }
+        webview.shown_history = Some(shown.clone());
+
+        // The window copies all of this each time, and pages can change the history very often. It
+        // only uses the current address, and how many entries there are before and after it.
+        let (url, past, future) = shown;
+        let blank = ServoUrl::parse("about:blank").expect("this address is valid");
+        let mut entries = vec![blank; past + 1 + future];
+        entries[past] = url;
         self.constellation_to_embedder_proxy
             .send(ConstellationToEmbedderMsg::HistoryChanged(
-                webview_id,
-                entries,
-                current_index,
+                webview_id, entries, past,
             ));
     }
 
@@ -6059,6 +6044,14 @@ where
             self.unload_document(old_pipeline_id);
         }
 
+        // Nobody sees a frame of a page that is only in the history, so it gets no entry there.
+        let is_shown = self.get_activity(change.new_pipeline_id) == DocumentActivity::FullyActive;
+        let replace = change.replace.or_else(|| {
+            old_pipeline_id
+                .filter(|_| !is_shown)
+                .map(NeedsToReload::No)
+        });
+
         let Some(webview) = self.webviews.get_mut(&change.webview_id) else {
             return warn!("Ignoring history change in non-existent WebView ({webview_id:?}).");
         };
@@ -6085,9 +6078,7 @@ where
             },
             Some(old_pipeline_id) => {
                 // Deactivate the old pipeline, and activate the new one.
-                let (pipelines_to_close, states_to_close) = if let Some(replace_reloader) =
-                    change.replace
-                {
+                let (pipelines_to_close, states_to_close) = if let Some(replace_reloader) = replace {
                     self.replace_in_history(
                         change.webview_id,
                         change.browsing_context_id,
@@ -6178,17 +6169,17 @@ where
         replaced: &NeedsToReload,
         new_pipeline_id: PipelineId,
     ) {
-        let (load_data, state) = match replaced {
+        let (closed, state) = match replaced {
             NeedsToReload::No(pipeline_id) => (
-                self.refresh_load_data(*pipeline_id),
+                self.closed_page(*pipeline_id),
                 self.pipelines
                     .get(pipeline_id)
                     .and_then(|pipeline| pipeline.history_state_id),
             ),
-            NeedsToReload::Yes(_, load_data) => (Some(load_data.clone()), None),
+            NeedsToReload::Yes(_, closed) => (Some(closed.clone()), None),
         };
-        let (Some(load_data), Some(new_pipeline), Some(webview)) = (
-            load_data,
+        let (Some(closed), Some(new_pipeline), Some(webview)) = (
+            closed,
             self.pipelines.get(&new_pipeline_id),
             self.webviews.get_mut(&webview_id),
         ) else {
@@ -6198,10 +6189,14 @@ where
         // A page that was loaded again keeps all of its entries. If the server sent the browser on
         // to another address, it's another page:
         // <https://html.spec.whatwg.org/multipage/#create-navigation-params-by-fetching>
+        // It's also another page if one of them is in a sandbox. Then it has the address of its
+        // site, but not its origin, and mustn't exchange anything with the site's own pages.
         let is_loaded_again = (replaced.alive_pipeline_id().is_none() ||
             new_pipeline.load_data.reload_navigation) &&
             new_pipeline.load_data.crash.is_none() &&
-            new_pipeline.url.is_equal_excluding_fragments(&load_data.url);
+            new_pipeline.url.is_equal_excluding_fragments(&closed.url) &&
+            !closed.is_sandboxed &&
+            !is_page_sandboxed(new_pipeline);
 
         let history = &mut webview.session_history;
         let mut states = history.history_states();
@@ -6209,7 +6204,7 @@ where
         if is_loaded_again {
             history.replace_reloader(replaced.clone(), NeedsToReload::No(new_pipeline_id));
         } else {
-            history.replace_document(browsing_context_id, replaced, &load_data, new_pipeline_id);
+            history.replace_document(browsing_context_id, replaced, &closed, new_pipeline_id);
         }
         let unused: Vec<_> = states
             .difference(&history.history_states())
@@ -6312,11 +6307,11 @@ where
 
         let mut dead_pipelines = vec![];
         for evicted_id in pipelines_to_evict {
-            let Some(load_data) = self.refresh_load_data(evicted_id) else {
+            let Some(closed) = self.closed_page(evicted_id) else {
                 continue;
             };
 
-            dead_pipelines.push((evicted_id, NeedsToReload::Yes(evicted_id, load_data)));
+            dead_pipelines.push((evicted_id, NeedsToReload::Yes(evicted_id, closed)));
             self.close_pipeline(evicted_id, DiscardBrowsingContext::No);
         }
 
@@ -6662,17 +6657,27 @@ where
         })
     }
 
+    /// What the history keeps of a page that is about to be closed.
+    fn closed_page(&self, pipeline_id: PipelineId) -> Option<ClosedPage> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        Some(ClosedPage {
+            load_data: Arc::new(pipeline.load_data.clone()),
+            url: pipeline.url.clone(),
+            is_sandboxed: is_page_sandboxed(pipeline),
+        })
+    }
+
     // Discard the pipeline for a given document, udpdate the joint session history.
     #[servo_tracing::instrument(skip_all)]
     fn handle_discard_document(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
-        let Some(load_data) = self.refresh_load_data(pipeline_id) else {
+        let Some(closed) = self.closed_page(pipeline_id) else {
             return warn!("{}: Discarding closed pipeline", pipeline_id);
         };
         match self.webviews.get_mut(&webview_id) {
             Some(webview) => {
                 webview.session_history.replace_reloader(
                     NeedsToReload::No(pipeline_id),
-                    NeedsToReload::Yes(pipeline_id, load_data),
+                    NeedsToReload::Yes(pipeline_id, closed),
                 );
             },
             None => {
@@ -6732,9 +6737,11 @@ where
 
         // Note, we don't remove the pipeline now, we wait for the message to come back from
         // the pipeline.
-        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
+        let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
             return warn!("fn close_pipeline: {pipeline_id}: Closing twice");
         };
+        pipeline.is_closing = true;
+        self.pages_changed = true;
 
         // Inform script and paint that this pipeline has exited.
         if !pipeline.send_exit_message_to_script(dbc) {
@@ -7034,6 +7041,11 @@ where
             }
         }
     }
+}
+
+/// Whether the page has an origin of its own, although it has the address of its site.
+fn is_page_sandboxed(page: &Pipeline) -> bool {
+    is_sandboxed(&page.load_data) || page.event_loop.given_loads().is_sandboxed(page.id)
 }
 
 /// Cuts off the end of a text that a page process sent.

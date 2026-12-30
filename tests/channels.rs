@@ -8,6 +8,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ipc_channel::TryRecvError;
 use ipc_channel::ipc::{
     self, IpcBytesReceiver, IpcBytesSender, IpcMessage, IpcOneShotServer, IpcReceiver, IpcSender,
     IpcSharedMemory,
@@ -38,6 +39,25 @@ fn assert_router_works() {
     let receiver = ROUTER.route_ipc_receiver_to_new_crossbeam_receiver(receiver);
     sender.send(7).unwrap();
     assert_eq!(receiver.recv_timeout(LONG), Ok(7));
+}
+
+/// A process has only so many mappings and files, and a page can send the browser a lot of memory.
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn copies_of_shared_memory_share_one_mapping() {
+    let (sender, receiver) = ipc::channel().unwrap();
+    sender
+        .send(IpcSharedMemory::from_bytes(&[3; 5000]))
+        .unwrap();
+    let memory = receiver.recv().unwrap();
+    let copies = [&memory; 100].map(IpcSharedMemory::clone);
+    for copy in copies {
+        assert_eq!(copy.as_ptr(), memory.as_ptr());
+        // The receiver gets the memory, and the copy here stays.
+        sender.send(copy.clone()).unwrap();
+        assert_eq!(receiver.recv().unwrap(), memory);
+        assert_eq!(copy[..], [3; 5000]);
+    }
 }
 
 /// Fails if it takes too long, instead of waiting forever.
@@ -318,7 +338,7 @@ fn only_the_right_process_is_accepted() {
     thread::sleep(Duration::from_secs(1));
     let mut process = page_command(&token).spawn().unwrap();
     let id = process.id();
-    let (_, page) = soon(move || server.accept_from(id).unwrap());
+    let (_, page) = soon(move || server.accept_from(id, || true).unwrap());
     assert_eq!(page.process_id, id);
     page.messages.send((0, text(0, 1))).unwrap();
     page.start.send(()).unwrap();
@@ -435,6 +455,54 @@ fn a_process_that_never_reads_is_cut_off() {
     process.wait().unwrap();
 }
 
+/// Each channel stays below its own limit here.
+#[test]
+fn the_fullest_of_many_channels_is_cut_off() {
+    // The other tests would count too, so this one gets a process of its own.
+    const ALONE: &str = "RUSTYBROWSER_TEST_ALONE";
+    if std::env::var_os(ALONE).is_none() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["the_fullest_of_many_channels_is_cut_off", "--exact"])
+            .env(ALONE, "1");
+        assert!(soon(move || command.status().unwrap()).success());
+        return;
+    }
+    ipc::never_wait_for_other_processes();
+    // Clones count each time, but share their memory.
+    let memory = IpcSharedMemory::from_byte(0, 32 << 20);
+    let (mut processes, pages): (Vec<_>, Vec<_>) = (0..5).map(|_| start_page()).unzip();
+    let send = |page: usize, load| pages[page].messages.send((0, load));
+    let mut waiting = Vec::new();
+    for page in 0..5 {
+        // The system has some space of its own.
+        while {
+            send(page, text(0, 1)).unwrap();
+            ipc::waiting_after_last_send().bytes() == 0
+        } {}
+        waiting.push(ipc::waiting_after_last_send());
+    }
+
+    // In total, 15 times 32 MB.
+    for (page, count) in [4, 3, 3, 3, 2].into_iter().enumerate() {
+        for _ in 0..count {
+            send(page, Load::Memory(memory.clone())).unwrap();
+        }
+    }
+    assert!(waiting.iter().all(|waiting| waiting.bytes() > 64 << 20));
+    send(4, Load::Memory(memory.clone())).unwrap();
+    assert_eq!(waiting[0].bytes(), 0);
+    assert!(send(0, text(0, 1)).is_err());
+    for page in 1..5 {
+        send(page, text(0, 1)).unwrap();
+    }
+
+    for process in &mut processes {
+        process.kill().unwrap();
+        process.wait().unwrap();
+    }
+}
+
 /// Within the browser process, sending has to wait, or a page that asks for a lot could cut off
 /// the browser's own channels.
 #[test]
@@ -451,6 +519,36 @@ fn nothing_is_lost_within_a_process() {
     soon(move || {
         for number in 0..COUNT {
             assert_eq!(receiver.recv().unwrap().0, number);
+        }
+    });
+    sending.join().unwrap();
+}
+
+/// On Windows, a message can arrive just when the time is up, before the read is cancelled.
+#[test]
+fn nothing_is_lost_when_the_time_is_up() {
+    const COUNT: u32 = 10_000;
+    let (sender, receiver) = ipc::channel().unwrap();
+    let sending = thread::spawn(move || {
+        for number in 0..COUNT {
+            sender.send(number).unwrap();
+            if number % 25 == 0 {
+                // Unlike `sleep`, this ends with the same tick of the clock as the wait below. A
+                // tick can take 16 ms.
+                thread::park_timeout(Duration::from_millis(1));
+            }
+        }
+    });
+    soon(move || {
+        for number in 0..COUNT {
+            let received = loop {
+                // Windows only waits for whole milliseconds, and a part of the first is over.
+                match receiver.try_recv_timeout(Duration::from_millis(2)) {
+                    Err(TryRecvError::Empty) => {}
+                    result => break result.unwrap(),
+                }
+            };
+            assert_eq!(received, number);
         }
     });
     sending.join().unwrap();
@@ -635,6 +733,30 @@ mod raw_messages {
             send(&socket, &message, &[file.as_raw_fd()]);
             assert!(receiver.recv().is_err());
         }
+    }
+
+    /// A page can seal memory after the browser has mapped it, so that the next page can't.
+    #[test]
+    fn memory_that_cant_be_mapped_leaves_the_channel_open() {
+        let (sender, receiver, socket) = channel_with_socket::<IpcSharedMemory>();
+        let (memories, received) = mpsc::channel();
+        ROUTER.add_typed_route(
+            receiver,
+            Box::new(move |memory| memories.send(memory).unwrap()),
+        );
+        let file = memory_file(libc::MFD_ALLOW_SEALING, 0);
+        File::from(file.try_clone().unwrap())
+            .write_all(&[3; 10_000])
+            .unwrap();
+        // SAFETY: the call only takes numbers.
+        let sealed =
+            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) };
+        assert_eq!(sealed, 0);
+        let message = [&1usize.to_ne_bytes()[..], &[0]].concat();
+        send(&socket, &message, &[file.as_raw_fd()]);
+        sender.send(IpcSharedMemory::from_byte(4, 9)).unwrap();
+        let memory = received.recv_timeout(LONG).unwrap().unwrap();
+        assert_eq!(*memory, [4; 9]);
     }
 
     /// A file can say that it is large without taking any space, but a copy of it does.

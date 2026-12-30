@@ -325,9 +325,6 @@ version = "0.26"
 features = ["logging"]
 default-features = false
 
-[dependencies.tokio-stream]
-version = "0.1"
-
 [dependencies.tokio-util]
 version = "0.7.18"
 features = [

@@ -293,7 +293,8 @@ fn request_init_from_request(request: NetTraitsRequest, global: &GlobalScope) ->
     .parser_metadata(request.parser_metadata)
     .initiator(request.initiator)
     .client(global.request_client(None))
-    .response_tainting(request.response_tainting);
+    .response_tainting(request.response_tainting)
+    .keep_alive(request.keep_alive);
     builder.id = request.id;
     builder.reload_navigation = request.reload_navigation;
     builder.history_navigation = request.history_navigation;

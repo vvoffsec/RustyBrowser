@@ -34,6 +34,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::encoding::textdecoderstream::TextDecoderStream;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::globalscope::listeners::BlobResult;
 use crate::dom::promise::Promise;
 use crate::dom::stream::readablestream::{ReadableStream, pipe_through};
 
@@ -339,11 +340,8 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
     fn Text(&self, cx: &mut CurrentRealm) -> RootedPromise {
         let global = self.global();
         let p = Promise::new_in_realm(cx);
-        let id = self.get_blob_url_id();
-        global.read_file_async(
-            id,
-            &p,
-            Box::new(|cx, promise, bytes| match bytes {
+        let resolve = |cx: &mut JSContext, promise: &RootedPromise, bytes: Fallible<Vec<u8>>| {
+            match bytes {
                 Ok(b) => {
                     let (text, _) = UTF_8.decode_with_bom_removal(&b);
                     let text = DOMString::from(text);
@@ -352,8 +350,12 @@ impl BlobMethods<crate::DomTypeHolder> for Blob {
                 Err(e) => {
                     promise.reject_error(cx, e);
                 },
-            }),
-        );
+            }
+        };
+        match global.get_blob_bytes_or_file_id(&self.blob_id) {
+            BlobResult::Bytes(bytes) => resolve(cx, &p, Ok(bytes)),
+            BlobResult::File(id, _) => global.read_file_async(id, &p, Box::new(resolve)),
+        }
         p
     }
 

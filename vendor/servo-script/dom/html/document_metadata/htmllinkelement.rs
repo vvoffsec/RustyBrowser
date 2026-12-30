@@ -190,7 +190,15 @@ impl HTMLLinkElement {
                 &old_stylesheet,
             );
         }
+        // The object that a page got for the old sheet keeps the old rules.
+        self.clean_stylesheet_ownership();
         owner.add_owned_stylesheet(no_gc, self.upcast(), new_stylesheet);
+    }
+
+    pub(crate) fn set_origin_clean(&self, cx: &mut JSContext, origin_clean: bool) {
+        if let Some(stylesheet) = self.get_cssom_stylesheet(cx) {
+            stylesheet.set_origin_clean(origin_clean);
+        }
     }
 
     pub(crate) fn get_stylesheet(&self) -> Option<Arc<Stylesheet>> {
@@ -274,7 +282,7 @@ impl VirtualMethods for HTMLLinkElement {
         }
 
         let node = self.upcast::<Node>();
-        if !node.is_connected() {
+        if !node.is_connected() || !self.is_in_tab() {
             return;
         }
 
@@ -466,12 +474,13 @@ impl VirtualMethods for HTMLLinkElement {
 
         let element = self.upcast::<Element>();
         let href = element.get_attribute_string_value(&local_name!("href"));
+        let is_connected = context.tree_connected && self.is_in_tab();
 
-        if context.tree_connected && self.relations.get().contains(LinkRelations::ICON) {
+        if is_connected && self.relations.get().contains(LinkRelations::ICON) {
             self.owner_document().set_ever_had_favicon_link(true);
         }
 
-        if context.tree_connected &&
+        if is_connected &&
             (href.as_ref().is_some_and(|x| !x.is_empty()) ||
                 element.has_attribute(&local_name!("imagesrcset")))
         {
@@ -518,6 +527,12 @@ impl VirtualMethods for HTMLLinkElement {
 }
 
 impl HTMLLinkElement {
+    /// Links in other documents load nothing. HTML from a script is first in such a document, which
+    /// has no rules.
+    fn is_in_tab(&self) -> bool {
+        self.owner_document().browsing_context().is_some()
+    }
+
     fn compute_destination_for_attribute(&self) -> Option<Destination> {
         // Let destination be the result of translating the keyword
         // representing the state of el's as attribute.
@@ -763,6 +778,7 @@ impl HTMLLinkElement {
             link_url,
             cors_setting,
             integrity_metadata,
+            true,
         );
     }
 
@@ -1083,12 +1099,6 @@ impl StylesheetOwner for HTMLLinkElement {
         }
 
         ReferrerPolicy::EmptyString
-    }
-
-    fn set_origin_clean(&self, cx: &mut js::context::JSContext, origin_clean: bool) {
-        if let Some(stylesheet) = self.get_cssom_stylesheet(cx) {
-            stylesheet.set_origin_clean(origin_clean);
-        }
     }
 }
 

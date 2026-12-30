@@ -168,14 +168,8 @@ pub fn spawn_multiprocess(
     let mut child_process = process::Command::new(path_to_self);
     setup_common(&mut child_process, token);
 
-    #[allow(clippy::zombie_processes)]
-    let child =
-        spawn_with_log(child_process)?;
-
-    let (_receiver, sender) = server.accept_from(child.id())?;
-    sender.send(content)?;
-
-    Ok(crate::process_manager::Process::Unsandboxed(child))
+    let child = spawn_with_log(child_process)?;
+    crate::process_manager::Process::Unsandboxed(child).start(server, content)
 }
 
 #[cfg(all(
@@ -218,14 +212,13 @@ pub fn spawn_multiprocess(
 
     // If there is a sandbox, use the `gaol` API to create the child process.
     let process = if content.opts().sandbox {
-        let mut command = sandbox::Command::me().expect("Failed to get current sandbox.");
+        let mut command = sandbox::Command::me()?;
         setup_common(&mut command, token);
 
         let profile = content_process_sandbox_profile();
         crate::process_manager::Process::Sandboxed(
             Sandbox::new(profile)
-                .start(&mut command)
-                .expect("Failed to start sandboxed child process!")
+                .start(&mut command)?
                 .pid as u32,
         )
     } else {
@@ -238,10 +231,7 @@ pub fn spawn_multiprocess(
         )
     };
 
-    let (_receiver, sender) = server.accept_from(process.pid())?;
-    sender.send(content)?;
-
-    Ok(process)
+    process.start(server, content)
 }
 
 #[cfg(target_os = "ios")]

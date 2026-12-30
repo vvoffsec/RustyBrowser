@@ -16,13 +16,16 @@ use std::sync::{Arc, Mutex};
 
 use http::header::{
     CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
-    HeaderName, REFERRER_POLICY, SET_COOKIE, TRANSFER_ENCODING, X_CONTENT_TYPE_OPTIONS,
+    HeaderName, HeaderValue, REFERRER_POLICY, SET_COOKIE, TRANSFER_ENCODING,
+    X_CONTENT_TYPE_OPTIONS,
 };
+use mime::Mime;
 use net_traits::fetch::headers::{
-    determine_nosniff, extract_mime_type_as_mime, get_decode_and_split_header_name,
+    determine_nosniff, extract_mime_type_as_dataurl_mime, extract_mime_type_as_mime,
+    get_decode_and_split_header_name,
 };
 use net_traits::http_status::HttpStatus;
-use net_traits::mime_classifier::{ApacheBugFlag, MimeClassifier, NoSniffFlag};
+use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
 use net_traits::request::{Destination, RequestId, RequestMode};
 use net_traits::{
     FetchMetadata, FetchResponseMsg, FilteredMetadata, LoadContext, Metadata, NetworkError,
@@ -148,6 +151,8 @@ impl AnswerFilter {
             State::Open => vec![message],
             State::Waiting => match message {
                 FetchResponseMsg::ProcessResponse(id, Ok(metadata)) => self.start(id, metadata),
+                // The network code has refused the answer, so nobody gets its body.
+                FetchResponseMsg::ProcessResponseChunk(..) => vec![],
                 message => vec![message],
             },
             State::Undecided { length, body, .. } => match message {
@@ -195,7 +200,7 @@ impl AnswerFilter {
                 }
                 return vec![FetchResponseMsg::ProcessResponse(id, Ok(metadata))];
             }
-            show_unknown_as_text(answer);
+            clean_type(answer);
         }
         if !from_other_site || self.mode != RequestMode::NoCors {
             self.state = State::Open;
@@ -210,6 +215,13 @@ impl AnswerFilter {
             .map_or(&no_headers, |headers| &headers.0);
         // Where another site sends people can hold a secret, such as a sign-in code.
         if answer.status.in_range(300..=399) || is_only_for_its_site(headers) {
+            return self.block(id);
+        }
+        // Read as a style sheet, nearly any text gives something that the page can see.
+        if self.destination == Destination::Style
+            && !extract_mime_type_as_mime(headers)
+                .is_some_and(|type_| MimeClassifier::is_css(&type_))
+        {
             return self.block(id);
         }
         let partial = answer.status.in_range(206..=206);
@@ -390,13 +402,26 @@ fn is_download(answer: &Metadata) -> bool {
         })
 }
 
-/// With `nosniff`, a server asks not to guess that something is a page. Servo's page code guesses
-/// anyway if there's no clear type, but it never takes text for a page.
-fn show_unknown_as_text(answer: &mut Metadata) {
-    let nosniff = answer
-        .headers
-        .as_ref()
-        .is_some_and(|headers| determine_nosniff(&headers.0));
+/// Servo's page code guesses that something is a page if there's no clear type. It may not do that
+/// if the server gives a type that can't be read, nor with `nosniff`, which asks not to guess.
+/// It never takes text for a page.
+fn clean_type(answer: &mut Metadata) {
+    let headers = answer.headers.as_deref().cloned().unwrap_or_default();
+    let nosniff = determine_nosniff(&headers);
+    if answer.content_type.is_none() {
+        let declared = mime_type(&headers).or_else(|| start_of_type(&headers));
+        answer.set_content_type(declared.as_ref());
+    }
+    // The page code would run the scripts in every kind of XML, but sites only expect that from
+    // these. It shows the pictures as pictures.
+    let is_data = answer.content_type.clone().is_some_and(|content_type| {
+        let kind = Mime::from(content_type.0);
+        kind.suffix() == Some(mime::XML)
+            && !["application/xhtml+xml", "image/svg+xml"].contains(&kind.essence_str())
+    });
+    if is_data {
+        answer.set_content_type(Some(&mime::TEXT_PLAIN_UTF_8));
+    }
     let is_unknown = answer.content_type.as_ref().is_none_or(|content_type| {
         let name = content_type.0.to_string();
         let name = name.split(';').next().unwrap_or_default().trim();
@@ -405,6 +430,49 @@ fn show_unknown_as_text(answer: &mut Metadata) {
     if nosniff && is_unknown {
         answer.set_content_type("text/plain".parse().ok().as_ref());
     }
+}
+
+/// The type that the server declares. If the network code can't read all of its parameters, only
+/// the charset is kept.
+fn mime_type(headers: &HeaderMap) -> Option<Mime> {
+    extract_mime_type_as_mime(headers).or_else(|| {
+        let mut declared = extract_mime_type_as_dataurl_mime(headers)?;
+        declared.parameters.retain(|(name, value)| {
+            let is_safe = |byte: u8| byte.is_ascii_alphanumeric() || b"-_".contains(&byte);
+            name == "charset" && !value.is_empty() && value.bytes().all(is_safe)
+        });
+        declared.to_string().parse().ok()
+    })
+}
+
+/// The type in front of what can't be read, such as in `text/plain charset=utf-8`. If that isn't a
+/// type either, it's text. None if the server didn't try to give one.
+fn start_of_type(headers: &HeaderMap) -> Option<Mime> {
+    let mut values = headers
+        .get_all(CONTENT_TYPE)
+        .iter()
+        .map(HeaderValue::as_bytes);
+    let value = values.rfind(|value| value.contains(&b'/'))?.trim_ascii();
+    let start = value.split(|byte| b" \t;,(".contains(byte)).next()?;
+    let start = str::from_utf8(start)
+        .ok()
+        .and_then(|start| start.parse().ok());
+    Some(start.unwrap_or(mime::TEXT_PLAIN))
+}
+
+/// Whether the browser shows a page of its own instead of this answer, because of its type. That
+/// page has an origin of its own.
+pub(crate) fn cannot_be_shown(answer: &Metadata) -> bool {
+    let mut answer = answer.clone();
+    clean_type(&mut answer);
+    answer.content_type.is_some_and(|content_type| {
+        let kind = Mime::from(content_type.0);
+        let kind = kind.essence_str().parse().unwrap_or(mime::TEXT_PLAIN);
+        matches!(
+            MimeClassifier::get_media_type(&kind),
+            None | Some(MediaType::Font)
+        )
+    })
 }
 
 /// Leaves only what the other site shows to scripts, and what the page code needs.
@@ -487,9 +555,9 @@ fn declared_type(headers: &HeaderMap) -> Declared {
     let mut is_certain = true;
     let mut has_invalid = false;
     for value in values.unwrap_or_default() {
-        let single = value.parse().ok().and_then(|value| {
-            extract_mime_type_as_mime(&HeaderMap::from_iter([(CONTENT_TYPE, value)]))
-        });
+        let single = HeaderValue::from_bytes(value.as_bytes())
+            .ok()
+            .and_then(|value| mime_type(&HeaderMap::from_iter([(CONTENT_TYPE, value)])));
         let Some(single) = single else {
             has_invalid = true;
             continue;
@@ -789,7 +857,6 @@ fn after_text(sample: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use http::{HeaderName, HeaderValue};
     use net_traits::{ResourceFetchTiming, ResourceTimingType};
 
     use super::*;
@@ -812,7 +879,7 @@ mod tests {
         headers.insert(SET_COOKIE, HeaderValue::from_static("secret=1; HttpOnly"));
         headers.insert(
             CONTENT_TYPE,
-            HeaderValue::from_str(content_type).expect("test type"),
+            HeaderValue::from_bytes(content_type.as_bytes()).expect("test type"),
         );
         if nosniff {
             headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
@@ -885,6 +952,24 @@ mod tests {
             let script = receive(content_type, false, &[body], Destination::None);
             assert_eq!(script, Some(vec![]), "{content_type} for a script");
         }
+    }
+
+    #[test]
+    fn a_refused_answer_has_no_body() {
+        let mut filter = filter(
+            Destination::None,
+            RequestMode::CorsMode,
+            KnownMedia::default(),
+        );
+        let id = RequestId::default();
+        let refused = Err(NetworkError::CorsGeneral);
+        let refused = filter.next(FetchResponseMsg::ProcessResponse(id, refused));
+        assert!(matches!(
+            refused[..],
+            [FetchResponseMsg::ProcessResponse(_, Err(_))]
+        ));
+        let body = FetchResponseMsg::ProcessResponseChunk(id, b"secret"[..].into());
+        assert!(filter.next(body).is_empty());
     }
 
     #[test]
@@ -1010,7 +1095,7 @@ mod tests {
                 self.headers.iter().map(|(name, value)| {
                     (
                         HeaderName::from_static(name),
-                        HeaderValue::from_static(value),
+                        HeaderValue::from_bytes(value.as_bytes()).unwrap(),
                     )
                 }),
             )));
@@ -1239,6 +1324,86 @@ mod tests {
             "text/html"
         );
         assert_eq!(kind(&[]), None);
+        assert_eq!(kind(&[("content-type", "nothing")]), None);
+    }
+
+    #[test]
+    fn a_type_with_strange_parameters_still_counts() {
+        for value in [
+            "text/plain; name=\"a\\\"b.txt\"",
+            "text/plain; charset=\"\"",
+            "image/png; name=\"a\\\"b.png\"",
+            "application/json; charset=\"\"",
+            "text/csv; header=\"\"",
+            "text/css; name=\"a\tb\"",
+        ] {
+            let received = load(200, &[("content-type", value)]);
+            let shown = received.metadata.unwrap().metadata().clone();
+            let kind = shown.content_type.unwrap().0.to_string();
+            assert_eq!(kind, value.split(';').next().unwrap(), "{value}");
+            assert_eq!(shown.charset, None, "{value}");
+        }
+        let value = "text/html; charset=windows-1251; x=\"\"";
+        let received = load(200, &[("content-type", value)]);
+        let shown = received.metadata.unwrap().metadata().clone();
+        assert_eq!(shown.charset.as_deref(), Some("windows-1251"));
+        for value in [
+            "application/json; charset=\"\"",
+            "text/csv; header=\"\"",
+            "text/csv; name=\"é\"; x=\"\"",
+        ] {
+            let received = receive(value, true, &[b"secret"], Destination::Image);
+            assert_eq!(received, None, "{value} for another site");
+        }
+    }
+
+    #[test]
+    fn a_type_that_cannot_be_read_is_not_guessed() {
+        for (value, expected) in [
+            ("text/plain charset=utf-8", "text/plain"),
+            ("image/png x", "image/png"),
+            ("application/octet-stream x", "application/octet-stream"),
+            ("application/json charset=utf-8", "application/json"),
+            ("text/plain (notes)", "text/plain"),
+            ("text/plain:charset=utf-8", "text/plain"),
+            ("text/plain/x", "text/plain"),
+            ("\"text/plain\"", "text/plain"),
+            ("text/plain\u{a0}", "text/plain"),
+            ("text/html charset=utf-8", "text/html"),
+            ("/", "text/plain"),
+        ] {
+            let received = load(200, &[("content-type", value)]);
+            let shown = received.metadata.unwrap().metadata().clone();
+            assert_eq!(
+                shown.content_type.unwrap().0.to_string(),
+                expected,
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_xml_that_is_meant_as_a_page_is_one() {
+        let kind = |value| {
+            let received = load(200, &[("content-type", value)]);
+            let shown = received.metadata.unwrap().metadata().clone();
+            shown.content_type.unwrap().0.to_string()
+        };
+        for page in [
+            "text/xml",
+            "application/xml",
+            "application/xhtml+xml",
+            "image/svg+xml",
+        ] {
+            assert_eq!(kind(page), page);
+        }
+        for data in [
+            "application/gpx+xml",
+            "application/rss+xml; a=b",
+            "text/x+xml",
+        ] {
+            assert_eq!(kind(data), "text/plain; charset=utf-8", "{data}");
+        }
     }
 
     #[test]
@@ -1304,6 +1469,23 @@ mod tests {
         // Fonts and icons for old browsers.
         let font = [("content-type", "application/vnd.ms-fontobject")];
         assert!(!send(&font, &[b"data"]).arrive().failed);
+    }
+
+    #[test]
+    fn a_style_sheet_has_to_be_one() {
+        let style = |headers: &[(&'static str, &'static str)]| {
+            let mut sheet = send(headers, &[b"{}:root{--x:words"]);
+            sheet.destination = Destination::Style;
+            sheet.arrive()
+        };
+        assert!(!style(&[("content-type", "text/css; charset=utf-8")]).failed);
+        assert!(style(&[]).failed);
+        for content_type in ["text/plain", "text/html", "application/octet-stream"] {
+            assert!(
+                style(&[("content-type", content_type)]).failed,
+                "{content_type}"
+            );
+        }
     }
 
     #[test]

@@ -375,7 +375,11 @@ impl OsIpcOneShotServer {
     }
 
     /// Other processes can't connect here.
-    pub fn accept_from(self, _process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), ChannelError> {
+    pub fn accept_from(
+        self,
+        _process_id: u32,
+        _keep_waiting: impl FnMut() -> bool,
+    ) -> Result<(OsIpcReceiver, IpcMessage), ChannelError> {
         self.accept()
     }
 }

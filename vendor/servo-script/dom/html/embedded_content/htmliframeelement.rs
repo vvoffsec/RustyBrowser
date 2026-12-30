@@ -221,7 +221,7 @@ impl HTMLIFrameElement {
         pipeline_type: PipelineType,
         history_handling: NavigationHistoryBehavior,
         mode: ProcessingMode,
-        target_snapshot_params: TargetSnapshotParams,
+        mut target_snapshot_params: TargetSnapshotParams,
     ) {
         let document = self.owner_document();
 
@@ -275,6 +275,8 @@ impl HTMLIFrameElement {
                         return;
                     }
                     load_data.about_base_url = doc.root().about_base_url();
+                    target_snapshot_params.sandboxing_flags |=
+                        load_data.creation_sandboxing_flag_set;
                 }
                 this.continue_navigation(cx, load_data, pipeline_type, history_handling, target_snapshot_params);
             }));
@@ -1317,12 +1319,8 @@ impl ResourceTimingListener for IframeContext {
 }
 
 fn snapshot_self(iframe: &HTMLIFrameElement) -> TargetSnapshotParams {
-    let child_navigable = iframe.GetContentWindow();
     TargetSnapshotParams {
-        sandboxing_flags: determine_creation_sandboxing_flags(
-            child_navigable.as_deref(),
-            Some(iframe.upcast()),
-        ),
+        sandboxing_flags: determine_creation_sandboxing_flags(Some(iframe.upcast())),
         iframe_element_referrer_policy: determine_iframe_element_referrer_policy(Some(
             iframe.upcast(),
         )),

@@ -42,6 +42,10 @@ use crate::protocols::get_range_request_bounds;
 
 pub const FILE_CHUNK_SIZE: usize = 32768; // 32 KB
 
+/// How many bytes the blobs of a process can have, and those of all processes together.
+const MOST_BYTES: usize = 512 * 1024 * 1024;
+const MOST_BYTES_IN_TOTAL: usize = 2 * 1024 * 1024 * 1024;
+
 /// FileManagerStore's entry
 struct FileStoreEntry {
     /// Origin of the entry's "creator"
@@ -217,7 +221,7 @@ impl FileManager {
         let done_sender = done_sender.clone();
         spawn_task(async move {
             loop {
-                if cancellation_listener.cancelled() {
+                if cancellation_listener.is_cancelled() {
                     *res_body.lock() = ResponseBody::Done(vec![]);
                     let _ = done_sender.send(Data::Cancelled);
                     return;
@@ -250,7 +254,7 @@ impl FileManager {
                         );
                         let chunk = &buffer[0..offset];
                         body.extend_from_slice(chunk);
-                        let _ = done_sender.send(Data::Payload(Bytes::copy_from_slice(chunk)));
+                        let _ = done_sender.send(Data::Payload(Bytes::copy_from_slice(chunk), None));
                     }
                     buffer_len
                 };
@@ -319,7 +323,7 @@ impl FileManager {
                 let mut bytes = vec![];
                 bytes.extend_from_slice(buf.bytes.index(range));
 
-                let _ = done_sender.send(Data::Payload(Bytes::copy_from_slice(&bytes)));
+                let _ = done_sender.send(Data::Payload(Bytes::copy_from_slice(&bytes), None));
                 let _ = done_sender.send(Data::Done);
 
                 Ok(())
@@ -410,12 +414,16 @@ enum BlobBounds {
 /// Access to the content is encapsulated as methods of this struct.
 struct FileManagerStore {
     entries: RwLock<FxHashMap<Uuid, FileStoreEntry>>,
+    /// How many bytes the blobs of each process have. The checkpoint of a page process names it in
+    /// `BlobBuf::filename`, which blobs in memory don't use otherwise.
+    sizes: Mutex<FxHashMap<Option<String>, usize>>,
 }
 
 impl FileManagerStore {
     fn new() -> Self {
         FileManagerStore {
             entries: RwLock::new(FxHashMap::default()),
+            sizes: Mutex::default(),
         }
     }
 
@@ -466,7 +474,7 @@ impl FileManagerStore {
                 let do_remove = zero_refs && no_outstanding_tokens && !valid;
 
                 if do_remove {
-                    entries.remove(file_id);
+                    self.remove_from(&mut entries, file_id);
                 }
             }
         }
@@ -503,7 +511,23 @@ impl FileManagerStore {
     }
 
     fn remove(&self, id: &Uuid) {
-        self.entries.write().remove(id);
+        self.remove_from(&mut self.entries.write(), id);
+    }
+
+    fn remove_from(&self, entries: &mut FxHashMap<Uuid, FileStoreEntry>, id: &Uuid) {
+        if let Some(FileStoreEntry {
+            file_impl: FileImpl::Memory(blob),
+            ..
+        }) = entries.remove(id)
+        {
+            let mut sizes = self.sizes.lock();
+            if let Some(size) = sizes.get_mut(&blob.filename) {
+                *size -= size_of_blob(&blob);
+                if *size == 0 {
+                    sizes.remove(&blob.filename);
+                }
+            }
+        }
     }
 
     fn inc_ref(&self, id: &Uuid, origin_in: &ImmutableOrigin) -> Result<(), BlobURLStoreError> {
@@ -833,7 +857,20 @@ impl FileManagerStore {
         set_valid: bool,
         origin: ImmutableOrigin,
     ) {
-        self.insert(
+        let mut entries = self.entries.write();
+        // Pages choose the ids, and could replace the file of another site.
+        if entries.contains_key(&id) {
+            return warn!("The id of a blob is taken");
+        }
+        let mut sizes = self.sizes.lock();
+        let size = size_of_blob(&blob_buf);
+        let of_process = sizes.get(&blob_buf.filename).copied().unwrap_or_default();
+        let in_total: usize = sizes.values().sum();
+        if of_process + size > MOST_BYTES || in_total + size > MOST_BYTES_IN_TOTAL {
+            return warn!("There is no room for a blob of {size} bytes");
+        }
+        sizes.insert(blob_buf.filename.clone(), of_process + size);
+        entries.insert(
             id,
             FileStoreEntry {
                 origin,
@@ -893,6 +930,11 @@ impl FileManagerStore {
         }
         res
     }
+}
+
+/// How much a blob in memory counts for.
+fn size_of_blob(blob: &BlobBuf) -> usize {
+    blob.bytes.len() + blob.type_string.len()
 }
 
 async fn read_file_in_chunks(

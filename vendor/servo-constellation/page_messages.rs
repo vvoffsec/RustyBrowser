@@ -18,9 +18,9 @@ use http::{HeaderMap, Method};
 use layout_api::ScriptThreadFactory;
 use log::{error, warn};
 use net_traits::request::Referrer;
-use net_traits::{CoreResourceThread, NetworkError, ResourceThreads};
+use net_traits::{CoreResourceThread, NetworkError, ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
-use script_traits::{DiscardBrowsingContext, ScriptThreadMessage};
+use script_traits::{DiscardBrowsingContext, DocumentActivity, ScriptThreadMessage};
 use servo_base::generic_channel::SendError;
 use servo_base::id::{
     BrowsingContextId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
@@ -28,22 +28,24 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, NavigationHistoryBehavior,
+    HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
-use servo_url::ImmutableOrigin;
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot};
 
-use super::{Constellation, NeedsToReload, SessionHistoryChange};
+use super::{Constellation, NeedsToReload, SessionHistoryChange, is_page_sandboxed};
 use crate::blob_tokens;
 use crate::embedder_messages::{self, Decision, MainPage, Pages};
 use crate::event_loop::EventLoop;
 use crate::font_messages;
 use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
 use crate::given_loads::GivenLoads;
-use crate::page_loads::{check_load, clean_load};
-use crate::ports::Process;
-use crate::site::Site;
+use crate::page_loads::{add_rules_around, check_load, clean_load};
+use crate::ports::{self, Process};
+use crate::pipeline::Pipeline;
+use crate::posted_data;
+use crate::site::{Site, is_blank_or_srcdoc};
 
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
@@ -53,6 +55,10 @@ const MOST_EARLY_MESSAGES: usize = 100;
 
 /// How much of a page's title is kept, in characters.
 const LONGEST_TITLE: usize = 1000;
+
+/// How many bytes an address can have that a page adds to the history without a new load. Some
+/// pages keep what they show in it.
+const LONGEST_HISTORY_ADDRESS: usize = 64 * 1024;
 
 /// The load of a frame that is on its way through the page around the frame.
 pub(super) struct RelayedFrameLoad {
@@ -180,6 +186,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             claims: self.claims.clone(),
             pages: self.paint_rules.clone(),
             is_private: false,
+            running: self.running_requests.clone(),
             resources: self.public_resource_threads.clone(),
             storage: self.public_storage_threads.clone(),
             constellation: self.gate_sender.clone(),
@@ -197,7 +204,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
 
     pub(super) fn handle_gate_message(&mut self, message: GateMessage) {
         match message {
-            GateMessage::Script(event_loop_id, pipeline_id, mut message) => {
+            GateMessage::Script(event_loop_id, pipeline_id, mut message, copies) => {
                 self.complete_load(event_loop_id, pipeline_id, &mut message);
                 let checked = self
                     .check_page_message(event_loop_id, pipeline_id, &message)
@@ -207,6 +214,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     error!("Refused {name} from a page process: {reason}");
                     return refuse(message);
                 }
+                let message = self.copy_message(event_loop_id, pipeline_id, message, &copies);
+                let Some(message) = message else { return };
                 // A page can only speak for the tab that it's in, and one that has closed for none.
                 let webview_id = self
                     .pipelines
@@ -242,6 +251,40 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 self.handle_embedder_message(event_loop_id, message, later);
             },
         }
+    }
+
+    /// Has a message for several pages sent, or gives any other message back. Only the site itself
+    /// should wait until every page has its copy.
+    fn copy_message(
+        &mut self,
+        process: ScriptEventLoopId,
+        page: PipelineId,
+        message: ScriptToConstellationMessage,
+        copies: &Sender<SendAnswer>,
+    ) -> Option<ScriptToConstellationMessage> {
+        let send = match message {
+            ScriptToConstellationMessage::ScheduleBroadcast(router, mut message) => {
+                let size = message.channel_name.len()
+                    + posted_data::heap_size(&mut message.data)
+                    + posted_data::shared_size(&message.data);
+                let (receivers, send) = self.broadcast(page, router, message);
+                self.port_rules.copy(process, size, receivers, send)
+            },
+            ScriptToConstellationMessage::BroadcastStorageEvent(storage, url, key, old, new) => {
+                let texts = [&key, &old, &new].into_iter().flatten();
+                let size = url.as_str().len() + texts.map(String::len).sum::<usize>();
+                let (receivers, send) = self.storage_event(page, storage, url, key, old, new);
+                self.port_rules.copy(process, size, receivers, send)
+            },
+            message => return Some(message),
+        };
+        match send {
+            Ok(send) => {
+                let _ = copies.send(send);
+            },
+            Err(reason) => error!("Refused a message from a page process: {reason}"),
+        }
+        None
     }
 
     /// Generates a new namespace for ids that a page process makes.
@@ -304,7 +347,17 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             .filter_map(|event_loop| event_loop.upgrade())
             .map(|event_loop| event_loop.id())
             .collect();
-        self.port_rules.keep_only(&running);
+        let gone = self.port_rules.keep_only(&running);
+        for router in gone.routers {
+            self.handle_remove_messageport_router(router);
+        }
+        for port in gone.ports {
+            self.remove_port(port);
+        }
+        for router in gone.broadcast_routers {
+            self.broadcast_channels
+                .remove_broadcast_channel_router(router);
+        }
         self.paint_rules.keep_only(&running);
         self.claims.keep_only(&running);
         self.person_input.keep_only(&running);
@@ -390,6 +443,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             // The source is the page that is replaced.
             ScriptToConstellationMessage::LoadUrl(load_data, _, params) => {
                 params.sandboxing_flags |= self.flags_for_next_page(source);
+                // The page has added its own rules to these since, and will do that again.
+                if load_data.reload_navigation
+                    && matches!(load_data.url.scheme(), "blob" | "data")
+                    && let Some(page) = self.pipelines.get(&source)
+                {
+                    load_data.policy_container = page.load_data.policy_container.clone();
+                }
                 (load_data, params.sandboxing_flags)
             },
             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load) |
@@ -420,7 +480,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let event_loop = self.event_loop(process);
         let no_site = Site::default();
         let site = event_loop.as_deref().map_or(&no_site, EventLoop::site);
-        clean_load(load_data, site, |page| self.pipelines.contains_key(&page));
+        let is_activated = self.person_input.is_activated(process, Instant::now());
+        clean_load(load_data, site, is_activated, |page| {
+            self.pipelines.contains_key(&page)
+        });
     }
 
     /// The sandbox flags that the page which comes after `page` in the same place has at least.
@@ -439,7 +502,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 self.sandboxing_flags(parent.id)
             },
             Some(parent) => self.sandboxing_flags(parent.id) | self.sandboxing_flags(page),
-            // A window keeps the flags that it was opened with.
+            // A window keeps the flags that it was opened with, but not those of its last page.
+            None if pipeline.browsing_context_id == pipeline.webview_id => self
+                .webviews
+                .get(&pipeline.webview_id)
+                .map(|webview| webview.popup_sandboxing_flags)
+                .unwrap_or_default(),
             None => self.sandboxing_flags(page),
         }
     }
@@ -489,6 +557,27 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 .get(&page)
                 .is_none_or(|page| page.webview_id == tab)
         };
+
+        // A page that is only in the history, or inside one that is, leaves the others alone. Honest
+        // ones stand still there, but can have sent something just before they were left.
+        let acts = match message {
+            ScriptToConstellationMessage::LoadUrl(..)
+            | ScriptToConstellationMessage::TraverseHistory(_)
+            | ScriptToConstellationMessage::PushHistoryState(..)
+            | ScriptToConstellationMessage::ReplaceHistoryState(..)
+            | ScriptToConstellationMessage::NavigatedToFragment(..)
+            | ScriptToConstellationMessage::FocusRemoteBrowsingContext(..)
+            | ScriptToConstellationMessage::ForwardKeyboardScroll(..) => Some(source),
+            ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
+                Some(request.opener_pipeline_id)
+            },
+            _ => None,
+        };
+        ensure(
+            acts.is_none_or(|page| self.get_activity(page) == DocumentActivity::FullyActive),
+            "its page isn't shown any more",
+        )?;
 
         let event_loop = self.event_loop(event_loop_id);
         let no_site = Site::default();
@@ -625,11 +714,19 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::GetDocumentOrigin(..) => Err(NOT_USED),
 
             // The address bar shows these.
-            ScriptToConstellationMessage::SetFinalUrl(url)
-            | ScriptToConstellationMessage::PushHistoryState(_, url)
+            ScriptToConstellationMessage::SetFinalUrl(url) => {
+                ensure(site.may_show(url), OTHER_SITE)
+            },
+            ScriptToConstellationMessage::PushHistoryState(_, url)
             | ScriptToConstellationMessage::ReplaceHistoryState(_, url)
             | ScriptToConstellationMessage::NavigatedToFragment(url, _) => {
-                ensure(site.may_show(url), OTHER_SITE)
+                ensure(site.may_show(url), OTHER_SITE)?;
+                // A page that was loaded from a longer address can keep that.
+                ensure(
+                    url.as_str().len() <= LONGEST_HISTORY_ADDRESS
+                        || page.is_some_and(|page| page.url == *url),
+                    "the address is too long for the history",
+                )
             },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, _) => {
                 ensure(owns(*pipeline_id), OTHER_PAGE)
@@ -656,6 +753,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::RequestAdapter(..)
             | ScriptToConstellationMessage::GetWebGPUChan(_) => {
                 ensure(pref!(dom_webgpu_enabled), NOT_USED)
+            },
+
+            ScriptToConstellationMessage::RegisterWorkerAnimationFrameProvider(..) => {
+                let pages = self.worker_animation_frame_providers.values();
+                let pages = pages.filter_map(|worker| self.pipelines.get(&worker.pipeline_id));
+                ports::check_routers(event_loop_id, pages.map(|page| page.event_loop.id()))
             },
 
             ScriptToConstellationMessage::LogEntry(Some(reporter), ..) => {
@@ -709,6 +812,38 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             self.embedder_proxy
                 .send(EmbedderMsg::ChangePageTitle(webview_id, title));
         }
+    }
+
+    /// The origin of a page, and those of the pages around it as it may know them:
+    /// <https://html.spec.whatwg.org/multipage/#internal-ancestor-origin-objects-list-creation-steps>.
+    /// The page could tell this itself, but not while it's busy, and a hacked one could lie.
+    pub(super) fn origin_and_ancestors(
+        &self,
+        page: PipelineId,
+    ) -> Option<(OriginSnapshot, Vec<ImmutableOrigin>)> {
+        let page_around = |page: &&Pipeline| {
+            let frame = self.browsing_contexts.get(&page.browsing_context_id)?;
+            self.pipelines.get(&frame.parent_pipeline_id?)
+        };
+        let mut pages: Vec<_> =
+            std::iter::successors(self.pipelines.get(&page), page_around).collect();
+        let mut origin = origin_of_page(pages.pop()?);
+        let mut ancestors = vec![];
+        for page in pages.into_iter().rev() {
+            let own = origin_of_page(page);
+            let policy = page.target_snapshot_params.iframe_element_referrer_policy;
+            let around = std::mem::replace(&mut origin, own);
+            let is_masked = policy == ReferrerPolicy::NoReferrer
+                || (policy == ReferrerPolicy::SameOrigin && around != origin);
+            ancestors.insert(0, around.clone());
+            for ancestor in &mut ancestors {
+                if !is_masked || *ancestor != around {
+                    break;
+                }
+                *ancestor = ImmutableOrigin::new_opaque();
+            }
+        }
+        Some((MutableOrigin::new(origin).snapshot(), ancestors))
     }
 
     fn is_frame_of(&self, frame: BrowsingContextId, parent: PipelineId) -> bool {
@@ -800,10 +935,14 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             if relayed.get().is_empty() {
                 relayed.remove();
             }
-            return answered?.load;
+            let mut real = answered?.load?;
+            let around = load.load_data.policy_container.as_deref().cloned();
+            add_rules_around(&mut real.load_data, Some(&around.unwrap_or_default()));
+            return Some(real);
         }
 
-        let own = FrameLoad::new(load.load_data.clone(), load.info.target_snapshot_params);
+        let mut own = FrameLoad::new(load.load_data.clone(), load.info.target_snapshot_params);
+        add_rules_around(&mut own.load_data, None);
         // The page around the frame started this before it saw the relayed load. It will wait for
         // its answer to that one, so that has to bring the same page.
         if let Some(relayed) = self
@@ -931,6 +1070,17 @@ fn process(event_loop: &EventLoop) -> Process {
     Process {
         id: event_loop.id(),
         site: event_loop.site().clone(),
+    }
+}
+
+/// The address of a page only says its origin if it has one there.
+fn origin_of_page(page: &Pipeline) -> ImmutableOrigin {
+    match &page.load_data.load_origin {
+        _ if is_page_sandboxed(page) => ImmutableOrigin::new_opaque(),
+        LoadOrigin::Script(origin) if is_blank_or_srcdoc(&page.load_data.url) => {
+            origin.immutable().clone()
+        },
+        _ => page.url.origin(),
     }
 }
 

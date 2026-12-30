@@ -12,6 +12,7 @@ use super::{
     MACH_MSG_TYPE_MOVE_SEND, MACH_MSG_VIRTUAL_COPY, MACH_PORT_NULL, MACH_PORT_RIGHT_RECEIVE,
     MACH_PORT_RIGHT_SEND, MACH_SEND_MSG,
 };
+use std::os::fd::AsRawFd;
 use std::{mem, ptr, slice};
 
 const HEADER_SIZE: usize = mem::size_of::<mach_msg_header_t>();
@@ -432,6 +433,41 @@ fn every_region_is_marked_for_deallocation() {
     let regions_end =
         first_region + expected_types.len() * mem::size_of::<mach_msg_ool_descriptor_t>();
     assert_eq!(bytes[regions_end..], original[regions_end..]);
+}
+
+/// The file could be shorter than the region, or become shorter later.
+#[test]
+fn receiver_rejects_a_region_with_a_file_behind_it() {
+    const SIZE: usize = 1 << 20;
+    let path = std::env::temp_dir().join(format!("ipc-channel-{}", std::process::id()));
+    std::fs::write(&path, vec![1; SIZE]).unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // SAFETY: a new mapping that nothing else uses.
+    let address = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            SIZE,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(address, libc::MAP_FAILED);
+    let (sender, receiver) = channel().unwrap();
+    let region = || RawMessage::new(true, 1).region(address as *mut u8, SIZE);
+    for message in [region().inline_payload(b"hi"), region().out_of_line_payload()] {
+        message.send(sender.port);
+        assert_eq!(
+            receiver.recv().err(),
+            Some(MachError::RcvMalformedMessage)
+        );
+    }
+
+    let memory = OsIpcSharedMemory::from_byte(1, SIZE);
+    sender.send(b"hi", vec![], vec![memory]).unwrap();
+    assert_eq!(receiver.recv().unwrap().data, b"hi");
 }
 
 #[test]

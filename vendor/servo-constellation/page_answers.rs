@@ -23,7 +23,7 @@ pub(crate) type PassOn = Box<dyn FnOnce()>;
 /// How many answers can wait for the thread of the checkpoint.
 const MOST_WAITING: usize = 10_000;
 
-const NO_CHANNEL: &str = "there's no channel for the answer";
+pub(crate) const NO_CHANNEL: &str = "there's no channel for the answer";
 
 /// Replaces a channel of the page with one of the checkpoint. This is for questions that the
 /// browser answers at once: the thread of the checkpoint waits for the answer.
@@ -54,7 +54,11 @@ where
 pub(crate) trait Callback: Clone + Sized {
     type Answer: Send + 'static;
 
-    fn passing_on(self, later: Sender<SendAnswer>) -> Result<Self, SendError>;
+    fn passing_on(
+        self,
+        later: Sender<SendAnswer>,
+        look: impl Fn(&Self::Answer) + Clone + Send + 'static,
+    ) -> Result<Self, SendError>;
 }
 
 macro_rules! callback {
@@ -65,15 +69,20 @@ macro_rules! callback {
         {
             type Answer = T;
 
-            fn passing_on(self, later: Sender<SendAnswer>) -> Result<Self, SendError> {
+            fn passing_on(
+                self,
+                later: Sender<SendAnswer>,
+                look: impl Fn(&T) + Clone + Send + 'static,
+            ) -> Result<Self, SendError> {
                 // This runs on a thread that all channels share, so it may not wait for anything.
                 Self::new(move |answer| {
                     let Ok(answer) = answer else { return };
                     if later.len() >= MOST_WAITING {
                         return warn!("A page process doesn't read its answers");
                     }
-                    let page = self.clone();
+                    let (page, look) = (self.clone(), look.clone());
                     let _ = later.send(Box::new(move || {
+                        look(&answer);
                         let _ = page.send(answer);
                     }));
                 })
@@ -90,9 +99,18 @@ pub(crate) fn pass_on_later<C: Callback>(
     page: &mut C,
     later: &Sender<SendAnswer>,
 ) -> Result<(), &'static str> {
+    look_and_pass_on(page, later, |_| ())
+}
+
+/// The same, but `look` sees each answer before the page gets it.
+pub(crate) fn look_and_pass_on<C: Callback>(
+    page: &mut C,
+    later: &Sender<SendAnswer>,
+    look: impl Fn(&C::Answer) + Clone + Send + 'static,
+) -> Result<(), &'static str> {
     *page = page
         .clone()
-        .passing_on(later.clone())
+        .passing_on(later.clone(), look)
         .map_err(|_| NO_CHANNEL)?;
     Ok(())
 }

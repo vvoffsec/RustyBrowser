@@ -7,16 +7,21 @@
 //! response is received, it is forwarded to the appropriate script thread.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+use content_security_policy::{CspList, PolicyDisposition, PolicySource};
 use crossbeam_channel::Sender;
 use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
 use http::header;
 use js::context::JSContext;
-use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::blob_url_store::{UrlWithBlobClaim, parse_blob_url};
 use net_traits::fetch::fetch_controller::FetchController;
+use net_traits::policy_container::PolicyContainer;
+use net_traits::pub_domains::is_same_site;
 use net_traits::request::{
     CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
     RequestBuilder, RequestClient, RequestMode,
@@ -26,6 +31,7 @@ use net_traits::{
     BoxedFetchCallback, CoreResourceThread, DOCUMENT_ACCEPT_HEADER_VALUE, FetchResponseMsg,
     Metadata, ReferrerPolicy, fetch_async, set_default_accept_language,
 };
+use parking_lot::Mutex;
 use script_bindings::inheritance::Castable;
 use script_traits::{DocumentActivity, NewPipelineInfo, WebViewState};
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -36,6 +42,7 @@ use servo_constellation_traits::{
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use url::Position;
+use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::HTMLIFrameElementBinding::HTMLIFrameElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -44,6 +51,7 @@ use crate::dom::document::AbortReason;
 use crate::dom::element::Element;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::node::node::NodeTraits;
+use crate::dom::servoparser::WITHOUT_SCRIPTS;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
 use crate::event_loop::script_thread::ScriptThread;
@@ -282,6 +290,64 @@ impl InProgressLoad {
     }
 }
 
+/// How many `blob:` addresses [`BLOB_POLICIES`] has at most.
+const MOST_BLOB_POLICIES: usize = 4096;
+
+/// The rules of the pages and workers in this process that made `blob:` addresses, oldest first.
+static BLOB_POLICIES: Mutex<VecDeque<(Uuid, Arc<PolicyContainer>)>> = Mutex::new(VecDeque::new());
+
+pub(crate) fn remember_blob_policy(id: Uuid, policy_container: Arc<PolicyContainer>) {
+    forget_blob_policy(&id);
+    let mut policies = BLOB_POLICIES.lock();
+    if policies.len() >= MOST_BLOB_POLICIES {
+        policies.pop_front();
+    }
+    policies.push_back((id, policy_container));
+}
+
+pub(crate) fn forget_blob_policy(id: &Uuid) {
+    BLOB_POLICIES.lock().retain(|(other, _)| other != id);
+}
+
+/// Whether a page at `url` gets the rules of the page that starts the load.
+pub(crate) fn inherits_policy(url: &ServoUrl) -> bool {
+    url.matches_about_blank() || matches!(url.scheme(), "blob" | "data")
+}
+
+/// The rules for a page that has no server to send them. `None` for all others.
+pub(crate) fn inherited_policy_container(load_data: &LoadData) -> Option<Arc<PolicyContainer>> {
+    let url = &load_data.url;
+    match url.scheme() {
+        "data" => load_data.policy_container.clone(),
+        "blob" => {
+            let known = parse_blob_url(url).ok().and_then(|id| {
+                let policies = BLOB_POLICIES.lock();
+                let (_, policy) = policies.iter().find(|(other, _)| *other == id)?;
+                Some(policy.clone())
+            });
+            let is_sandboxed = load_data
+                .creation_sandboxing_flag_set
+                .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
+            known.or_else(|| {
+                if is_sandboxed || !url.origin().is_tuple() {
+                    // It runs in a process of its own, and can't act as the page that made it.
+                    return load_data.policy_container.clone();
+                }
+                // A page in another process made it, or one from long ago. It may forbid scripts.
+                Some(Arc::new(PolicyContainer {
+                    csp_list: Some(CspList::parse(
+                        WITHOUT_SCRIPTS,
+                        PolicySource::Header,
+                        PolicyDisposition::Enforce,
+                    )),
+                    ..Default::default()
+                }))
+            })
+        },
+        _ => None,
+    }
+}
+
 /// <https://html.spec.whatwg.org/multipage/#determining-the-origin>
 pub(crate) fn determine_the_origin(
     url: Option<&ServoUrl>,
@@ -371,6 +437,63 @@ fn navigate_to_fragment(
     // TODO
 }
 
+/// <https://html.spec.whatwg.org/multipage/#allowed-to-navigate>, and the rules of other browsers:
+/// a page can navigate the frames in it, those that are in a page of its own origin, and the windows
+/// that it has to do with. It can only take the whole tab to another site after a click.
+pub(crate) fn may_navigate(source: &Window, target: &Window, url: &ServoUrl) -> bool {
+    let (Some(source_proxy), Some(target_proxy)) = (
+        source.undiscarded_window_proxy(),
+        target.undiscarded_window_proxy(),
+    ) else {
+        return false;
+    };
+    // The page can have been left, and its tab or frame shows another one. One that was closed before
+    // it was shown doesn't count.
+    let has_been_left = source_proxy.currently_active().is_none_or(|shown| {
+        shown != source.pipeline_id() && ScriptThread::find_document(shown).is_some()
+    });
+    if has_been_left {
+        return false;
+    }
+    let is_same_origin = |proxy: &WindowProxy| {
+        proxy.document().is_some_and(|document| {
+            source.origin().same_origin_domain(&document.origin())
+        })
+    };
+    let target_and_around =
+        || std::iter::successors(Some(&*target_proxy), |proxy| proxy.parent());
+
+    if target_and_around().any(|proxy| *proxy == *source_proxy) {
+        return true;
+    }
+    if target_proxy.parent().is_none() {
+        let opener = target_proxy
+            .opener_id()
+            .and_then(|opener| ScriptThread::window_proxies().find_window_proxy(opener));
+        if source_proxy.opener_id() == Some(target_proxy.browsing_context_id()) ||
+            opener.is_some_and(|opener| *opener == *source_proxy || is_same_origin(&opener))
+        {
+            return true;
+        }
+    }
+
+    let is_own_tab = *source_proxy.top() == *target_proxy;
+    let forbidden_by = if !is_own_tab {
+        SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG
+    } else if source.has_transient_activation() {
+        SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITH_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+    } else {
+        SandboxingFlagSet::SANDBOXED_TOP_LEVEL_NAVIGATION_WITHOUT_USER_ACTIVATION_BROWSING_CONTEXT_FLAG
+    };
+    if source.Document().has_active_sandboxing_flag(forbidden_by) {
+        return false;
+    }
+    target_and_around().any(is_same_origin) ||
+        (is_own_tab &&
+            (source.has_sticky_activation() ||
+                is_same_site(&url.origin(), target.origin().immutable())))
+}
+
 /// <https://html.spec.whatwg.org/multipage/#navigate>
 pub(crate) fn navigate(
     cx: &mut JSContext,
@@ -392,7 +515,20 @@ pub(crate) fn navigate(
     // care about directly in 'LoadData'.
     let source_window = load_data
         .creator_pipeline_id
-        .and_then(ScriptThread::find_window);
+        .map(|creator| ScriptThread::find_window(creator).ok_or(creator));
+    let source_window = match source_window.transpose() {
+        Ok(source_window) => source_window,
+        Err(creator) => return warn!("{creator}: Tried to navigate after closure"),
+    };
+
+    // Step 5. If sourceDocument's node navigable is not allowed by sandboxing to navigate
+    // navigable given sourceSnapshotParams, then return.
+    if let Some(source_window) = &source_window &&
+        !may_navigate(source_window, window, &load_data.url)
+    {
+        return warn!("{}: Tried to navigate another page", source_window.pipeline_id());
+    }
+
     load_data.has_transient_activation = source_window
         .as_deref()
         .unwrap_or(window)
@@ -400,9 +536,6 @@ pub(crate) fn navigate(
 
     // Step 3. Let initiatorOriginSnapshot be sourceDocument's origin.
     let initiator_origin_snapshot = &load_data.load_origin;
-
-    // TODO: Important re security. See https://github.com/servo/servo/issues/23373
-    // Step 5. check that the source browsing-context is "allowed to navigate" this window.
 
     // Step 4 and 5
     let pipeline_id = window.pipeline_id();
@@ -504,11 +637,13 @@ pub(crate) fn navigate(
         let target_window = Trusted::new(window);
         let mut load_data = load_data;
         let initiator_window = Trusted::new(&*initiator_window);
+        let mut target_snapshot_params = target_snapshot_params;
         let task = task!(navigate_javascript: move |cx| {
             // Important re security. See https://github.com/servo/servo/issues/23373
             let target_window = target_window.root();
             let initiator_window = initiator_window.root();
             if ScriptThread::navigate_to_javascript_url(cx, initiator_window.upcast(), target_window.upcast(), &mut load_data, None, None) {
+                target_snapshot_params.sandboxing_flags |= load_data.creation_sandboxing_flag_set;
                 target_window
                     .as_global_scope()
                     .script_to_constellation_chan()
@@ -580,20 +715,17 @@ pub(crate) fn navigate(
 }
 
 /// <https://html.spec.whatwg.org/multipage/#determining-the-creation-sandboxing-flags>
-pub(crate) fn determine_creation_sandboxing_flags(
-    browsing_context: Option<&WindowProxy>,
-    element: Option<&Element>,
-) -> SandboxingFlagSet {
+pub(crate) fn determine_creation_sandboxing_flags(element: Option<&Element>) -> SandboxingFlagSet {
     // To determine the creation sandboxing flags for a browsing context
     // browsing context, given null or an element embedder, return the union
     // of the flags that are present in the following sandboxing flag sets:
     match element {
         // If embedder is null, then: the flags set on browsing context's
         // popup sandboxing flag set.
-        None => browsing_context
-            .and_then(|browsing_context| browsing_context.document())
-            .map(|document| document.active_sandboxing_flag_set())
-            .unwrap_or(SandboxingFlagSet::empty()),
+        //
+        // The browser process keeps those, and adds them. It does the same for a frame if the page
+        // around it is in another process.
+        None => SandboxingFlagSet::empty(),
         Some(element) => {
             // If embedder is an element, then: the flags set on embedder's
             // iframe sandboxing flag set.
@@ -630,7 +762,7 @@ pub(crate) fn snapshot_target_snapshot_params(navigable: &WindowProxy) -> Target
     let container = navigable.frame_element();
     // the result of determining the creation sandboxing flags given targetNavigable's
     // active browsing context and targetNavigable's container
-    let sandboxing_flags = determine_creation_sandboxing_flags(Some(navigable), container);
+    let sandboxing_flags = determine_creation_sandboxing_flags(container);
     // the result of determining the iframe element referrer policy given
     // targetNavigable's container
     let iframe_element_referrer_policy = determine_iframe_element_referrer_policy(container);

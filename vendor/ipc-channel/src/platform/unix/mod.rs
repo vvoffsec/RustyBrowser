@@ -11,6 +11,7 @@ pub use super::send_queue::{
     Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
 };
 use super::send_queue::{self, TrySendError};
+use super::ACCEPT_PAUSE;
 use crate::ipc::IpcMessage;
 use libc::{
     self, linger, CMSG_DATA, CMSG_LEN, CMSG_SPACE, MAP_FAILED, MAP_SHARED, PROT_READ, PROT_WRITE,
@@ -487,7 +488,7 @@ impl<'a> OutgoingMessage<'a> {
             .chain(
                 self.shared_memory_regions
                     .iter()
-                    .map(|region| region.store.fd()),
+                    .map(|region| region.0.store.fd()),
             )
             .chain(self.file.iter().map(BackingStore::fd))
             .collect();
@@ -831,14 +832,28 @@ impl OsIpcOneShotServer {
     }
 
     /// Accepts only the process with this id.
-    pub fn accept_from(self, process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), UnixError> {
-        loop {
+    pub fn accept_from(
+        self,
+        process_id: u32,
+        mut keep_waiting: impl FnMut() -> bool,
+    ) -> Result<(OsIpcReceiver, IpcMessage), UnixError> {
+        let pause = ACCEPT_PAUSE.as_millis() as c_int;
+        while keep_waiting() {
+            if poll(self.fd, libc::POLLIN, pause)? == 0 {
+                continue;
+            }
             let receiver = self.accept_connection()?;
-            if connected_process(receiver.fd.get()) == Some(process_id) {
-                let ipc_message = receiver.recv()?;
-                return Ok((receiver, ipc_message));
+            if connected_process(receiver.fd.get()) != Some(process_id) {
+                continue;
+            }
+            while keep_waiting() {
+                match receiver.try_recv_timeout(ACCEPT_PAUSE) {
+                    Err(UnixError::Errno(EAGAIN)) => {},
+                    ipc_message => return Ok((receiver, ipc_message?)),
+                }
             }
         }
+        Err(UnixError::Errno(libc::ETIMEDOUT))
     }
 
     fn accept_connection(&self) -> Result<OsIpcReceiver, UnixError> {
@@ -1035,32 +1050,26 @@ impl Drop for BackingStore {
     }
 }
 
-pub struct OsIpcSharedMemory {
+/// All copies in this process share one mapping. A new one for each could fail.
+#[derive(Clone)]
+pub struct OsIpcSharedMemory(Arc<Mapping>);
+
+struct Mapping {
     ptr: *mut u8,
     length: usize,
     store: BackingStore,
 }
 
-unsafe impl Send for OsIpcSharedMemory {}
-unsafe impl Sync for OsIpcSharedMemory {}
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
 
-impl Drop for OsIpcSharedMemory {
+impl Drop for Mapping {
     fn drop(&mut self) {
         unsafe {
             if !self.ptr.is_null() {
                 let result = libc::munmap(self.ptr as *mut c_void, self.length);
                 assert!(thread::panicking() || result == 0);
             }
-        }
-    }
-}
-
-impl Clone for OsIpcSharedMemory {
-    fn clone(&self) -> OsIpcSharedMemory {
-        unsafe {
-            let store = BackingStore::from_fd(libc::dup(self.store.fd()));
-            let address = store.map_file(self.length).unwrap();
-            OsIpcSharedMemory::from_raw_parts(address, self.length, store)
         }
     }
 }
@@ -1082,7 +1091,7 @@ impl Deref for OsIpcSharedMemory {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        unsafe { slice::from_raw_parts(self.ptr, self.length) }
+        unsafe { slice::from_raw_parts(self.0.ptr, self.0.length) }
     }
 }
 
@@ -1094,7 +1103,7 @@ impl OsIpcSharedMemory {
     /// and serializing/deserializing only once.
     #[inline]
     pub unsafe fn deref_mut(&mut self) -> &mut [u8] {
-        unsafe { slice::from_raw_parts_mut(self.ptr, self.length) }
+        unsafe { slice::from_raw_parts_mut(self.0.ptr, self.0.length) }
     }
 
     pub fn take(self) -> Option<Vec<u8>> {
@@ -1108,7 +1117,7 @@ impl OsIpcSharedMemory {
         length: usize,
         store: BackingStore,
     ) -> OsIpcSharedMemory {
-        OsIpcSharedMemory { ptr, length, store }
+        OsIpcSharedMemory(Arc::new(Mapping { ptr, length, store }))
     }
 
     /// Maps memory that another process sent.
@@ -1125,7 +1134,10 @@ impl OsIpcSharedMemory {
             return Err(UnixError::MalformedMessage);
         }
         unsafe {
-            let address = store.map_file(length)?;
+            // The sender can forbid it with a seal, which must not close the channel.
+            let address = store
+                .map_file(length)
+                .map_err(|_| UnixError::MalformedMessage)?;
             Ok(OsIpcSharedMemory::from_raw_parts(address, length, store))
         }
     }

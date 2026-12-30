@@ -921,6 +921,9 @@ pub(crate) struct ReadableStream {
     /// <https://streams.spec.whatwg.org/#readablestream-disturbed>
     disturbed: Cell<bool>,
 
+    /// Whether it was closed by [`Self::cancel`], so that a part may be missing.
+    cancelled: Cell<bool>,
+
     /// <https://streams.spec.whatwg.org/#readablestream-reader>
     reader: RefCell<Option<ReaderType>>,
 
@@ -936,6 +939,7 @@ impl ReadableStream {
             controller: RefCell::new(None),
             stored_error: Heap::default(),
             disturbed: Default::default(),
+            cancelled: Default::default(),
             reader: RefCell::new(None),
             state: Cell::new(Default::default()),
         }
@@ -1236,6 +1240,10 @@ impl ReadableStream {
     /// <https://streams.spec.whatwg.org/#readable-stream-error>
     /// Note: in other use cases this call happens via the controller.
     pub(crate) fn error_native(&self, cx: &mut JSContext, error: Error) {
+        // The page can have cancelled it, or it had another error before this one.
+        if !self.is_readable() {
+            return;
+        }
         rooted!(&in(cx) let mut error_val = UndefinedValue());
         error.to_jsval(cx, &self.global(), error_val.handle_mut());
         self.error(cx, error_val.handle());
@@ -1424,6 +1432,10 @@ impl ReadableStream {
 
     pub(crate) fn set_is_disturbed(&self, disturbed: bool) {
         self.disturbed.set(disturbed);
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.get()
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -1644,6 +1656,7 @@ impl ReadableStream {
             promise.reject_native(cx, &rval.handle());
             return promise;
         }
+        self.cancelled.set(true);
         // Perform ! ReadableStreamClose(stream).
         self.close(cx);
 

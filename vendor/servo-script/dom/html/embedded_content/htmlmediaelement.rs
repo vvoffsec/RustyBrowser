@@ -1196,6 +1196,13 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-algorithm>
     fn resource_selection_algorithm_sync(&self, cx: &mut JSContext, base_url: ServoUrl) {
+        // A document without a tab loads nothing. This starts again when another one adopts the
+        // element.
+        if self.owner_document().browsing_context().is_none() {
+            self.network_state.set(NetworkState::Empty);
+            return self.delay_load_event(cx, false);
+        }
+
         // TODO Step 5. If the media element's blocked-on-parser flag is false, then populate the
         // list of pending text tracks.
         // FIXME(ferjm): Implement blocked_on_parser logic
@@ -3768,6 +3775,10 @@ impl VirtualMethods for HTMLMediaElement {
 
         old_doc.unregister_active_media_element(self);
         self.update_keep_alive();
+
+        if old_doc.browsing_context().is_none() && self.network_state.get() == NetworkState::Empty {
+            self.invoke_resource_selection_algorithm(cx);
+        }
 
         // Note that media control id should be adopting between documents so "privileged"
         // document.servoGetMediaControls(id) API is keeping access to the whitelist of media

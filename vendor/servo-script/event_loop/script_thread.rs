@@ -34,6 +34,7 @@ use background_hang_monitor_api::{
     HangAnnotation, MonitoredComponentId, MonitoredComponentType,
 };
 use bytes::Bytes;
+use content_security_policy::NavigationCheckType;
 use crossbeam_channel::unbounded;
 use data_url::mime::Mime;
 #[cfg(feature = "devtools")]
@@ -167,7 +168,7 @@ use crate::messaging::{
     ScriptThreadReceivers, ScriptThreadSenders,
 };
 use crate::mime::{APPLICATION, CHARSET, MimeExt, TEXT, XML};
-use crate::navigation::{InProgressLoad, NavigationListener};
+use crate::navigation::{InProgressLoad, NavigationListener, inherited_policy_container};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
 use crate::runtime::script_runtime::{
@@ -660,6 +661,7 @@ impl ScriptThread {
                 initiator_global,
                 load_data,
                 container,
+                NavigationCheckType::Other,
             )
         }) {
             return false;
@@ -3674,7 +3676,7 @@ impl ScriptThread {
             .content_type
             .clone()
             .map(Serde::into_inner)
-            .map(Mime::from_ct);
+            .and_then(Mime::from_ct);
         let encoding_hint_from_content_type = content_type
             .as_ref()
             .and_then(|mime| mime.get_parameter(CHARSET))
@@ -4018,7 +4020,7 @@ impl ScriptThread {
         cx: &mut JSContext,
         parent_pipeline_id: PipelineId,
         browsing_context_id: BrowsingContextId,
-        load_data: LoadData,
+        mut load_data: LoadData,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
     ) {
@@ -4027,6 +4029,8 @@ impl ScriptThread {
             .borrow()
             .find_iframe(parent_pipeline_id, browsing_context_id);
         if let Some(iframe) = iframe {
+            // The rules of the page around the frame also say which pages may be in it.
+            load_data.policy_container = Some(iframe.owner_global().policy_container());
             iframe.navigate_or_reload_child_browsing_context(
                 cx,
                 load_data,
@@ -4113,7 +4117,10 @@ impl ScriptThread {
 
         // Step 13. Let finalSandboxFlags be policyContainer's CSP list's CSP-derived
         // sandboxing flags.
-        // TODO: Implement this.
+        //
+        // The new page replaces this one, so it stays in the same sandbox.
+        let document = global_scope.as_window().Document();
+        load_data.creation_sandboxing_flag_set |= document.active_sandboxing_flag_set();
 
         // Step 14. Let coop be targetNavigable's active document's opener policy.
         // TODO: Implement this.
@@ -4143,7 +4150,7 @@ impl ScriptThread {
         // - user involvement: userInvolvement
         //
         // TODO: Implement the rest of these once Servo supports navigation params.
-        load_data.about_base_url = global_scope.as_window().Document().about_base_url();
+        load_data.about_base_url = document.about_base_url();
         true
     }
 
@@ -4191,7 +4198,7 @@ impl ScriptThread {
         }
 
         let source_origin = origin_from_snapshot();
-        let context = ParserContext::new(
+        let mut context = ParserContext::new(
             incomplete.webview_id(),
             incomplete.pipeline_id,
             incomplete.load_data.url.clone(),
@@ -4200,6 +4207,7 @@ impl ScriptThread {
             incomplete.target_snapshot_params,
             source_origin,
         );
+        context.set_policy_container(inherited_policy_container(&incomplete.load_data));
         self.incomplete_parser_contexts
             .0
             .borrow_mut()

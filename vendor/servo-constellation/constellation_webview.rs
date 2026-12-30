@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
 use euclid::Size2D;
@@ -16,6 +17,7 @@ use script_traits::{ConstellationInputEvent, ScriptThreadMessage, WebViewState};
 use servo_base::Epoch;
 use servo_base::id::{BrowsingContextId, PipelineId, WebViewId};
 use servo_constellation_traits::{ScreenshotReadinessResponse, SessionHistoryTraversalRequest};
+use servo_url::ServoUrl;
 
 use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterator};
 use crate::constellation::BrowsingContextGroup;
@@ -47,6 +49,10 @@ pub(crate) struct ConstellationWebView {
     /// multiple `WebView`s in the case of `window.open()`.
     browsing_context_group: Rc<RefCell<BrowsingContextGroup>>,
 
+    /// The sandbox flags of the page that opened this window, if they go on to its windows:
+    /// <https://html.spec.whatwg.org/multipage/#popup-sandboxing-flag-set>.
+    pub popup_sandboxing_flags: SandboxingFlagSet,
+
     /// The currently focused browsing context in this webview for key events.
     /// The focused pipeline is the current entry of the focused browsing
     /// context.
@@ -58,6 +64,9 @@ pub(crate) struct ConstellationWebView {
 
     /// The joint session history for this webview.
     pub session_history: JointSessionHistory,
+
+    /// What the window was told last: the address, and the number of entries before and after it.
+    pub shown_history: Option<(ServoUrl, usize, usize)>,
 
     /// <https://html.spec.whatwg.org/multipage/#tn-session-history-traversal-queue>
     ///
@@ -119,9 +128,11 @@ impl ConstellationWebView {
             active_top_level_pipeline_epoch: Epoch::default(),
             pending_changes: Default::default(),
             browsing_context_group,
+            popup_sandboxing_flags: SandboxingFlagSet::empty(),
             focused_browsing_context_id,
             hovered_browsing_context_id: None,
             session_history: JointSessionHistory::new(),
+            shown_history: None,
             session_history_traversal_request_queue: Default::default(),
             ongoing_history_traversal_request: None,
             pending_viewport_details: Default::default(),

@@ -451,12 +451,6 @@ impl StylesheetOwner for HTMLStyleElement {
     fn referrer_policy(&self, _cx: &mut JSContext) -> ReferrerPolicy {
         ReferrerPolicy::EmptyString
     }
-
-    fn set_origin_clean(&self, cx: &mut JSContext, origin_clean: bool) {
-        if let Some(stylesheet) = self.get_cssom_stylesheet(cx) {
-            stylesheet.set_origin_clean(origin_clean);
-        }
-    }
 }
 
 impl HTMLStyleElementMethods<crate::DomTypeHolder> for HTMLStyleElement {

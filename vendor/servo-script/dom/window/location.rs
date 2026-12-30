@@ -22,7 +22,7 @@ use crate::dom::domstringlist::DOMStringList;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::urlhelper::UrlHelper;
 use crate::dom::window::Window;
-use crate::navigation::navigate;
+use crate::navigation::{inherits_policy, navigate};
 
 #[derive(PartialEq)]
 pub(crate) enum NavigationType {
@@ -188,7 +188,9 @@ impl Location {
 
         // Initiate navigation
         // TODO: rethrow exceptions, set exceptions enabled flag.
-        let load_data = LoadData::new(
+        let policy_container =
+            inherits_policy(&url).then(|| source_document.policy_container().clone());
+        let mut load_data = LoadData::new(
             LoadOrigin::Script(load_origin),
             url,
             source_document.about_base_url(),
@@ -204,6 +206,7 @@ impl Location {
             source_document.has_trustworthy_ancestor_origin(),
             source_document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
+        load_data.policy_container = policy_container;
         navigate(cx, window, history_handling, reload_triggered, load_data);
     }
 

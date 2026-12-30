@@ -10,7 +10,7 @@ use http::Method;
 use log::debug;
 use net_traits::blob_url_store::{BlobURLStoreError, parse_blob_url};
 use net_traits::http_status::HttpStatus;
-use net_traits::request::Request;
+use net_traits::request::{Origin, Request, RequestMode};
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTiming};
 use tokio::sync::mpsc::unbounded_channel;
@@ -42,13 +42,17 @@ impl ProtocolHandler for BlobProtocolHander {
         let (file_id, origin) = if let Some(token) = url_and_blob_claim.token() {
             (token.file_id, token.origin.clone())
         } else {
-            // FIXME: This should never happen, we should have acquired a token beforehand
             let Ok(id) = parse_blob_url(&url_and_blob_claim.url()) else {
                 return Box::pin(ready(Response::network_error(
                     NetworkError::ResourceLoadError("Invalid blob URL".into()),
                 )));
             };
-            (id, url_and_blob_claim.url().origin())
+            // Nobody has checked yet whether this is a file of the page that asks.
+            let origin = match &request.origin {
+                Origin::Origin(origin) if request.mode != RequestMode::Navigate => origin.clone(),
+                _ => url_and_blob_claim.url().origin(),
+            };
+            (id, origin)
         };
 
         let mut response = Response::new(

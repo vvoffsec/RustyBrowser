@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::iter::FromIterator;
 use std::sync::Arc as StdArc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime};
 
 use async_recursion::async_recursion;
@@ -13,7 +14,7 @@ use content_security_policy::percent_encoding::{AsciiSet, CONTROLS, utf8_percent
 #[cfg(feature = "devtools")]
 use devtools_traits::HttpResponseBody as DevtoolsHttpResponseBody;
 use embedder_traits::{AuthenticationResponse, GenericEmbedderProxy};
-use futures::{TryFutureExt, TryStreamExt, future};
+use futures::{TryFutureExt, TryStreamExt, future, stream};
 use headers::authorization::Basic;
 use headers::{
     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
@@ -68,18 +69,17 @@ use servo_base::generic_channel::GenericSharedMemory;
 use servo_base::id::HistoryStateId;
 use servo_config::pref;
 use servo_url::{ImmutableOrigin, ServoUrl};
-use tokio::sync::mpsc::{
-    Receiver as TokioReceiver, Sender as TokioSender, UnboundedReceiver, UnboundedSender, channel,
-    unbounded_channel,
-};
-use tokio_stream::wrappers::ReceiverStream;
+use tokio::select;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel, unbounded_channel};
+use tokio::time::sleep;
 #[cfg(feature = "tracing")]
 use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
 use crate::connector::{
-    CertificateErrorOverrideManager, ServoClient, TlsHandshakeInfo, create_tls_config,
+    CertificateErrorOverrideManager, ServoClients, TlsHandshakeInfo, create_tls_config,
 };
 use crate::cookie::ServoCookie;
 use crate::cookie_storage::CookieStorage;
@@ -95,13 +95,16 @@ use crate::devtools::{
 use crate::embedder::NetToEmbedderMsg;
 use crate::fetch::cors_cache::CorsCache;
 use crate::fetch::fetch_params::FetchParams;
-use crate::fetch::headers::{SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser};
+use crate::fetch::headers::{
+    SecFetchDest, SecFetchMode, SecFetchSite, SecFetchUser, clean_content_type,
+};
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus, construct_response, refresh,
+    ArrivingBody, CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus,
+    construct_response, refresh, size_of_headers,
 };
-use crate::resource_thread::{AuthCache, AuthCacheEntry};
+use crate::resource_thread::AuthCache;
 use crate::websocket_loader::start_websocket;
 
 #[cfg(feature = "devtools")]
@@ -126,9 +129,9 @@ pub struct HttpState {
     pub cookie_jar: RwLock<CookieStorage>,
     pub http_cache: HttpCache,
     pub auth_cache: RwLock<AuthCache>,
-    pub cors_cache: RwLock<CorsCache>,
+    pub cors_cache: CorsCache,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
-    pub client: ServoClient,
+    pub clients: ServoClients,
     pub override_manager: CertificateErrorOverrideManager,
     pub embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 }
@@ -448,8 +451,9 @@ fn auth_from_cache(
     }
 }
 
-/// Messages from the IPC route to the fetch worker,
+/// Messages from the IPC route to the connection,
 /// used to fill the body with bytes coming-in over IPC.
+/// If they end without [`BodyChunk::Done`], a part of the body may be missing.
 enum BodyChunk {
     /// A chunk of bytes.
     Chunk(GenericSharedMemory),
@@ -457,51 +461,75 @@ enum BodyChunk {
     Done,
 }
 
-/// The stream side of the body passed to hyper.
-enum BodyStream {
-    /// A receiver that can be used in Body::wrap_stream,
-    /// for streaming the request over the network.
-    Chunked(TokioReceiver<Result<Frame<Bytes>, hyper::Error>>),
-    /// A body whose bytes are buffered
-    /// and sent in one chunk over the network.
-    Buffered(UnboundedReceiver<BodyChunk>),
+/// A body on its way from the page to the connection. If its length was announced, it has exactly
+/// that length, or it ends with an error. That closes the connection, so the server never takes
+/// the next request for the rest of this one.
+struct ArrivingRequestBody {
+    receiver: Receiver<BodyChunk>,
+    chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
+    /// How much of the announced length is still missing.
+    missing: Option<usize>,
+    /// The chunk that arrived last, and how much of it has been passed on.
+    chunk: Option<(GenericSharedMemory, usize)>,
+    /// The end of the announced length. It waits here until it's known that nothing follows.
+    last: Option<Bytes>,
+    /// Gets true if the body broke off, and otherwise false, also if the server didn't want all.
+    fetch_terminated: UnboundedSender<bool>,
 }
 
-/// The sink side of the body passed to hyper,
-/// used to enqueue chunks.
-enum BodySink {
-    /// A Tokio sender used to feed chunks to the network stream.
-    Chunked(TokioSender<Result<Frame<Bytes>, hyper::Error>>),
-    /// A Crossbeam sender used to send chunks to the fetch worker,
-    /// where they will be buffered
-    /// in order to ensure they are not streamed them over the network.
-    Buffered(UnboundedSender<BodyChunk>),
-}
-
-impl BodySink {
-    fn transmit_bytes(&self, bytes: GenericSharedMemory) {
-        match self {
-            BodySink::Chunked(sender) => {
-                let sender = sender.clone();
-                spawn_task(async move {
-                    let _ = sender
-                        .send(Ok(Frame::data(Bytes::copy_from_slice(&bytes))))
-                        .await;
-                });
-            },
-            BodySink::Buffered(sender) => {
-                let _ = sender.send(BodyChunk::Chunk(bytes));
-            },
+impl ArrivingRequestBody {
+    fn poll_next(&mut self, context: &mut Context) -> Poll<Option<Result<Bytes, std::io::Error>>> {
+        loop {
+            if let Some((chunk, start)) = &mut self.chunk {
+                // A whole file can be one chunk, so it's only copied as the server takes it.
+                let end = chunk.len().min(*start + LARGEST_PIECE);
+                let bytes = Bytes::copy_from_slice(&chunk[*start..end]);
+                *start = end;
+                if end == chunk.len() {
+                    self.chunk = None;
+                    // Only now, so that a slow server doesn't make the chunks pile up here. If this
+                    // fails, the page or the fetch has ended, and the chunks end too.
+                    if let Some(chunk_requester) = self.chunk_requester.lock().as_ref() {
+                        let _ = chunk_requester.send(BodyChunkRequest::Chunk);
+                    }
+                }
+                if bytes.is_empty() {
+                    continue;
+                }
+                if let Some(missing) = &mut self.missing {
+                    *missing -= bytes.len();
+                    if *missing == 0 {
+                        self.last = Some(bytes);
+                        continue;
+                    }
+                }
+                return Poll::Ready(Some(Ok(bytes)));
+            }
+            match ready!(self.receiver.poll_recv(context)) {
+                Some(BodyChunk::Chunk(bytes))
+                    if self.missing.is_none_or(|missing| bytes.len() <= missing) =>
+                {
+                    self.chunk = Some((bytes, 0));
+                },
+                // The page may be gone before it says that this was all.
+                Some(BodyChunk::Done) | None if self.missing == Some(0) => {
+                    self.receiver.close();
+                    return Poll::Ready(self.last.take().map(Ok));
+                },
+                Some(BodyChunk::Done) if self.missing.is_none() => return Poll::Ready(None),
+                _ => {
+                    let _ = self.fetch_terminated.send(true);
+                    let error = std::io::Error::other("The request body broke off");
+                    return Poll::Ready(Some(Err(error)));
+                },
+            }
         }
     }
+}
 
-    fn close(self) {
-        match self {
-            BodySink::Chunked(_) => {},
-            BodySink::Buffered(sender) => {
-                let _ = sender.send(BodyChunk::Done);
-            },
-        }
+impl Drop for ArrivingRequestBody {
+    fn drop(&mut self) {
+        let _ = self.fetch_terminated.send(false);
     }
 }
 
@@ -520,11 +548,15 @@ fn log_request_body_stream_closed(action: &str, error: Option<&IpcError>) {
     }
 }
 
-fn log_fetch_terminated_send_failure(terminated_with_error: bool, context: &str) {
-    warn!(
-        "Failed to notify request-body stream termination state ({terminated_with_error}) while {context} because the receiver was already dropped."
-    );
-}
+/// How many bytes of an answer can wait to be passed on. The server has to wait with the rest.
+pub(crate) const MOST_ON_THE_WAY: usize = 4 * 1024 * 1024;
+
+/// How much of what a page sends is prepared for the connection at a time.
+pub(crate) const LARGEST_PIECE: usize = 64 * 1024;
+
+/// How long an answer can go on when nobody listens, such as after a redirect. A short one still
+/// gets into the cache then, and leaves its connection for the next request.
+const TIME_UNHEARD: Duration = Duration::from_millis(100);
 
 const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 
@@ -532,7 +564,6 @@ const FRAGMENT: &AsciiSet = &CONTROLS.add(b'|').add(b'{').add(b'}');
 /// This sets up the callback infrastructure to send body frames to `body_sender` and fires the client request.
 async fn obtain_response(
     fetch_params: &mut FetchParams,
-    client: &ServoClient,
     url: &ServoUrl,
     body_sender: Option<StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>>,
     request_id: Option<&Uuid>,
@@ -550,70 +581,67 @@ async fn obtain_response(
         )
     };
 
+    let client = context.state.clients.get(&fetch_params.request);
     let method = &fetch_params.request.method;
     let source_is_null = fetch_params
         .request
         .body
         .as_ref()
         .is_some_and(|body| body.source_is_null());
+    // A body without a source has no length. Any other one has, even if the page doesn't say so.
+    let announced_length = fetch_params
+        .request
+        .body
+        .as_ref()
+        .filter(|_| !source_is_null)
+        .map(|body| body.len().unwrap_or_default());
     let headers = &mut fetch_params.request.headers;
 
     #[cfg(feature = "devtools")]
     let devtools_bytes = StdArc::new(Mutex::new(vec![]));
 
+    // The user name and the password only go into the `Authorization` header.
+    let mut url_to_send = url.clone();
+    let _ = url_to_send.as_mut_url().set_username("");
+    let _ = url_to_send.as_mut_url().set_password(None);
     // https://url.spec.whatwg.org/#percent-encoded-bytes
-    let encoded_url = utf8_percent_encode(url.as_str(), FRAGMENT).to_string();
+    let encoded_url = utf8_percent_encode(url_to_send.as_str(), FRAGMENT).to_string();
 
     let request = if let Some(chunk_requester) = body_sender {
-        let (sink, stream) = if source_is_null {
+        // Space for a chunk and the end. Pages only send what they were asked for.
+        let (sink, receiver) = channel(2);
+        obtain_response_setup_router_callback(
+            #[cfg(feature = "devtools")]
+            context.devtools_chan.as_ref().map(|_| devtools_bytes.clone()),
+            #[cfg(not(feature = "devtools"))]
+            None,
+            &chunk_requester,
+            sink,
+        )?;
+
+        if source_is_null {
             // Step 4.2 of https://fetch.spec.whatwg.org/#concept-http-network-fetch
             // TODO: this should not be set for HTTP/2(currently not supported?).
             headers.insert(TRANSFER_ENCODING, HeaderValue::from_static("chunked"));
+            headers.remove(header::CONTENT_LENGTH);
+        }
 
-            let (sender, receiver) = channel(1);
-            (BodySink::Chunked(sender), BodyStream::Chunked(receiver))
-        } else {
-            // Note: Hyper seems to already buffer bytes when the request appears not stream-able,
-            // see https://github.com/hyperium/hyper/issues/2232#issuecomment-644322104
-            //
-            // However since this doesn't appear documented, and we're using an ancient version,
-            // for now we buffer manually to ensure we don't stream requests
-            // to servers that might not know how to handle them.
-            let (sender, receiver) = unbounded_channel();
-            (BodySink::Buffered(sender), BodyStream::Buffered(receiver))
-        };
-
-        #[cfg(feature = "devtools")]
-        obtain_response_setup_router_callback(
-            Some(devtools_bytes.clone()),
+        let mut body = ArrivingRequestBody {
+            receiver,
             chunk_requester,
-            sink,
+            missing: announced_length,
+            chunk: None,
+            last: None,
             fetch_terminated,
-        )?;
-
-        #[cfg(not(feature = "devtools"))]
-        obtain_response_setup_router_callback(None, chunk_requester, sink, fetch_terminated)?;
-
-        let body = match stream {
-            BodyStream::Chunked(receiver) => {
-                let stream = ReceiverStream::new(receiver);
-                BoxBody::new(http_body_util::StreamBody::new(stream))
-            },
-            BodyStream::Buffered(mut receiver) => {
-                // Accumulate bytes received over IPC into a vector.
-                let mut body = vec![];
-                loop {
-                    match receiver.recv().await {
-                        Some(BodyChunk::Chunk(bytes)) => {
-                            body.extend_from_slice(&bytes);
-                        },
-                        Some(BodyChunk::Done) => break,
-                        None => warn!("Failed to read all chunks from request body."),
-                    }
-                }
-                Full::new(body.into()).map_err(|_| unreachable!()).boxed()
-            },
         };
+        // The connection never asks for a body without any length, so it's checked here.
+        if announced_length == Some(0) &&
+            let Some(Err(error)) = future::poll_fn(|cx| body.poll_next(cx)).await
+        {
+            return Err(NetworkError::HttpError(error.to_string()));
+        }
+        let stream = stream::poll_fn(move |cx| body.poll_next(cx)).map_ok(Frame::data);
+        let body = BoxBody::new(http_body_util::StreamBody::new(stream));
         HyperRequest::builder()
             .method(method)
             .uri(encoded_url)
@@ -752,9 +780,8 @@ async fn obtain_response(
 /// Setup the callback mechanism to forward chunks from the request received to the `chunk_requester`.
 fn obtain_response_setup_router_callback(
     devtools_bytes: Option<StdArc<Mutex<Vec<u8>>>>,
-    chunk_requester: StdArc<Mutex<Option<IpcSender<BodyChunkRequest>>>>,
-    sink: BodySink,
-    fetch_terminated: UnboundedSender<bool>,
+    chunk_requester: &Mutex<Option<IpcSender<BodyChunkRequest>>>,
+    sink: Sender<BodyChunk>,
 ) -> Result<(), NetworkError> {
     let (body_chan, body_port) = ipc::channel().unwrap();
 
@@ -793,85 +820,31 @@ fn obtain_response_setup_router_callback(
         body_port,
         Box::new(move |message| {
             info!("Received message");
-            let bytes = match message.unwrap() {
-                BodyChunkResponse::Chunk(bytes) => bytes,
-                BodyChunkResponse::Done => {
-                    // Step 2.2.2. If fetchParams’s process request end-of-body is non-null,
-                    // then run fetchParams’s process request end-of-body.
-                    if fetch_terminated.send(false).is_err() {
-                        log_fetch_terminated_send_failure(
-                            false,
-                            "handling request body completion",
-                        );
+            let chunk = match message {
+                Ok(BodyChunkResponse::Chunk(bytes)) => {
+                    #[cfg(feature = "devtools")]
+                    if let Some(devtools_bytes) = &devtools_bytes {
+                        devtools_bytes.lock().extend_from_slice(&bytes);
                     }
-                    if let Some(sink) = sink.take() {
-                        sink.close();
-                    }
-
-                    return;
+                    BodyChunk::Chunk(bytes)
                 },
-                BodyChunkResponse::Error => {
+                Ok(BodyChunkResponse::Done) => BodyChunk::Done,
+                Ok(BodyChunkResponse::Error) | Err(_) => {
                     // Step 4 and/or 5.
                     // TODO: differentiate between the two steps,
                     // where step 5 requires setting an `aborted` flag on the fetch.
-                    if fetch_terminated.send(true).is_err() {
-                        log_fetch_terminated_send_failure(
-                            true,
-                            "handling request body stream error",
-                        );
-                    }
-                    if let Some(sink) = sink.take() {
-                        sink.close();
-                    }
-
+                    sink = None;
                     return;
                 },
             };
 
-            #[cfg(feature = "devtools")]
-            if let Some(devtools_bytes) = &devtools_bytes {
-                devtools_bytes.lock().extend_from_slice(&bytes);
-            }
-
-            // Step 5.1.2.2, transmit chunk over the network,
-            // currently implemented by sending the bytes to the fetch worker.
+            // Step 5.1.2.2, transmit chunk over the network. This fails if the connection doesn't
+            // want any more, or if the page sends more than it was asked for.
+            if sink
+                .as_ref()
+                .is_some_and(|sink| sink.try_send(chunk).is_err())
             {
-                let Some(sink) = sink.as_ref() else {
-                    return;
-                };
-                sink.transmit_bytes(bytes);
-            }
-
-            // Step 5.1.2.3
-            // Request the next chunk.
-            let mut chunk_requester = chunk_requester.lock();
-            if let Some(chunk_requester) = chunk_requester.as_mut() {
-                if let Err(error) = chunk_requester.send(BodyChunkRequest::Chunk) {
-                    log_request_body_stream_closed(
-                        "request the next request body chunk",
-                        Some(&error),
-                    );
-                    if fetch_terminated.send(true).is_err() {
-                        log_fetch_terminated_send_failure(
-                            true,
-                            "handling failure to request the next request body chunk",
-                        );
-                    }
-                    if let Some(sink) = sink.take() {
-                        sink.close();
-                    }
-                }
-            } else {
-                log_request_body_stream_closed("request the next request body chunk", None);
-                if fetch_terminated.send(true).is_err() {
-                    log_fetch_terminated_send_failure(
-                        true,
-                        "handling a closed request body stream while requesting the next chunk",
-                    );
-                }
-                if let Some(sink) = sink.take() {
-                    sink.close();
-                }
+                sink = None;
             }
         }),
     );
@@ -951,7 +924,7 @@ pub(crate) async fn http_fetch(
         // Step 4.1. If makeCORSPreflight is true and one of these conditions is true:
         if cors_preflight_flag {
             let (method_mismatch, header_mismatch) = {
-                let mut cors_cache = context.state.cors_cache.write();
+                let cors_cache = &context.state.cors_cache;
                 let method_cache_match = cors_cache.match_method(request, &request.method);
 
                 // > There is no method cache entry match for request's method using request, and either
@@ -1182,6 +1155,12 @@ static REQUEST_BODY_HEADER_NAMES: &[HeaderName] = &[
     CONTENT_TYPE,
 ];
 
+/// Whether no server can have this name: <https://www.rfc-editor.org/rfc/rfc1035#section-2.3.4>.
+/// Looking for the public suffix of a longer one could take minutes.
+pub fn is_name_too_long(name: &str) -> bool {
+    name.strip_suffix('.').unwrap_or(name).len() > 253
+}
+
 /// <https://fetch.spec.whatwg.org/#concept-response-location-url>
 fn location_url_for_response(
     response: &Response,
@@ -1204,8 +1183,13 @@ fn location_url_for_response(
             HeaderValue::to_str(header_value)
                 .map(|location_string| {
                     // Step 3. If location is a header value, then set location to the result of parsing location with response’s URL.
-                    ServoUrl::parse_with_base(response.actual_response().url(), location_string)
-                        .map_err(|error| error.to_string())
+                    let url =
+                        ServoUrl::parse_with_base(response.actual_response().url(), location_string)
+                            .map_err(|error| error.to_string())?;
+                    if url.domain().is_some_and(is_name_too_long) {
+                        return Err("The name of the server is too long".to_owned());
+                    }
+                    Ok(url)
                 })
                 .ok()
         });
@@ -1446,6 +1430,10 @@ async fn http_network_or_cache_fetch(
     // set includeCredentials to false.
     // TODO(#33616): Requires request's client object
 
+    // Where a request ends only depends on its body, and not on what the page says.
+    http_request.headers.remove(header::CONTENT_LENGTH);
+    http_request.headers.remove(TRANSFER_ENCODING);
+
     // Step 8.5 Let contentLength be httpRequest’s body’s length, if httpRequest’s body is non-null;
     // otherwise null.
     let content_length = http_request
@@ -1680,8 +1668,17 @@ async fn http_network_or_cache_fetch(
                     },
                     // The validated entry was no longer in the cache when we expected it to be.
                     None => {
+                        drop(cache_guard);
                         *done_chan = None;
-                        return Response::network_error(NetworkError::CacheError);
+                        fetch_params.request.cache_mode = CacheMode::Reload;
+                        return http_network_or_cache_fetch(
+                            fetch_params,
+                            authentication_fetch_flag,
+                            cors_flag,
+                            done_chan,
+                            context,
+                        )
+                        .await;
                     },
                 }
             }
@@ -1699,7 +1696,10 @@ async fn http_network_or_cache_fetch(
                     cache_guard.insert(http_request, forward_response);
                 }
             }
-            false
+            // A stored answer that is still good can still be arriving.
+            response
+                .as_ref()
+                .is_some_and(|response| matches!(response.cache_state, CacheState::Validated))
         } else {
             true
         }
@@ -1710,7 +1710,34 @@ async fn http_network_or_cache_fetch(
         // we must wait for it to finish in case it is still receiving from the network.
         // Note: this means only the fetch from which the original network response originated
         // will be able to stream it; all others receive a cached response in one chunk.
-        wait_for_inflight_requests(done_chan, &mut response).await;
+        let wait = wait_for_inflight_requests(done_chan, &mut response);
+        let is_cancelled = context
+            .cancellation_listener
+            .run_until_cancelled(wait)
+            .await
+            .is_none();
+        if is_cancelled {
+            return Response::network_error(NetworkError::LoadCancelled);
+        }
+
+        // The other request was cancelled, or its body was too large to keep.
+        if response
+            .as_ref()
+            .is_some_and(|response| response.aborted.load(Ordering::Acquire))
+        {
+            // Otherwise all who waited would now wait for the first of them.
+            if fetch_params.request.cache_mode != CacheMode::OnlyIfCached {
+                fetch_params.request.cache_mode = CacheMode::Reload;
+            }
+            return http_network_or_cache_fetch(
+                fetch_params,
+                authentication_fetch_flag,
+                cors_flag,
+                done_chan,
+                context,
+            )
+            .await;
+        }
     }
 
     let http_request = &mut http_fetch_params.request;
@@ -1786,6 +1813,11 @@ async fn http_network_or_cache_fetch(
         // since we're about to start a new `http_network_or_cache_fetch`.
         *done_chan = None;
 
+        // Step 14.2 (second half): the first try has used up the body.
+        if let Some(body) = &mut fetch_params.request.body {
+            body.extract_source();
+        }
+
         // Step 14.4 Set response to the result of running HTTP-network-or-cache fetch given fetchParams and true.
         response = http_network_or_cache_fetch(
             fetch_params,
@@ -1798,59 +1830,12 @@ async fn http_network_or_cache_fetch(
     }
 
     // Step 15. If response’s status is 407, then:
+    // The connector talks to the proxy itself, also about its password. So this answer comes from
+    // the website, which must not get to ask for that password.
     if response.status == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-        let request = &mut fetch_params.request;
-        // Step 15.1 If request’s traversable for user prompts is "no-traversable", then return a network error.
-
-        if request.traversable_for_user_prompts == TraversableForUserPrompts::NoTraversable {
-            return Response::network_error(NetworkError::ResourceLoadError(
-                "Can't find Window object".into(),
-            ));
-        }
-
-        // (Step 15.2 does not exist, requires testing on Proxy-Authenticate headers)
-
-        // TODO(#33616): Step 15.3 If fetchParams is canceled, then return
-        // the appropriate network error for fetchParams.
-
-        // Step 15.4 Prompt the end user as appropriate in request’s window
-        // window and store the result as a proxy-authentication entry.
-        let Some(credentials) = context
-            .state
-            .request_authentication(request, &response)
-            .await
-        else {
-            return response;
-        };
-
-        // Store the credentials as a proxy-authentication entry.
-        let entry = AuthCacheEntry {
-            user_name: credentials.username,
-            password: credentials.password,
-        };
-        {
-            let mut auth_cache = context.state.auth_cache.write();
-            let key = request
-                .current_url()
-                .origin()
-                .ascii_serialization()
-                .into_owned();
-            auth_cache.entries.insert(key, entry);
-        }
-
-        // Make sure this is set to None,
-        // since we're about to start a new `http_network_or_cache_fetch`.
-        *done_chan = None;
-
-        // Step 15.5 Set response to the result of running HTTP-network-or-cache fetch given fetchParams.
-        response = http_network_or_cache_fetch(
-            fetch_params,
-            false, /* authentication flag */
-            cors_flag,
-            done_chan,
-            context,
-        )
-        .await;
+        return Response::network_error(NetworkError::ResourceLoadError(
+            "A website answered like a proxy".into(),
+        ));
     }
 
     // TODO(#33616): Step 16. If all of the following are true:
@@ -2022,7 +2007,7 @@ async fn wait_for_inflight_requests(done_chan: &mut DoneChannel, response: &mut 
 
         loop {
             match ch.1.recv().await {
-                Some(Data::ContentLength(_)) | Some(Data::Payload(_)) | Some(Data::Error(_)) => {},
+                Some(Data::ContentLength(_)) | Some(Data::Payload(..)) | Some(Data::Error(_)) => {},
                 Some(Data::Done) => break, // Return the full response as if it was initially cached as such.
                 Some(Data::Cancelled) => {
                     // The response was cancelled while the fetch was ongoing.
@@ -2289,7 +2274,6 @@ async fn http_network_fetch(
         _ => {
             let response_future = obtain_response(
                 fetch_params,
-                &context.state.client,
                 &url,
                 body,
                 Some(&request_id),
@@ -2298,11 +2282,15 @@ async fn http_network_fetch(
             );
 
             // This will only get the headers, the body is read later
-            let (response_stream, msg) = match response_future.await {
-                Ok(wrapped_response) => wrapped_response,
-                Err(error) => return Response::network_error(error),
-            };
-            (response_stream, msg)
+            match context
+                .cancellation_listener
+                .run_until_cancelled(response_future)
+                .await
+            {
+                Some(Ok(wrapped_response)) => wrapped_response,
+                Some(Err(error)) => return Response::network_error(error),
+                None => return Response::network_error(NetworkError::LoadCancelled),
+            }
         },
     };
 
@@ -2317,10 +2305,14 @@ async fn http_network_fetch(
 
     // Check if there was an error while streaming the request body.
     //
-    match fetch_terminated_receiver.recv().await {
-        Some(true) => return Response::network_error(NetworkError::ConnectionFailure),
-        Some(false) => {},
-        _ => warn!("Failed to receive confirmation request was streamed without error."),
+    match context
+        .cancellation_listener
+        .run_until_cancelled(fetch_terminated_receiver.recv())
+        .await
+    {
+        Some(Some(false)) => {},
+        // The body had an error, or it broke off.
+        _ => return Response::network_error(NetworkError::ConnectionFailure),
     }
 
     let timing = fetch_params.timing_info.inner().clone();
@@ -2362,6 +2354,7 @@ async fn http_network_fetch(
         request.url()
     );
     response.headers = response_stream.headers().clone();
+    clean_content_type(&mut response.headers);
     response.referrer = request.referrer.to_url().cloned();
     response.referrer_policy = request.referrer_policy;
 
@@ -2372,7 +2365,7 @@ async fn http_network_fetch(
     *done_chan = Some((done_sender.clone(), done_receiver));
 
     let cancellation_listener = context.cancellation_listener.clone();
-    if cancellation_listener.cancelled() {
+    if cancellation_listener.is_cancelled() {
         return Response::network_error(NetworkError::LoadCancelled);
     }
 
@@ -2398,12 +2391,18 @@ async fn http_network_fetch(
     let url1 = request.url();
     let url2 = url1.clone();
 
-    let prealloc_size: usize = if let Some(possible_length) = response_stream
+    let possible_length = response_stream
         .headers()
         .get(http::header::CONTENT_LENGTH)
         .and_then(|header_value| header_value.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok())
-    {
+        .and_then(|s| s.parse::<usize>().ok());
+    let mut arriving_body = context.state.http_cache.start_body(request);
+    // Set as soon as the body isn't kept any more. The page still gets all of it.
+    let aborted = response.aborted.clone();
+    if possible_length.is_some_and(|length| !ArrivingBody::may_have(length)) {
+        aborted.store(true, Ordering::Release);
+    }
+    let prealloc_size: usize = if let Some(possible_length) = possible_length {
         // For compressed content, we pre-allocate a multiple of the
         // compressed size, assuming typical content will be highly compressed.
         let multiplier: usize = if response_stream.body().is_encoded() {
@@ -2421,22 +2420,39 @@ async fn http_network_fetch(
     let _ = done_sender.send(Data::ContentLength(prealloc_size));
     *response_body.lock() = ResponseBody::Receiving(Vec::with_capacity(prealloc_size));
     let response_body2 = response_body.clone();
+    let state = context.state.clone();
+    let state2 = context.state.clone();
+    let state3 = context.state.clone();
+    let cache_key = CacheKey::new(request);
+    let size_of_headers = size_of_headers(&response.headers) + url.as_str().len();
 
-    spawn_task(
+    let space = StdArc::new(Semaphore::new(MOST_ON_THE_WAY));
+    let (state4, cache_key2) = (state.clone(), cache_key.clone());
+    let (aborted2, aborted3) = (aborted.clone(), aborted.clone());
+    let (response_body3, done_sender4) = (response_body.clone(), done_sender.clone());
+    // Otherwise, nobody can tell if the answer broke off, and some servers always end like that.
+    let has_known_end = possible_length.is_some() ||
+        response_stream.version() >= http::Version::HTTP_2 ||
+        response_stream.headers().contains_key(header::TRANSFER_ENCODING);
+    let arrive =
         response_stream
             .into_body()
-            .try_fold(response_body, move |response_body_accumulator, chunk| {
-                if cancellation_listener.cancelled() {
-                    *response_body_accumulator.lock() = ResponseBody::Done(vec![]);
-                    let _ = done_sender.send(Data::Cancelled);
-                    return future::ready(Err(std::io::Error::new(
-                        std::io::ErrorKind::Interrupted,
-                        "Fetch aborted",
-                    )));
-                }
+            .and_then(move |chunk| {
+                let (space, size) = (space.clone(), chunk.len().min(MOST_ON_THE_WAY));
+                async move { Ok((chunk, space.acquire_many_owned(size as u32).await.ok())) }
+            })
+            .try_fold(response_body, move |response_body_accumulator, (chunk, permit)| {
                 if let ResponseBody::Receiving(ref mut body) = *response_body_accumulator.lock() {
-                    body.extend_from_slice(&chunk);
-                    let _ = done_sender.send(Data::Payload(chunk));
+                    if !aborted.load(Ordering::Acquire) && arriving_body.grow(chunk.len()) {
+                        body.extend_from_slice(&chunk);
+                    } else {
+                        *body = vec![];
+                        if !aborted.swap(true, Ordering::AcqRel) {
+                            let (state, key) = (state3.clone(), cache_key.clone());
+                            spawn_task(async move { state.http_cache.body_ended(&key).await });
+                        }
+                    }
+                    let _ = done_sender.send(Data::Payload(chunk, permit));
                 }
                 future::ready(Ok(response_body_accumulator))
             })
@@ -2462,7 +2478,10 @@ async fn http_network_fetch(
                 } else {
                     None
                 };
+                let size = completed_body.len() + size_of_headers;
                 *body = ResponseBody::Done(completed_body);
+                drop(body);
+                state.http_cache.body_arrived(size);
                 #[cfg(feature = "devtools")]
                 send_response_values_to_devtools(
                     Some(headers),
@@ -2477,6 +2496,8 @@ async fn http_network_fetch(
                 future::ready(Ok(()))
             })
             .map_err(move |error| {
+                // A part of an answer isn't stored.
+                aborted2.store(true, Ordering::Release);
                 if let std::io::ErrorKind::InvalidData = error.kind() {
                     debug!("Content decompression error for {:?}", url2);
                     let _ = done_sender3.send(Data::Error(NetworkError::DecompressionError));
@@ -2490,11 +2511,35 @@ async fn http_network_fetch(
                     ResponseBody::Receiving(ref mut body) => std::mem::take(body),
                     _ => vec![],
                 };
+                let size = completed_body.len() + size_of_headers;
                 *body = ResponseBody::Done(completed_body);
+                drop(body);
+                state2.http_cache.body_arrived(size);
                 timing_ptr3.set_attribute(ResourceAttribute::ResponseEnd);
-                let _ = done_sender3.send(Data::Done);
-            }),
-    );
+                let _ = done_sender3.send(if has_known_end {
+                    Data::Error(NetworkError::ConnectionFailure)
+                } else {
+                    Data::Done
+                });
+            });
+    spawn_task(async move {
+        // The server may never send anything again.
+        let has_ended = select! {
+            _ = arrive => true,
+            _ = cancellation_listener.cancelled() => false,
+            _ = async {
+                done_sender4.closed().await;
+                sleep(TIME_UNHEARD).await;
+            } => false,
+        };
+        if !has_ended {
+            // Those who wait for it in the cache ask the server themselves.
+            aborted3.store(true, Ordering::Release);
+            *response_body3.lock() = ResponseBody::Done(vec![]);
+            let _ = done_sender4.send(Data::Cancelled);
+        }
+        state4.http_cache.body_ended(&cache_key2).await;
+    });
 
     // TODO these substeps aren't possible yet
     // Substep 1
@@ -2571,6 +2616,8 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
     })
     .url_list(request.url_list.clone())
     .build();
+    // Lets the preflight use the same cache partition and connections as the request.
+    preflight.client = request.client.clone();
 
     // Step 2. Append (`Accept`, `*/*`) to preflight’s header list.
     preflight
@@ -2715,29 +2762,12 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
         let max_age = max_age.unwrap_or(Duration::from_secs(5));
 
         // Step 7.10 If max-age is greater than an imposed limit on max-age, then set max-age to the imposed limit.
-        // TODO: Need to define what an imposed limit on max-age is
-
         // Step 7.11 If the user agent does not provide for a cache, then return response.
-        // NOTE: This can be ignored, we do have a CORS cache
-
-        {
-            let mut cors_cache = context.state.cors_cache.write();
-            // Step 7.12 For each method in methods for which there is a method cache entry match using request,
-            // set matching entry’s max-age to max-age.
-            // Step 7.13 For each method in methods for which there is no method cache entry match using request,
-            // create a new cache entry with request, max-age, method, and null.
-            for method in &methods {
-                cors_cache.match_method_and_update(request, method, max_age);
-            }
-
-            // Step 7.14 For each headerName in headerNames for which there is a header-name cache entry match using request,
-            // set matching entry’s max-age to max-age.
-            // Step 7.15 For each headerName in headerNames for which there is no header-name cache entry match using request,
-            // create a new cache entry with request, max-age, null, and headerName.
-            for header_name in &header_names {
-                cors_cache.match_header_and_update(request, header_name, max_age);
-            }
-        }
+        // Step 7.12 to 7.15 Remember the methods and headers.
+        context
+            .state
+            .cors_cache
+            .store(request, max_age, methods, header_names);
 
         // Step 7.16 Return response.
         return response;
@@ -2841,6 +2871,9 @@ pub fn serialize_origin(origin: &ImmutableOrigin) -> headers::Origin {
 
             // TODO: Ensure that hyper/servo don't disagree about valid origin headers
             headers::Origin::try_from_parts(scheme, &host.to_string(), port)
+                .ok()
+                // It leaves out what comes after a `#` or `/` in the host.
+                .filter(|header| header.to_string() == origin.ascii_serialization())
                 .unwrap_or(headers::Origin::NULL)
         },
     }

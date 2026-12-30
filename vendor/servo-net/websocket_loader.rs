@@ -7,15 +7,17 @@
 //! 2) ensure any DOM requests for sending/closing are propagated to the network
 //! 3) transmit any incoming messages/closing to the DOM
 //!
-//! In order to accomplish this, the handler uses a long-running loop that selects
-//! over events from the network and events from the DOM, using async/await to avoid
-//! the need for a dedicated thread per websocket.
+//! In order to accomplish this, the handler uses two long-running loops, one for events from
+//! the network and one for events from the DOM, using async/await to avoid the need for a
+//! dedicated thread per websocket.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use async_tungstenite::WebSocketStream;
 use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_and_config};
+use async_tungstenite::{WebSocketSender, WebSocketStream};
+use bytes::Bytes;
 use futures::stream::StreamExt;
 use headers::{
     Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
@@ -23,7 +25,7 @@ use headers::{
 use http::HeaderMap;
 use http::header::{self, HeaderName, HeaderValue};
 use log::{debug, trace, warn};
-use net_traits::request::{RequestBuilder, RequestMode};
+use net_traits::request::{CacheMode, RedirectMode, RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use servo_base::generic_channel::CallbackSetter;
@@ -31,17 +33,29 @@ use servo_url::ServoUrl;
 use tokio::net::TcpStream;
 use tokio::select;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::oneshot;
+use tokio::time::{sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tungstenite::error::{Error, ProtocolError, UrlError};
 use tungstenite::handshake::client::Response;
 use tungstenite::protocol::CloseFrame;
+use tungstenite::protocol::frame::Frame;
+use tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::async_runtime::spawn_task;
 use crate::connector::TlsConfig;
 use crate::cookie::ServoCookie;
 use crate::hosts::replace_host;
-use crate::http_loader::HttpState;
+use crate::http_cache::{ArrivingBody, Owner};
+use crate::http_loader::{HttpState, LARGEST_PIECE};
+
+/// What a message takes besides its data, roughly.
+const MESSAGE_SIZE: usize = 512;
+
+/// How long a server can still take what a page has sent before it was gone, and how long it can
+/// take to answer a close frame.
+const TIME_AFTER_PAGE: Duration = Duration::from_secs(10);
 
 /// Create a Request object for the initial HTTP request.
 /// This request contains `Origin`, `Sec-WebSocket-Protocol`, `Authorization`,
@@ -104,7 +118,7 @@ pub fn create_handshake_request(
     let mut cookie_jar = http_state.cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(&request.url);
     if let Some(cookie_list) = cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP) {
-        headers.insert("Cookie", HeaderValue::from_str(&cookie_list)?);
+        headers.insert("Cookie", HeaderValue::from_bytes(cookie_list.as_bytes())?);
     }
 
     if request.url.password().is_some() || request.url.username() != "" {
@@ -113,7 +127,13 @@ pub fn create_handshake_request(
             request.url.password().unwrap_or(""),
         ));
     }
-    Ok(request.headers(headers).build())
+    // A stored redirect could lead to another site, which would then get these cookies.
+    Ok(request
+        .headers(headers)
+        .url_list(vec![])
+        .cache_mode(CacheMode::NoStore)
+        .redirect_mode(RedirectMode::Error)
+        .build())
 }
 
 /// Process an HTTP response resulting from a WS handshake.
@@ -161,40 +181,56 @@ fn process_ws_response(
     Ok(protocol_in_use)
 }
 
-#[derive(Debug)]
 enum DomMsg {
-    Abort,
-    Send(Message),
+    Send(Bytes, Data, ArrivingBody),
     Close(Option<(u16, String)>),
 }
 
 /// Initialize a listener for DOM actions. These are routed from the IPC channel
 /// to a tokio channel that the main WS client task uses to receive them.
+/// The second channel gets a message if the connection has to end at once, and closes when the
+/// page is gone.
 fn setup_dom_listener(
     dom_action_receiver: CallbackSetter<WebSocketDomAction>,
     initiated_close: Arc<AtomicBool>,
-) -> UnboundedReceiver<DomMsg> {
+    owner: Owner,
+) -> (UnboundedReceiver<DomMsg>, oneshot::Receiver<()>) {
     let (sender, receiver) = unbounded_channel();
+    let (stop, stopped) = oneshot::channel();
+    let mut stop = Some(stop);
 
     dom_action_receiver.set_callback(move |message| {
-        let dom_action = message.expect("Ws dom_action message to deserialize");
-        trace!("handling WS DOM action: {:?}", dom_action);
+        let Ok(dom_action) = message else {
+            return warn!("Got a message for a websocket that isn't valid");
+        };
+        let mut send = |data: Bytes, kind| {
+            let mut size = ArrivingBody::message(owner.clone());
+            // Pages wait with what they send, so this is a very large message or a hacked page.
+            if stop.is_some() && !size.grow(data.len() + MESSAGE_SIZE) {
+                warn!("Closed a websocket, because its server doesn't take what the page sends");
+                let _ = stop.take().map(|stop| stop.send(()));
+            }
+            if stop.is_some() {
+                let _ = sender.send(DomMsg::Send(data, kind, size));
+            }
+        };
         match dom_action {
             WebSocketDomAction::Abort => {
                 initiated_close.store(true, Ordering::SeqCst);
-                let _ = sender.send(DomMsg::Abort);
+                let _ = stop.take().map(|stop| stop.send(()));
             },
             WebSocketDomAction::SendMessage(MessageData::Text(data)) => {
-                if let Err(e) = sender.send(DomMsg::Send(Message::Text(data.into()))) {
-                    warn!("Error sending websocket message: {:?}", e);
-                }
+                send(data.into(), Data::Text)
             },
             WebSocketDomAction::SendMessage(MessageData::Binary(data)) => {
-                if let Err(e) = sender.send(DomMsg::Send(Message::Binary(data.into()))) {
-                    warn!("Error sending websocket message: {:?}", e);
-                }
+                send(data.into(), Data::Binary)
             },
             WebSocketDomAction::Close(code, reason) => {
+                // Scripts can't use this code. It says that the page is gone, maybe after its own
+                // close.
+                if code == Some(CloseCode::Away.into()) {
+                    stop = None;
+                }
                 if initiated_close.fetch_or(true, Ordering::SeqCst) {
                     return;
                 }
@@ -206,7 +242,25 @@ fn setup_dom_listener(
         }
     });
 
-    receiver
+    (receiver, stopped)
+}
+
+/// Sends a message in parts, because the connection keeps a copy of each until it's gone, and the
+/// space for the largest one until it ends.
+async fn send_message(
+    stream: &mut WebSocketSender<ConnectStream>,
+    mut data: Bytes,
+    mut kind: Data,
+) -> Result<(), Error> {
+    loop {
+        let piece = data.split_to(data.len().min(LARGEST_PIECE));
+        let frame = Frame::message(piece, OpCode::Data(kind), data.is_empty());
+        stream.send(Message::Frame(frame)).await?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        kind = Data::Continue;
+    }
 }
 
 /// Listen for WS events from the DOM and the network until one side
@@ -216,92 +270,106 @@ fn setup_dom_listener(
 async fn run_ws_loop(
     mut dom_receiver: UnboundedReceiver<DomMsg>,
     resource_event_sender: ProfileGenericCallback<WebSocketNetworkEvent>,
-    mut stream: WebSocketStream<ConnectStream>,
+    stream: WebSocketStream<ConnectStream>,
 ) {
-    loop {
-        select! {
-            dom_msg = dom_receiver.recv() => {
-                trace!("processing dom msg: {:?}", dom_msg);
-                let dom_msg = match dom_msg {
-                    Some(msg) => msg,
-                    None => break,
-                };
-                match dom_msg {
-                    DomMsg::Abort => break,
-                    DomMsg::Send(m) => {
-                        if let Err(e) = stream.send(m).await {
-                            warn!("error sending websocket message: {:?}", e);
-                        }
-                    },
-                    DomMsg::Close(frame) => {
-                        if let Err(e) = stream.close(frame.map(|(code, reason)| {
-                            CloseFrame {
-                                code: code.into(),
-                                reason: reason.into(),
-                            }
-                        })).await {
-                            warn!("error closing websocket: {:?}", e);
-                        }
-                    },
-                }
-            }
-            ws_msg = stream.next() => {
-                trace!("processing WS stream: {:?}", ws_msg);
-                let msg = match ws_msg {
-                    Some(Ok(msg)) => msg,
-                    Some(Err(e)) => {
-                        warn!("Error in WebSocket communication: {:?}", e);
-                        let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
-                        break;
-                    },
-                    None => {
-                        warn!("Error in WebSocket communication");
-                        let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
-                        break;
+    let is_closing = AtomicBool::new(false);
+    let (mut sender, mut receiver) = stream.split();
+    let write = async {
+        while let Some(dom_msg) = dom_receiver.recv().await {
+            match dom_msg {
+                DomMsg::Send(data, kind, size) => {
+                    if let Err(e) = send_message(&mut sender, data, kind).await {
+                        warn!("error sending websocket message: {:?}", e);
                     }
-                };
-                match msg {
-                    Message::Text(s) => {
-                        let message = MessageData::Text(s.as_str().to_owned());
-                        if let Err(e) = resource_event_sender
-                            .send(WebSocketNetworkEvent::MessageReceived(message))
-                        {
-                            warn!("Error sending websocket notification: {:?}", e);
-                            break;
-                        }
+                    drop(size);
+                    // An empty report tells the page that there's space for another message.
+                    let _ = resource_event_sender
+                        .send(WebSocketNetworkEvent::ReportCSPViolations(vec![]));
+                },
+                DomMsg::Close(frame) => {
+                    is_closing.store(true, Ordering::SeqCst);
+                    let frame = frame.map(|(code, reason)| CloseFrame {
+                        code: code.into(),
+                        reason: reason.into(),
+                    });
+                    if let Err(e) = sender.close(frame).await {
+                        warn!("error closing websocket: {:?}", e);
                     }
-
-                    Message::Binary(v) => {
-                        let message = MessageData::Binary(v.to_vec());
-                        if let Err(e) = resource_event_sender
-                            .send(WebSocketNetworkEvent::MessageReceived(message))
-                        {
-                            warn!("Error sending websocket notification: {:?}", e);
-                            break;
-                        }
-                    }
-
-                    Message::Ping(_) | Message::Pong(_) => {}
-
-                    Message::Close(frame) => {
-                        let (reason, code) = match frame {
-                            Some(frame) => (frame.reason, Some(frame.code.into())),
-                            None => ("".into(), None),
-                        };
-                        debug!("Websocket connection closing due to ({:?}) {}", code, reason);
-                        let _ = resource_event_sender.send(WebSocketNetworkEvent::Close(
-                            code,
-                            reason.to_string(),
-                        ));
-                        break;
-                    }
-
-                    Message::Frame(_) => {
-                        warn!("Unexpected websocket frame message");
-                    }
-                }
+                    // The server may never answer.
+                    sleep(TIME_AFTER_PAGE).await;
+                    break;
+                },
             }
         }
+    };
+    let read = async {
+        loop {
+            let ws_msg = receiver.next().await;
+            trace!("processing WS stream: {:?}", ws_msg);
+            let msg = match ws_msg {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) => {
+                    warn!("Error in WebSocket communication: {:?}", e);
+                    let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
+                    break;
+                },
+                None => {
+                    warn!("Error in WebSocket communication");
+                    let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
+                    break;
+                },
+            };
+            match msg {
+                // The page doesn't want these any more, and may not even read them.
+                Message::Text(_) | Message::Binary(_) if is_closing.load(Ordering::SeqCst) => {},
+                Message::Text(s) => {
+                    let message = MessageData::Text(s.as_str().to_owned());
+                    if let Err(e) =
+                        resource_event_sender.send(WebSocketNetworkEvent::MessageReceived(message))
+                    {
+                        warn!("Error sending websocket notification: {:?}", e);
+                        break;
+                    }
+                },
+
+                Message::Binary(v) => {
+                    let message = MessageData::Binary(v.to_vec());
+                    if let Err(e) =
+                        resource_event_sender.send(WebSocketNetworkEvent::MessageReceived(message))
+                    {
+                        warn!("Error sending websocket notification: {:?}", e);
+                        break;
+                    }
+                },
+
+                Message::Ping(_) | Message::Pong(_) => {},
+
+                Message::Close(frame) => {
+                    let (reason, code) = match frame {
+                        Some(frame) => (frame.reason, Some(frame.code.into())),
+                        None => ("".into(), None),
+                    };
+                    debug!("Websocket connection closing due to ({:?}) {}", code, reason);
+                    let _ = resource_event_sender
+                        .send(WebSocketNetworkEvent::Close(code, reason.to_string()));
+                    // Sends the answer, and waits until the server ends the connection.
+                    let _ = timeout(TIME_AFTER_PAGE, receiver.next()).await;
+                    break;
+                },
+
+                Message::Frame(_) => {
+                    warn!("Unexpected websocket frame message");
+                },
+            }
+        }
+    };
+    // Neither may wait for the other, because some servers only read on once their own messages
+    // are taken.
+    select! {
+        _ = write => {
+            let _ = resource_event_sender.send(WebSocketNetworkEvent::Fail);
+        },
+        _ = read => {},
     }
 }
 
@@ -319,7 +387,11 @@ pub(crate) async fn start_websocket(
     trace!("starting WS connection to {}", client.url());
 
     let initiated_close = Arc::new(AtomicBool::new(false));
-    let mut dom_receiver = setup_dom_listener(dom_action_receiver, initiated_close.clone());
+    let (dom_receiver, mut stopped) = setup_dom_listener(
+        dom_action_receiver,
+        initiated_close.clone(),
+        Owner::of_socket(client),
+    );
 
     let url = client.url();
     let host = replace_host(url.host_str().expect("URL has no host"));
@@ -343,28 +415,26 @@ pub(crate) async fn start_websocket(
         let connector = TlsConnector::from(Arc::new(tls_config));
 
         // TODO(pylbrecht): move request conversion to a separate function
-        let mut original_url = client.original_url();
-        if original_url.scheme() == "ws" && url.scheme() == "https" {
-            original_url.as_mut_url().set_scheme("wss").unwrap();
-        }
+        let scheme = if url.scheme() == "https" { "wss" } else { "ws" };
+        let mut handshake_url = url.clone();
+        handshake_url.as_mut_url().set_scheme(scheme).unwrap();
         let mut builder =
-            ClientRequestBuilder::new(original_url.as_str().parse().expect("unable to parse URI"));
+            ClientRequestBuilder::new(handshake_url.as_str().parse().expect("unable to parse URI"));
         for (key, value) in client.headers.iter() {
-            builder = builder.with_header(
-                key.as_str(),
-                value
-                    .to_str()
-                    .expect("unable to convert header value to string"),
-            );
+            // The library refuses to connect if a header has other characters. Only cookies can.
+            let value = String::from_utf8_lossy(value.as_bytes());
+            let parts: Vec<_> = value.split("; ").filter(|part| part.is_ascii()).collect();
+            if !parts.is_empty() {
+                builder = builder.with_header(key.as_str(), parts.join("; "));
+            }
         }
 
         client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
     };
     let (stream, response) = select! {
         biased;
-        // No messages can be sent while CONNECTING, so the first DOM action
-        // must be Abort or Close. Dropping `connection` releases the pending socket.
-        _ = dom_receiver.recv() => return Err(Error::ConnectionClosed),
+        // Dropping `connection` releases the pending socket.
+        _ = &mut stopped => return Err(Error::ConnectionClosed),
         result = connection => result?,
     };
 
@@ -379,7 +449,20 @@ pub(crate) async fn start_websocket(
         }
 
         trace!("about to start ws loop for {}", url);
-        spawn_task(run_ws_loop(dom_receiver, resource_event_sender, stream));
+        spawn_task(async move {
+            let page = resource_event_sender.clone();
+            select! {
+                _ = run_ws_loop(dom_receiver, resource_event_sender, stream) => {},
+                // The server may never take the rest.
+                _ = async {
+                    if stopped.await.is_err() {
+                        sleep(TIME_AFTER_PAGE).await;
+                    }
+                } => {
+                    let _ = page.send(WebSocketNetworkEvent::Fail);
+                },
+            }
+        });
     } else {
         trace!("client closed connection for {}, not running loop", url);
     }

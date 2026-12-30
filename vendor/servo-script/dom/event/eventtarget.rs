@@ -639,32 +639,32 @@ impl EventTarget {
             .and_then(|entry| entry.get_inline_listener(cx, self, ty))
     }
 
-    /// Store the raw uncompiled event handler for on-demand compilation later.
+    /// Store the raw uncompiled event handler for on-demand compilation later. `element` has the
+    /// attribute, which can be for the window.
     /// <https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handler-content-attributes-3>
     pub(crate) fn set_event_handler_uncompiled(
         &self,
         cx: &mut JSContext,
+        element: &Element,
         url: ServoUrl,
         line: usize,
         ty: &str,
         source: &str,
     ) {
-        if let Some(element) = self.downcast::<Element>() {
-            let doc = element.owner_document();
-            let global = &doc.global();
-            if global.call_on_csp_list(|csp_list| {
-                csp_list.should_elements_inline_type_behavior_be_blocked(
-                    cx,
-                    global,
-                    element.upcast(),
-                    InlineCheckType::ScriptAttribute,
-                    source,
-                    line as u32,
-                )
-            }) {
-                return;
-            }
-        };
+        let doc = element.owner_document();
+        let global = &doc.global();
+        if global.call_on_csp_list(|csp_list| {
+            csp_list.should_elements_inline_type_behavior_be_blocked(
+                cx,
+                global,
+                element.upcast(),
+                InlineCheckType::ScriptAttribute,
+                source,
+                line as u32,
+            )
+        }) {
+            return;
+        }
 
         let handler = InternalRawUncompiledHandler {
             source: DOMString::from(source),

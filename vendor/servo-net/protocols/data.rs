@@ -12,6 +12,7 @@ use net_traits::request::Request;
 use net_traits::response::{Response, ResponseBody};
 use net_traits::{NetworkError, ResourceFetchTiming};
 
+use crate::fetch::headers::LONGEST_CONTENT_TYPE;
 use crate::fetch::methods::{DoneChannel, FetchContext};
 use crate::protocols::ProtocolHandler;
 
@@ -29,8 +30,13 @@ impl ProtocolHandler for DataProtocolHander {
 
         assert_eq!(url.scheme(), "data");
 
-        let response = match DataUrl::process(url.as_str()) {
-            Ok(data_url) => match data_url.decode_to_vec() {
+        // The type is everything before the first comma.
+        let type_length = url.as_str().find(',').unwrap_or_default();
+        let data_url = (type_length <= LONGEST_CONTENT_TYPE)
+            .then(|| DataUrl::process(url.as_str()).ok())
+            .flatten();
+        let response = match data_url {
+            Some(data_url) => match data_url.decode_to_vec() {
                 Ok((bytes, _fragment_id)) => {
                     let content_type = data_url.mime_type().to_string();
                     let mut response =
@@ -48,7 +54,7 @@ impl ProtocolHandler for DataProtocolHander {
                 },
                 Err(_) => None,
             },
-            Err(_) => None,
+            None => None,
         }
         .unwrap_or_else(|| {
             Response::network_error(NetworkError::ResourceLoadError(

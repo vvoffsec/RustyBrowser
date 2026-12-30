@@ -30,6 +30,9 @@ pub struct HstsEntry {
     pub expires_at: Option<NonZeroU64>,
 }
 
+/// The longest time that an entry stays, however long the server asks for.
+const LONGEST_MAX_AGE: Duration = Duration::from_secs(365 * 24 * 60 * 60);
+
 // Zero and negative times are all expired
 fn unix_timestamp_to_nonzerou64(timestamp: i64) -> NonZeroU64 {
     if timestamp <= 0 {
@@ -46,7 +49,8 @@ impl HstsEntry {
         max_age: Option<Duration>,
     ) -> Option<HstsEntry> {
         let expires_at = max_age.map(|duration| {
-            unix_timestamp_to_nonzerou64((UtcDateTime::now() + duration).unix_timestamp())
+            let expires_at = UtcDateTime::now() + duration.min(LONGEST_MAX_AGE);
+            unix_timestamp_to_nonzerou64(expires_at.unix_timestamp())
         });
         if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
             None

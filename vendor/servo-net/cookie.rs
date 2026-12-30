@@ -71,12 +71,18 @@ impl ServoCookie {
         ServoCookie::new_wrapped(cookie, request, source)
     }
 
-    /// Steps 6-22 from <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-storage-model>
+    /// Steps 5-22 from <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-15.html#name-storage-model>
     pub fn new_wrapped(
         mut cookie: Cookie<'static>,
         request: &ServoUrl,
         source: CookieSource,
     ) -> Option<ServoCookie> {
+        // Step 5. If the sum of the lengths of cookie-name and cookie-value is more than 4096
+        // octets, abort these steps and ignore the cookie entirely.
+        if cookie.name().len() + cookie.value().len() > 4096 {
+            return None;
+        }
+
         let persistent;
         let expiry_time;
 
@@ -129,7 +135,8 @@ impl ServoCookie {
             // 1. Let the domain-attribute be the attribute-value of the last attribute in the
             // cookie-attribute-list [..]
             // NOTE: This is done by the cookie crate
-            domain.to_owned()
+            // It's lower case from here on, like the names in the list of public suffixes.
+            domain.to_ascii_lowercase()
         }
         // Otherwise:
         else {
@@ -187,6 +194,7 @@ impl ServoCookie {
         let mut has_path_specified = true;
         let mut path = cookie
             .path()
+            .filter(|path| path.len() <= 1024)
             .unwrap_or_else(|| {
                 has_path_specified = false;
                 ""
@@ -195,6 +203,10 @@ impl ServoCookie {
         // TODO: Why do we do this?
         if !path.starts_with('/') {
             path = ServoCookie::default_path(request.path()).to_string();
+        }
+        // An address can be long as well.
+        if path.len() > 1024 {
+            return None;
         }
         cookie.set_path(path);
 
@@ -269,8 +281,19 @@ impl ServoCookie {
             }
         }
 
+        // The old one still has the whole text, with everything that was ignored.
+        let mut short = Cookie::new(cookie.name().to_owned(), cookie.value().to_owned());
+        short.set_domain(cookie.domain().unwrap_or_default().to_owned());
+        short.set_path(cookie.path().unwrap_or_default().to_owned());
+        short.set_expires(cookie.expires_datetime());
+        short.set_max_age(cookie.max_age());
+        short.set_secure(cookie.secure());
+        short.set_http_only(cookie.http_only());
+        short.set_same_site(cookie.same_site());
+        short.set_partitioned(cookie.partitioned());
+
         Some(ServoCookie {
-            cookie,
+            cookie: short,
             host_only,
             persistent,
             creation_time: SystemTime::now(),

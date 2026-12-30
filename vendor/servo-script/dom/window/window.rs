@@ -193,7 +193,7 @@ use crate::dom::types::{FontFace, ImageBitmap, SVGSVGElement, UIEvent};
 use crate::dom::visualviewport::{VisualViewport, VisualViewportChanges};
 #[cfg(feature = "webgpu")]
 use crate::dom::webgpu::identityhub::IdentityHub;
-use crate::dom::window::layout_image::fetch_image_for_layout;
+use crate::dom::window::layout_image::{fetch_image_for_layout, is_listed};
 use crate::dom::window::screen::Screen;
 use crate::dom::window::scrolling_box::{ScrollingBox, ScrollingBoxSource};
 use crate::dom::window::useractivation::UserActivationTimestamp;
@@ -207,6 +207,7 @@ use crate::event_loop::webdriver_handlers::find_node_by_unique_id_in_document;
 use crate::fetch::fetch;
 use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
 use crate::messaging::{MainThreadScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
+use crate::navigation::inherits_policy;
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::UserMicrotask;
 use crate::runtime::script_runtime::Runtime;
@@ -1181,6 +1182,9 @@ impl NetworkTimingHandler for FontNetworkTimingHandler {
             let Some(global) = GlobalScope::current() else {
                 return
             };
+            if !is_listed(&global, &url) {
+                return;
+            }
 
             submit_timing(
                 cx,
@@ -3577,14 +3581,13 @@ impl Window {
     pub(crate) fn load_data_for_document(&self, url: ServoUrl, target: &Window) -> LoadData {
         let source_document = self.Document();
         // A blank document doesn't come from a server, so it inherits these.
-        let (about_base_url, policy_container) = if url.matches_about_blank() {
-            (
-                Some(source_document.base_url()),
-                Some(source_document.policy_container().clone()),
-            )
+        let about_base_url = if url.matches_about_blank() {
+            Some(source_document.base_url())
         } else {
-            (source_document.about_base_url(), None)
+            source_document.about_base_url()
         };
+        let policy_container =
+            inherits_policy(&url).then(|| source_document.policy_container().clone());
 
         // These depend on where the new document will be, and not on who asked for it.
         let target_document = target.Document();

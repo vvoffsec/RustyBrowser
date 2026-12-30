@@ -151,7 +151,7 @@ impl DiskCache {
             // Earlier versions stored less in the key. It's not known who those entries are for.
             let (query, values) = Query::delete()
                 .from_table(DiskCacheTable::Table)
-                .and_where(Expr::col(DiskCacheTable::Key).not_like("_ % % %"))
+                .and_where(Expr::col(DiskCacheTable::Key).not_like("_ _ % % %"))
                 .build_rusqlite(SqliteQueryBuilder);
             if let Err(e) = db.execute(query.as_str(), &*values.as_params()) {
                 error!("Could not delete old entries. DB Error {:?}", e);

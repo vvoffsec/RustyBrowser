@@ -30,6 +30,7 @@ use crate::dom::blob::Blob;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::url::urlhelper::UrlHelper;
 use crate::dom::url::urlsearchparams::URLSearchParams;
+use crate::navigation::remember_blob_policy;
 
 /// <https://url.spec.whatwg.org/#url>
 #[dom_struct]
@@ -199,6 +200,8 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         let origin = global.origin();
 
         let id = blob.get_blob_url_id();
+        global.add_blob_url(id);
+        remember_blob_policy(id, global.policy_container());
 
         DOMString::from(URL::unicode_serialization_blob_url(origin.immutable(), &id))
     }
@@ -208,18 +211,11 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         // If the value provided for the url argument is not a Blob URL OR
         // if the value provided for the url argument does not have an entry in the Blob URL Store,
         // this method call does nothing. User agents may display a message on the error console.
-        let origin = global.origin().immutable().clone();
-
         if let Ok(url) = ServoUrl::parse(&url.str()) &&
             url.fragment().is_none() &&
             let Ok(id) = parse_blob_url(&url)
         {
-            let resource_threads = global.resource_threads();
-            let (tx, rx) = generic_channel::channel(global.time_profiler_chan().clone()).unwrap();
-            let msg = FileManagerThreadMsg::RevokeBlobURL(id, origin, tx);
-            let _ = resource_threads.send(CoreResourceMsg::ToFileManager(msg));
-
-            let _ = rx.recv().unwrap();
+            global.revoke_blob_url(id);
         }
     }
 

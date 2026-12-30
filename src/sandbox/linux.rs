@@ -300,6 +300,12 @@ fn final_filter() -> Result<BpfProgram, seccompiler::BackendError> {
                 ],
             )?,
         ),
+        // Talking over connections that already exist, without urgent data (`MSG_OOB`). Few programs
+        // use that, so the kernel's code for it has had more mistakes.
+        (libc::SYS_sendto, only_flags(3, SEND_FLAGS)?),
+        (libc::SYS_sendmsg, only_flags(2, SEND_FLAGS)?),
+        (libc::SYS_recvfrom, only_flags(3, RECEIVE_FLAGS)?),
+        (libc::SYS_recvmsg, only_flags(2, RECEIVE_FLAGS)?),
         (
             libc::SYS_ioctl,
             any_of(
@@ -352,6 +358,15 @@ fn any_of(argument: u8, values: &[u64]) -> RuleResult<Vec<SeccompRule>> {
         .map(|&value| SeccompRule::new(vec![equals(argument, value)?]))
         .collect()
 }
+
+/// Allows the call with any of these flags, but no others.
+fn only_flags(argument: u8, flags: i32) -> RuleResult<Vec<SeccompRule>> {
+    let others = u64::from(!flags as u32);
+    Ok(vec![SeccompRule::new(vec![masked(argument, others, 0)?])?])
+}
+
+const SEND_FLAGS: i32 = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+const RECEIVE_FLAGS: i32 = libc::MSG_DONTWAIT | libc::MSG_CMSG_CLOEXEC;
 
 const ALLOWED_SYSTEM_CALLS: &[i64] = &[
     // Memory. Compiled JavaScript needs executable memory, so that stays possible.
@@ -412,7 +427,7 @@ const ALLOWED_SYSTEM_CALLS: &[i64] = &[
     libc::SYS_statx,
     libc::SYS_write,
     libc::SYS_writev,
-    // Waiting, and talking over connections that already exist.
+    // Waiting.
     libc::SYS_epoll_create1,
     libc::SYS_epoll_ctl,
     libc::SYS_epoll_pwait,
@@ -421,10 +436,6 @@ const ALLOWED_SYSTEM_CALLS: &[i64] = &[
     libc::SYS_pipe2,
     libc::SYS_ppoll,
     libc::SYS_pselect6,
-    libc::SYS_recvfrom,
-    libc::SYS_recvmsg,
-    libc::SYS_sendmsg,
-    libc::SYS_sendto,
     libc::SYS_timerfd_create,
     libc::SYS_timerfd_settime,
     // Details about this process and the system.

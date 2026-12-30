@@ -13,10 +13,12 @@ use self::mach_sys::{mach_msg_guarded_port_descriptor_t, mach_msg_type_descripto
 use self::mach_sys::{mach_msg_ool_descriptor_t, mach_msg_port_descriptor_t, mach_msg_type_name_t};
 use self::mach_sys::{mach_msg_timeout_t, mach_port_limits_t, mach_port_msgcount_t};
 use self::mach_sys::{mach_port_right_t, mach_port_t, mach_task_self_, vm_inherit_t};
+use self::mach_sys::vm_region_submap_short_info_64;
 pub use super::send_queue::{
     Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
 };
 use super::send_queue::{self, TrySendError};
+use super::ACCEPT_PAUSE;
 use crate::ipc::IpcMessage;
 pub(super) use MachError as OsError;
 
@@ -1093,7 +1095,9 @@ fn select_from(
         // The kernel puts its trailer after the message.
         let received = slice::from_raw_parts(message as *const u8, buffer_len);
         let is_expected = process_id.is_none_or(|id| sender_of(received, message_size) == Some(id));
-        let Some(parsed) = parse_message(message_bytes).filter(|_| is_expected) else {
+        let Some(parsed) =
+            parse_message(message_bytes).filter(|parsed| is_expected && !parsed.has_files())
+        else {
             // SAFETY: the buffer holds the message just received, which is not
             // used after this.
             destroy_message(slice::from_raw_parts_mut(message as *mut u8, message_size));
@@ -1160,6 +1164,49 @@ struct ParsedMessage {
     /// the payload.
     shared_memory_regions: Vec<(*mut u8, usize)>,
     payload: ReceivedPayload,
+}
+
+impl ParsedMessage {
+    /// Whether there is a file behind any of the regions. The kernel only checks that the sender
+    /// has mapped them, but reading past the end of the file would end this process.
+    fn has_files(&self) -> bool {
+        let payload = match self.payload {
+            ReceivedPayload::OutOfLine(address, size) => Some((address, size)),
+            ReceivedPayload::Inline(_) => None,
+        };
+        self.shared_memory_regions
+            .iter()
+            .copied()
+            .chain(payload)
+            .any(|(address, size)| is_file(address as usize, size))
+    }
+}
+
+/// Whether a file is mapped somewhere in this memory. Also `true` if that isn't known.
+fn is_file(mut address: usize, size: usize) -> bool {
+    let end = address + size;
+    while address < end {
+        let (mut length, mut depth) = (0, 0);
+        // SAFETY: an all-zero struct of integers is valid.
+        let mut info: vm_region_submap_short_info_64 = unsafe { mem::zeroed() };
+        let mut count = (mem::size_of_val(&info) / mem::size_of::<c_uint>()) as u32;
+        // SAFETY: the pointers are to local variables, and `count` is the size of `info`.
+        let result = unsafe {
+            mach_sys::vm_region_recurse_64(
+                mach_task_self(),
+                &mut address,
+                &mut length,
+                &mut depth,
+                &mut info as *mut _ as mach_sys::vm_region_recurse_info_t,
+                &mut count,
+            )
+        };
+        if result != KERN_SUCCESS || info.external_pager != 0 {
+            return true;
+        }
+        address += length;
+    }
+    false
 }
 
 enum ReceivedPayload {
@@ -1348,18 +1395,23 @@ impl OsIpcOneShotServer {
     }
 
     /// Accepts only the process with this id.
-    pub fn accept_from(self, process_id: u32) -> Result<(OsIpcReceiver, IpcMessage), MachError> {
+    pub fn accept_from(
+        self,
+        process_id: u32,
+        mut keep_waiting: impl FnMut() -> bool,
+    ) -> Result<(OsIpcReceiver, IpcMessage), MachError> {
         let port = self.receiver.extract_port();
-        loop {
-            match select_from(port, BlockingMode::Blocking, Some(process_id)) {
+        while keep_waiting() {
+            match select_from(port, BlockingMode::Timeout(ACCEPT_PAUSE), Some(process_id)) {
                 Ok(OsIpcSelectionResult::DataReceived(_, ipc_message)) => {
                     return Ok((self.receiver.consume(), ipc_message));
                 },
-                Ok(OsIpcSelectionResult::ChannelClosed(_)) | Err(MachError::RcvMalformedMessage) => {
-                },
+                Ok(OsIpcSelectionResult::ChannelClosed(_))
+                | Err(MachError::RcvMalformedMessage | MachError::RcvTimedOut) => {},
                 Err(error) => return Err(error),
             }
         }
+        Err(MachError::RcvTimedOut)
     }
 }
 

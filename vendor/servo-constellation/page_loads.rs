@@ -4,7 +4,14 @@
 
 //! Which page loads a process may start, and how a load changes when it moves to another site.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+use content_security_policy::{
+    CheckResult, CspList, Destination, Initiator, NavigationCheckType, Origin, ParserMetadata,
+    Policy, PolicyDisposition, Request,
+};
 use headers::HeaderMapExt;
 use http::Method;
 use http::header::{
@@ -13,7 +20,7 @@ use http::header::{
 };
 use net::http_loader::determine_requests_referrer;
 use net_traits::ReferrerPolicy;
-use net_traits::pub_domains::registered_domain_name;
+use net_traits::policy_container::PolicyContainer;
 use net_traits::request::{InsecureRequestsPolicy, Referrer};
 use net_traits::response::ResponseInit;
 use servo_base::id::PipelineId;
@@ -21,7 +28,7 @@ use servo_constellation_traits::{LoadData, LoadOrigin};
 use servo_url::ServoUrl;
 
 use crate::gate::has_simple_type;
-use crate::site::{Site, is_blank_or_srcdoc};
+use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name};
 
 /// Whether a page of `site` may start this load. `owns` says whether the process has a page.
 pub(crate) fn check_load(
@@ -46,7 +53,9 @@ pub(crate) fn check_load(
         return Err("only a blank page can be the first one");
     }
     match load_data.url.scheme() {
-        "file" if !site.is_file() => return Err("websites can't open local files"),
+        "file" if !site.may_read_file(&load_data.url) => {
+            return Err("pages can't open other local files");
+        }
         // Honest pages run these themselves, and only load the result.
         "javascript" => return Err("a script isn't a page"),
         _ => {}
@@ -61,8 +70,10 @@ pub(crate) fn check_load(
 /// The result of a script is shown as the page that has the address of the load.
 fn may_replace(load_data: &LoadData, site: &Site) -> bool {
     let url = &load_data.url;
+    let has_own_origin = matches!(&load_data.load_origin, LoadOrigin::Script(origin) if !origin.immutable().is_tuple());
     is_blank_or_srcdoc(url) ||
-        site.may_act_as(&url.origin()) ||
+        // The new page gets the origin of the address, so the old one has to have it too.
+        (site.may_act_as(&url.origin()) && !(has_own_origin && url.origin().is_tuple())) ||
         // A sandboxed page may change itself, but the result has to stay sandboxed.
         (is_sandboxed(load_data) && registered_domain_name(url).is_some() && site.may_show(url))
 }
@@ -96,15 +107,18 @@ fn check_request(load_data: &LoadData) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Takes out what only an honest mistake or a taken-over page can put into a load.
+/// Takes out what only an honest mistake or a taken-over page can put into a load. `is_activated`
+/// says whether the person has just clicked or pressed a key in a page of the process.
 pub(crate) fn clean_load(
     load_data: &mut LoadData,
     site: &Site,
+    is_activated: bool,
     still_exists: impl Fn(PipelineId) -> bool,
 ) {
     // The page that made it can have closed in the meantime. Without it, the new page gets a
     // process of its own if it can't be in that of the page around it.
     load_data.creator_pipeline_id = load_data.creator_pipeline_id.filter(|id| still_exists(*id));
+    load_data.has_transient_activation &= is_activated;
     if let Referrer::Client(url) | Referrer::ReferrerUrl(url) = &load_data.referrer {
         let is_own = registered_domain_name(url).is_some()
             && (site.may_show(url) || site.may_use_data_of(url));
@@ -114,11 +128,27 @@ pub(crate) fn clean_load(
     }
 }
 
+/// Takes out what belongs to pages of another kind or origin than the new one.
+pub(crate) fn keep_what_fits(load_data: &mut LoadData) {
+    if is_blank_or_srcdoc(&load_data.url) {
+        return;
+    }
+    load_data.about_base_url = None;
+    // In another encoding than its own, text that a page has made harmless can become a script.
+    let is_same_origin = matches!(&load_data.load_origin, LoadOrigin::Script(origin) if *origin.immutable() == load_data.url.origin());
+    if !is_same_origin {
+        load_data.container_document_encoding = None;
+    }
+}
+
 /// Leaves only as much of the referrer as the site that gets the load may see. The network code
 /// does this too, but only after the process of that site has the load.
 pub(crate) fn shorten_referrer(load_data: &mut LoadData) {
-    if !matches!(load_data.url.scheme(), "http" | "https") {
-        return;
+    match load_data.url.scheme() {
+        "http" | "https" => {}
+        // These have a process of their own, and no use for it.
+        "data" => return load_data.referrer = Referrer::NoReferrer,
+        _ => return,
     }
     let policy = match load_data.referrer_policy {
         ReferrerPolicy::EmptyString => load_data
@@ -140,6 +170,95 @@ pub(crate) fn shorten_referrer(load_data: &mut LoadData) {
         }
     }
     .map_or(Referrer::NoReferrer, Referrer::ReferrerUrl);
+}
+
+/// Adds the rules of the page around a frame to a load for the frame. They say which pages may be in
+/// it. Where a form may go is up to the page that sends it. If that page around the frame starts the
+/// load itself, `around` is `None`.
+pub(crate) fn add_rules_around(load_data: &mut LoadData, around: Option<&PolicyContainer>) {
+    if is_blank_or_srcdoc(&load_data.url) || load_data.js_eval_result.is_some() {
+        return;
+    }
+    let mut rules = load_data
+        .policy_container
+        .as_deref()
+        .cloned()
+        .unwrap_or_default();
+    // The new page gets these itself, so all of them have to stay. The page code knows who made a
+    // `blob:` page, except in a sandbox.
+    let is_inherited = match load_data.url.scheme() {
+        "data" => true,
+        "blob" => around.is_none(),
+        _ => false,
+    };
+    let (around, sender) = match around {
+        Some(around) => (&around.csp_list, &rules.csp_list),
+        None => (&rules.csp_list, &None),
+    };
+    let mut policies = vec![];
+    // A page that loads again already has the rules around it.
+    let mut known = HashSet::new();
+    for (list, is_for_forms) in [(around, false), (sender, true)] {
+        for mut policy in list.iter().flat_map(|list| list.0.clone()) {
+            policy.directive_set.retain(|directive| {
+                is_inherited || (directive.name == "form-action") == is_for_forms
+            });
+            let is_enforced = policy.disposition == PolicyDisposition::Enforce;
+            if !known.insert((is_enforced, policy.to_string())) {
+                continue;
+            }
+            if is_inherited && is_for_forms {
+                allow_data_in_frames(&mut policy);
+            }
+            policies.push(policy);
+        }
+    }
+    rules.csp_list = Some(CspList(policies));
+    load_data.policy_container = Some(Arc::new(rules));
+}
+
+/// What a page says about the frames in it isn't about the `data:` page that takes its place. But
+/// that one inherits the rules, and the network code checks its own address against them too.
+fn allow_data_in_frames(policy: &mut Policy) {
+    let rules = &mut policy.directive_set;
+    let rule = ["frame-src", "child-src", "default-src"]
+        .iter()
+        .find_map(|name| rules.iter().find(|rule| rule.name == *name));
+    let Some(mut rule) = rule.cloned() else {
+        return;
+    };
+    if !rule.value.iter().any(|source| source == "data:") {
+        rule.name = "frame-src".to_owned();
+        rule.value.push("data:".to_owned());
+        rules.retain(|rule| rule.name != "frame-src");
+        rules.push(rule);
+    }
+}
+
+/// If this load is a form, whether the page that sends it lets it go to `location` too.
+/// <https://w3c.github.io/webappsec-csp/#directive-form-action>
+pub(crate) fn form_may_go_to(load_data: &LoadData, location: &ServoUrl) -> bool {
+    let policy_container = load_data.policy_container.as_deref();
+    let Some(csp_list) = policy_container.and_then(|container| container.csp_list.as_ref()) else {
+        return true;
+    };
+    let mut request = Request {
+        url: load_data.url.clone().into_url(),
+        current_url: location.clone().into_url(),
+        origin: match &load_data.load_origin {
+            LoadOrigin::Script(origin) => origin.immutable().clone().into_url_origin(),
+            _ => Origin::new_opaque(),
+        },
+        redirect_count: 1,
+        destination: Destination::None,
+        initiator: Initiator::None,
+        nonce: String::new(),
+        integrity_metadata: String::new(),
+        parser_metadata: ParserMetadata::None,
+    };
+    let kind = NavigationCheckType::FormSubmission;
+    let (result, _) = csp_list.should_navigation_request_be_blocked(&mut request, kind, |_| None);
+    result == CheckResult::Allowed
 }
 
 /// Changes the address of a load that brings a page back.
@@ -211,6 +330,7 @@ pub(crate) fn follow(load_data: &mut LoadData, answer: &ResponseInit, location: 
 
 #[cfg(test)]
 mod tests {
+    use content_security_policy::{PolicyDisposition, PolicySource};
     use http::{HeaderMap, HeaderValue};
     use servo_base::id::TEST_PIPELINE_ID;
     use servo_url::{ImmutableOrigin, MutableOrigin};
@@ -270,6 +390,83 @@ mod tests {
         assert!(check(&script).is_err());
         script.url = url("https://a.example");
         assert_eq!(check(&script), Ok(()));
+        // The server can have put a page of the site into a sandbox.
+        let own_origin = MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot();
+        script.load_origin = LoadOrigin::Script(own_origin);
+        assert!(check(&script).is_err());
+        script.url = url("data:text/html,");
+        assert_eq!(check(&script), Ok(()));
+    }
+
+    #[test]
+    fn a_form_in_a_frame_follows_the_rules_of_two_pages() {
+        let rules = |text| {
+            let csp_list = CspList::parse(text, PolicySource::Header, PolicyDisposition::Enforce);
+            PolicyContainer {
+                csp_list: Some(csp_list),
+                ..Default::default()
+            }
+        };
+        let names = |load_data: &LoadData| {
+            let rules = load_data.policy_container.clone().unwrap().csp_list.clone();
+            let policies = rules.unwrap().0;
+            let names = policies.iter().flat_map(|policy| &policy.directive_set);
+            names
+                .map(|directive| directive.to_string())
+                .collect::<Vec<_>>()
+        };
+        let around = rules("frame-src https://a.example; form-action https://b.example");
+        let form = || {
+            let mut form = load("https://a.example", "https://a.example");
+            form.policy_container = Some(Arc::new(rules("form-action https://a.example")));
+            form
+        };
+
+        let mut relayed = form();
+        add_rules_around(&mut relayed, Some(&around));
+        assert_eq!(
+            names(&relayed),
+            [
+                "frame-src https://a.example",
+                "form-action https://a.example"
+            ]
+        );
+        assert!(form_may_go_to(&relayed, &url("https://a.example/next")));
+        assert!(!form_may_go_to(&relayed, &url("https://b.example")));
+
+        let mut own = load("https://a.example", "https://a.example");
+        own.policy_container = Some(Arc::new(around.clone()));
+        add_rules_around(&mut own, None);
+        assert_eq!(names(&own), ["frame-src https://a.example"]);
+        assert!(form_may_go_to(&own, &url("https://b.example")));
+
+        // A blank page inherits all rules of the page that opens it.
+        let mut blank = load("https://a.example", "about:blank");
+        blank.policy_container = Some(Arc::new(around.clone()));
+        add_rules_around(&mut blank, None);
+        assert_eq!(names(&blank).len(), 2);
+
+        // So does a `data:` page, and it can be in a process that knows no other page.
+        let mut data = load("https://a.example", "data:text/html,");
+        data.policy_container = Some(Arc::new(around.clone()));
+        add_rules_around(&mut data, None);
+        assert_eq!(names(&data).len(), 2);
+        data.policy_container = Some(Arc::new(rules("script-src 'none'")));
+        add_rules_around(&mut data, Some(&around));
+        assert!(names(&data).contains(&"script-src 'none'".to_owned()));
+
+        // Loading it again adds nothing.
+        let before = names(&data);
+        add_rules_around(&mut data, Some(&around));
+        assert_eq!(names(&data), before);
+
+        // What a page says about its frames doesn't stop the page that takes its place.
+        data.policy_container = Some(Arc::new(rules("default-src 'none'; img-src *")));
+        add_rules_around(&mut data, Some(&PolicyContainer::default()));
+        assert_eq!(
+            names(&data),
+            ["default-src 'none'", "img-src *", "frame-src 'none' data:"]
+        );
     }
 
     #[test]
@@ -397,13 +594,31 @@ mod tests {
     }
 
     #[test]
+    fn a_page_gets_only_what_is_meant_for_its_kind() {
+        let kept = |from: &str, address: &str| {
+            let mut load_data = load(from, address);
+            load_data.about_base_url = Some(url(from));
+            load_data.container_document_encoding = Some(encoding_rs::SHIFT_JIS);
+            keep_what_fits(&mut load_data);
+            let has_encoding = load_data.container_document_encoding.is_some();
+            (load_data.about_base_url.is_some(), has_encoding)
+        };
+        let page = "https://a.example/page";
+        assert_eq!(kept(page, "about:srcdoc"), (true, true));
+        assert_eq!(kept(page, "https://a.example/frame"), (false, true));
+        for other in ["https://b.example", "http://a.example", "data:text/html,"] {
+            assert_eq!(kept(page, other), (false, false), "{other}");
+        }
+    }
+
+    #[test]
     fn a_load_only_names_the_site_of_its_page() {
         let site = Site::for_load(&load("https://a.example", "https://a.example"));
         let referrer_after = |referrer: &str| {
             let mut load_data = load("https://a.example", "https://b.example");
             load_data.referrer = Referrer::Client(url(referrer));
             load_data.creator_pipeline_id = Some(TEST_PIPELINE_ID);
-            clean_load(&mut load_data, &site, |_| false);
+            clean_load(&mut load_data, &site, false, |_| false);
             // The page that made it has closed.
             assert_eq!(load_data.creator_pipeline_id, None);
             shorten_referrer(&mut load_data);
@@ -415,6 +630,25 @@ mod tests {
         );
         for other in ["https://b.example/page", "foo://b.example/page"] {
             assert_eq!(referrer_after(other), Referrer::NoReferrer);
+        }
+    }
+
+    #[test]
+    fn a_page_made_of_data_does_not_hear_where_it_was_opened() {
+        let mut load_data = load("https://a.example", "data:text/html,text");
+        load_data.referrer = Referrer::Client(url("https://a.example/private"));
+        shorten_referrer(&mut load_data);
+        assert_eq!(load_data.referrer, Referrer::NoReferrer);
+    }
+
+    #[test]
+    fn a_page_cannot_make_up_a_click() {
+        let site = Site::for_load(&load("https://a.example", "https://a.example"));
+        for (says_so, is_true) in [(true, true), (true, false), (false, true)] {
+            let mut load_data = load("https://a.example", "https://b.example");
+            load_data.has_transient_activation = says_so;
+            clean_load(&mut load_data, &site, is_true, |_| true);
+            assert_eq!(load_data.has_transient_activation, says_so && is_true);
         }
     }
 

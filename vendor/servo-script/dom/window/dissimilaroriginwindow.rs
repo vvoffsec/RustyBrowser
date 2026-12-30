@@ -227,7 +227,11 @@ impl DissimilarOriginWindowMethods<crate::DomTypeHolder> for DissimilarOriginWin
     fn Focus(&self) {
         let browsing_context_id = self.window_proxy.browsing_context_id();
         debug!("Initiating a focus operation for {browsing_context_id:?}");
-        let _ = self.globalscope.script_to_constellation_chan().send(
+        // This window stands for one in another process, and has no page that could ask.
+        let Some(incumbent) = GlobalScope::incumbent() else {
+            return;
+        };
+        let _ = incumbent.script_to_constellation_chan().send(
             ScriptToConstellationMessage::FocusRemoteBrowsingContext(
                 browsing_context_id,
                 RemoteFocusOperation::Viewport,

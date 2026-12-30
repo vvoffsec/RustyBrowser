@@ -14,6 +14,7 @@ use servo_config::pref;
 use time::Duration;
 
 use crate::dom::bindings::codegen::Bindings::DocumentTimelineBinding::DocumentTimelineMethods;
+use crate::dom::performance::performance::coarse;
 use crate::dom::types::{AnimationTimeline, Window};
 
 /// <https://drafts.csswg.org/web-animations-1/#the-documenttimeline-interface>
@@ -31,6 +32,11 @@ pub(crate) struct DocumentTimeline {
     origin_offset: Duration,
 }
 
+/// A page can read this time, so it moves in the steps of its other clocks.
+fn time_since_navigation(window: &Window) -> Duration {
+    coarse(CrossProcessInstant::now()) - coarse(window.navigation_start())
+}
+
 impl DocumentTimeline {
     fn new_with_duration(
         cx: &mut JSContext,
@@ -38,8 +44,7 @@ impl DocumentTimeline {
         proto: Option<HandleObject>,
         origin_time: Duration,
     ) -> DomRoot<Self> {
-        let duration_since_time_origin =
-            CrossProcessInstant::now() - window.navigation_start() - origin_time;
+        let duration_since_time_origin = time_since_navigation(window) - origin_time;
         reflect_dom_object_with_proto(
             cx,
             Box::new(Self {
@@ -55,7 +60,7 @@ impl DocumentTimeline {
         let duration = if pref!(layout_animations_test_enabled) {
             Duration::ZERO
         } else {
-            CrossProcessInstant::now() - window.navigation_start()
+            time_since_navigation(window)
         };
         reflect_dom_object(
             cx,
@@ -69,8 +74,7 @@ impl DocumentTimeline {
 
     /// Updates the value of the `AnimationTimeline` to the current clock time.
     pub(crate) fn update(&self, window: &Window) {
-        let duration_since_time_origin =
-            CrossProcessInstant::now() - window.navigation_start() - self.origin_offset;
+        let duration_since_time_origin = time_since_navigation(window) - self.origin_offset;
         self.animation_timeline
             .set_current_time(duration_since_time_origin);
     }
