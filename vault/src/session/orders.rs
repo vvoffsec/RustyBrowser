@@ -127,9 +127,10 @@ impl<S: Surroundings> Session<S> {
                     self.device = Some(device);
                 }
                 let device = self.device()?;
-                let keys = setup::create(&places, &password, device, cost()?, &code, anyway)?;
+                let (store, keys) =
+                    setup::create(&places, &password, device, cost()?, &code, anyway)?;
                 self.stored_files.clear();
-                self.start_with(keys)
+                self.start_with(Ok(store), keys)
             }
             Command::Unlock => {
                 self.unlock_by_person()?;
@@ -223,15 +224,22 @@ impl<S: Surroundings> Session<S> {
                 although_not_confirmed: sure,
             } => {
                 refuse_weak(&new)?;
-                if let Some(open) = &self.items {
-                    // Otherwise this could be about an older vault that has the same password.
-                    open.store.check_file()?;
-                }
                 let places = self.places.clone();
+                // Read only once, and all goes by that. Otherwise this could be about an older vault that
+                // has the same password.
+                let file = self.file()?;
                 let (device, code) = (self.device()?, code.as_ref());
-                let (keys, unfinished) =
-                    setup::change_password(&places, &old, &new, device, cost()?, code, sure)?;
-                match self.start_with(keys) {
+                let (store, keys, unfinished) = setup::change_password(
+                    &places,
+                    &file,
+                    &old,
+                    &new,
+                    device,
+                    cost()?,
+                    code,
+                    sure,
+                )?;
+                match self.start_with(Ok(store), keys) {
                     Reply::Done => unfinished.into(),
                     reply => reply,
                 }
@@ -248,7 +256,8 @@ impl<S: Surroundings> Session<S> {
                 self.device = Some(restored.device);
                 self.stored_files.clear();
                 // If it can't be opened right now, the next unlock says why.
-                let _ = self.start_with(restored.keys);
+                let store = Store::load(&self.places.vault(), &restored.keys.items);
+                let _ = self.start_with(store, restored.keys);
                 Reply::Restored {
                     backup: restored.backup,
                     other_backups: restored.other_backups,
@@ -291,22 +300,18 @@ impl<S: Surroundings> Session<S> {
 
     pub(super) fn unlock_by_person(&mut self) -> std::result::Result<(), No> {
         let proof = self.ask_person(&Question::UnlockByPerson)?;
-        // The file could have been exchanged for one with another password.
-        if (self.items.as_ref()).is_some_and(|open| open.key != proof.items) {
-            return Err(self.broken(Error::WrongKey).into());
-        }
-        self.open_with(proof)?;
+        self.open_proved(proof)?;
         self.refusals = Refusals::default();
         Ok(())
     }
 
     /// Opens a vault with new keys, for a password that the person has just typed. The vault has
     /// changed already, so a failure here is no reason to say that it hasn't.
-    fn start_with(&mut self, keys: Keys) -> Reply {
+    fn start_with(&mut self, store: Result<Store>, keys: Keys) -> Reply {
         self.lock();
         // If the key is the same, the ones in memory are of use even if the file can't be read.
         (self.sign_ins).take_if(|open| open.key != keys.sign_ins);
-        match self.open_with(keys.into()) {
+        match self.open_with(store, keys.items, Some(keys.sign_ins)) {
             Ok(()) => {
                 self.refusals = Refusals::default();
                 Reply::Done

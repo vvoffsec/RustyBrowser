@@ -385,7 +385,7 @@ fn restore(album: &mut Album) {
     let key = SecretKey::random();
     let made = |at| {
         let path = backup::write(folder.path(), &key, &Contents::default()).unwrap();
-        let mut backup = backup::describe(&path, &key).unwrap();
+        let mut backup = backup::read(&path, &key).unwrap().0;
         backup.made = at;
         backup
     };

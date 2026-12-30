@@ -79,8 +79,9 @@ impl Change {
                 look::heading(ui, "Is anything missing?");
                 look::body(
                     ui,
-                    "You have restored this vault, and haven't said yet that everything is there. \
-                     With a new recovery code, the older vaults and backups are removed for good.",
+                    "This vault was restored, or is older than your backups, and you haven't said yet \
+                     that everything is there. With a new recovery code, the older vaults and backups are \
+                     removed for good.",
                 );
                 look::buttons(ui, |ui| {
                     if button(ui, Kind::Danger, "Everything is there, go on").clicked() {
@@ -114,7 +115,7 @@ impl Change {
              could open is removed from this computer.",
         );
         let clicked = look::buttons(ui, |ui| button(ui, Kind::Main, "Continue").clicked());
-        if (clicked || self.new.entered) && self.new.is_fine() {
+        if (clicked || self.new.entered) && desk.may_send(typed) && self.new.is_fine() {
             if self.old.is_empty() {
                 self.problem = Some("Please type your master password from now, too.".into());
             } else if self.may_be_known {

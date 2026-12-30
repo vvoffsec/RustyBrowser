@@ -180,6 +180,13 @@ impl Desk {
         }
     }
 
+    /// Whether what the person typed can be saved or sent. If not, a second click has to wait until
+    /// they had time to read why.
+    pub fn may_send(&mut self, typed: &Typed) -> bool {
+        self.effects.extend(typed.is_cut.then_some(Effect::Moved));
+        !typed.is_cut
+    }
+
     pub fn copy(&mut self, text: SecretString) {
         self.effects.push(Effect::Copy(text));
         let seconds = clipboard::KEEP_FOR.as_secs();
@@ -846,7 +853,9 @@ impl News {
             self.add(format!(
                 "There are backups that your recovery code doesn't open, and they seem to be newer \
                  than this vault: {files}. Did you make a new recovery code later? Then somebody may \
-                 have put an old vault in place of yours. Restore the newest backup with that code."
+                 have put an old vault in place of yours. Restore the newest backup with that code. \
+                 If you didn't, they are damaged or from another vault, and you can move them to \
+                 another folder."
             ));
         }
         if !found.renamed.is_empty() {
@@ -885,17 +894,10 @@ impl News {
         if !found.with_more.is_empty() {
             let files = dated(&found.with_more);
             self.add(format!(
-                "Your vault was restored from a backup, and these other backups have something that is \
-                 missing in it: {files}. If you need it, restore the right one before you say in the \
+                "These backups have something that is missing in your vault: {files}. If you haven't \
+                 restored it, and didn't delete or change that yourself, somebody may have put an older \
+                 vault in place of yours. If you need it, restore the right one before you say in the \
                  settings that everything is there."
-            ));
-        }
-        if let Some(newer) = found.newer {
-            let file = dated(&[newer]);
-            self.add(format!(
-                "This backup has something that your vault doesn't: {file}. If you didn't delete or \
-                 change it yourself, somebody may have put an older vault in place of yours. Restore \
-                 that backup if you need what is in it."
             ));
         }
         for path in &found.unfinished_exports {

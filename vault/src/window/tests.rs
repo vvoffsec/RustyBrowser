@@ -1992,6 +1992,247 @@ fn a_paste_that_never_comes_is_missed_whatever_ended_it() {
 }
 
 #[test]
+fn only_a_picture_of_what_is_there_now_starts_the_time() {
+    for (is_last, wait, counts) in [(false, 2_000, false), (true, 400, false), (true, 600, true)] {
+        let mut stage = Stage::new(overview(None));
+        let (answer, answers) = sync_channel(1);
+        let what = sign_in();
+        let now = stage.now;
+        // The display hangs, so nothing says yet that this is on it.
+        assert!(stage.view.hear(Message::Ask(Ask { what, answer }), now));
+        let first = stage.view.unseen().unwrap();
+        stage.view.moved(now);
+        let last = stage.view.unseen().unwrap();
+        let shown = if is_last { last } else { first };
+        assert!(stage.view.hear(Message::Shown(shown), now));
+        assert_eq!(stage.view.unseen().is_none(), is_last);
+        for milliseconds in [wait, wait + 20] {
+            stage.view.wake(now + Duration::from_millis(milliseconds));
+        }
+        stage.view.input(down(Key::Escape, false), now);
+        assert_eq!(answers.try_recv().is_ok(), counts, "{is_last} {wait}");
+    }
+}
+
+#[test]
+fn an_accent_without_its_letter_stays_in_its_field() {
+    type Go = fn(&mut Stage);
+    const ACCENT: Input<'static> = Input::Accent { is_waiting: true };
+    let goes: [(&str, Go); 8] = [
+        ("Tab", |stage| stage.hit(Key::Tab)),
+        ("Shift and Tab", |stage| {
+            hit_with(stage, Modifiers::SHIFT, Key::Tab);
+        }),
+        ("click", |stage| stage.click("User name")),
+        ("question", |stage| {
+            let _answers = stage.ask(sign_in());
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("No");
+        }),
+        ("window", |stage| {
+            stage.focus(false);
+            stage.focus(true);
+        }),
+        ("lock", |stage| {
+            stage.overview.borrow_mut().items = None;
+            stage.pass(6000);
+            assert!(stage.view.drops_accent);
+            stage.overview.borrow_mut().items = Some(Vec::new());
+            stage.activate("Unlock");
+            stage.reply(Reply::Done);
+        }),
+        ("closed", |stage| {
+            stage.view.close_button(stage.now);
+            stage.view.close_all();
+            stage.focus(true);
+            stage.hear(Message::Show);
+        }),
+        // X11 drops both.
+        ("wrong letter", |stage| {
+            stage.input(Input::Accent { is_waiting: false });
+        }),
+    ];
+    for (name, go) in goes {
+        let mut stage = replacing();
+        stage.input(ACCENT);
+        assert!(!stage.view.drops_accent && !stage.shows(MISSING), "{name}");
+        go(&mut stage);
+        assert!(stage.view.drops_accent, "{name}");
+        stage.pass(ABOVE_TIME_TO_READ);
+        assert!(stage.shows(MISSING), "{name}");
+    }
+
+    // Enter would send it off without the accent.
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("Settings");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Change…");
+    stage.write("made up");
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.input(ACCENT);
+    stage.hit(Key::Enter);
+    assert!(stage.shows(MISSING));
+    assert_eq!(stage.focused().label(), Some("Your master password now"));
+
+    // With its letter, it's one like any other, also if the window moves meanwhile.
+    let mut stage = replacing();
+    stage.input(ACCENT);
+    stage.view.moved(stage.now);
+    stage.write("é");
+    stage.hit(Key::Tab);
+    assert!(!stage.view.drops_accent && !stage.shows(MISSING));
+    assert_eq!(saved(&mut stage).password.reveal(), "안oldé");
+
+    // It counts when letters do.
+    let mut stage = replacing();
+    stage.focus(false);
+    stage.focus(true);
+    stage.input(ACCENT);
+    assert!(stage.view.drops_accent && stage.shows(MISSING));
+}
+
+#[test]
+fn nothing_incomplete_is_saved_before_the_person_can_see_that() {
+    let unfinished: [fn(&mut Stage); 3] = [
+        |stage| stage.input(Input::Accent { is_waiting: true }),
+        |stage| stage.input(Input::Composing("n")),
+        |stage| assert!(ask_for_paste(stage).is_some()),
+    ];
+    let saves: [fn(&mut Stage); 2] = [|stage| stage.click("Save"), |stage| stage.activate("Save")];
+    for (place, begin) in unfinished.into_iter().enumerate() {
+        for save in saves {
+            let mut stage = replacing();
+            stage.resize([980, 1000]);
+            stage.pass(ABOVE_TIME_TO_READ);
+            begin(&mut stage);
+            save(&mut stage);
+            stage.pass(100);
+            // Somebody may click twice.
+            stage.click("Save");
+            assert!(!stage.has_command() && stage.shows(MISSING), "{place}");
+            // Then it's what they want.
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("Save");
+            assert!(stage.has_command(), "{place}");
+        }
+        for by_click in [true, false] {
+            let mut stage = Stage::opened(overview(Some(Vec::new())));
+            stage.resize([980, 1000]);
+            stage.activate("Settings");
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.click("Change…");
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.write("made up");
+            for field in ["New master password", "Type it again"] {
+                stage.act(field, Action::Focus);
+                stage.write("six quite made up words here");
+            }
+            begin(&mut stage);
+            if by_click {
+                stage.click("Continue");
+            } else {
+                stage.hit(Key::Enter);
+            }
+            stage.pass(100);
+            // Only a click ends what an input method is working on.
+            let is_missing = by_click || place != 1;
+            assert!(!stage.has_command(), "{place}");
+            assert_eq!(stage.shows(MISSING), is_missing, "{place}");
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.input(Input::Composing(""));
+            stage.click("Continue");
+            assert!(stage.has_command(), "{place}");
+        }
+    }
+}
+
+#[test]
+fn an_early_click_chooses_the_next_field_whatever_the_last_one_waits_for() {
+    let unfinished: [fn(&mut Stage); 3] = [
+        |stage| stage.input(Input::Accent { is_waiting: true }),
+        |stage| stage.input(Input::Composing("n")),
+        |stage| assert!(ask_for_paste(stage).is_some()),
+    ];
+    for (place, begin) in unfinished.into_iter().enumerate() {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.click("Change…");
+        stage.act("New master password", Action::Focus);
+        begin(&mut stage);
+        stage.click("Type it again");
+        assert!(stage.shows(MISSING), "{place}");
+        assert_eq!(stage.focused().label(), Some("Type it again"), "{place}");
+    }
+}
+
+#[test]
+fn an_accent_can_be_taken_back_and_is_none_with_ctrl() {
+    let mut stage = replacing();
+    stage.input(Input::Accent { is_waiting: true });
+    stage.hit(Key::Backspace);
+    assert!(stage.view.drops_accent && !stage.shows(MISSING));
+    assert_eq!(saved(&mut stage).password.reveal(), "안old");
+
+    let mut stage = replacing();
+    stage.input(Input::Modifiers(Modifiers::COMMAND | Modifiers::CTRL));
+    stage.input(Input::Accent { is_waiting: true });
+    assert!(stage.view.drops_accent && !stage.shows(MISSING));
+}
+
+/// The system's side makes sure that no older picture stays anywhere then.
+#[test]
+fn the_view_says_when_a_secret_has_left_the_picture() {
+    type Go = fn(&mut Stage);
+    let hides: [(&str, Go); 5] = [
+        ("Hide", |stage| stage.activate("Hide: Password")),
+        ("time", |stage| stage.pass(31_000)),
+        ("another window", |stage| stage.focus(false)),
+        ("time behind a question", |stage| {
+            let _answers = stage.ask(sign_in());
+            stage.pass(31_000);
+        }),
+        ("another page", |stage| stage.activate("Settings")),
+    ];
+    for (name, hide) in hides {
+        let mut read = with_password_shown("made-up");
+        read.pass(ABOVE_TIME_TO_READ);
+        let mut edited = replacing();
+        edited.activate("Show: Password");
+        for stage in [&mut read, &mut edited] {
+            assert!(stage.view.secrets() >= 7, "{name}");
+            hide(stage);
+            assert_eq!(stage.view.secrets(), 0, "{name}");
+        }
+        // The list of logins goes too.
+        read.view.is_other = false;
+        read.overview.borrow_mut().items = None;
+        read.pass(6000);
+        assert!(read.view.is_other || name == "another page", "{name}");
+    }
+
+    // The next one may be longer.
+    let (summary, mut login) = login("example.com", "someone");
+    login.note = "longer than the password".into();
+    let mut stage = Stage::opened(overview(Some(vec![summary])));
+    stage.activate("example.com, someone");
+    stage.activate("Show: Password");
+    stage.reply(Reply::Login(Box::new(login)));
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.view.is_other = false;
+    stage.activate("Show: Note");
+    assert!(stage.view.secrets() > 0 && stage.view.is_other);
+    stage.view.cover(true, stage.now);
+    assert_eq!(stage.view.secrets(), 0);
+
+    // A note that is being edited goes through another field.
+    let mut stage = replacing();
+    stage.act("Note", Action::Focus);
+    stage.write("made up");
+    assert_eq!(stage.view.secrets(), 7);
+}
+
+#[test]
 fn after_a_click_on_a_field_text_counts_at_once() {
     let mut stage = Stage::opened(overview(Some(Vec::new())));
     stage.activate("New login");
@@ -2334,14 +2575,6 @@ fn files_that_need_a_decision_are_named() {
             salt: [0; 32],
             line: [0; 16],
         }],
-        newer: Some(crate::backup::Backup {
-            path: "/somewhere/newest".into(),
-            made: 0,
-            number: 1,
-            is_renamed: false,
-            salt: [0; 32],
-            line: [0; 16],
-        }),
         unfinished_exports: one("passwords.csv"),
         ..Default::default()
     })));
@@ -2350,8 +2583,7 @@ fn files_that_need_a_decision_are_named() {
         "fit your recovery code, but don't seem to be from this vault: phone.",
         "an older recovery code of yours, but don't seem to be from this vault: older.",
         "can't be read, so nobody can tell whether an older recovery code opens them: notes.txt.",
-        "these other backups have something that is missing in it: newer (made on",
-        "has something that your vault doesn't: newest (made on",
+        "These backups have something that is missing in your vault: newer (made on",
         "passwords.csv in the folder /somewhere.",
     ] {
         assert!(stage.shows(text), "{text}");

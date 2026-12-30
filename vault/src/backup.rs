@@ -87,6 +87,18 @@ impl Backup {
     pub fn is_copy_of(&self, other: &Self) -> bool {
         self.salt == other.salt
     }
+
+    /// Refused if another one has its name by now, or the person would hear about one and get another.
+    pub fn open(&self, backup_key: &Key) -> Result<Contents> {
+        let (backup, contents) = read(&self.path, backup_key)?;
+        if backup.is_copy_of(self) {
+            Ok(contents)
+        } else {
+            Err(Error::Refused(
+                "another program has just exchanged a backup, so try again",
+            ))
+        }
+    }
 }
 
 impl History {
@@ -121,22 +133,21 @@ impl Found {
     /// All that can't be read. Slower, because it reads the whole files that seem to need another code:
     /// damage in the salt or the key check looks the same.
     pub fn all_unreadable(&self) -> Vec<PathBuf> {
+        let is_whole = |path: &Path| {
+            files::read(path, LARGEST_FILE).is_ok_and(|data| without_checksum(&data).is_ok())
+        };
         let damaged = self.unknown.iter().filter(|path| !is_whole(path));
         self.unreadable.iter().chain(damaged).cloned().collect()
     }
 
     /// Backups of codes that this vault doesn't know, unless their names say that they were made
-    /// before `since`. Damaged ones say nothing about their code.
+    /// before `since`. Some may only be damaged. Finding that out would take as long as whoever put
+    /// them there likes, and this is asked at each unlock.
     pub fn of_unknown_codes(&self, since: u64) -> Vec<PathBuf> {
         let is_later =
             |path: &&PathBuf| parse_name(&name_of(path)).is_none_or(|(_, made)| made >= since);
-        let later = self.unknown.iter().filter(is_later);
-        later.filter(|path| is_whole(path)).cloned().collect()
+        self.unknown.iter().filter(is_later).cloned().collect()
     }
-}
-
-fn is_whole(path: &Path) -> bool {
-    files::read(path, LARGEST_FILE).is_ok_and(|data| without_checksum(&data).is_ok())
 }
 
 fn name_of(path: &Path) -> String {
@@ -163,7 +174,7 @@ fn remove_old(folder: &Path, backup_key: &Key, history: &History) -> Result<()> 
     let mut count = 0;
     for backup in look(folder, backup_key, &[])?.own {
         let counts = history.may_remove(&backup) && !backup.is_renamed;
-        if !counts || open_with_key(&backup.path, backup_key).is_err() {
+        if !counts || backup.open(backup_key).is_err() {
             continue;
         }
         let day = backup.made / (24 * 60 * 60);
@@ -238,16 +249,6 @@ pub fn foreign(folder: &Path, backup_key: &Key, history: &History) -> Result<Vec
     Ok(others.map(|it| it.path).chain(found.unclear).collect())
 }
 
-/// What the stamp of one backup says. [`Error::WrongKey`] means that it is for another code.
-pub fn describe(path: &Path, backup_key: &Key) -> Result<Backup> {
-    let start = read_start(path)?;
-    let header = split_header(&start)?;
-    if !header.fits(backup_key) {
-        return Err(Error::WrongKey);
-    }
-    header.describe(path.to_owned(), backup_key)
-}
-
 /// Opens a backup. [`Error::WrongKey`] means that it is for another code.
 pub fn open(path: &Path, code: &RecoveryCode) -> Result<Contents> {
     open_with_key(path, &code.backup_key())
@@ -263,7 +264,7 @@ pub fn renew_ids(folder: &Path, backup_key: &Key, entries: &mut [Entry]) {
     };
     let mut newest: HashMap<ItemId, Item> = HashMap::new();
     for backup in found.own {
-        let contents = open_with_key(&backup.path, backup_key);
+        let contents = backup.open(backup_key);
         for entry in contents.into_iter().flat_map(|it| it.items) {
             newest.entry(entry.id).or_insert(entry.item);
         }
@@ -280,7 +281,8 @@ pub fn renew_ids(folder: &Path, backup_key: &Key, entries: &mut [Entry]) {
 pub fn is_current(newest: Option<&Backup>, backup_key: &Key, contents: &Contents) -> bool {
     newest.is_some_and(|newest| {
         !newest.is_renamed
-            && open_with_key(&newest.path, backup_key)
+            && newest
+                .open(backup_key)
                 .is_ok_and(|it| it.items == contents.items && it.history == contents.history)
     })
 }
@@ -605,8 +607,17 @@ pub(crate) fn encode(
     Ok(data)
 }
 
+/// What a backup is and what is in it, from the same read. [`Error::WrongKey`] means that it is for another
+/// code.
+pub fn read(path: &Path, backup_key: &Key) -> Result<(Backup, Contents)> {
+    let data = files::read(path, LARGEST_FILE)?;
+    let contents = decode(backup_key, &data)?;
+    let backup = split_header(&data)?.describe(path.to_owned(), backup_key)?;
+    Ok((backup, contents))
+}
+
 pub fn open_with_key(path: &Path, backup_key: &Key) -> Result<Contents> {
-    decode(backup_key, &files::read(path, LARGEST_FILE)?)
+    Ok(read(path, backup_key)?.1)
 }
 
 fn decode(backup_key: &Key, data: &[u8]) -> Result<Contents> {
@@ -720,6 +731,10 @@ mod tests {
         super::encode(key, contents, 1, &crypto::random_array())
     }
 
+    fn describe(path: &Path, key: &Key) -> Result<Backup> {
+        Ok(read(path, key)?.0)
+    }
+
     fn some_name() -> String {
         new_name(1, 1, &crypto::random_array())
     }
@@ -753,6 +768,18 @@ mod tests {
         for key in [password, Key::random(), code.backup_key().derive("items")] {
             assert!(matches!(open_with_key(&path, &key), Err(Error::WrongKey)));
         }
+    }
+
+    #[test]
+    fn another_backup_with_the_same_name_is_not_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = Key::random();
+        let [one, other] =
+            [1, 2].map(|items| write(folder.path(), &key, &contents(items)).unwrap());
+        let found = describe(&one, &key).unwrap();
+        assert_eq!(found.open(&key).unwrap().items.len(), 1);
+        fs::copy(other, one).unwrap();
+        assert!(matches!(found.open(&key), Err(Error::Refused(_))));
     }
 
     #[test]

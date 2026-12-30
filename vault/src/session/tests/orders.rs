@@ -599,6 +599,114 @@ fn after_a_new_password_everything_goes_on() {
     }
 }
 
+impl Setup {
+    /// Changes the master password, and nothing else. Returns the file from before that.
+    fn older_password(&mut self) -> Vec<u8> {
+        self.done(Command::Unlock);
+        let older = fs::read(self.places.vault()).unwrap();
+        self.done(self.change_password(None));
+        self.person.password.replace(Some(NEW));
+        older
+    }
+}
+
+#[test]
+fn an_unlock_opens_the_file_that_the_password_was_for() {
+    let mut setup = setup();
+    let older = setup.older_password();
+    setup.done(Command::Lock);
+    files::exchange_once_read(&setup.places.vault(), older);
+    setup.done(Command::Unlock);
+    assert!(is_refused(&setup.error(save_new("bank"))));
+}
+
+/// The key of the items is the same before and after such a change.
+#[test]
+fn an_older_password_does_not_show_who_is_there() {
+    let mut setup = setup();
+    let older = setup.older_password();
+    fs::write(setup.places.vault(), older).unwrap();
+    setup.person.password.replace(Some(PASSWORD));
+    let path = setup.file("move");
+    assert!(is_refused(&setup.error(Command::WriteTransfer(path))));
+}
+
+#[test]
+fn a_finger_does_not_open_a_file_with_an_older_password() {
+    let mut setup = Setup::with_finger(Finger::Right);
+    let older = setup.older_password();
+    setup.done(Command::Lock);
+    let newer = fs::read(setup.places.vault()).unwrap();
+    fs::write(setup.places.vault(), older).unwrap();
+    assert!(setup.is_declined(Command::Unlock));
+    fs::write(setup.places.vault(), newer).unwrap();
+    setup.person.password.take();
+    setup.done(Command::Unlock);
+}
+
+#[test]
+fn a_new_password_is_for_the_vault_that_was_open() {
+    for with_code in [false, true] {
+        let mut setup = setup();
+        setup.done(Command::Unlock);
+        setup.done(save_new("bank"));
+        let older = fs::read(setup.places.vault()).unwrap();
+        setup.done(save_new("shop"));
+        files::exchange_once_read(&setup.places.vault(), older);
+        setup.done(setup.change_password(with_code.then(RecoveryCode::generate)));
+        assert_eq!(setup.on_disk(NEW).unwrap().0.len(), 2);
+    }
+}
+
+/// Somebody put back an older vault.
+#[test]
+fn a_new_code_waits_until_nothing_from_a_newer_backup_is_missing() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_new("bank"));
+    let older = fs::read(setup.places.vault()).unwrap();
+    setup.done(save_new("shop"));
+    let shop = setup.newest("shop");
+    setup.done(Command::Lock);
+    fs::write(setup.places.vault(), &older).unwrap();
+    let new_code = |sure| Command::ChangePassword {
+        old: PASSWORD.into(),
+        new: NEW.into(),
+        code: Some(RecoveryCode::generate()),
+        although_not_confirmed: sure,
+    };
+    let error = setup.error(new_code(false));
+    assert!(matches!(error, Error::Refused(setup::NOT_CONFIRMED)));
+    assert_eq!(fs::read(setup.places.vault()).unwrap(), older);
+    setup.done(Command::Unlock);
+    let error = setup.error(new_code(false));
+    assert!(matches!(error, Error::Refused(setup::NOT_CONFIRMED)));
+    assert_eq!(setup.backups_with(shop), 1);
+    setup.done(new_code(true));
+}
+
+#[test]
+fn a_newer_backup_that_comes_back_stops_a_deletion_for_good() {
+    let mut setup = setup();
+    setup.done(Command::Unlock);
+    setup.done(save_new("bank"));
+    let older = fs::read(setup.places.vault()).unwrap();
+    setup.done(save_new("shop"));
+    let newest = setup.backups()[0].path.clone();
+    let elsewhere = setup.file("elsewhere");
+    fs::rename(&newest, &elsewhere).unwrap();
+    setup.done(Command::Lock);
+    fs::write(setup.places.vault(), older).unwrap();
+    setup.done(Command::Unlock);
+    assert!(!setup.overview().restore_not_confirmed);
+    fs::rename(elsewhere, newest).unwrap();
+    let bank = setup.newest("bank");
+    assert!(is_refused(&setup.error(delete_anyway(bank))));
+    assert!(setup.overview().restore_not_confirmed);
+    setup.done(Command::ConfirmRestore);
+    setup.done(delete_anyway(bank));
+}
+
 #[test]
 fn sign_ins_with_an_old_key_are_not_kept() {
     let mut setup = setup();
@@ -1068,8 +1176,7 @@ fn an_export_always_needs_a_new_check() {
     // The vault that is on the disk now isn't the open one.
     setup.person.password.replace(Some(PASSWORD));
     exchange_vault(&setup);
-    let error = setup.error(Command::ExportCsv(path.clone()));
-    assert!(matches!(error, Error::WrongKey));
+    assert!(is_refused(&setup.error(Command::ExportCsv(path.clone()))));
     assert!(!path.exists());
 }
 
@@ -1103,8 +1210,7 @@ fn an_unlock_never_exchanges_an_open_vault() {
     have_everything(&mut setup);
     let summaries = setup.overview().items;
     exchange_vault(&setup);
-    let error = setup.error(Command::Unlock);
-    assert!(matches!(error, Error::WrongKey));
+    assert!(is_refused(&setup.error(Command::Unlock)));
     assert_eq!(setup.overview().items, summaries);
     let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
     assert_eq!(setup.session.handle(load(SITE)), cookies);
@@ -2003,15 +2109,13 @@ fn a_key_from_before_a_new_password_opens_nothing() {
     let (old, new) = (PASSWORD.into(), NEW.into());
     let code = RecoveryCode::generate();
     let (places, device) = (&setup.places, &setup.device);
-    let changed = setup::change_password(places, &old, &new, device, COST, Some(&code), false);
+    let file = store::read(&places.vault()).unwrap();
+    let changed =
+        setup::change_password(places, &file, &old, &new, device, COST, Some(&code), false);
     assert!(changed.is_ok());
-    assert!(matches!(setup.error(Command::Unlock), Error::Damaged(_)));
-    assert!(setup.session.items.is_none());
-    // From now on, only the master password will do.
-    setup.prompts();
+    assert!(setup.is_declined(Command::Unlock) && setup.session.items.is_none());
     setup.person.password.replace(Some(NEW));
     setup.done(Command::Unlock);
-    assert_eq!(setup.prompts(), 0);
 }
 
 #[test]

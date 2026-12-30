@@ -107,6 +107,8 @@ pub struct Shell {
     // In this order, because the adapter and the surface belong to the window.
     adapter: Adapter,
     surface: Surface,
+    /// Softbuffer can only give its memory back while this is there.
+    context: softbuffer::Context<Rc<Window>>,
     window: Rc<Window>,
     size: LogicalSize<f32>,
     has_question: bool,
@@ -116,6 +118,11 @@ pub struct Shell {
     beat: Beat,
     /// The display shows no other picture before this.
     next_picture: Instant,
+    /// On Wayland: see [`Message::Shown`]. The compositor asks for the next picture once it shows
+    /// the last one.
+    sent: Option<u64>,
+    /// [`View::secrets`] of the last picture.
+    secrets: usize,
 }
 
 /// Where an input method shows what it does.
@@ -162,8 +169,11 @@ impl Shell {
         Some(Self {
             adapter,
             surface,
+            context,
             beat: Beat::of(&window),
             next_picture: Instant::now(),
+            sent: None,
+            secrets: 0,
             window,
             size,
             has_question: false,
@@ -197,6 +207,11 @@ impl Shell {
         buffer.present().ok()
     }
 
+    fn is_wayland(&self) -> bool {
+        let handle = self.window.window_handle().map(|handle| handle.as_raw());
+        matches!(handle, Ok(RawWindowHandle::Wayland(_)))
+    }
+
     fn come_to_front(&self) {
         self.window.set_minimized(false);
         self.window.focus_window();
@@ -207,12 +222,67 @@ impl Shell {
 }
 
 impl All {
+    /// Whether something secret was in the last picture and isn't any more.
+    fn has_lost_secrets(&self) -> bool {
+        let shows = self.shell.as_ref().map_or(0, |shell| shell.secrets);
+        self.view.is_other || self.view.secrets() < shows
+    }
+
     fn draw(&mut self) -> Option<()> {
-        (self.shell.as_mut()?).paint(|pixels| self.view.draw(pixels))?;
+        let has_lost_secrets = self.has_lost_secrets();
+        let shell = self.shell.as_mut()?;
+        shell.secrets = self.view.secrets();
+        self.view.is_other = false;
+        // The last pictures stay in its memory, which the display can read. So that goes, but only
+        // once there is a new picture. A Mac gets new memory each time, and would keep the old layer.
+        let _old = if has_lost_secrets && !cfg!(target_os = "macos") {
+            let new = Surface::new(&shell.context, shell.window.clone()).ok()?;
+            Some(std::mem::replace(&mut shell.surface, new))
+        } else {
+            None
+        };
+        shell.paint(|pixels| self.view.draw(pixels))?;
         // Also if it's minimized. It comes back with a new size, and is drawn then.
         self.view.is_changed = false;
-        self.view.painted(Instant::now());
+        if let Some(number) = self.view.unseen() {
+            self.wait_until_shown(number);
+        }
         Some(())
+    }
+
+    /// The display may hang, and then the picture was only sent. The time to read it begins later.
+    fn wait_until_shown(&mut self, number: u64) {
+        let Some(shell) = &mut self.shell else {
+            return;
+        };
+        if shell.is_wayland() {
+            shell.sent = Some(number);
+            shell.window.request_redraw();
+            return;
+        }
+        // Apart, because nobody knows how long this takes if something is wrong.
+        #[cfg(windows)]
+        self.apart(move || {
+            // SAFETY: takes nothing. It returns once everything that was drawn is on the screen.
+            unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+            Message::Shown(number)
+        });
+        #[cfg(not(windows))]
+        {
+            // An X server answers one after the other, so it has drawn the picture before this. A Mac
+            // has no such question.
+            let _ = shell.window.inner_size();
+            self.view.painted(Instant::now());
+        }
+    }
+
+    /// Before the next key.
+    fn drop_accent(&mut self) {
+        if std::mem::take(&mut self.view.drops_accent)
+            && let Some(shell) = &self.shell
+        {
+            shell.window.reset_dead_keys();
+        }
     }
 
     fn open(
@@ -249,7 +319,7 @@ impl All {
     /// Until it's needed again, there is only the connection to the system's events.
     fn close(&mut self) {
         self.view.close_all();
-        // The system and `softbuffer` may keep the last picture for a while, so it's an empty one.
+        // The system may keep the last picture for a while, so it's an empty one.
         let _ = self.draw();
         self.shell = None;
         give_back_memory();
@@ -257,6 +327,7 @@ impl All {
 
     /// Brings the system's window in line with the view.
     fn update_shell(&mut self, events: &ActiveEventLoop) {
+        self.drop_accent();
         let kind = self.view.size().filter(|_| !self.is_over);
         if kind.is_none() && self.shell.is_some() {
             self.close();
@@ -270,6 +341,10 @@ impl All {
         let size = wanted_size(&self.view, kind);
         let smallest = LogicalSize::from(kind.smallest());
         if self.shell.is_none() && self.open(events, size, smallest).is_none() {
+            self.give_up();
+        }
+        // The system may not ask for a picture for hours, if nobody sees the window.
+        if self.shell.is_some() && self.has_lost_secrets() && self.draw().is_none() {
             self.give_up();
         }
         let Some(shell) = &mut self.shell else {
@@ -311,7 +386,10 @@ impl All {
         };
         if shell.text_at != text_at {
             shell.text_at = text_at;
-            shell.window.set_ime_allowed(text_at.is_some());
+            // An X11 input method would need a variable that the vault doesn't get. The one inside
+            // Xlib only adds accents to letters, as winit does, but keeps an unfinished one unseen.
+            let is_x11 = cfg!(target_os = "linux") && !shell.is_wayland();
+            shell.window.set_ime_allowed(text_at.is_some() && !is_x11);
             shell.window.set_ime_purpose(if is_secret {
                 ImePurpose::Password
             } else {
@@ -362,6 +440,9 @@ impl ApplicationHandler<Wake> for All {
         let scale = shell.window.scale_factor();
         match event {
             WindowEvent::RedrawRequested => {
+                if let Some(number) = shell.sent.take() {
+                    view.hear(Message::Shown(number), now);
+                }
                 if self.draw().is_none() {
                     self.give_up();
                 }
@@ -443,6 +524,7 @@ impl ApplicationHandler<Wake> for All {
             }
             _ => {}
         }
+        self.drop_accent();
     }
 
     /// Runs after all events that were waiting, and before the first sleep.
@@ -477,6 +559,15 @@ impl All {
         let which = which(event);
         let is_pressed = event.state == ElementState::Pressed;
         let key = key_of(event);
+        match event.logical_key {
+            _ if !is_pressed || event.text.is_some() => {}
+            Key::Dead(_) | Key::Named(NamedKey::Compose) => {
+                return self.view.input(Input::Accent { is_waiting: true }, now);
+            }
+            // X11 drops an accent together with a letter that doesn't go with it.
+            Key::Unidentified(_) => self.view.input(Input::Accent { is_waiting: false }, now),
+            _ => {}
+        }
         self.view.input(
             Input::Key {
                 which,

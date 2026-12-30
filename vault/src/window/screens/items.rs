@@ -708,6 +708,7 @@ impl Items {
             look::label(ui, "Note");
             let note = TextEdit::multiline(&mut *edit.note).desired_rows(3);
             look::edit_field(ui, "Note", note, 14);
+            look::add_secrets(ui.ctx(), edit.note.chars().count());
         });
         if let Some(problem) = &edit.problem {
             ui.add_space(look::NEAR);
@@ -716,7 +717,12 @@ impl Items {
         let mut is_over = false;
         look::buttons(ui, |ui| {
             if button(ui, Kind::Main, "Save").clicked() {
-                match edit.finished() {
+                let finished = if desk.may_send(typed) {
+                    edit.finished()
+                } else {
+                    Err(field::MISSING.into())
+                };
+                match finished {
                     Err(problem) => edit.problem = Some(problem),
                     Ok(login) => {
                         edit.problem = None;

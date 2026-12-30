@@ -14,6 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::app::{self, App, Effect};
 use super::field::Typed;
 use super::gate::{Gate, Pressed};
+use super::look::Secrets;
 use super::look::{self, IsFirstTab, Look};
 use super::motion::{self, FRAME, IsStill, Ready};
 use super::person::Message;
@@ -51,6 +52,10 @@ pub enum Input<'a> {
     /// An input method is working on this text, or has stopped if it's empty.
     Composing(&'a str),
     Composed(&'a str),
+    /// An accent that waits for its letter was typed, or the system has just dropped one.
+    Accent {
+        is_waiting: bool,
+    },
     Paste(SecretString),
     Modifiers(Modifiers),
     PointerMoved(Pos2),
@@ -92,6 +97,8 @@ struct Layer {
     primitives: Vec<ClippedPrimitive>,
     pixels_per_point: f32,
     draw_again: Option<Instant>,
+    /// How many letters of secrets it shows.
+    secrets: usize,
     cursor: egui::CursorIcon,
     /// Where text goes in a field that isn't secret.
     text_at: Option<Rect>,
@@ -132,6 +139,7 @@ impl Layer {
             primitives: Vec::new(),
             pixels_per_point: 1.0,
             draw_again: None,
+            secrets: 0,
             cursor: egui::CursorIcon::Default,
             text_at: None,
         }
@@ -157,6 +165,7 @@ impl Layer {
             data.insert_temp(Id::NULL, IsFirstTab(is_first_tab));
             data.insert_temp(Id::NULL, IsStill(screen.is_still));
             data.insert_temp(Id::NULL, Ready(screen.ready));
+            data.insert_temp(Id::NULL, Secrets::default());
         });
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
@@ -171,6 +180,8 @@ impl Layer {
             viewport.native_pixels_per_point = Some(screen.scale);
         }
         let mut output = self.context.run_ui(input, show);
+        self.secrets =
+            (self.context).data(|data| data.get_temp(Id::NULL).map_or(0, |Secrets(it)| it));
         let mut changed = !output.textures_delta.is_empty();
         self.textures.apply(&mut output.textures_delta);
         self.pixels_per_point = output.pixels_per_point;
@@ -262,6 +273,10 @@ pub struct View {
     missed: Option<Id>,
     /// Whether what the input method is working on counts.
     composing: Option<bool>,
+    /// An accent waits for its letter. The system has it, and nothing shows it.
+    has_accent: bool,
+    /// The system has to forget that accent, or the next field gets it.
+    pub drops_accent: bool,
     /// The input method has emptied it. Now it either finishes it or begins something else.
     is_emptied: bool,
     /// What it hasn't finished, as a field that isn't for secrets shows it.
@@ -275,6 +290,8 @@ pub struct View {
     pub handle: isize,
     /// Something has to be drawn.
     pub is_changed: bool,
+    /// Another page or secret has taken the place of one, so no older picture may stay anywhere.
+    pub is_other: bool,
     pub access: Option<TreeUpdate>,
     /// The browser asked for the window, which may be behind others.
     pub wants_front: bool,
@@ -295,6 +312,8 @@ impl View {
             field: None,
             missed: None,
             composing: None,
+            has_accent: false,
+            drops_accent: false,
             is_emptied: false,
             unfinished: Zeroizing::default(),
             typed: Typed::default(),
@@ -314,6 +333,7 @@ impl View {
             modifiers: Modifiers::default(),
             handle: 0,
             is_changed: false,
+            is_other: false,
             access: None,
             wants_front: false,
         }
@@ -436,6 +456,11 @@ impl View {
                     self.input(Input::Paste(text), now);
                 }
             }
+            Message::Shown(number) => {
+                if self.unseen() == Some(number) {
+                    self.painted(now);
+                }
+            }
             Message::CanSetUp(can) => self.app.desk.can_set_up = can,
             Message::SetUp(Ok(_)) => {
                 let text = "It works once you have typed your master password again.";
@@ -468,6 +493,7 @@ impl View {
         self.lingers_until = None;
         self.typed.wipe();
         self.typed.is_wanted = false;
+        self.stop_composing();
         self.composing = None;
         self.unfinished.zeroize();
         self.waits = Waits::Nothing;
@@ -631,6 +657,11 @@ impl View {
         self.refresh(now);
     }
 
+    /// If the person can't have seen yet what was just drawn: the number for [`Message::Shown`].
+    pub fn unseen(&self) -> Option<u64> {
+        self.gate.unseen()
+    }
+
     /// The last picture is on the screen now.
     pub fn painted(&mut self, now: Instant) {
         self.gate.shown(now);
@@ -692,10 +723,15 @@ impl View {
                 is_pressed: true,
                 ..
             } | Input::Composed(_)
+                | Input::Accent { is_waiting: true }
                 | Input::Access(_)
                 | Input::Dropped(_)
         );
         if does_something {
+            let is_unfinished = self.has_accent || self.composing == Some(true);
+            self.typed.is_cut = (is_unfinished || self.awaits_paste.is_some())
+                && self.typed.is_wanted
+                && self.top.is_none();
             self.drop_paste();
         }
         let chooses = matches!(
@@ -709,10 +745,10 @@ impl View {
                 ..
             } | Input::Access(_)
         );
-        if chooses && self.composing == Some(true) {
+        if chooses && (self.composing == Some(true) || self.has_accent) {
             self.stop_composing();
-            self.lets_go = true;
             if !self.typed.is_wanted {
+                self.lets_go = true;
                 // Its field takes it before the focus moves. One for secrets only says that it's
                 // missing, but not yet: that moves what is below it, and this may be a click there.
                 self.refresh(now);
@@ -735,6 +771,18 @@ impl View {
                 let is_command = self.modifiers.command || self.modifiers.ctrl;
                 let is_new = is_pressed && !is_repeated && (key.is_some() || text.is_some());
                 let letters = text.filter(|text| !is_command && !text.contains(is_no_letter));
+                if is_new && self.has_accent {
+                    if key == Some(Key::Backspace) {
+                        // That was for the accent.
+                        self.has_accent = false;
+                        self.drops_accent = true;
+                        return;
+                    }
+                    if letters.is_none() {
+                        self.stop_composing();
+                    }
+                    self.has_accent = false;
+                }
                 let is_typing =
                     letters.is_some() || key.is_some_and(|key| is_for_fields(key, self.modifiers));
                 let is_free = is_typing && self.takes_text() || key == Some(Key::Tab);
@@ -821,6 +869,19 @@ impl View {
                 let event = |text| Event::Ime(ImeEvent::Commit(text));
                 self.add_text(text, &mut events, event);
             }
+            Input::Accent { is_waiting: true } => {
+                if self.modifiers.command || self.modifiers.ctrl {
+                    self.stop_composing();
+                    self.drops_accent = true;
+                    return;
+                }
+                self.has_accent = true;
+                if !self.takes_typing() {
+                    self.stop_composing();
+                    return self.miss(now);
+                }
+            }
+            Input::Accent { is_waiting: false } => self.stop_composing(),
             Input::Paste(text) => {
                 if !self.takes_typing() {
                     return self.miss(now);
@@ -935,8 +996,10 @@ impl View {
     /// Whatever the input method still sends is too late. What a field shows of it stays there: see
     /// [`View::finish_text`]. A field for secrets shows none, and says that it's missing.
     fn stop_composing(&mut self) {
-        if self.composing == Some(true) {
-            self.composing = Some(false);
+        let had_accent = std::mem::take(&mut self.has_accent);
+        self.drops_accent |= had_accent;
+        if had_accent || self.composing == Some(true) {
+            self.composing = self.composing.map(|_| false);
             if self.top.is_none() {
                 self.note_loss();
             }
@@ -1141,6 +1204,7 @@ impl View {
         let count = effects.len();
         effects.retain(|effect| !matches!(effect, Effect::Forget | Effect::Guard));
         let is_new = effects.len() < count;
+        self.is_other |= is_new;
         if is_new {
             let focused = layer.context.memory(|memory| memory.focused());
             *layer = Layer::new(self.screen.is_dark);
@@ -1282,6 +1346,16 @@ impl View {
                 is_done
             }
         }
+    }
+
+    /// How many letters of secrets are in the picture. Once they are gone from there, they must not
+    /// stay anywhere.
+    pub fn secrets(&self) -> usize {
+        let main = self.main.as_ref().filter(|_| self.app.is_open);
+        let layers = main
+            .into_iter()
+            .chain(self.top.as_ref().map(|top| &top.layer));
+        layers.map(|layer| layer.secrets).sum()
     }
 
     /// Draws everything that is in the window.

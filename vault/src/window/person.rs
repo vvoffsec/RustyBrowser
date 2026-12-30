@@ -26,6 +26,8 @@ pub enum Message {
     Show,
     /// What was in the clipboard, if it was text, with the number of the request.
     Pasted(u64, Option<SecretString>),
+    /// The display has shown a picture that was drawn when [`super::view::View::unseen`] was this.
+    Shown(u64),
     /// Whether Windows Hello could be set up.
     CanSetUp(bool),
     /// Windows Hello was set up, or not.

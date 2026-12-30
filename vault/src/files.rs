@@ -1,7 +1,7 @@
 //! Writing files so that a crash or power cut leaves either the old or the new contents.
 
 #[cfg(test)]
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::OsString;
 use std::fs::{self, DirEntry, File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
@@ -51,6 +51,10 @@ pub fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
     file.read_exact(&mut data)?;
     if file.read(&mut [0])? != 0 {
         return Err(TOO_LARGE);
+    }
+    #[cfg(test)]
+    if let Some((_, other)) = EXCHANGE.with_borrow_mut(|it| it.take_if(|(it, _)| it == path)) {
+        fs::write(path, other).unwrap();
     }
     Ok(data)
 }
@@ -285,6 +289,7 @@ thread_local! {
     static FULL_DISK: Cell<bool> = const { Cell::new(false) };
     static NO_FOLDER_SYNC: Cell<bool> = const { Cell::new(false) };
     static LOW_LIMITS: Cell<bool> = const { Cell::new(false) };
+    static EXCHANGE: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
 }
 
 /// Something is broken for this thread until this is dropped.
@@ -303,6 +308,12 @@ pub fn full_disk() -> Broken {
 pub fn no_folder_sync() -> Broken {
     NO_FOLDER_SYNC.set(true);
     Broken(&NO_FOLDER_SYNC)
+}
+
+/// Another program puts something else in place of a file, right after it's read for the next time.
+#[cfg(test)]
+pub fn exchange_once_read(path: &Path, other: Vec<u8>) {
+    EXCHANGE.set(Some((path.to_owned(), other)));
 }
 
 /// Every [`limit`] is 60 MiB lower, so that a full vault is quick to write.

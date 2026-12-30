@@ -30,6 +30,9 @@ pub struct Typed {
     /// Something came too soon or too late to be taken by this field. In a row of pins, nobody would
     /// notice.
     pub missed: Option<Id>,
+    /// Something was still on its way to a field for secrets when the person did this, such as an
+    /// accent. They haven't seen yet that it's missing, so nothing may be saved or sent now.
+    pub is_cut: bool,
     /// A field is higher or lower than before, so everything below it is somewhere else now.
     pub has_moved: bool,
     /// A field for secrets has the focus, so text comes here and not to egui.
@@ -42,6 +45,7 @@ impl Default for Typed {
             text: Zeroizing::new(String::with_capacity(LONGEST)),
             is_too_long: false,
             missed: None,
+            is_cut: false,
             has_moved: false,
             is_wanted: false,
         }
@@ -89,6 +93,8 @@ pub struct SecretField {
     misses_letters: bool,
     height: f32,
 }
+
+pub const MISSING: &str = "Some of what you typed or pasted is missing. Please start again.";
 
 /// What happened in a [`SecretField`].
 #[derive(Default)]
@@ -251,7 +257,7 @@ impl SecretField {
             typed.is_wanted = true;
             let mut changes = self.read(ui, id, typed);
             // That was for the field before this one.
-            changes.entered &= !is_next;
+            changes.entered &= !is_next && !typed.is_cut;
             changes
         } else {
             // Not if another window or a question has the keyboard for a while.
@@ -284,8 +290,7 @@ impl SecretField {
             egui::WidgetInfo::labeled(egui::accesskit::Role::PasswordInput, ui.is_enabled(), name)
         });
 
-        let missing = "Some of what you typed or pasted is missing. Please start again.";
-        let problem = self.problem.or(self.misses_letters.then_some(missing));
+        let problem = self.problem.or(self.misses_letters.then_some(MISSING));
         look::field_frame(ui, rect, has_focus, problem.is_some());
         let painter = ui.painter_at(rect.shrink(2.0));
         if self.is_all_selected && !self.is_empty() {

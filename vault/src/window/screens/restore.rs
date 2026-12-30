@@ -194,7 +194,7 @@ impl Restore {
         look::problem_note(ui, self.problem.as_deref());
         self.password.show(ui, typed);
         let clicked = look::buttons(ui, |ui| button(ui, Kind::Main, "Restore").clicked());
-        if (clicked || self.password.entered) && self.password.is_fine() {
+        if (clicked || self.password.entered) && desk.may_send(typed) && self.password.is_fine() {
             self.send(desk);
         }
     }

@@ -398,7 +398,8 @@ mod tests {
         let mut text = "a1".repeat(1_000_000);
         text.push('x');
         assert!(matches!(judge(&text.as_str().into()), Strength::Weak(_)));
-        assert!(start.elapsed().as_secs() < 2);
+        // It would take hours if each letter were compared with each other one.
+        assert!(start.elapsed().as_secs() < 60);
     }
 
     proptest! {

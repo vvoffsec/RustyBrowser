@@ -791,6 +791,7 @@ pub fn secret_sign(painter: &Painter, at: Pos2, (sign, mark): (char, Mark), look
 
 /// For words that only have simple letters.
 pub fn secret_letter(painter: &Painter, at: Pos2, letter: char, look: &Look) {
+    add_secrets(painter.ctx(), 1);
     let color = if letter.is_ascii_digit() {
         look.accent_text
     } else if letter.is_alphabetic() {
@@ -800,6 +801,14 @@ pub fn secret_letter(painter: &Painter, at: Pos2, letter: char, look: &Look) {
     };
     let galley = painter.layout_no_wrap(letter.into(), SECRET_FONT, Color32::PLACEHOLDER);
     painter.galley(at - vec2(0.0, galley.size().y / 2.0), galley, color);
+}
+
+/// How many letters of secrets are in the picture that is worked out now.
+#[derive(Clone, Copy, Default)]
+pub struct Secrets(pub usize);
+
+pub fn add_secrets(context: &egui::Context, count: usize) {
+    context.data_mut(|data| data.get_temp_mut_or_default::<Secrets>(egui::Id::NULL).0 += count);
 }
 
 /// How high a line of a shown secret is.

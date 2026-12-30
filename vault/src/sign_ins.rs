@@ -620,19 +620,27 @@ mod tests {
         }
     }
 
+    /// Compares two times, because nobody knows how fast the computer is.
     #[test]
-    fn very_many_websites_are_saved_quickly() {
-        let setup = Setup::new();
-        let mut sign_ins = setup.open().unwrap();
-        let mut save = |numbers: std::ops::Range<usize>| {
-            let all = numbers.map(|it| (format!("https://a{it}.com"), b""[..].into()));
-            sign_ins.put_all(all, &setup.key).unwrap()
+    fn a_full_file_takes_not_much_longer_than_an_empty_one() {
+        let is_quick = || {
+            let setup = Setup::new();
+            let mut sign_ins = setup.open().unwrap();
+            let mut save = |numbers: std::ops::Range<usize>| {
+                let all = numbers.map(|it| (format!("https://a{it}.com"), b""[..].into()));
+                let start = std::time::Instant::now();
+                let refused = sign_ins.put_all(all, &setup.key).unwrap();
+                (refused.len(), start.elapsed())
+            };
+            let (_, empty) = save(0..2_000);
+            assert_eq!(save(2_000..MOST_SITES).0, 0);
+            let (refused, full) = save(0..2_000);
+            assert_eq!(refused, 0);
+            assert_eq!(save(MOST_SITES..MOST_SITES + 1).0, 1);
+            full < 5 * empty
         };
-        assert!(save(0..MOST_SITES).is_empty());
-        let start = std::time::Instant::now();
-        assert!(save(0..2_000).is_empty());
-        assert!(start.elapsed().as_secs() < 2, "{:?}", start.elapsed());
-        assert_eq!(save(MOST_SITES..MOST_SITES + 1).len(), 1);
+        // Something else may slow down one of them, but not each time.
+        assert!((0..3).any(|_| is_quick()));
     }
 
     #[test]

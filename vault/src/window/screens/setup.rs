@@ -59,7 +59,10 @@ impl Setup {
                 }
                 self.password.show(ui, typed);
                 let clicked = look::buttons(ui, |ui| button(ui, Kind::Main, "Continue").clicked());
-                if (clicked || self.password.entered) && self.password.is_fine() {
+                if (clicked || self.password.entered)
+                    && desk.may_send(typed)
+                    && self.password.is_fine()
+                {
                     self.step = Step::Code;
                     desk.arrive();
                 }

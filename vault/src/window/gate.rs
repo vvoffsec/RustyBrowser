@@ -22,6 +22,8 @@ pub enum Pressed {
 pub struct Gate {
     is_focused: bool,
     is_covered: bool,
+    /// How often it was closed. A picture from before that shows something else.
+    closed: u64,
     /// Since when what is on the screen now can be read.
     seen: Option<Instant>,
     /// The first look that found the time over.
@@ -37,6 +39,7 @@ pub struct Gate {
 impl Gate {
     /// What is shown now looks different, so the time starts again. Keys that are down go on.
     pub fn close(&mut self) {
+        self.closed += 1;
         self.seen = None;
         self.start_again();
         self.begun.retain(|begun| matches!(begun, Pressed::Key(_)));
@@ -83,6 +86,12 @@ impl Gate {
 
     pub fn is_covered(&self) -> bool {
         self.is_covered
+    }
+
+    /// The person has the window in front of them, but what has to be read isn't on the screen yet.
+    /// This number is another one each time that the gate closes.
+    pub fn unseen(&self) -> Option<u64> {
+        (self.is_in_front() && self.seen.is_none()).then_some(self.closed)
     }
 
     /// What has to be read is on the screen now.

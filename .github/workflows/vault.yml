@@ -43,7 +43,7 @@ jobs:
           NEEDS_DISPLAY: 1
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-0 x11-utils xvfb
+          sudo apt-get install -y libxkbcommon-x11-0 sway x11-utils xvfb
           # Without -noreset, Xvfb starts again each time the last program disconnects, and the
           # vault may be connecting just then.
           xvfb-run -a -s -noreset cargo test --locked --test window -- --nocapture

@@ -45,6 +45,8 @@ const WRAPPED_KEY: usize = KEY_SIZE + OVERHEAD;
 /// The magic, version, salt and cost.
 const SETTINGS: usize = 8 + 16 + 12;
 const HEADER: usize = SETTINGS + WRAPPED_KEY + 32;
+/// The start of the file. It's another one for each master password, and stays the same otherwise.
+pub type Header = [u8; HEADER];
 
 /// Sizes are rounded up to a multiple of this, so that they say little about the contents.
 const STEP: usize = 256;
@@ -87,7 +89,7 @@ impl Keys {
 /// but the summaries don't, so drop it to lock the vault.
 pub struct Store {
     path: PathBuf,
-    header: [u8; HEADER],
+    header: Header,
     list: List,
     /// The encrypted items, in the order of the list.
     items: Vec<Vec<u8>>,
@@ -196,20 +198,30 @@ fn check_new(
 ///
 /// Damage to the items is only noticed by [`Store::load`].
 pub fn unlock(path: &Path, password: &SecretString, device: &Key) -> Result<Keys> {
-    open_keys(&files::read(path, MOST_IN_FILE as u64)?, password, device)
+    open_keys(&read(path)?, password, device)
 }
 
-/// Also checks that the list belongs to this start of the file. Otherwise an older start would
-/// bring back an older password, which could then open the sign-ins.
-fn open_keys(file: &[u8], password: &SecretString, device: &Key) -> Result<Keys> {
-    let (header, _) = split_header(file)?;
-    let keys = Keys::new(&open_root(header, password, device)?);
+/// The whole file. Whoever needs more than one thing from it reads it only once, as another program may
+/// exchange it at any moment.
+pub fn read(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    files::read(path, MOST_IN_FILE as u64)
+}
+
+pub fn header(file: &[u8]) -> Result<&Header> {
+    Ok(split_header(file)?.0)
+}
+
+/// Like [`unlock`]. Also checks that the list belongs to this start of the file. Otherwise an older start
+/// would bring back an older password, which could then open the sign-ins.
+pub fn open_keys(file: &[u8], password: &SecretString, device: &Key) -> Result<Keys> {
+    let keys = Keys::new(&open_root(header(file)?, password, device)?);
     split_list(file, &keys.items)?;
     Ok(keys)
 }
 
-/// Changes the master password, and returns the keys to use from now on. A [`Store`] that is
-/// still open refuses to write afterwards, so load it again.
+/// Changes the master password of the vault that was in `file`, and returns what to use from now on.
+/// Whatever is at `path` by now is replaced, as another program may have exchanged it. A [`Store`] that
+/// is still open refuses to write afterwards.
 ///
 /// Refused if the new password is the same as the old one, because every older file would then
 /// still open.
@@ -220,34 +232,29 @@ fn open_keys(file: &[u8], password: &SecretString, device: &Key) -> Result<Keys>
 /// the old key after that: see [`crate::sign_ins::SignIns::change_key`].
 pub fn change_password(
     path: &Path,
+    file: &[u8],
     old: &SecretString,
     new: &SecretString,
     device: &Key,
     cost: PasswordCost,
     new_backup_key: Option<&Key>,
-) -> Result<Keys> {
-    let file = files::read(path, MOST_IN_FILE as u64)?;
-    let (header, _) = split_header(&file)?;
-    let root = open_root(header, old, device)?;
+) -> Result<(Store, Keys)> {
+    let root = open_root(header(file)?, old, device)?;
     if normalized(old) == normalized(new) {
         return Err(Error::Refused("the new master password is the old one"));
     }
     let keys = Keys::new(&root);
+    let mut store = Store::parse(path, file, &keys.items)?;
     let Some(new_backup_key) = new_backup_key else {
-        let (_, list, items) = split_list(&file, &keys.items)?;
-        let header = seal_root(&root, new, device, cost)?;
-        // The items are the same as before, even if they're damaged.
-        let start = seal_start(&header, &list, &keys.items)?;
-        files::replace_checked(path, &[&start, items].concat(), |written| {
+        store.header = seal_root(&root, new, device, cost)?;
+        store.write(&keys.items, files::limit(MOST_IN_FILE), |written| {
             if open_keys(written, new, device)? != keys {
                 return Err(Error::Damaged("the new vault file isn't right"));
             }
             Ok(())
         })?;
-        return Ok(keys);
+        return Ok((store, keys));
     };
-
-    let mut store = Store::parse(path, &file, &keys.items)?;
     drop(root);
     store.replace_backup_key(new_backup_key, &keys.items)?;
     // In the same write, because an old password that leaked opens the old vaults.
@@ -267,15 +274,15 @@ pub fn change_password(
     store.write(&new_keys.items, files::limit(MOST_IN_FILE), |written| {
         check_new(written, new, device, &new_keys, new_backup_key, &contents)
     })?;
-    Ok(new_keys)
+    Ok((store, new_keys))
 }
 
 impl Store {
     pub fn load(path: &Path, items: &Key) -> Result<Self> {
-        Self::parse(path, &files::read(path, MOST_IN_FILE as u64)?, items)
+        Self::parse(path, &read(path)?, items)
     }
 
-    fn parse(path: &Path, file: &[u8], key: &Key) -> Result<Self> {
+    pub fn parse(path: &Path, file: &[u8], key: &Key) -> Result<Self> {
         let (header, list, mut rest) = split_list(file, key)?;
         let mut items = Vec::with_capacity(list.seals.len());
         for seal in &list.seals {
@@ -295,6 +302,10 @@ impl Store {
             items,
             on_disk: crypto::sha256(file),
         })
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
     }
 
     pub fn list(&self) -> &[Summary] {
@@ -425,6 +436,13 @@ impl Store {
         self.list.made
     }
 
+    pub fn set_history(&mut self, history: History, key: &Key) -> Result<()> {
+        self.change(key, |next| {
+            next.list.history = history;
+            Ok(())
+        })
+    }
+
     /// The person is sure that nothing is missing after a vault was restored. Old vaults then have
     /// to go: see [`crate::setup::confirm_restore`].
     pub fn confirm_restore(&mut self, key: &Key) -> Result<()> {
@@ -469,13 +487,15 @@ impl Store {
         (self.list.summaries.iter()).position(|summary| summary.id == id)
     }
 
-    /// Refused if the file isn't the one that this store last saw.
-    pub fn check_file(&self) -> Result<()> {
-        if crypto::sha256(&files::read(&self.path, MOST_IN_FILE as u64)?) == self.on_disk {
-            Ok(())
+    /// Returns the file. Refused if it isn't the one that this store last saw.
+    pub fn check_file(&self) -> Result<Zeroizing<Vec<u8>>> {
+        let file = read(&self.path)?;
+        if crypto::sha256(&file) == self.on_disk {
+            Ok(file)
         } else {
             Err(Error::Refused(
-                "the vault file has changed, so load it again",
+                "another program has changed the vault file, so nothing was saved or deleted. Lock the \
+                 vault and unlock it again, and then try again",
             ))
         }
     }
@@ -493,9 +513,8 @@ impl Store {
         };
         edit(&mut next)?;
         // Otherwise this could bring back an old password, or lose what another vault saved.
-        self.check_file()?;
         // A restored vault may have more already. What makes it no larger must always work.
-        let size = fs::metadata(&self.path)?.len() as usize;
+        let size = self.check_file()?.len();
         next.write(key, files::limit(MOST_SAVED).max(size), |_| Ok(()))?;
         *self = next;
         Ok(())
@@ -614,7 +633,7 @@ fn seal_root(
     password: &SecretString,
     device: &Key,
     cost: PasswordCost,
-) -> Result<[u8; HEADER]> {
+) -> Result<Header> {
     let least = PasswordCost::MINIMUM;
     if !cfg!(any(test, feature = "test-prompts"))
         && (cost.memory_kib < least.memory_kib || cost.passes < least.passes)
@@ -639,14 +658,14 @@ fn seal_root(
 }
 
 /// Everything before the items.
-fn seal_start(header: &[u8; HEADER], list: &List, key: &Key) -> Result<Vec<u8>> {
+fn seal_start(header: &Header, list: &List, key: &Key) -> Result<Vec<u8>> {
     let list = encode(list, MOST_IN_FILE)?;
     let list = crypto::seal_padded(key, &[LIST, header].concat(), &list, STEP);
     Ok([&header[..], &size_field(&list)?.to_le_bytes(), &list].concat())
 }
 
 /// Checks the start of the file, and splits it from the rest.
-fn split_header(file: &[u8]) -> Result<(&[u8; HEADER], &[u8])> {
+fn split_header(file: &[u8]) -> Result<(&Header, &[u8])> {
     match file.strip_prefix(MAGIC) {
         Some([VERSION, ..]) => {}
         Some([_, ..]) => return Err(Error::Unsupported("a vault from another version")),
@@ -663,7 +682,7 @@ fn split_header(file: &[u8]) -> Result<(&[u8; HEADER], &[u8])> {
 }
 
 /// The header, the list, and the items after it.
-fn split_list<'a>(file: &'a [u8], key: &Key) -> Result<(&'a [u8; HEADER], List, &'a [u8])> {
+fn split_list<'a>(file: &'a [u8], key: &Key) -> Result<(&'a Header, List, &'a [u8])> {
     let (header, mut rest) = split_header(file)?;
     let size = u32::from_le_bytes(take_array(&mut rest)?);
     let list = crypto::open_padded(
@@ -681,7 +700,7 @@ fn split_list<'a>(file: &'a [u8], key: &Key) -> Result<(&'a [u8; HEADER], List, 
     Ok((header, list, rest))
 }
 
-fn open_root(header: &[u8; HEADER], password: &SecretString, device: &Key) -> Result<Key> {
+fn open_root(header: &Header, password: &SecretString, device: &Key) -> Result<Key> {
     let (settings, mut wrapped) = header.split_at(SETTINGS);
     let mut rest = settings;
     take(&mut rest, MAGIC.len() + 1)?;
@@ -735,7 +754,7 @@ mod tests {
     use proptest::prelude::*;
     use tempfile::TempDir;
 
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
     use crate::model::{Algorithm, Login, Passkey};
@@ -791,7 +810,17 @@ mod tests {
         fn change_password(&self, old: &str, new: &str, replace_root: bool) -> Result<Keys> {
             let (old, new) = (old.into(), new.into());
             let key = replace_root.then(|| Key::fill(|own| own.fill(8)));
-            change_password(&self.path, &old, &new, &self.device, COST, key.as_ref())
+            let file = read(&self.path)?;
+            change_password(
+                &self.path,
+                &file,
+                &old,
+                &new,
+                &self.device,
+                COST,
+                key.as_ref(),
+            )
+            .map(|(_, keys)| keys)
         }
     }
 
@@ -1079,7 +1108,15 @@ mod tests {
         let change = |old: &str, new: &str, code: u8| {
             let key = Key::fill(|own| own.fill(code));
             let (old, new) = (old.into(), new.into());
-            change_password(&vault.path, &old, &new, &vault.device, COST, Some(&key))
+            change_password(
+                &vault.path,
+                &read(&vault.path).unwrap(),
+                &old,
+                &new,
+                &vault.device,
+                COST,
+                Some(&key),
+            )
         };
         assert!(matches!(change("right", "new", 7), Err(Error::Refused(_))));
         assert_eq!(fs::read(&vault.path).unwrap(), before);
@@ -1144,7 +1181,15 @@ mod tests {
             vault.store.write(key, MOST_IN_FILE, |_| Ok(())).unwrap();
             let before = fs::read(&vault.path).unwrap();
             let (old, new, code) = ("right".into(), "new".into(), Key::random());
-            let result = change_password(&vault.path, &old, &new, &vault.device, COST, Some(&code));
+            let result = change_password(
+                &vault.path,
+                &before,
+                &old,
+                &new,
+                &vault.device,
+                COST,
+                Some(&code),
+            );
             (result.is_ok(), fs::read(&vault.path).unwrap() == before)
         };
         assert_eq!(with(MOST_CODES), (false, true));
@@ -1160,27 +1205,38 @@ mod tests {
         assert!(matches!(result, Err(Error::Refused(_))) && !path.exists());
     }
 
+    /// Compares two times, because nobody knows how fast the computer is.
     #[test]
-    fn many_items_are_added_in_time() {
-        let mut vault = vault();
-        let key = &vault.keys.items;
-        let many = |what: &str, count| -> Vec<_> {
+    fn four_times_the_items_do_not_take_sixteen_times_as_long() {
+        let many = |what: &str, count: usize| -> Vec<_> {
             (0..count)
                 .map(|number| Entry::new(login(&format!("{what}{number}"), "")))
                 .collect()
         };
-        let start = Instant::now();
-        let first = many("one", 40_000);
-        vault.store.add_all(&first, key).unwrap();
-        // With other ids, so that the contents have to be compared.
-        vault.store.add_all(&many("one", 40_000), key).unwrap();
-        assert_eq!(vault.store.list().len(), 40_000);
-        vault.store.add_all(&many("other", 40_000), key).unwrap();
-        // More than fit into the file, so none of it has to be encrypted first.
-        let result = vault.store.add_all(&many("", MOST_ITEMS), key);
-        assert!(matches!(result, Err(Error::Refused(_))));
-        // Far below this, even on a slow computer, unless each one is compared with each other one.
-        assert!(start.elapsed() < Duration::from_secs(60));
+        let time = |count: usize| {
+            let mut vault = vault();
+            let key = &vault.keys.items;
+            let [first, again, others] = ["one", "one", "other"].map(|it| many(it, count));
+            let start = Instant::now();
+            vault.store.add_all(&first, key).unwrap();
+            // With other ids, so that the contents have to be compared.
+            vault.store.add_all(&again, key).unwrap();
+            assert_eq!(vault.store.list().len(), count);
+            vault.store.add_all(&others, key).unwrap();
+            start.elapsed()
+        };
+        // Something else may slow down one of them, but not each time.
+        assert!((0..3).any(|_| time(20_000) < 8 * time(5_000)));
+
+        // None of these has to be encrypted first.
+        let mut vault = vault();
+        let too_many = many("one", MOST_ITEMS + 1);
+        assert!((0..3).any(|_| {
+            let start = Instant::now();
+            let result = vault.store.add_all(&too_many, &vault.keys.items);
+            assert!(matches!(result, Err(Error::Refused(_))));
+            start.elapsed() < time(5_000)
+        }));
     }
 
     /// The clock may have been wrong when the older one was made.

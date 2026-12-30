@@ -22,7 +22,7 @@ use crate::secret::{Key, SecretString};
 use crate::setup::{self, Notices, Places};
 use crate::sign_ins::{SignIns, might_have};
 use crate::sites::{self, Fit, Name, Page, Shown};
-use crate::store::{self, Keys, Store};
+use crate::store::{self, Header, Keys, Store};
 use crate::transfer::{self, FileId};
 use crate::{Error, away, backup};
 
@@ -344,30 +344,25 @@ enum Event {
 
 /// How the person has shown who they are. It counts only after [`Session::person_is_here`].
 struct Proof {
+    /// The vault file that the keys were for. An older one may have the same keys and another master
+    /// password, so nothing may read it again.
+    file: Zeroizing<Vec<u8>>,
     items: Key,
     /// Only the master password brings this one.
     sign_ins: Option<Key>,
 }
 
-impl From<Keys> for Proof {
-    fn from(keys: Keys) -> Self {
-        Self {
-            items: keys.items,
-            sign_ins: Some(keys.sign_ins),
-        }
-    }
-}
-
 /// The key for the items behind Windows Hello or Touch ID, for when the vault has locked itself.
 struct SealedKey {
     sealed: Sealed,
-    /// Tells whether the right key comes back, without saying anything about it.
+    /// Tells whether the right key comes back, without saying anything about it, and whether the vault
+    /// still has the master password that was typed.
     print: Key,
 }
 
 impl SealedKey {
-    fn print(key: &Key) -> Key {
-        key.derive("rustybrowser vault: print of a sealed key")
+    fn print(key: &Key, header: &Header) -> Key {
+        key.combine(header, "rustybrowser vault: print of a sealed key")
     }
 }
 
@@ -388,6 +383,8 @@ impl From<No> for Reason {
     fn from(no: No) -> Self {
         match no {
             No::Declined => Self::Declined,
+            // About the vault file, and never about the page.
+            No::Failed(Error::Refused(_)) => Self::Failed,
             No::Failed(error) => error.into(),
         }
     }
@@ -1066,19 +1063,30 @@ impl<S: Surroundings> Session<S> {
         Ok(true)
     }
 
-    fn open_with(&mut self, proof: Proof) -> crate::Result<()> {
-        let mut store = match Store::load(&self.places.vault(), &proof.items) {
+    /// Opens the items with what the person has proved.
+    fn open_proved(&mut self, proof: Proof) -> crate::Result<()> {
+        let store = Store::parse(&self.places.vault(), &proof.file, &proof.items);
+        self.open_with(store, proof.items, proof.sign_ins)
+    }
+
+    fn open_with(
+        &mut self,
+        store: crate::Result<Store>,
+        items: Key,
+        sign_ins: Option<Key>,
+    ) -> crate::Result<()> {
+        let mut store = match store {
             Ok(store) => store,
             Err(error) => {
-                // It may be the key of an earlier file, so the master password has to come next.
+                // It may be of an earlier vault, so the master password has to come next.
                 self.sealed = None;
                 return Err(self.broken(error));
             }
         };
         self.refusals.by_cause.remove(&Cause::Broken);
-        self.person_is_here(&proof.items, proof.sign_ins.is_some());
+        self.person_is_here(&items, store.header(), sign_ins.is_some());
         // Finishes what a crash may have interrupted. The person can go on without it.
-        let found = setup::check_backups(&self.places, &mut store, &proof.items);
+        let found = setup::check_backups(&self.places, &mut store, &items);
         let is_backed_up = found.is_ok();
         self.surroundings.hears_about_backups(found);
         if !is_backed_up {
@@ -1090,14 +1098,14 @@ impl<S: Surroundings> Session<S> {
             }));
         }
         // The passwords are of use without the sign-ins too.
-        if let Some(key) = proof.sign_ins {
+        if let Some(key) = sign_ins {
             let _ = self.load_sign_ins(key);
         }
         // Those that are still locked would ask for the password again.
         self.sign_ins_wait &= self.sign_ins.is_none();
         self.items = Some(OpenItems {
             store,
-            key: proof.items,
+            key: items,
             since: self.surroundings.time(),
         });
         Ok(())
@@ -1137,10 +1145,9 @@ impl<S: Surroundings> Session<S> {
         } else {
             self.ask_password(question)?
         };
-        // The file could have been exchanged for one with another password.
-        let is_other = (self.items.as_ref()).is_some_and(|open| open.key != proof.items)
-            || (self.sign_ins.as_ref().zip(proof.sign_ins.as_ref()))
-                .is_some_and(|(open, key)| open.key != *key);
+        // While the items are locked, the file could have been exchanged for one with another password.
+        let is_other = (self.sign_ins.as_ref().zip(proof.sign_ins.as_ref()))
+            .is_some_and(|(open, key)| open.key != *key);
         if is_other {
             return Err(self.broken(Error::WrongKey).into());
         }
@@ -1148,7 +1155,7 @@ impl<S: Surroundings> Session<S> {
         if let Some(key) = proof.sign_ins {
             self.load_sign_ins(key)?;
         }
-        self.person_is_here(&proof.items, was_typed);
+        self.person_is_here(&proof.items, store::header(&proof.file)?, was_typed);
         self.sign_ins_wait = false;
         Ok(())
     }
@@ -1171,20 +1178,29 @@ impl<S: Surroundings> Session<S> {
         let proof = self.ask_person(question)?;
         let since = self.surroundings.time();
         match &mut self.items {
-            Some(open) if open.key == proof.items => {
+            Some(open) => {
                 open.since = since;
-                self.person_is_here(&proof.items, proof.sign_ins.is_some());
+                let header = store::header(&proof.file)?;
+                self.person_is_here(&proof.items, header, proof.sign_ins.is_some());
                 Ok(())
             }
-            // The file could have been exchanged for one with another password.
-            Some(_) => Err(self.broken(Error::WrongKey).into()),
             // It was locked, or had to be in the meantime.
-            None => Ok(self.open_with(proof)?),
+            None => Ok(self.open_proved(proof)?),
         }
     }
 
-    /// Asks who the person is, with Windows Hello or Touch ID if they can. The keys still have to be
-    /// compared with those of the open vault, or open it.
+    /// Reads the vault file. While the vault is open, no other file will do: another one could have a
+    /// password that says nothing about who is there.
+    fn file(&mut self) -> crate::Result<Zeroizing<Vec<u8>>> {
+        let file = match &self.items {
+            Some(open) => open.store.check_file(),
+            None => store::read(&self.places.vault()),
+        };
+        file.map_err(|error| self.broken(error))
+    }
+
+    /// Asks who the person is, with Windows Hello or Touch ID if they can. The keys belong to the open
+    /// vault, or still have to open it.
     fn ask_person(&mut self, question: &Question) -> Result<Proof, No> {
         let Some(kept) = self.sealed.clone() else {
             return self.ask_password(question);
@@ -1194,18 +1210,23 @@ impl<S: Surroundings> Session<S> {
             self.answer_in_time(|person, limit| Some(person.unseal(question, &kept.sealed, limit)));
         let now = self.surroundings.time().steady;
         match answer {
-            Some(Unsealed::Key(key)) if SealedKey::print(&key) == kept.print => {
+            Some(Unsealed::Key(items)) => {
+                let file = self.file()?;
+                // Another key proves nothing, whatever the system says about the person.
+                if SealedKey::print(&items, store::header(&file)?) != kept.print {
+                    return self.ask_password(question);
+                }
                 // One that comes at once was meant for something else, like a click.
                 if !is_over(TIME_TO_READ, asked, now) {
                     return Err(No::Declined);
                 }
                 Ok(Proof {
-                    items: key,
+                    file,
+                    items,
                     sign_ins: None,
                 })
             }
-            // Another key proves nothing, whatever the system says about the person.
-            Some(Unsealed::Key(_) | Unsealed::UsePassword) => self.ask_password(question),
+            Some(Unsealed::UsePassword) => self.ask_password(question),
             Some(Unsealed::Declined) | None => Err(No::Declined),
         }
     }
@@ -1223,13 +1244,18 @@ impl<S: Surroundings> Session<S> {
             else {
                 break;
             };
-            let vault = self.places.vault();
-            let keys =
-                (self.device()).and_then(|device| store::unlock(&vault, &password, &device.key));
+            let file = self.file()?;
+            let keys = (self.device()).and_then(|it| store::open_keys(&file, &password, &it.key));
             match keys {
                 Err(Error::WrongKey) => {}
                 Err(error) => return Err(self.broken(error).into()),
-                Ok(keys) => return Ok(keys.into()),
+                Ok(Keys { items, sign_ins }) => {
+                    return Ok(Proof {
+                        file,
+                        items,
+                        sign_ins: Some(sign_ins),
+                    });
+                }
             }
         }
         Err(No::Declined)
@@ -1237,7 +1263,7 @@ impl<S: Surroundings> Session<S> {
 
     /// Call this only once the keys that the person brought have opened the vault or fit the open
     /// one. The password of another file says nothing about who is there.
-    fn person_is_here(&mut self, items: &Key, was_typed: bool) {
+    fn person_is_here(&mut self, items: &Key, header: &Header, was_typed: bool) {
         self.checked = Some(self.surroundings.time());
         // So the browser isn't alone with its questions.
         self.refusals.anywhere.clear();
@@ -1245,7 +1271,7 @@ impl<S: Surroundings> Session<S> {
         if was_typed {
             let sealed = self.surroundings.seal(items);
             self.sealed = sealed.map(|sealed| {
-                let print = SealedKey::print(items);
+                let print = SealedKey::print(items, header);
                 Arc::new(SealedKey { sealed, print })
             });
         }

@@ -1155,6 +1155,7 @@ fn a_website_is_not_to_blame_if_the_vault_can_not_save() {
     // An older copy of the file, so that the vault refuses to write.
     let older = std::fs::read(setup.places.vault()).unwrap();
     setup.save(SITE, "someone", "hunter2");
+    let newer = std::fs::read(setup.places.vault()).unwrap();
     std::fs::write(setup.places.vault(), older).unwrap();
     for _ in 0..=MOST_REFUSALS {
         let request = Request::SaveLogin {
@@ -1164,6 +1165,10 @@ fn a_website_is_not_to_blame_if_the_vault_can_not_save() {
         };
         let answer = setup.session.handle(request);
         assert_eq!(answer, Answer::Refused(Reason::Failed));
+    }
+    std::fs::write(setup.places.vault(), newer).unwrap();
+    let _full = files::full_disk();
+    for _ in 0..=MOST_REFUSALS {
         let answer = setup.create_passkey(SITE, "example.com", vec![]);
         assert_eq!(answer, Answer::Refused(Reason::Failed));
     }
@@ -1854,8 +1859,10 @@ fn an_unlock_opens_changed_sign_ins_again() {
     let (old, new) = (PASSWORD.into(), "new".into());
     let code = RecoveryCode::generate();
     let (places, device) = (&setup.places, &setup.device);
-    let changed = setup::change_password(places, &old, &new, device, COST, Some(&code), false);
-    assert!(matches!(changed, Ok((_, setup::Unfinished(None)))));
+    let file = store::read(&places.vault()).unwrap();
+    let changed =
+        setup::change_password(places, &file, &old, &new, device, COST, Some(&code), false);
+    assert!(matches!(changed, Ok((_, _, setup::Unfinished(None)))));
     setup.person.password.replace(Some("new"));
     setup.session.lock();
     works_after_unlock(&mut setup);

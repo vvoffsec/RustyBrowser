@@ -131,7 +131,7 @@ fn files_of_earlier_builds_open() {
     assert_eq!((store.made(), store.old_vaults_must_go()), (4, true));
 
     assert_eq!(backup::open(&backup, &code()).unwrap(), expected);
-    let stamp = backup::describe(&backup, &code().backup_key()).unwrap();
+    let stamp = backup::read(&backup, &code().backup_key()).unwrap().0;
     assert_eq!((stamp.number, stamp.made), (7, 5));
     assert!(!stamp.is_renamed);
 

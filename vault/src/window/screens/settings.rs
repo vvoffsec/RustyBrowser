@@ -150,8 +150,9 @@ fn weaker_protection(protection: Option<Protection>) -> Option<&'static str> {
 
 fn not_confirmed(ui: &mut Ui, desk: &mut Desk) {
     look::note_with(ui, Tone::Warning, |ui, color| {
-        let text = "You have restored this vault. Please check that everything is there. Until you \
-                    say so, older vaults and backups stay on this computer.";
+        let text = "This vault was restored, or is older than your backups. Please check that \
+                    everything is there. Until you say so, older vaults and backups stay on this \
+                    computer.";
         look::colored(ui, color, text);
         if button(ui, Kind::Quiet, "Everything is there").clicked() {
             confirm(desk);
