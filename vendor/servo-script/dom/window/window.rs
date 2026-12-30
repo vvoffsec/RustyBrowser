@@ -417,6 +417,9 @@ pub(crate) struct Window {
     #[no_trace]
     pending_image_callbacks: DomRefCell<FxHashMap<PendingImageId, Vec<PendingImageCallback>>>,
 
+    /// The size of the images that came since the last garbage collection for them.
+    new_image_bytes: Cell<usize>,
+
     /// All of the elements that have an outstanding image request that was
     /// initiated by layout during a reflow. They are stored in the [`ScriptThread`]
     /// to ensure that the element can be marked dirty when the image data becomes
@@ -931,6 +934,18 @@ impl Window {
         }
 
         let _ = std::mem::replace(&mut *self.pending_image_callbacks.borrow_mut(), images);
+
+        // The garbage collector doesn't know how large the images are that removed elements keep.
+        if let ImageResponse::Loaded(image, _) = &response.response &&
+            let Some(image) = image.as_raster_image()
+        {
+            let bytes = self.new_image_bytes.get() + image.bytes.len();
+            self.new_image_bytes.set(bytes);
+            if bytes > 128 << 20 {
+                self.new_image_bytes.set(0);
+                self.gc(cx);
+            }
+        }
     }
 
     pub(crate) fn paint_api(&self) -> &CrossProcessPaintApi {
@@ -4379,6 +4394,7 @@ impl Window {
             #[cfg(feature = "webxr")]
             webxr_registry,
             pending_image_callbacks: Default::default(),
+            new_image_bytes: Default::default(),
             pending_layout_images: Default::default(),
             pending_images_for_rasterization: Default::default(),
             unminified_css_dir: DomRefCell::new(if unminify_css {

@@ -82,6 +82,9 @@ pub(crate) struct MediaFrameRenderer {
     current_frame_holder: Option<FrameHolder>,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
     poster_frame: Option<MediaFrame>,
+    /// As long as someone has the image, the image cache doesn't drop it.
+    #[conditional_malloc_size_of]
+    _poster_image: Option<Arc<RasterImage>>,
 }
 
 impl MediaFrameRenderer {
@@ -101,6 +104,7 @@ impl MediaFrameRenderer {
             very_old_frame: None,
             current_frame_holder: None,
             poster_frame: None,
+            _poster_image: None,
         }
     }
 
@@ -204,13 +208,14 @@ impl MediaFrameRenderer {
     }
 
     pub(crate) fn set_poster_frame(&mut self, image: Option<Arc<RasterImage>>) {
-        self.poster_frame = image.and_then(|image| {
+        self.poster_frame = image.as_ref().and_then(|image| {
             image.id.map(|image_key| MediaFrame {
                 image_key,
                 width: image.metadata.width as i32,
                 height: image.metadata.height as i32,
             })
         });
+        self._poster_image = image;
     }
 }
 

@@ -541,7 +541,7 @@ impl ReplacedContents {
                         self.base_fragment_info.tag.map(|tag| tag.node),
                     )
                 })
-                .map(|image_key| {
+                .map(|(image_key, pixels)| {
                     FragmentAndLogicalRect::new(
                         Fragment::Image(Arc::new(ImageFragment {
                             base,
@@ -549,6 +549,7 @@ impl ReplacedContents {
                             selected_style: self.selected_style.clone(),
                             clip,
                             image_key: Some(image_key),
+                            _pixels: pixels,
                             showing_broken_image_icon: image_info.showing_broken_image_icon,
                             url: image_info.url.clone(),
                             load_time: image_info.load_time,
@@ -569,6 +570,7 @@ impl ReplacedContents {
                         selected_style: self.selected_style.clone(),
                         clip,
                         image_key: video_info.image_key,
+                        _pixels: None,
                         showing_broken_image_icon: false,
                         url: video_info.poster_or_src_url.clone(),
                         load_time: None,
@@ -622,6 +624,7 @@ impl ReplacedContents {
                         selected_style: self.selected_style.clone(),
                         clip,
                         image_key: Some(image_key),
+                        _pixels: None,
                         showing_broken_image_icon: false,
                         url: None,
                         load_time: None,
@@ -671,8 +674,8 @@ impl ReplacedContents {
                         tag.node,
                         vector_image.svg_id,
                     )
-                    .and_then(|image| image.id)
-                    .map(|image_key| {
+                    .and_then(|image| Some((image.id?, image.bytes)))
+                    .map(|(image_key, pixels)| {
                         FragmentAndLogicalRect::new(
                             Fragment::Image(Arc::new(ImageFragment {
                                 base,
@@ -680,6 +683,7 @@ impl ReplacedContents {
                                 selected_style: self.selected_style.clone(),
                                 clip,
                                 image_key: Some(image_key),
+                                _pixels: Some(pixels),
                                 showing_broken_image_icon: false,
                                 url: None,
                                 load_time: None,

@@ -71,6 +71,9 @@ const FALLBACK_RIPPY: &[u8] = include_bytes!("resources/rippy.png");
 /// width/height of the pixmap allocated for rasterization.
 const MAX_SVG_PIXMAP_DIMENSION: u32 = 5000;
 
+/// About how many bytes of images a page keeps that it no longer uses.
+const MOST_UNUSED_BYTES: usize = 128 << 20;
+
 //
 // TODO(gw): Remaining work on image cache:
 //     * Make use of the prefetch support in various parts of the code.
@@ -531,6 +534,15 @@ struct ImageCacheStore {
     /// Main struct to handle the cache of `WebRenderImageKey` and
     /// images that do not have a key yet.
     key_cache: KeyCache,
+
+    /// The size of the images that came since unused ones were last dropped.
+    new_bytes: usize,
+}
+
+/// An image that only the cache still has.
+enum Unused {
+    Loaded(ImageKey),
+    Rasterized(PendingImageId, DeviceIntSize),
 }
 
 impl ImageCacheStore {
@@ -653,6 +665,7 @@ impl ImageCacheStore {
         pending_image_id: PendingImageId,
         requested_size: DeviceIntSize,
     ) {
+        self.make_room_for(rasterized_image.bytes.len());
         let listeners = {
             self.rasterized_vector_images
                 .get_mut(&(pending_image_id, requested_size))
@@ -686,6 +699,7 @@ impl ImageCacheStore {
             LoadResult::LoadedRasterImage(mut raster_image) => {
                 assert!(raster_image.id.is_some());
                 raster_image.load_time = pending_load.response_end;
+                self.make_room_for(raster_image.bytes.len());
                 ImageResponse::Loaded(Image::Raster(Arc::new(raster_image)), url.unwrap())
             },
             LoadResult::LoadedVectorImage(vector_image) => {
@@ -723,6 +737,47 @@ impl ImageCacheStore {
         }
     }
 
+    /// Drops the oldest images that only this cache still has, if there are too many of them.
+    fn make_room_for(&mut self, bytes: usize) {
+        self.new_bytes += bytes;
+        if self.new_bytes <= MOST_UNUSED_BYTES {
+            return;
+        }
+        self.new_bytes = bytes;
+
+        let loaded = self.completed_loads.iter().filter_map(|(key, load)| {
+            let ImageResponse::Loaded(Image::Raster(image), _) = &load.image_response else {
+                return None;
+            };
+            (Arc::strong_count(image) == 1 && Arc::strong_count(&image.bytes) == 1)
+                .then(|| (load.id, image.bytes.len(), Unused::Loaded(key.clone())))
+        });
+        let rasterized = self
+            .rasterized_vector_images
+            .iter()
+            .filter_map(|((id, size), task)| {
+                let bytes = &task.result.as_ref()?.bytes;
+                (Arc::strong_count(bytes) == 1)
+                    .then(|| (*id, bytes.len(), Unused::Rasterized(*id, *size)))
+            });
+        let mut unused: Vec<_> = loaded.chain(rasterized).collect();
+        unused.sort_unstable_by_key(|(id, ..)| std::cmp::Reverse(id.0));
+
+        let mut kept = 0;
+        for (_, bytes, image) in unused {
+            kept += bytes;
+            if kept <= MOST_UNUSED_BYTES {
+                continue;
+            }
+            match image {
+                Unused::Loaded((url, origin, cors_setting)) => {
+                    self.remove_loaded_image(&url, &origin, &cors_setting)
+                },
+                Unused::Rasterized(id, size) => self.remove_rasterized_vector_image(&id, &size),
+            }
+        }
+    }
+
     fn remove_loaded_image(
         &mut self,
         url: &ServoUrl,
@@ -739,6 +794,19 @@ impl ImageCacheStore {
                 self.webview_id.into(),
                 vec![ImageUpdate::DeleteImage(id)].into(),
             );
+        }
+    }
+
+    fn remove_vector_image(&mut self, image_id: PendingImageId) {
+        self.vector_images.remove(&image_id);
+        let sizes: Vec<_> = self
+            .rasterized_vector_images
+            .keys()
+            .filter(|(id, _)| *id == image_id)
+            .map(|(_, size)| *size)
+            .collect();
+        for size in sizes {
+            self.remove_rasterized_vector_image(&image_id, &size);
         }
     }
 
@@ -868,6 +936,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 pipeline_id,
                 webview_id,
                 key_cache: KeyCache::new(),
+                new_bytes: 0,
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1084,10 +1153,7 @@ impl ImageCache for ImageCacheImpl {
                 self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
             old_mapped_image_id != image_id
         {
-            store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
+            store.remove_vector_image(old_mapped_image_id);
             store
                 .svg_rasterization_task_store
                 .remove_all_for_id(old_mapped_image_id);
@@ -1238,16 +1304,7 @@ impl ImageCache for ImageCacheImpl {
         let mut store = self.store.lock();
         if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
             store.pending_loads.remove(&mapped_image_id);
-            store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
-            }
+            store.remove_vector_image(mapped_image_id);
         }
     }
 

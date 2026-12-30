@@ -4568,6 +4568,13 @@ where
 
                 animating_workers.extend(pipeline.worker_callbacks_active.iter().copied());
 
+                // Other sites could count the ticks, so only those hear of one that asked for it.
+                if pipeline.animation_state != AnimationState::AnimationsPresent &&
+                    !pipeline.document_callbacks_active
+                {
+                    continue;
+                }
+
                 // Window rAF still follows the existing script-thread path.
                 let event_loop = &pipeline.event_loop;
                 if !animating_event_loops.contains(&event_loop.id()) {

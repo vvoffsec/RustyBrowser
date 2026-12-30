@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
@@ -90,7 +91,7 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
-use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
+use crate::context::{ImageResolver, LayoutContext, ResolvedImageEntry};
 use crate::display_list::{
     Caret, DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
 };
@@ -212,7 +213,10 @@ pub struct LayoutThread {
     // A cache that maps image resources specified in CSS (e.g as the `url()` value
     // for `background-image` or `content` properties) to either the final resolved
     // image data, or an error if the image cache failed to load/decode the image.
-    resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+    resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, ResolvedImageEntry>>>,
+
+    /// The pixels of the vector images that the last display list shows.
+    shown_vector_images: RefCell<Vec<Arc<Vec<u8>>>>,
 
     /// The text caret in the last display list, if there was one.
     caret: RefCell<Option<Caret>>,
@@ -943,6 +947,7 @@ impl LayoutThread {
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
+            shown_vector_images: Default::default(),
             debug: opts::get().debug.clone(),
             previously_highlighted_dom_node: Cell::new(None),
             top_layer: Default::default(),
@@ -1155,6 +1160,7 @@ impl LayoutThread {
             origin: reflow_request.origin.clone(),
             image_cache: self.image_cache.clone(),
             resolved_images_cache: self.resolved_images_cache.clone(),
+            shown_vector_images: Mutex::default(),
             pending_images: Mutex::default(),
             pending_rasterization_images: Mutex::default(),
             pending_svg_elements_for_serialization: Mutex::default(),
@@ -1694,6 +1700,11 @@ impl LayoutThread {
             &mut caret,
             now,
         );
+        *self.shown_vector_images.borrow_mut() =
+            std::mem::take(&mut *image_resolver.shown_vector_images.lock());
+        self.resolved_images_cache
+            .write()
+            .retain(|_, entry| entry.is_used.swap(false, Ordering::Relaxed));
         // The browser sets this variable when it starts.
         self.caret_may_glide.set(
             started.elapsed() < Duration::from_millis(4) &&

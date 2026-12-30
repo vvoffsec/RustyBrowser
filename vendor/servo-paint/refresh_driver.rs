@@ -146,23 +146,9 @@ impl AnimationRefreshDriverObserver {
             return false;
         }
 
-        // The next tick is already on its way, because the window is drawn for each. Another one now
-        // would change the pace of all other pages.
-        if self.animating.get() {
-            return false;
-        }
-
-        if let Err(error) =
-            self.constellation_sender
-                .send(EmbedderToConstellationMessage::TickAnimation(vec![
-                    webview_renderer.id,
-                ]))
-        {
-            warn!("Sending tick to constellation failed ({error:?}).");
-        }
-
-        self.animating.set(true);
-        true
+        // The first tick waits for the next frame as well. If it came at once, pages could tell
+        // whether another one is animating.
+        !self.animating.replace(true)
     }
 }
 

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
@@ -32,6 +33,22 @@ use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
+
+/// An image that the styles of a page name.
+pub(crate) struct ResolvedImageEntry {
+    pub image: CachedImageOrError,
+    /// Whether it was asked for since the last display list. If not, it's no longer kept.
+    pub is_used: AtomicBool,
+}
+
+impl ResolvedImageEntry {
+    fn new(image: CachedImageOrError) -> Self {
+        Self {
+            image,
+            is_used: AtomicBool::new(true),
+        }
+    }
+}
 
 pub(crate) struct LayoutContext<'a> {
     /// Bits shared by the layout and style system.
@@ -136,7 +153,11 @@ pub(crate) struct ImageResolver {
 
     // A cache that maps image resources used in CSS (e.g as the `url()` value
     // for `background-image` or `content` property) to the final resolved image data.
-    pub resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, CachedImageOrError>>>,
+    pub resolved_images_cache: Arc<RwLock<HashMap<ServoUrl, ResolvedImageEntry>>>,
+
+    /// The pixels of the vector images that the new display list shows. As long as layout has
+    /// them, the image cache doesn't drop them.
+    pub shown_vector_images: Mutex<Vec<Arc<Vec<u8>>>>,
 
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
@@ -221,8 +242,9 @@ impl ImageResolver {
         destination: LayoutImageDestination,
         is_internal_request: InternalRequest,
     ) -> Result<CachedImage, ResolveImageError> {
-        if let Some(cached_image) = self.resolved_images_cache.read().get(&url) {
-            return cached_image.clone();
+        if let Some(entry) = self.resolved_images_cache.read().get(&url) {
+            entry.is_used.store(true, Ordering::Relaxed);
+            return entry.image.clone();
         }
 
         let result =
@@ -235,7 +257,7 @@ impl ImageResolver {
                     }
 
                     let mut resolved_images_cache = self.resolved_images_cache.write();
-                    resolved_images_cache.insert(url, Ok(image.clone()));
+                    resolved_images_cache.insert(url, ResolvedImageEntry::new(Ok(image.clone())));
                     Ok(image)
                 },
                 ImageOrMetadataAvailable::MetadataAvailable(..) => {
@@ -247,7 +269,7 @@ impl ImageResolver {
                 let error = Err(ResolveImageError::LoadError);
                 self.resolved_images_cache
                     .write()
-                    .insert(url, error.clone());
+                    .insert(url, ResolvedImageEntry::new(error.clone()));
                 error
             },
         }
@@ -279,20 +301,38 @@ impl ImageResolver {
         }
     }
 
-    /// Resolve a cached image to a WebRender [`ImageKey`]
+    /// Resolve a cached image to a WebRender [`ImageKey`]. The pixels are returned as well for a
+    /// vector image. The image cache only keeps them as long as someone else has them.
     pub(crate) fn image_key_from_cached_image(
         &self,
         image: &CachedImage,
         size: DeviceIntSize,
         node: Option<OpaqueNode>,
-    ) -> Option<ImageKey> {
+    ) -> Option<(ImageKey, Option<Arc<Vec<u8>>>)> {
         match image {
-            CachedImage::Raster(raster_image) => raster_image.id,
-            CachedImage::Vector(vector_image) => node.and_then(|node| {
-                self.rasterize_vector_image(vector_image.id, size, node, vector_image.svg_id)
-                    .and_then(|rasterized_image| rasterized_image.id)
-            }),
+            CachedImage::Raster(raster_image) => Some((raster_image.id?, None)),
+            CachedImage::Vector(vector_image) => {
+                let image = self.rasterize_vector_image(
+                    vector_image.id,
+                    size,
+                    node?,
+                    vector_image.svg_id,
+                )?;
+                Some((image.id?, Some(image.bytes)))
+            },
         }
+    }
+
+    /// The same for an image that the display list shows without a fragment of its own.
+    pub(crate) fn show_cached_image(
+        &self,
+        image: &CachedImage,
+        size: DeviceIntSize,
+        node: Option<OpaqueNode>,
+    ) -> Option<ImageKey> {
+        let (key, pixels) = self.image_key_from_cached_image(image, size, node)?;
+        self.shown_vector_images.lock().extend(pixels);
+        Some(key)
     }
 
     pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {

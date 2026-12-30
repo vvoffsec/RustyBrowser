@@ -149,6 +149,10 @@ pub(crate) struct ImageFragment {
     pub selected_style: SharedStyle,
     pub clip: PhysicalRect<Au>,
     pub image_key: Option<ImageKey>,
+    /// The pixels of a vector image. As long as the fragment has them, the image cache doesn't
+    /// drop them.
+    #[conditional_malloc_size_of]
+    pub _pixels: Option<Arc<Vec<u8>>>,
     pub showing_broken_image_icon: bool,
     pub url: Option<ServoUrl>,
     pub load_time: Option<CrossProcessInstant>,

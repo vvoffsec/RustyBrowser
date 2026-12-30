@@ -5083,6 +5083,145 @@ fn all_pages_keep_the_pace_of_the_display() {
     assert_eq!(said, ["even"]);
 }
 
+/// The page shows about 4 GB of pictures, one after the other. The six in the row at the top stay.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn pictures_go_when_nothing_shows_them() {
+    let (said, (megabytes, row)) = say_and_look(
+        "pictures",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+            body { margin: 0; background: white }
+            #row > * { position: absolute; top: 0; width: 50px; height: 50px }
+            #others { margin-top: 60px; height: 9px; overflow: hidden }
+            </style><div id="row"></div><div id="others">
+            <img id="image"><img id="vector"><div id="place" style="height: 9px"></div>
+            <svg id="inline" width="1400" height="1400"><rect width="9" height="9" /></svg>
+            </div><script>SAY
+            // 4000 by 500 dots of one bit each, all in the first of two colors.
+            const header = [0x4d42, 250062, 0, 0, 0, 62, 0, 40, 0, 4000, 0, 500, 0, 1, 1];
+            const picture = red => {
+                const data = new Uint8Array(250062);
+                new Uint16Array(data.buffer).set(header);
+                data[56] = red;
+                return URL.createObjectURL(new Blob([data], { type: "image/bmp" }));
+            };
+            const drawing = "data:image/svg+xml," + encodeURIComponent(
+                `<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="1400">
+                <rect width="1400" height="1400" fill="red" /></svg>`);
+            vector.src = drawing;
+
+            const later = new Image();
+            later.src = picture(255);
+            row.innerHTML = `<img src="${picture(255)}"><video poster="${picture(255)}"></video>
+                <div style="background: url(${picture(255)})"></div><img src="${drawing}">
+                <div style="background: url(${drawing}) 0 0 / 1300px 1300px"></div>`;
+            const line_up = () => [...row.children].forEach((box, i) => box.style.left = i * 60 + "px");
+            line_up();
+
+            const ways = [
+                () => image.src = picture(0),
+                () => place.innerHTML = `<img src=${picture(0)}>`,
+                () => place.innerHTML = `<video poster=${picture(0)}></video>`,
+                () => place.style.background = `url(${picture(0)})`,
+                i => vector.width = 1400 + i,
+                i => place.style.background = `url(${drawing}) 0 0 / ${1400 + i}px 1400px`,
+                i => inline.setAttribute("width", 1400 + i),
+            ];
+            (async () => {
+                await wait(1000);
+                for (const way of ways) {
+                    for (let i = 0; i < 80; i++) {
+                        way(i);
+                        await wait(50);
+                    }
+                }
+                row.append(later);
+                line_up();
+                await wait(1000);
+                say("end");
+            })();
+            </script>"#,
+        )],
+        |browser| {
+            let id = browser.0.id();
+            let status = std::fs::read_to_string(format!("/proc/{id}/status")).unwrap();
+            let most = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            let kilobytes = most.unwrap().trim().trim_end_matches(" kB");
+            let (display, root) = browser.1.connect();
+            let window = window_of(&display, root, id).unwrap();
+            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 25, 360, 1, !0);
+            let row = row.unwrap().reply().unwrap().data;
+            let colors: Vec<_> = (0..6)
+                .map(|i| <[u8; 3]>::try_from(&row[(i * 60 + 25) * 4..][..3]).unwrap())
+                .collect();
+            (kilobytes.parse::<usize>().unwrap() / 1024, colors)
+        },
+    );
+    assert_eq!(said, [""; 0]);
+    assert_eq!(row, [[0, 0, 255]; 6]);
+    assert!(megabytes < 1000, "{megabytes} MB");
+}
+
+/// The page moves only in the second half.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_frame_cannot_tell_whether_the_page_around_it_moves() {
+    let said = say_in_order(
+        "clock",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><iframe src="FAR/frame"></iframe><script>
+                setTimeout(() => {
+                    requestAnimationFrame(function step() { requestAnimationFrame(step); });
+                    frames[0].postMessage("", "*");
+                }, 6000);
+                </script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                // How often the clock moves although this page draws nothing, and how long one
+                // single picture takes on average.
+                const measure = async () => {
+                    let moves = 0;
+                    let last = document.timeline.currentTime;
+                    const end = performance.now() + 1500;
+                    while (performance.now() < end) {
+                        await wait(1);
+                        moves += document.timeline.currentTime !== last;
+                        last = document.timeline.currentTime;
+                    }
+                    let time = 0;
+                    for (let i = 0; i < 40; i++) {
+                        await wait(20 + i % 7);
+                        const start = performance.now();
+                        await new Promise(requestAnimationFrame);
+                        time += performance.now() - start;
+                    }
+                    return [moves, time / 40];
+                };
+                const still = wait(1000).then(measure);
+                onmessage = async () => {
+                    const [moves, time] = await still;
+                    const [movesThen, timeThen] = await measure();
+                    say(movesThen - moves < 9 ? "same-clock" : `clock-${moves}-${movesThen}`);
+                    say(Math.abs(timeThen - time) < 5 ? "same-time" : `time-${time}-${timeThen}`);
+                    say("end");
+                };
+                </script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["same-clock", "same-time"]);
+}
+
 /// Moves all the time, and draws a large picture 50 times a second.
 #[cfg(target_os = "linux")]
 const PAGE_THAT_MOVES: &str = r#"<body><canvas id="canvas" width="900" height="500"></canvas><script>

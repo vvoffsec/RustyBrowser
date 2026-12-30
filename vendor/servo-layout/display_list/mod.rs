@@ -2107,7 +2107,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                         .to_i32()
                     });
 
-                    let Some(image_key) = builder.image_resolver.image_key_from_cached_image(
+                    let Some(image_key) = builder.image_resolver.show_cached_image(
                         &image,
                         preferred_size.unwrap_or(default_size),
                         node,
@@ -2360,7 +2360,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                 let Some(key) =
                     builder
                         .image_resolver
-                        .image_key_from_cached_image(&image, raster_size, node)
+                        .show_cached_image(&image, raster_size, node)
                 else {
                     return false;
                 };
