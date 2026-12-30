@@ -99,7 +99,8 @@ fn seal_with(provider: PCWSTR, key: &Key) -> Result<Zeroizing<Vec<u8>>> {
         Ok(sealed)
     });
     if result.is_err() {
-        sealing_key.delete();
+        // What went wrong before matters more.
+        let _ = sealing_key.delete();
     }
     result
 }
@@ -120,8 +121,7 @@ fn unseal_alone(provider: PCWSTR, sealed: &[u8]) -> Result<Key> {
 /// Deletes the key that has sealed `once`, which is what [`unseal_alone`] opens.
 fn delete_key(provider: PCWSTR, once: &[u8]) -> Result<()> {
     let name = once.first_chunk().ok_or(Error::NotFound)?;
-    open_key(&open_provider(provider)?, name)?.delete();
-    Ok(())
+    open_key(&open_provider(provider)?, name)?.delete()
 }
 
 /// A provider or a key.
@@ -129,12 +129,14 @@ struct Handle(NCRYPT_HANDLE);
 
 impl Handle {
     /// Removes a key for good.
-    fn delete(self) {
+    fn delete(self) -> Result<()> {
+        // No NCRYPT_SILENT_FLAG: a real chip kept its key when that was set, and may not accept it
+        // here. Nothing is asked for these keys anyway, as they are made without a rule for that.
         // SAFETY: the handle is open.
-        if unsafe { NCryptDeleteKey(self.0, NCRYPT_SILENT_FLAG) } == 0 {
-            // That has closed the handle too.
-            std::mem::forget(self);
-        }
+        checked(unsafe { NCryptDeleteKey(self.0, 0) })?;
+        // That has closed the handle too.
+        std::mem::forget(self);
+        Ok(())
     }
 }
 
@@ -416,8 +418,8 @@ mod tests {
                 let once = dpapi(Direction::Unprotect, &sealed).unwrap();
                 // How older vaults have it.
                 assert!(unseal(Protection::ChipAlone, &once).unwrap() == key);
-                forget(protection, &sealed);
-                assert!(unseal(protection, &sealed).is_err());
+                delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once).unwrap();
+                assert!(matches!(unseal(protection, &sealed), Err(Error::WrongKey)));
             }
             Err(error) => eprintln!("SKIPPED, no chip: {error}"),
         }
@@ -446,7 +448,7 @@ mod tests {
         let with_chip = with_chip.unwrap();
         assert!(with_chip.key == key);
         assert_eq!(with_chip.protection, Protection::Chip);
-        assert!(unseal(protection, sealed).is_err());
+        assert!(matches!(unseal(protection, sealed), Err(Error::WrongKey)));
         let without = load(folder.path()).unwrap();
         assert!(without.key == key);
         assert_eq!(without.protection, Protection::Account);
