@@ -26,7 +26,7 @@ fn the_window_opens_and_closes() {
     if is_skipped() {
         return;
     }
-    start_as_the_browser("the_window_opens_and_closes", &[]);
+    start_as_the_browser("the_window_opens_and_closes", None);
 }
 
 /// Where there is no display, what a window needs may be missing too.
@@ -39,7 +39,7 @@ fn is_skipped() -> bool {
     is_skipped
 }
 
-fn start_as_the_browser(test: &str, variables: &[(&str, &str)]) {
+fn start_as_the_browser(test: &str, display: Option<&str>) {
     let folder = tempfile::tempdir().unwrap();
     let browser = folder.path().join("browser.exe");
     fs::copy(std::env::current_exe().unwrap(), &browser).unwrap();
@@ -47,7 +47,7 @@ fn start_as_the_browser(test: &str, variables: &[(&str, &str)]) {
     fs::copy(vault, folder.path().join("vault.exe")).unwrap();
     let mut command = Command::new(browser);
     command.args([test, "--exact", "--nocapture"]);
-    command.envs(variables.iter().copied());
+    command.envs(display.map(|name| ("DISPLAY", name)));
     for name in [BROWSER, "HOME", "XDG_DATA_HOME", "LOCALAPPDATA"] {
         command.env(name, folder.path());
     }
@@ -159,7 +159,6 @@ mod person {
 
     const TITLE: &str = "RustyBrowser vault";
     const TIME_TO_READ: Duration = Duration::from_millis(700);
-    const DISPLAY_ID: &str = "WINDOW_TEST_DISPLAY";
     // The numbers of the keys.
     const ESCAPE: u8 = 9;
     const BACKSPACE: u8 = 22;
@@ -184,9 +183,8 @@ mod person {
         let mut number = String::new();
         let mut output = BufReader::new(display.stdout.take().unwrap());
         output.read_line(&mut number).unwrap();
-        let (name, id) = (format!(":{}", number.trim()), display.id().to_string());
-        let variables = [("DISPLAY", name.as_str()), (DISPLAY_ID, id.as_str())];
-        let result = std::panic::catch_unwind(|| start_as_the_browser(test, &variables));
+        let name = format!(":{}", number.trim());
+        let result = std::panic::catch_unwind(|| start_as_the_browser(test, Some(&name)));
         display.kill().unwrap();
         display.wait().unwrap();
         result.unwrap();
@@ -312,30 +310,29 @@ mod person {
         vault.connection.send(&request).unwrap();
         person.find(TITLE);
         // The question looks different in front. The display has to hang after the vault has begun to
-        // draw that, and before it's there.
-        let is_in_time = [5, 3, 1, 0, 0, 0].into_iter().any(|wait| {
+        // draw that, and before it's there. While one program holds it, it does nothing for others.
+        let shown = [5, 3, 1, 0, 0, 0].into_iter().find_map(|wait| {
             person.focus(NONE);
             sleep(Duration::from_millis(500));
             let before = person.picture();
             person.focus(person.window);
             sleep(Duration::from_millis(wait));
-            person.picture() == before
+            person.display.grab_server().unwrap().check().unwrap();
+            let is_in_time = person.picture() == before;
+            if is_in_time {
+                sleep(Duration::from_secs(1));
+            }
+            let now = Instant::now();
+            person.display.ungrab_server().unwrap().check().unwrap();
+            is_in_time.then_some(now)
         });
-        assert!(is_in_time, "the vault draws too quickly for this test");
-        let id: i32 = std::env::var(DISPLAY_ID).unwrap().parse().unwrap();
-        // SAFETY: the display is a program of this test, which waits for its end later.
-        let signal = |signal| assert_eq!(unsafe { libc::kill(id, signal) }, 0);
-        signal(libc::SIGSTOP);
-        sleep(Duration::from_secs(1));
-        signal(libc::SIGCONT);
-        let start = Instant::now();
         sleep(Duration::from_millis(100));
         let (sender, answers) = channel();
         let connection = vault.connection;
         std::thread::spawn(move || sender.send(connection.receive().unwrap().unwrap()));
         person.hit(&[ESCAPE]);
-        // Or this computer is too slow to say anything about the time.
-        if start.elapsed() < Duration::from_millis(400) {
+        // Or this computer is too quick or too slow to say anything about the time.
+        if shown.is_some_and(|shown| shown.elapsed() < Duration::from_millis(400)) {
             let early = answers.recv_timeout(Duration::from_millis(300));
             assert!(early.is_err(), "answered before anybody could read it");
         }

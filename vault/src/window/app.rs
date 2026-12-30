@@ -895,9 +895,9 @@ impl News {
             let files = dated(&found.with_more);
             self.add(format!(
                 "These backups have something that is missing in your vault: {files}. If you haven't \
-                 restored it, and didn't delete or change that yourself, somebody may have put an older \
-                 vault in place of yours. If you need it, restore the right one before you say in the \
-                 settings that everything is there."
+                 restored your vault, and didn't delete or change that yourself, somebody may have put \
+                 an older one in place of it. If you need what is missing, restore the right one before \
+                 you say in the settings that everything is there."
             ));
         }
         for path in &found.unfinished_exports {

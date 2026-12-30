@@ -118,8 +118,8 @@ pub struct Shell {
     beat: Beat,
     /// The display shows no other picture before this.
     next_picture: Instant,
-    /// On Wayland: see [`Message::Shown`]. The compositor asks for the next picture once it shows
-    /// the last one.
+    /// The last number for [`Message::Shown`]. A Wayland compositor asks for the next picture once it
+    /// shows the last one.
     sent: Option<u64>,
     /// [`View::secrets`] of the last picture.
     secrets: usize,
@@ -255,8 +255,11 @@ impl All {
         let Some(shell) = &mut self.shell else {
             return;
         };
+        // Only once, or on Windows a thread would wait for each picture of something that moves.
+        if shell.sent.replace(number) == Some(number) {
+            return;
+        }
         if shell.is_wayland() {
-            shell.sent = Some(number);
             shell.window.request_redraw();
             return;
         }

@@ -654,6 +654,27 @@ fn the_window_hears_about_backups() {
     assert_eq!(setup.person.backups.take(), [None, expected]);
 }
 
+/// Otherwise the backup of the next change would hide what a newer one has.
+#[test]
+fn backups_that_were_away_are_checked_before_the_next_change() {
+    let mut setup = setup();
+    let older = std::fs::read(setup.places.vault()).unwrap();
+    setup.save(SITE, "me", "one");
+    setup.session.lock();
+    std::fs::write(setup.places.vault(), older).unwrap();
+    let elsewhere = setup.places.folder.join("elsewhere");
+    std::fs::rename(&setup.places.backups, &elsewhere).unwrap();
+    std::fs::write(&setup.places.backups, "").unwrap();
+    setup.found(SITE);
+    setup.person.backups.take();
+
+    std::fs::remove_file(&setup.places.backups).unwrap();
+    std::fs::rename(&elsewhere, &setup.places.backups).unwrap();
+    setup.save("https://other.example", "me", "two");
+    let heard = setup.person.backups.take();
+    assert!(heard.len() == 1 && !heard[0].as_ref().unwrap().contains("with_more: []"));
+}
+
 #[test]
 fn every_change_is_backed_up() {
     let mut setup = setup();

@@ -436,11 +436,14 @@ impl Store {
         self.list.made
     }
 
+    /// Counts from now on, even if it can't be saved yet, such as on a full disk. Then the next change
+    /// saves it too.
     pub fn set_history(&mut self, history: History, key: &Key) -> Result<()> {
-        self.change(key, |next| {
-            next.list.history = history;
-            Ok(())
-        })
+        // See [`Store::change`].
+        self.backup_key(key)?;
+        self.list.history = history;
+        self.check_file()?;
+        self.write(key, files::limit(MOST_IN_FILE), |_| Ok(()))
     }
 
     /// The person is sure that nothing is missing after a vault was restored. Old vaults then have

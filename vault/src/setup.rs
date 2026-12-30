@@ -269,7 +269,7 @@ fn check_newest(places: &Places, store: &mut Store, items_key: &Key) -> Result<N
     let mut written = Ok(());
     if !backup::is_current(newest, &key, &contents) {
         if newest.is_some_and(|it| is_newer(it, &key, &contents)) {
-            contents.history = as_restored(&found.own, &key, &contents);
+            contents.history = as_restored(places, &found.own, &key, &replaced, &contents)?;
             // Before there is a new one that hides this.
             written = store.set_history(contents.history.clone(), items_key);
         }
@@ -322,8 +322,18 @@ fn newest(places: &Places, store: &Store, key: &Key) -> Result<Option<Backup>> {
 
 /// The history of an older vault that somebody put back. It's the same as if the person had restored
 /// the backup of that state, so nothing newer goes before they say that nothing is missing.
-fn as_restored(own: &[Backup], key: &Key, contents: &Contents) -> History {
-    let known = || own.iter().filter(|it| contents.history.has(it));
+fn as_restored(
+    places: &Places,
+    own: &[Backup],
+    key: &Key,
+    replaced: &[Key],
+    contents: &Contents,
+) -> Result<History> {
+    let mut all = own.to_vec();
+    for key in replaced {
+        all.extend(backup::look(&places.backups, key, &[])?.own);
+    }
+    let known = || all.iter().filter(|it| contents.history.has(it));
     let same = known().find(|it| it.open(key).is_ok_and(|it| !has_more(&it, contents)));
     // The first one stands for the restored one: see [`with_more`].
     let mut before = vec![same.map_or([0; 32], |it| it.salt)];
@@ -333,11 +343,11 @@ fn as_restored(own: &[Backup], key: &Key, contents: &Contents) -> History {
             before.push(salt);
         }
     }
-    History {
+    Ok(History {
         before,
         keeps_before: true,
         ..History::begin()
-    }
+    })
 }
 
 /// Backups from before a restore that have something the vault lacks, until the person has confirmed it.
@@ -388,6 +398,10 @@ fn with_more(
 /// usual. Only do this once the person has looked and is sure that nothing is missing.
 pub fn confirm_restore(places: &Places, store: &mut Store, items_key: &Key) -> Result<Unfinished> {
     store.confirm_restore(items_key)?;
+    // Otherwise the newest backup could have more once again, such as what was deleted when there could be
+    // no backup. The check tries again if this fails.
+    let (key, contents) = (store.backup_key(items_key)?, store.contents(items_key)?);
+    let _ = backup::write(&places.backups, &key, &contents);
     let finished = check_backups(places, store, items_key).and_then(Notices::finished);
     Ok(Unfinished(finished.err()))
 }
@@ -1425,6 +1439,13 @@ mod tests {
         let (mut other, other_keys) = open(&there, "old", &device);
         other.add_all(&moved.items, &other_keys.items).unwrap();
 
+        // An older vault that somebody put back has to know the older ones too.
+        let mut newer = contents.clone();
+        newer.items.push(Entry::new(login("two")));
+        backup::add(&places.backups, &key, &newer).unwrap();
+        let notices = check_backups(places, &mut store, &keys.items).unwrap();
+        assert!(notices.no_new_backup.is_none() && notices.with_more.len() == 1);
+
         let _ = restore(places, &newest, &setup.code, &"new".into(), COST, false).unwrap();
         let (mut store, keys) = open(places, "new", &setup.device);
         assert_eq!(store.contents(&keys.items).unwrap().items, contents.items);
@@ -2179,6 +2200,60 @@ mod tests {
         fs::remove_file(&setup.backup).unwrap();
         let named = setup.check("old").with_more;
         assert!(named.len() == 1 && named[0].path == newer);
+    }
+
+    #[test]
+    fn a_newer_backup_is_named_even_if_the_disk_was_full_at_first() {
+        let setup = setup();
+        let places = &setup.places;
+        let older = fs::read(places.vault()).unwrap();
+        let newer = setup.save("two", "old");
+        fs::write(places.vault(), older).unwrap();
+        let (mut store, keys) = open(places, "old", &setup.device);
+        let full = files::full_disk();
+        let notices = check_backups(places, &mut store, &keys.items).unwrap();
+        assert!(notices.no_new_backup.is_some() && !is_confirmed(places, &store).unwrap());
+        drop(full);
+        store.put(None, &login("three"), &keys.items).unwrap();
+        let contents = store.contents(&keys.items).unwrap();
+        backup::write(&places.backups, &setup.code.backup_key(), &contents).unwrap();
+        let named = setup.check("old").with_more;
+        assert!(named.len() == 1 && named[0].path == newer);
+    }
+
+    /// Deleted while there could be no backup, such as on a full disk.
+    #[test]
+    fn a_confirmation_counts_even_if_the_last_change_has_no_backup() {
+        let setup = setup();
+        let places = &setup.places;
+        setup.save("two", "old");
+        setup.restore(false).unwrap();
+        let _ = setup.check("new");
+        setup.save("three", "new");
+        let (mut store, keys) = open(places, "new", &setup.device);
+        store.remove(store.list()[1].id, &keys.items).unwrap();
+        let _ = confirm_restore(places, &mut store, &keys.items).unwrap();
+        assert!(is_confirmed(places, &store).unwrap());
+    }
+
+    /// Such as after somebody put back all files from a copy of the whole computer.
+    #[test]
+    fn an_older_vault_still_knows_its_backups_of_earlier_codes() {
+        let mut setup = setup();
+        let elsewhere = setup.places.folder.join(setup.backup.file_name().unwrap());
+        fs::copy(&setup.backup, &elsewhere).unwrap();
+        let code = RecoveryCode::generate();
+        setup.change_code("old", "new", &code);
+        setup.code = code;
+        let older = fs::read(setup.places.vault()).unwrap();
+        setup.save("two", "new");
+        fs::write(setup.places.vault(), older).unwrap();
+        let earlier = setup.bring(&elsewhere);
+        let notices = setup.check("new");
+        assert!(notices.foreign_of_earlier_codes.is_empty() && earlier.exists());
+        let (mut store, keys) = open(&setup.places, "new", &setup.device);
+        let _ = confirm_restore(&setup.places, &mut store, &keys.items).unwrap();
+        assert!(!earlier.exists());
     }
 
     #[test]

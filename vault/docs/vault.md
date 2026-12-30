@@ -187,7 +187,7 @@ A computer that hibernates writes all of its memory to the disk, and the keys of
 
 ## Tests
 
-`cargo test` leaves out three kinds. The test of Windows Hello and Touch ID needs a person: see `by_hand` in `presence.rs`. On Linux without a display, the tests of the real window and the clipboard are skipped. Three of them start a display of their own, and one of those also needs `sway`, or it's skipped. With `xvfb`, `x11-utils` and `libxkbcommon-x11-0` installed, this runs them:
+`cargo test` leaves out three kinds. The test of Windows Hello and Touch ID needs a person: see `by_hand` in `presence.rs`. On Linux without a display, the tests of the real window and the clipboard are skipped. Three of them start a display of their own, and one of those also needs `sway`. With `xvfb`, `sway`, `x11-utils` and `libxkbcommon-x11-0` installed, this runs them:
 
     NEEDS_DISPLAY=1 xvfb-run -a -s -noreset cargo test
 

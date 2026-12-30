@@ -394,6 +394,8 @@ struct OpenItems {
     store: Store,
     key: Key,
     since: Time,
+    /// Whether [`setup::check_backups`] could look at the backups.
+    is_checked: bool,
 }
 
 struct OpenSignIns {
@@ -1087,9 +1089,9 @@ impl<S: Surroundings> Session<S> {
         self.person_is_here(&items, store.header(), sign_ins.is_some());
         // Finishes what a crash may have interrupted. The person can go on without it.
         let found = setup::check_backups(&self.places, &mut store, &items);
-        let is_backed_up = found.is_ok();
+        let is_checked = found.is_ok();
         self.surroundings.hears_about_backups(found);
-        if !is_backed_up {
+        if !is_checked {
             // These matter all the same.
             let unfinished_exports = transfer::unfinished_exports(&self.places.folder);
             self.surroundings.hears_about_backups(Ok(Notices {
@@ -1107,6 +1109,7 @@ impl<S: Surroundings> Session<S> {
             store,
             key: items,
             since: self.surroundings.time(),
+            is_checked,
         });
         Ok(())
     }
@@ -1383,7 +1386,15 @@ impl<S: Surroundings> Session<S> {
     /// The open items, unless they had to be locked while the person was thinking.
     fn opened(&mut self) -> crate::Result<&mut OpenItems> {
         self.lock_if_due();
-        self.items.as_mut().ok_or(Error::Locked)
+        let open = self.items.as_mut().ok_or(Error::Locked)?;
+        // The backup of a change could hide a newer one that nobody has looked at.
+        if !open.is_checked
+            && let Ok(found) = setup::check_backups(&self.places, &mut open.store, &open.key)
+        {
+            open.is_checked = true;
+            self.surroundings.hears_about_backups(Ok(found));
+        }
+        Ok(open)
     }
 
     fn summaries(&mut self) -> Outcome<&[Summary]> {
