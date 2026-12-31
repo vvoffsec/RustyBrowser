@@ -1104,14 +1104,33 @@ where
         let Some(page) = self.pipelines.get(&pipeline_id).map(page_around) else {
             return false;
         };
-        let processes: HashSet<_> = self
-            .pipelines
-            .values()
-            .filter(|other| other.webview_id == webview_id)
-            .filter(|other| other.is_closing || page_around(other) == page)
-            .map(|other| other.event_loop.id())
-            .collect();
-        processes.len() >= MOST_PROCESSES_OF_A_PAGE
+        self.uses_processes(MOST_PROCESSES_OF_A_PAGE, webview_id, |other| {
+            other.is_closing || page_around(other) == page
+        })
+    }
+
+    /// Whether those pages of a tab that count have this many processes. `counts` can take a while, so
+    /// it's only asked about processes that aren't known yet.
+    fn uses_processes(
+        &self,
+        number: usize,
+        webview_id: WebViewId,
+        counts: impl Fn(&Pipeline) -> bool,
+    ) -> bool {
+        let mut processes = HashSet::new();
+        for pipeline in self.pipelines.values() {
+            let process = pipeline.event_loop.id();
+            if pipeline.webview_id == webview_id
+                && !processes.contains(&process)
+                && counts(pipeline)
+            {
+                processes.insert(process);
+                if processes.len() >= number {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn get_or_create_event_loop_for_new_pipeline(
@@ -6736,7 +6755,8 @@ where
     #[servo_tracing::instrument(skip_all)]
     fn trim_history(&mut self, webview_id: WebViewId) {
         // Those pages load again if someone goes back to them.
-        let is_crowded = self.paint_rules.is_crowded(webview_id);
+        let is_crowded = self.paint_rules.is_crowded(webview_id)
+            || self.uses_processes(MOST_PROCESSES_OF_A_PAGE, webview_id, |_| true);
         let pipelines_to_evict = {
             let Some(webview) = self.webviews.get_mut(&webview_id) else {
                 return warn!("Not trimming history for non-existent WebView ({webview_id:}");
