@@ -1654,14 +1654,39 @@ async fn http_network_or_cache_fetch(
     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
     let should_wait = {
         // Enter critical section on cache entry.
-        let mut cache_guard = block_for_cache_ready(
-            context,
-            http_request,
-            done_chan,
-            &mut revalidating_flag,
-            &mut response,
-        )
-        .await;
+        let mut has_waited = false;
+        let (mut cache_guard, _asked) = loop {
+            let cache_guard = block_for_cache_ready(
+                context,
+                http_request,
+                done_chan,
+                &mut revalidating_flag,
+                &mut response,
+            )
+            .await;
+            if response.is_some() {
+                break (cache_guard, None);
+            }
+            // While the guard is held, the answer for another fetch can't get into the cache.
+            match context.state.http_cache.ask(http_request) {
+                Some(Err(mut other)) if !has_waited => {
+                    has_waited = true;
+                    drop(cache_guard);
+                    // The result is always an error: the sender is gone, and never sent anything.
+                    let wait = other.changed();
+                    if (context.cancellation_listener.run_until_cancelled(wait).await).is_none() {
+                        return Response::network_error(NetworkError::LoadCancelled);
+                    }
+                    if !revalidating_flag {
+                        // What is stored now arrived in the meantime, so it's new enough.
+                        // shortcut: a `no-store` answer is asked for again only now, remember such
+                        // scripts when pages are slow because of that.
+                        http_request.cache_mode = CacheMode::ForceCache;
+                    }
+                },
+                asked => break (cache_guard, asked.and_then(Result::ok)),
+            }
+        };
 
         // TODO(#33616): Step 9. If aborted, then return the appropriate network error for fetchParams.
 

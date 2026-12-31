@@ -49,7 +49,7 @@ use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 // Brings the list of domains that are shared by several people.
 use servo as _;
 use servo_base::generic_channel::{self, GenericSharedMemory, LazyCallback, lazy_callback};
-use servo_base::id::TEST_WEBVIEW_ID;
+use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio_rustls::TlsAcceptor;
 
@@ -1647,6 +1647,43 @@ fn an_answer_that_is_still_good_can_still_be_arriving() {
     for answer in [file(), first] {
         let answer = answer.recv_timeout(LONG).unwrap();
         assert_eq!((answer.is_ok, answer.length), (true, 8));
+    }
+}
+
+/// A page asks for a script early, and once more when it comes to it. A server that never answers
+/// one page doesn't keep another one of the same site waiting.
+#[test]
+fn a_page_waits_for_its_own_early_scripts_only() {
+    for (path, kept) in [("kept", "max-age=60"), ("asked-again", "no-cache")] {
+        let (arrived, arrivals) = channel();
+        let (may_answer, go_on) = channel::<()>();
+        let go_on = Mutex::new(Some(go_on));
+        let (port, _requests) = serve_with(move |_, connection| {
+            arrived.send(()).unwrap();
+            let is_first = go_on.lock().unwrap().take();
+            if let Some(go_on) = is_first {
+                let _ = go_on.recv();
+            }
+            let headers = format!("Cache-Control: {kept}\r\n");
+            connection.write_all(&answer_with(&headers, "text"))
+        });
+        let script = |page| {
+            let request = get(port, path, "http://script.example").pipeline_id(page);
+            start(request.destination(Destination::Script))
+        };
+        let early = script(Some(TEST_PIPELINE_ID));
+        arrivals.recv_timeout(LONG).unwrap();
+        let again = script(Some(TEST_PIPELINE_ID));
+        std::thread::sleep(Duration::from_millis(100));
+        let of_other_page = script(None);
+        let other = of_other_page.recv_timeout(LONG).unwrap();
+        assert_eq!((other.is_ok, other.length), (true, 4));
+        may_answer.send(()).unwrap();
+        for answer in [early, again] {
+            let answer = answer.recv_timeout(LONG).unwrap();
+            assert_eq!((answer.is_ok, answer.length), (true, 4));
+        }
+        assert_eq!(arrivals.try_iter().count(), 1, "{path}");
     }
 }
 

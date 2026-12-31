@@ -5564,6 +5564,31 @@ fn scripts_load_at_the_same_time_and_run_in_order() {
     assert_eq!(ran, ["ran-1", "ran-2", "ran-3"]);
 }
 
+/// The page comes to the second script long before its server answers.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_script_that_is_on_its_way_is_not_asked_for_again() {
+    const SCRIPT: &str = "Content-Type: text/javascript\r\nCache-Control: max-age=60";
+    let mut said = say_in_order(
+        "early-on-its-way",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY</script>
+                <script src="/early-1"></script>
+                <script src="/early-slower-2"></script>
+                <script>say("end")</script>"#,
+            ),
+            ("/early-1", SCRIPT, "say('ran-1')"),
+            ("/early-slower-2", SCRIPT, "say('ran-2')"),
+        ],
+    );
+    said.sort();
+    let expected = ["early-1 from ", "early-slower-2 from ", "ran-1", "ran-2"];
+    assert_eq!(said, expected);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn only_html_pages_load_scripts_early() {

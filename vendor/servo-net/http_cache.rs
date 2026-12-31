@@ -31,10 +31,11 @@ use quick_cache::sync::{Cache, PlaceholderGuard};
 use quick_cache::{DefaultHashBuilder, Lifecycle, UnitWeighter};
 use serde::{Deserialize, Serialize};
 use servo_arc::Arc;
+use servo_base::id::PipelineId;
 use servo_config::pref;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
-use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
+use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock, watch};
 
 use crate::connector::is_post_quantum;
 use crate::disk_cache::DiskCache;
@@ -568,6 +569,21 @@ pub struct HttpCache {
     arriving: Arriving,
     /// How many bytes have arrived since the last [`Self::make_room`].
     new_bytes: AtomicUsize,
+    /// The scripts and style sheets that a server was asked for, and that aren't in `entries` yet.
+    asked: ParkingLotMutex<HashMap<(Option<PipelineId>, CacheKey), watch::Receiver<()>>>,
+}
+
+/// Others who want the same file wait until this is dropped.
+pub(crate) struct Asked<'a> {
+    cache: &'a HttpCache,
+    key: (Option<PipelineId>, CacheKey),
+    _sender: watch::Sender<()>,
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.cache.asked.lock().remove(&self.key);
+    }
 }
 
 impl std::fmt::Debug for HttpCache {
@@ -609,7 +625,33 @@ impl HttpCache {
             disk_cache,
             arriving: Default::default(),
             new_bytes: AtomicUsize::new(0),
+            asked: Default::default(),
         }
+    }
+
+    /// A page asks for its scripts and style sheets early, and once more when it comes to them.
+    /// This returns what to hold until the answer is in the cache, or, as an error, what ends when
+    /// the answer for the page's other fetch is there. Other pages don't wait for a server that
+    /// doesn't answer this one.
+    pub(crate) fn ask(&self, request: &Request) -> Option<Result<Asked<'_>, watch::Receiver<()>>> {
+        let key = (request.pipeline_id, CacheKey::new(request));
+        if request.cache_mode != CacheMode::Default ||
+            !matches!(request.destination, Destination::Script | Destination::Style) ||
+            !key.1.has_partition()
+        {
+            return None;
+        }
+        let mut all = self.asked.lock();
+        if let Some(other) = all.get(&key) {
+            return Some(Err(other.clone()));
+        }
+        let (sender, receiver) = watch::channel(());
+        all.insert(key.clone(), receiver);
+        Some(Ok(Asked {
+            cache: self,
+            key,
+            _sender: sender,
+        }))
     }
 
     /// The body of the answer to `request` starts to arrive.
