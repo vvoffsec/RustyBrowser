@@ -85,10 +85,30 @@ pub fn clean_environment() -> std::io::Result<()> {
 /// can't be applied, this returns an error or ends the process.
 pub fn enter(_token: &str) -> Result<(), Box<dyn Error>> {
     clean_environment()?;
+    limit_open_files()?;
     // If the memory is full, the system ends a page and not the browser. Without it, all still works.
     let _ = std::fs::write("/proc/self/oom_score_adj", "500");
     restrict_files()?;
     restrict_system_calls()
+}
+
+/// The browser itself can have many more. The process can't raise this again.
+fn limit_open_files() -> std::io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: both calls only use `limit`, which outlives them.
+    let result = unsafe {
+        libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit);
+        limit.rlim_max = limit.rlim_max.min(8192);
+        limit.rlim_cur = limit.rlim_cur.min(limit.rlim_max);
+        libc::setrlimit(libc::RLIMIT_NOFILE, &limit)
+    };
+    match result {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 fn restrict_files() -> Result<(), Box<dyn Error>> {

@@ -18,13 +18,19 @@ pub fn exit_within(limit: Duration, finish: impl FnOnce() + Send + 'static) {
     });
 }
 
-/// Called in the browser process before Servo starts. Each request of a page takes about three open
-/// files, and systems often allow only 1024 or 256 unless a program asks for more. Without this, a
-/// page with a few hundred images can end the browser. Servo only does it without content processes.
+/// Called in the browser process before Servo starts. Systems often allow only 1024 or 256 open files
+/// unless a program asks for more. Without this, a page with a few hundred images can end the browser.
+/// Servo only does it without content processes.
 #[cfg(unix)]
 pub fn allow_many_open_files() {
-    // As many as Chrome and Servo ask for.
-    const WANTED: libc::rlim_t = 8192;
+    // On Linux, channels are files too: about 34 for a page process that waits for its start, 7 for a
+    // request, and one for a request that waits. One page can need about 30,000. Elsewhere, it's as
+    // many as Chrome and Servo ask for.
+    const WANTED: libc::rlim_t = if cfg!(target_os = "linux") {
+        65536
+    } else {
+        8192
+    };
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,

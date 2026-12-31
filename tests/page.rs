@@ -2208,9 +2208,11 @@ fn page_processes_get_little_from_the_browser_and_end_with_it() {
                 [link("fd/0"), link("fd/1")],
                 link("fd/2") == log,
                 String::from_utf8_lossy(&environment).contains("PROBE_SECRET"),
+                most_open_files(id),
             )
         })
         .collect();
+    let [most_of_browser, most_of_system] = most_open_files(&browser.0.id().to_string());
     // A stopped process can't do anything itself to end.
     for id in children.lines() {
         assert!(send("-STOP", id));
@@ -2227,7 +2229,10 @@ fn page_processes_get_little_from_the_browser_and_end_with_it() {
 
     assert!(opened.is_ok(), "the page didn't open");
     assert!(!details.is_empty(), "there was no page process");
-    for (input_and_output, has_log, has_secret) in details {
+    // One page can make the browser open about 30,000.
+    assert!(most_of_browser >= most_of_system.min(40_000));
+    for (input_and_output, has_log, has_secret, most_open_files) in details {
+        assert!(most_open_files[1] <= 8192, "{most_open_files:?}");
         assert_eq!(
             input_and_output,
             ["/dev/null", "/dev/null"].map(PathBuf::from)
@@ -2236,6 +2241,15 @@ fn page_processes_get_little_from_the_browser_and_end_with_it() {
         assert!(!has_secret, "it can see the environment of the browser");
     }
     assert!(still_there.is_empty(), "{still_there:?} didn't end");
+}
+
+/// How many it can have, and how many the system would allow.
+#[cfg(target_os = "linux")]
+fn most_open_files(process: &str) -> [usize; 2] {
+    let limits = std::fs::read_to_string(format!("/proc/{process}/limits")).unwrap();
+    let (_, limits) = limits.split_once("Max open files").unwrap();
+    let mut limits = limits.split_whitespace();
+    [(); 2].map(|()| limits.next().unwrap().parse().unwrap())
 }
 
 /// Whether the signal reached the process.

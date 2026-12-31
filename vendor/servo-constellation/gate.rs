@@ -82,7 +82,7 @@ use crate::paint_messages::PaintRules;
 use crate::site::Site;
 
 /// How many requests and WebSockets of all processes run at once. Each one takes up to seven open
-/// files, of which the browser can have a few thousand.
+/// files, and outside of Linux the browser only has 8192.
 const MOST_RUNNING: usize = 500;
 
 /// A process of a site with fewer requests or WebSockets than this can start another even then, so
