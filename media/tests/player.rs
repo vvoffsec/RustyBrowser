@@ -483,9 +483,39 @@ fn odd_files_do_no_harm() {
     slow.truncate(4044);
     slow[24..28].copy_from_slice(&1_u32.to_le_bytes());
     assert!(decode(slow, 48_000).is_err());
+    // It isn't long, but would be at the new rate.
+    let mut low = wave(1);
+    low[24..28].copy_from_slice(&1000_u32.to_le_bytes());
+    assert!(decode(low.clone(), 48_000).is_ok());
+    assert!(decode(low, 768_000).is_err());
     let mut many = wave(1);
     many[22..24].copy_from_slice(&0xFFFF_u16.to_le_bytes());
     assert!(decode([b"junk".to_vec(), many].concat(), 48_000).is_err());
+}
+
+/// Not every server can send a part of a file.
+#[test]
+fn a_sound_is_heard_again_without_another_request() {
+    for file in [
+        wave(1),
+        include_bytes!("sound.mp3").to_vec(),
+        include_bytes!("sound.ogg").to_vec(),
+    ] {
+        let mut input = Loading::new(Box::new(|_| {}));
+        input.push(file);
+        input.end();
+        let mut demuxer = files::open(&mut input).unwrap();
+        let all = read(&mut *demuxer, &mut input);
+        assert!(all.0.len() > 2);
+        for start in [all.0.len() / 2, 0] {
+            demuxer.seek(all.0[start].time, &mut input).unwrap();
+            let again = read(&mut *demuxer, &mut input);
+            assert_eq!(again.1, None);
+            // Some formats start a bit earlier.
+            assert!(again.0.len() >= all.0.len() - start);
+            assert_eq!(again.0.last(), all.0.last());
+        }
+    }
 }
 
 #[test]

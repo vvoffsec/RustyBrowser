@@ -339,7 +339,9 @@ pub fn decode(data: Vec<u8>, rate: u32) -> Step<Vec<Vec<f32>>> {
                 late = length.map_or(0, |length| frames.saturating_sub(count(length)));
                 all.values
                     .extend(decoded.values.drain(skipped * all.channels..));
-                if all.values.len() > MOST_VALUES {
+                // At the new rate, there can be many more.
+                let share = f64::from(rate) / f64::from(all.rate);
+                if all.values.len() as f64 * share.max(1.) > MOST_VALUES as f64 {
                     return Err(Broken("the sound is too long"));
                 }
             }

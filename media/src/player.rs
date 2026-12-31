@@ -16,7 +16,7 @@ use servo_media::player::{PlaybackState, PlayerError, PlayerEvent, SeekLock};
 use servo_media::streams::registry::MediaStreamId;
 use servo_media::{ClientContextId, MediaInstance, MediaInstanceError};
 
-use crate::buffers::Buffers;
+use crate::buffers::{Buffers, PACKET};
 use crate::demux::{Demuxer, Event, Packet, SECOND, Stop, Time, Track, from_seconds, seconds};
 use crate::graph::Wire;
 use crate::loading::{Loading, Need};
@@ -78,7 +78,7 @@ impl Line {
 
     fn pop(&mut self) -> Option<Packet> {
         let packet = self.packets.pop_front()?;
-        self.bytes -= packet.data.len();
+        self.bytes -= packet.data.len() + PACKET;
         Some(packet)
     }
 
@@ -399,7 +399,7 @@ impl Shared {
                     } else {
                         continue;
                     };
-                    line.bytes += packet.data.len();
+                    line.bytes += packet.data.len() + PACKET;
                     line.packets.push_back(packet);
                     drop(state);
                     self.changed.notify_all();
@@ -667,13 +667,15 @@ impl Shared {
                 }
             }
             let new_speed = state.speed;
+            // When it's slow, it takes longer.
+            let part = (SECOND as f64 * new_speed.min(1.)) as Time;
             let start = end;
             let mut decoded;
-            if gap > SECOND {
+            if gap > part {
                 // A long gap is filled bit by bit.
                 drop(state);
-                decoded = vec![[0.; 2]; samples(SECOND)];
-                end += SECOND;
+                decoded = vec![[0.; 2]; samples(part)];
+                end += part;
             } else {
                 let Some(packet) = state.sound.pop() else {
                     continue;
@@ -690,6 +692,9 @@ impl Shared {
                     track = new.clone();
                 }
                 let Some(sound) = decoder.decode(&packet.data) else {
+                    if decoder.is_gone() {
+                        return self.send(PlayerEvent::Error("the sound can't be decoded".into()));
+                    }
                     continue;
                 };
                 decoded = converter.convert(&sound);
@@ -715,22 +720,35 @@ impl Shared {
                 stretcher.reset();
             }
             speed = new_speed;
-            let mut state = self.state();
-            if state.jump != jump || state.is_closed {
-                continue;
+            // The speakers don't take more than two seconds, and slow sound can be longer.
+            for (index, part) in decoded.chunks(rate as usize).enumerate() {
+                let mut state = self.state();
+                let is_there = |state: &State| state.jump == jump && !state.is_closed;
+                while is_there(&state)
+                    && state.pushed.saturating_sub(self.voice.played())
+                        >= u64::from(rate) / SOUND_AHEAD
+                {
+                    state = self.wait_for(state, Duration::from_millis(50));
+                }
+                if !is_there(&state) {
+                    break;
+                }
+                let mark = (state.pushed, start, speed);
+                if index == 0
+                    && state.marks.back().is_none_or(|&(first, time, old_speed)| {
+                        let passed = (mark.0 - first) as f64 / f64::from(rate) * old_speed;
+                        let time = time + from_seconds(passed);
+                        speed != old_speed || (time - start).abs() > SECOND / 50
+                    })
+                {
+                    state.marks.push_back(mark);
+                }
+                state.pushed += part.len() as u64;
+                state.sound.is_done = false;
+                self.voice.push(part.to_vec());
+                drop(state);
+                self.changed.notify_all();
             }
-            let mark = (state.pushed, start, speed);
-            if state.marks.back().is_none_or(|&(first, time, old_speed)| {
-                let passed = (mark.0 - first) as f64 / f64::from(rate) * old_speed;
-                speed != old_speed || (time + from_seconds(passed) - start).abs() > SECOND / 50
-            }) {
-                state.marks.push_back(mark);
-            }
-            state.pushed += decoded.len() as u64;
-            state.sound.is_done = false;
-            self.voice.push(decoded);
-            drop(state);
-            self.changed.notify_all();
         }
     }
 

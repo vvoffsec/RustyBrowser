@@ -10,6 +10,7 @@ use symphonia::core::units::{Duration, Timestamp};
 
 use crate::decoders::Remote;
 use crate::demux::{Codec, Track};
+use crate::files::guard;
 
 /// Surround sound with height has at most this many.
 const MOST_CHANNELS: usize = 16;
@@ -71,10 +72,10 @@ impl Decoder {
     }
 
     pub fn symphonia(parameters: &AudioCodecParameters) -> Option<Self> {
-        symphonia::default::get_codecs()
-            .make_audio_decoder(parameters, &AudioDecoderOptions::default())
-            .ok()
-            .map(Self::Symphonia)
+        let options = AudioDecoderOptions::default();
+        let codecs = symphonia::default::get_codecs();
+        let decoder = guard(|| codecs.make_audio_decoder(parameters, &options)).ok()?;
+        decoder.ok().map(Self::Symphonia)
     }
 
     pub fn opus(head: &[u8]) -> Option<Self> {
@@ -136,26 +137,34 @@ impl Decoder {
             }
             Self::Symphonia(decoder) => {
                 let packet = PacketRef::new(0, Timestamp::new(0), Duration::new(0), data);
-                let decoded = match decoder.decode_ref(&packet) {
-                    Ok(decoded) => decoded,
-                    Err(Error::ResetRequired) => {
-                        decoder.reset();
+                let decode = || {
+                    let decoded = match decoder.decode_ref(&packet) {
+                        Ok(decoded) => decoded,
+                        Err(Error::ResetRequired) => {
+                            decoder.reset();
+                            return None;
+                        }
+                        Err(_) => return None,
+                    };
+                    let mut samples = Samples {
+                        values: vec![],
+                        channels: decoded.spec().channels().count(),
+                        rate: decoded.spec().rate(),
+                    };
+                    if !samples.is_valid() {
                         return None;
                     }
-                    Err(_) => return None,
+                    decoded.copy_to_vec_interleaved(&mut samples.values);
+                    Some(samples)
                 };
-                let mut samples = Samples {
-                    values: vec![],
-                    channels: decoded.spec().channels().count(),
-                    rate: decoded.spec().rate(),
-                };
-                if !samples.is_valid() {
-                    return None;
-                }
-                decoded.copy_to_vec_interleaved(&mut samples.values);
-                Some(samples)
+                guard(decode).ok()?
             }
         }
+    }
+
+    /// Whether nothing can be decoded any more.
+    pub fn is_gone(&self) -> bool {
+        matches!(self, Self::Remote(remote) if remote.is_gone)
     }
 
     pub fn reset(&mut self) {

@@ -417,7 +417,8 @@ pub struct Remote {
     kept_size: usize,
     /// If something is missing there, only the next key picture can be decoded by a new one.
     is_complete: bool,
-    is_gone: bool,
+    /// Nothing can be decoded any more.
+    pub is_gone: bool,
 }
 
 impl Remote {
@@ -445,11 +446,17 @@ impl Remote {
     }
 
     /// Each packet of a sound stands alone, so a new decoder can go on anywhere.
-    pub fn decode_sound(&self, data: &[u8]) -> Option<Samples> {
+    pub fn decode_sound(&mut self, data: &[u8]) -> Option<Samples> {
         let mut link = lock(&self.link);
         for _ in 0..2 {
             if link.is_none() {
-                *link = connect(&self.track).ok();
+                match connect(&self.track) {
+                    Ok(new) => *link = Some(new),
+                    Err(missing) => {
+                        self.is_gone = missing != Missing::Busy;
+                        return None;
+                    }
+                }
             }
             match link.as_mut()?.ask(Command::Decode(0, data.to_vec())) {
                 Some(Answer::Sound(samples)) if samples.is_valid() => return Some(samples),
@@ -569,6 +576,8 @@ impl pictures::Decoder for Remote {
 
     fn finish(&mut self, show: &mut dyn Show) {
         let _ = self.work(Some(Command::Finish), show);
+        // It's empty then. If something follows, a new one gets what that needs.
+        *lock(&self.link) = None;
     }
 
     fn reset(&mut self) {

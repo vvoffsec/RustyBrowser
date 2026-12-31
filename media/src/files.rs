@@ -115,7 +115,7 @@ impl MediaSource for Source {
 }
 
 /// A broken file is an error, even if Symphonia didn't expect it.
-fn guard<T>(action: impl FnOnce() -> T) -> Step<T> {
+pub fn guard<T>(action: impl FnOnce() -> T) -> Step<T> {
     catch_unwind(AssertUnwindSafe(action)).map_err(|_| Stop::Broken("the sound is broken"))
 }
 
@@ -206,6 +206,29 @@ impl Demuxer for SoundFile {
     }
 
     fn seek(&mut self, target: Time, _: &mut dyn Input) -> Step<()> {
+        let result = self.go_to(target);
+        if !matches!(result, Err(Stop::Broken(_))) {
+            return result;
+        }
+        // Without jumps, Symphonia can't go back. So it starts anew.
+        let loading = self.source.with(|position| position.loading.clone());
+        *self = Self {
+            header: None,
+            ..Self::open(&loading)?
+        };
+        self.go_to(target)
+    }
+
+    fn sound(&self, _: &Track) -> Option<sound::Decoder> {
+        if self.parameters.codec == CODEC_ID_OPUS {
+            return sound::Decoder::opus(self.parameters.extra_data.as_deref()?);
+        }
+        sound::Decoder::symphonia(&self.parameters)
+    }
+}
+
+impl SoundFile {
+    fn go_to(&mut self, target: Time) -> Step<()> {
         let time = units::Time::try_from_nanos_i128(target.max(0).into());
         let time = time.ok_or(Stop::Broken("this time can't be reached"))?;
         let to = SeekTo::Time {
@@ -216,12 +239,5 @@ impl Demuxer for SoundFile {
             Ok(_) => Ok(()),
             Err(_) => Err(self.source.failure("this time can't be reached")),
         }
-    }
-
-    fn sound(&self, _: &Track) -> Option<sound::Decoder> {
-        if self.parameters.codec == CODEC_ID_OPUS {
-            return sound::Decoder::opus(self.parameters.extra_data.as_deref()?);
-        }
-        sound::Decoder::symphonia(&self.parameters)
     }
 }

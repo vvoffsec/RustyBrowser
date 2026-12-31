@@ -24,7 +24,7 @@ use crate::webm::Webm;
 const MOST_VIDEO: usize = 150 << 20;
 const MOST_SOUND: usize = 12 << 20;
 /// What keeping a packet takes besides its data.
-const PACKET: usize = 200;
+pub const PACKET: usize = 200;
 /// An element or box that isn't complete yet. The readers don't take larger ones.
 const MOST_WAITING: usize = 65 << 20;
 const MOST_SOURCES: usize = 16;
