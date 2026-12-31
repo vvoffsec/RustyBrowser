@@ -86,7 +86,10 @@ pub struct Ending {
 impl Drop for Ending {
     fn drop(&mut self) {
         self.has_ended.store(true, Ordering::Relaxed);
-        let _ = self.requests.send(Request::Wake);
+        // A hacked page can have filled the channel, and then this waits. Here, that would hold up
+        // all pages.
+        let requests = self.requests.clone();
+        let _ = thread::Builder::new().spawn(move || requests.send(Request::Wake));
     }
 }
 

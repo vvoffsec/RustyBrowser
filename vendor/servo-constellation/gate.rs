@@ -40,8 +40,8 @@ use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
 use net_traits::pub_domains::Site as NetworkSite;
 use net_traits::request::{
-    InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBuilder, RequestClient,
-    RequestId, RequestMode,
+    Destination, InsecureRequestsPolicy, Origin, RedirectMode, Referrer, RequestBuilder,
+    RequestClient, RequestId, RequestMode,
 };
 use net_traits::{
     BlobTokenRefreshRequest, BlobTokenRevocationRequest, CookieSource, CoreResourceMsg,
@@ -1129,8 +1129,18 @@ impl Gate {
     ) -> Result<(), Refused> {
         // The network code would load the last of these instead of the address that is checked
         // below. For a first request it's the same one.
-        request.url_list.clear();
+        let led_here = std::mem::take(&mut request.url_list);
         let mut checked = self.check_request(&mut request, &channels);
+        // The rest of a video or sound comes from where a redirect led before. The page says so,
+        // because its rules leave out the path then. The network code only trusts such requests
+        // less.
+        if matches!(request.destination, Destination::Audio | Destination::Video)
+            && let [first, _] = &led_here[..]
+            && matches!(first.scheme(), "http" | "https")
+            && self.check_address(first).is_ok()
+        {
+            request.url_list = vec![first.clone(), request.url.clone()];
+        }
         if checked.is_ok()
             && let FetchChannels::WebSocket { event_sender, .. } = &mut channels
         {
@@ -2965,6 +2975,16 @@ mod tests {
             let two_minds = request.url_list(addresses(&[OWN, "file:///etc/passwd"]));
             let passed = between.fetch(two_minds).unwrap();
             assert_eq!(passed.build().current_url(), url(OWN));
+        }
+        // Only for the rest of a video or sound, the page can say what led there.
+        let other = "https://other.example/";
+        for (first, count) in [(other, 1), ("file:///etc/passwd", 0)] {
+            let rest = request(OWN, RequestMode::NoCors)
+                .destination(Destination::Video)
+                .url_list(addresses(&[first, "file:///etc/passwd"]));
+            let passed = between.fetch(rest).unwrap().build();
+            assert_eq!(passed.current_url(), url(OWN));
+            assert_eq!(passed.redirect_count, count);
         }
     }
 

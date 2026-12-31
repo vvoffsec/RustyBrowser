@@ -109,7 +109,7 @@ const getLoud = async (beSilent, beLoud) => {
     results.set("other site, then an object", await readOther(async video => {
         video.srcObject = await (await fetch("sound.mp3")).blob();
     }).catch(String));
-    for (const src of ["mixed/part", "mixed/whole", "switched/part", "grown/part", "moved/part"])
+    for (const src of ["mixed/part", "mixed/whole", "switched/part", "grown/part", "moved/part", "moved/away"])
         results.set(src, await join(src).catch(String));
     results.set("loud by attribute", await getLoud(
         audio => audio.setAttribute("muted", ""), audio => audio.removeAttribute("muted")).catch(String));
@@ -125,6 +125,8 @@ const getLoud = async (beSilent, beLoud) => {
 fn videos_show_their_pictures() {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}/", server.local_addr().unwrap());
+    let forbidden = TcpListener::bind("127.0.0.1:0").unwrap();
+    let forbidden_address = forbidden.local_addr().unwrap().to_string();
     let folder = std::env::temp_dir().join(format!("rustybrowser-{}-videos", std::process::id()));
     fs::create_dir(&folder).unwrap();
     let mut browser = Command::new(env!("CARGO_BIN_EXE_rustybrowser"))
@@ -138,7 +140,7 @@ fn videos_show_their_pictures() {
     let (sender, reports) = std::sync::mpsc::channel();
     thread::spawn(move || {
         for connection in server.incoming() {
-            if let Some(report) = answer(connection.unwrap()) {
+            if let Some(report) = answer(connection.unwrap(), &forbidden_address) {
                 let _ = sender.send(report);
             }
         }
@@ -153,10 +155,14 @@ fn videos_show_their_pictures() {
     for (name, result) in &results {
         println!("{name}: {result}");
     }
-    assert_eq!(results.len(), 16);
+    assert_eq!(results.len(), 17);
+    forbidden.set_nonblocking(true).unwrap();
+    assert!(forbidden.accept().is_err(), "the browser went there");
     for (name, result) in results {
         let expected = match &*name {
-            "mixed/part" | "mixed/whole" | "switched/part" | "grown/part" => "fails, 0",
+            "mixed/part" | "mixed/whole" | "switched/part" | "grown/part" | "moved/away" => {
+                "fails, 0"
+            }
             "moved/part" => "plays, 320",
             name if name.starts_with("other site") => "nothing",
             name if name.starts_with("loud") => "played, paused",
@@ -168,7 +174,7 @@ fn videos_show_their_pictures() {
 }
 
 /// Gives out the page or a video, or returns the report.
-fn answer(mut connection: TcpStream) -> Option<Url> {
+fn answer(mut connection: TcpStream, forbidden: &str) -> Option<Url> {
     let mut lines = BufReader::new(connection.try_clone().ok()?)
         .lines()
         .map_while(Result::ok);
@@ -186,7 +192,7 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
     let kinds = ["/mixed/", "/switched/", "/grown/", "/moved/"];
     if kinds.iter().any(|kind| path.starts_with(kind)) {
         let start = header("range: bytes=")?.strip_suffix('-')?.parse().ok()?;
-        answer_part(&mut connection, path, start, header("host: ")?);
+        answer_part(&mut connection, path, start, header("host: ")?, forbidden);
         return None;
     }
     let body = match path {
@@ -213,8 +219,9 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
 /// - `mixed`: that request is led to another site.
 /// - `switched`: it's led to another address of the same site.
 /// - `grown`: the file has another size then.
-/// - `moved`: the first request is led to another site, which has all of the file.
-fn answer_part(connection: &mut TcpStream, path: &str, start: usize, host: &str) {
+/// - `moved`: the first request is led to another site, which has all of the file. With `away`, that
+///   one leads the next request to an address that the rules of the page forbid.
+fn answer_part(connection: &mut TcpStream, path: &str, start: usize, host: &str, forbidden: &str) {
     /// Ends before the size of the picture.
     const FIRST: usize = 64;
     let video = fs::read("tests/videos/vp9.webm").unwrap();
@@ -226,6 +233,7 @@ fn answer_part(connection: &mut TcpStream, path: &str, start: usize, host: &str)
         ("mixed", _) if start > 0 && !is_other_site => redirect(format!("{other_site}{path}")),
         ("switched", "part") if start > 0 => redirect(format!("{host}/switched/other")),
         ("moved", _) if start == 0 && !is_other_site => redirect(format!("{other_site}{path}")),
+        ("moved", "away") if start > 0 => redirect(format!("{forbidden}/")),
         ("moved", _) if !is_other_site => ("404 Not Found".to_owned(), &[][..]),
         (_, "whole") if is_other_site => ("200 OK".to_owned(), &video[..]),
         _ => {

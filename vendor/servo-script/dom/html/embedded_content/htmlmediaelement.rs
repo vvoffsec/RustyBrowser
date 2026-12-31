@@ -22,8 +22,8 @@ use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use layout_api::MediaFrame;
 use net_traits::fetch::fetch_controller::FetchController;
-use net_traits::policy_container::PolicyContainer;
 use net_traits::pub_domains::is_same_site;
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{Destination, RequestId};
 use net_traits::{CoreResourceThread, FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
 use pixels::{CorsStatus, RasterImage};
@@ -1667,7 +1667,7 @@ impl HTMLMediaElement {
         let global = self.global();
         let address = self.address_of_rest(&url);
         let has_moved = address != url;
-        let url_with_blob_claim = ensure_blob_referenced_by_url_is_kept_alive(&global, address);
+        let url_with_blob_claim = ensure_blob_referenced_by_url_is_kept_alive(&global, address.clone());
         let mut request = create_a_potential_cors_request_with_claim(
             Some(document.webview_id()),
             url_with_blob_claim,
@@ -1680,13 +1680,14 @@ impl HTMLMediaElement {
         .headers(headers)
         .referrer_policy(referrer_policy_for_element(self.upcast()));
         if has_moved {
-            // The rules of the page allowed the first request to get there. They don't look at the
-            // path after a redirect, because that would tell the page where it led.
-            let rules = PolicyContainer {
-                csp_list: None,
-                ..(*global.policy_container()).clone()
-            };
-            request = request.policy_container(Arc::new(rules));
+            // The rules of the page don't look at the path after a redirect, because that would tell
+            // the page where it led.
+            let led_here = [url.clone(), address];
+            request = request.url_list(
+                led_here
+                    .map(UrlWithBlobClaim::from_url_without_having_claimed_blob)
+                    .into(),
+            );
         }
 
         let mut current_fetch_context = self.current_fetch_context.borrow_mut();

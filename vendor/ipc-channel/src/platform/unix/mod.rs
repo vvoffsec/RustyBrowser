@@ -1295,7 +1295,7 @@ fn recv(fd: c_int, blocking_mode: BlockingMode) -> Result<IpcMessage, UnixError>
             UnixError::Errno(libc::EINTR) => {},
             UnixError::Errno(code)
                 if (code == EAGAIN || code == EWOULDBLOCK)
-                    && !matches!(blocking_mode, BlockingMode::Nonblocking) =>
+                    && matches!(blocking_mode, BlockingMode::Blocking) =>
             {
                 poll(fd, libc::POLLIN | libc::POLLRDHUP, -1)?;
             },
