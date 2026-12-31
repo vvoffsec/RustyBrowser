@@ -238,6 +238,8 @@ impl Process {
             ImageUpdate::AddImage(_, descriptor, data, is_animated) => {
                 ensure(!image.exists, "there's such an image already")?;
                 let length = check_image(descriptor, data)?;
+                // shortcut: a still picture that is refused stays away until the page is loaded again,
+                // ask the process for it once there's room when people with many tabs notice.
                 ensure(self.bytes + length as u64 <= most_bytes, TOO_MANY)?;
                 image.exists = true;
                 image.animated = is_animated.then_some(length);

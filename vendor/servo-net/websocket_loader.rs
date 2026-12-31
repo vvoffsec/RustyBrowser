@@ -398,7 +398,7 @@ pub(crate) async fn start_websocket(
     let (dom_receiver, mut stopped) = setup_dom_listener(
         dom_action_receiver,
         initiated_close.clone(),
-        Owner::of_socket(client),
+        Owner::of_asker(client),
     );
 
     let url = client.url();

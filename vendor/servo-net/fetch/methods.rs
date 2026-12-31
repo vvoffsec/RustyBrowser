@@ -895,7 +895,7 @@ pub async fn main_fetch(
         let mut held = HeldBody {
             check,
             chunks: vec![],
-            size: context.state.http_cache.start_body(request),
+            size: context.state.http_cache.hold_body(request),
         };
         let is_eligible = is_eligible_for_integrity_validation(&response);
         if is_eligible {

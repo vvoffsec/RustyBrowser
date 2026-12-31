@@ -460,9 +460,12 @@ const MOST_STORED_FOR_SITE: usize = 64 * 1024 * 1024;
 pub(crate) struct Owner {
     /// None for all tabs without a site together, because a page can open many of them.
     tab: NetworkPartitionKey,
-    /// Set for a WebSocket that a frame of another site has opened, to the host of that site.
-    /// Together, these can't use up what the page around them may send.
+    /// Set for a WebSocket or a body with a hash that a frame of another site has asked for, to the
+    /// host of that site. Together, these can't use up what the page around them may have.
     frame: Option<Host>,
+    /// Set for a body that nobody gets before its hash is known. Without room it fails, so what is
+    /// only kept for the cache can't use that up.
+    has_hash: bool,
 }
 
 impl Owner {
@@ -471,11 +474,12 @@ impl Owner {
         Self {
             tab: tab.filter(|site| matches!(site, Site::Tuple { .. })),
             frame: None,
+            has_hash: false,
         }
     }
 
-    pub(crate) fn of_socket(request: &Request) -> Self {
-        let Self { tab, .. } = Self::of_body(request);
+    pub(crate) fn of_asker(request: &Request) -> Self {
+        let body = Self::of_body(request);
         // The checkpoint leaves out the scheme of the tab's site.
         let host = |site: &Site| match site {
             Site::Tuple { host, .. } => Some(host.clone()),
@@ -485,8 +489,8 @@ impl Owner {
             Origin::Origin(origin) => host(&Site::from_origin(origin)),
             Origin::Client => None,
         };
-        let frame = frame.filter(|site| Some(site) != tab.as_ref().and_then(host).as_ref());
-        Self { tab, frame }
+        let frame = frame.filter(|site| Some(site) != body.tab.as_ref().and_then(host).as_ref());
+        Self { frame, ..body }
     }
 }
 
@@ -527,7 +531,8 @@ impl ArrivingBody {
         for (owner, size) in all.iter() {
             of_all += size;
             // All frames of other sites in a tab count together.
-            if owner.tab == self.owner.tab && owner.frame.is_some() == self.owner.frame.is_some() {
+            let kind = |owner: &Owner| (owner.frame.is_some(), owner.has_hash);
+            if owner.tab == self.owner.tab && kind(owner) == kind(&self.owner) {
                 of_site += size;
             }
         }
@@ -662,6 +667,16 @@ impl HttpCache {
             size: 0,
             largest: LARGEST_BODY,
         }
+    }
+
+    /// The same, but nobody gets the body before its hash is known.
+    pub(crate) fn hold_body(&self, request: &Request) -> ArrivingBody {
+        let mut body = self.start_body(request);
+        body.owner = Owner {
+            has_hash: true,
+            ..Owner::of_asker(request)
+        };
+        body
     }
 
     /// An answer of this size has arrived. Looking through the cache takes a moment, so that only

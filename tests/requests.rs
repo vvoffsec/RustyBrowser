@@ -1551,6 +1551,46 @@ fn a_site_cannot_keep_very_much_that_is_still_arriving() {
 }
 
 #[test]
+fn a_file_with_a_hash_has_room_whatever_else_arrives() {
+    let _alone = SPACE.lock();
+    let (wait, servers) = waiting();
+    let (port, _requests) = serve_with(move |head, connection| {
+        let is_waiting = head[0].contains("waits");
+        send_large(connection, 40 * MB, || {
+            if is_waiting {
+                wait();
+            }
+        })
+    });
+    let file = |path: &str, site, hash: &str| {
+        let mut request = get(port, path, site)
+            .mode(RequestMode::CorsMode)
+            .credentials_mode(CredentialsMode::Omit)
+            .integrity_metadata(hash.to_owned());
+        let tab = ServoUrl::parse("http://hashed.example").unwrap().origin();
+        let client = request.client.as_mut().unwrap();
+        client.network_partition_key = Some(Site::from_origin(&tab));
+        request
+    };
+    let own = "http://hashed.example";
+    // Some are only kept for the cache, and a frame of another site holds others.
+    let others = ["1", "2", "3"].map(|number| {
+        let path = format!("waits-{number}");
+        let kept = start(file(&path, own, ""));
+        let held = start(file(&format!("{path}-held"), "http://frame.example", HASH));
+        [kept, held]
+    });
+    servers.wait_for(6);
+    assert!(send(file("last", own, HASH)));
+    // The frame has no room for more.
+    assert!(!send(file("last-of-frame", "http://frame.example", HASH)));
+    drop(servers);
+    for answer in others.into_iter().flatten() {
+        assert!(answer.recv_timeout(LONG).unwrap().is_ok);
+    }
+}
+
+#[test]
 fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
     let _alone = SPACE.lock();
     // 8 sites with 126 MB each, so 16 MB are left for the next one.
