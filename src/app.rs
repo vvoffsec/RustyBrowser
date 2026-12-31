@@ -4749,6 +4749,8 @@ impl ApplicationHandler<Wake> for App {
         let Some(all) = self.all.clone() else { return };
         if self.windows.iter().any(|window| window.is_over.get()) {
             if all.starts_again.get() || self.windows.iter().all(|window| window.is_over.get()) {
+                // Windows would wait for something else to happen first.
+                event_loop.set_control_flow(ControlFlow::Poll);
                 return event_loop.exit();
             }
             let over = self.windows.extract_if(.., |window| window.is_over.get());
