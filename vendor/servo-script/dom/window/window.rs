@@ -3873,8 +3873,7 @@ impl Window {
     pub(crate) fn refresh_theme(&self) {
         // The theme is chosen in this order of precedence:
         //  1. The devtools theme override
-        //  2. The Document theme
-        //  3. The theme set on the WebView
+        //  2. The theme set on the WebView
         let document = self.Document();
         // Paper is always light.
         let new_theme = if is_printing_page(self.pipeline_id()) {
@@ -3882,7 +3881,6 @@ impl Window {
         } else {
             document
                 .theme_override()
-                .or(document.theme())
                 .unwrap_or(self.webview_theme())
         };
         if !self.layout_mut().set_theme(new_theme) {

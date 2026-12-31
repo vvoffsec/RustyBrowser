@@ -11157,6 +11157,52 @@ fn pages_can_be_found_again() {
     });
 }
 
+/// Pages that offer it become dark, with a background to go with the text. All others stay light.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn settings_change_pages_at_once() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
+        <meta name="color-scheme" content="light dark">
+        <iframe src="/plain" style="width: 90vw; height: 200px"></iframe><script>SAY
+        const usual = innerWidth;
+        const color = page => page.getComputedStyle(page.document.body).color;
+        setInterval(() => {
+            document.title = `now ${usual / innerWidth} ${color(self)} ${color(frames[0])}`;
+        }, 100);
+        onload = () => say("end");</script>"#;
+    const LIGHT: &str = "rgb(232, 232, 232)";
+    const BLACK: &str = "rgb(0, 0, 0)";
+    const HTML: &str = "Content-Type: text/html";
+    let pages = &[("/", HTML, PAGE), ("/plain", HTML, "<body>plain")];
+    say_and_look("settings", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |zoom: &str, color: &str| {
+            let wanted = format!("now {zoom} {color} {BLACK}");
+            let seen = titles.wait_for(|title| title.contains(&wanted));
+            assert!(
+                seen.iter().any(|title| title.contains(&wanted)),
+                "no {wanted} in {seen:?}"
+            );
+        };
+        type_keys(browser, &[]);
+        next("1", BLACK);
+        write(browser, CONTROL, ",");
+        std::thread::sleep(Duration::from_millis(700));
+        // Each choice can be reached with the keys.
+        write(browser, &[], "\t\t\t ");
+        next("1", LIGHT);
+        write(browser, &[], "\t\t\t\t\t ");
+        next("1.25", LIGHT);
+        write(browser, &[], "\x1b");
+        std::thread::sleep(Duration::from_millis(700));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 300, 500, 1, 1, !0);
+        assert_eq!(pixel.unwrap().reply().unwrap().data[..3], [30; 3]);
+    });
+}
+
 /// A page only gets files once the person lets go of them over a part that wants them. Others are
 /// opened.
 #[test]

@@ -16,6 +16,7 @@ use url::Url;
 
 use super::look::{self, Icon, Look};
 use super::motion::{self, Glide, IsStill, Tween};
+use crate::settings::Settings;
 use crate::shown_text::{self, Address};
 
 /// How high the bar is, in points, and the part of it with the tabs.
@@ -76,6 +77,9 @@ pub enum Order {
     ShowMenu,
     ShowHistory,
     ShowBookmarks,
+    ShowSettings,
+    /// From now on, the browser does it like this.
+    Set(Settings),
 }
 
 /// What there is to show.
@@ -1054,7 +1058,7 @@ fn blurb(connection: Connection) -> &'static str {
 fn count_blurb(site: &str, blocked: Option<u32>) -> String {
     match blocked {
         None => format!(
-            "Ads and trackers are not blocked on {site}. That lasts until you close the browser."
+            "Ads and trackers are not blocked on {site}. The settings list all such websites."
         ),
         Some(0) => "Ads and trackers are blocked. There were none in this tab yet.".into(),
         Some(1) => "1 ad or tracker was blocked in this tab.".into(),

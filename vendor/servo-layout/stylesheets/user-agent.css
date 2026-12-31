@@ -32,6 +32,10 @@ menu[type=popup i] {
 /* https://html.spec.whatwg.org/multipage/rendering.html#the-page */
 html, body { display: block; }
 
+/* Pages that say nothing about it are made for black text on white:
+   https://drafts.csswg.org/css-color-adjust/#color-scheme-prop */
+*|*:root { color-scheme: light; }
+
 /* > For each property in the table below, given a body element, the first attribute that
  * > exists maps to the pixel length property on the body element. If none of the attributes for
  * > a property are found, or if the value of the attribute that was found cannot be parsed

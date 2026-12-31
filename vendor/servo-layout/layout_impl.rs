@@ -1757,7 +1757,7 @@ impl LayoutThread {
             stacking_context_tree,
             fragment_tree,
             image_resolver.clone(),
-            self.device().device_pixel_ratio(),
+            self.device(),
             reflow_request.highlighted_dom_node,
             &self.debug,
             paint_timing_handler,

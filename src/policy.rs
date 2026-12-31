@@ -4,13 +4,12 @@ use std::path::Path;
 
 use url::{Host, Url};
 
-/// Where words go that aren't an address. They are added to its end.
-const SEARCH: &str = "https://duckduckgo.com/?q=";
+use crate::settings::Search;
 
 /// Where the address bar leads, or what the browser is started with. What isn't an address, or not
 /// clearly one, is searched for. Nowhere if it's a file that can't be opened, because its name is
 /// nothing for the search engine.
-pub fn destination(input: &str) -> Option<Url> {
+pub fn destination(input: &str, search: Search) -> Option<Url> {
     let input = input.trim();
     if names_file(input) {
         let url = if Path::new(input).is_absolute() {
@@ -25,7 +24,9 @@ pub fn destination(input: &str) -> Option<Url> {
         Ok(url) if is_address(input, &url) => Some(url),
         _ => {
             let words: String = url::form_urlencoded::byte_serialize(input.as_bytes()).collect();
-            Some(Url::parse(&format!("{SEARCH}{words}")).expect("the words are encoded"))
+            Some(
+                Url::parse(&format!("{}{words}", search.address())).expect("the words are encoded"),
+            )
         }
     }
 }
@@ -142,7 +143,7 @@ mod tests {
             "javascript:alert(1)",
             "",
         ] {
-            let url = destination(words).unwrap();
+            let url = destination(words, Search::DuckDuckGo).unwrap();
             assert_eq!(url.domain(), Some("duckduckgo.com"), "{words}");
             let query: Vec<_> = url.query_pairs().collect();
             assert_eq!(query, [("q".into(), words.into())]);
@@ -171,7 +172,11 @@ mod tests {
             ("about:blank", "about:blank"),
             ("file:///tmp/a.html", "file:///tmp/a.html"),
         ] {
-            assert_eq!(destination(input), Some(url(address)), "{input}");
+            assert_eq!(
+                destination(input, Search::DuckDuckGo),
+                Some(url(address)),
+                "{input}"
+            );
         }
     }
 
@@ -183,7 +188,7 @@ mod tests {
             r"\\server\share\a b",
             "~/a b.txt",
         ] {
-            assert_eq!(destination(input), None, "{input}");
+            assert_eq!(destination(input, Search::DuckDuckGo), None, "{input}");
         }
         let (unix, windows) = ("/tmp/a b.txt", r"C:\tmp\a b.txt");
         let (path, other, address) = if cfg!(windows) {
@@ -191,8 +196,8 @@ mod tests {
         } else {
             (unix, windows, "file:///tmp/a%20b.txt")
         };
-        assert_eq!(destination(path), Some(url(address)));
-        assert_eq!(destination(other), None);
+        assert_eq!(destination(path, Search::DuckDuckGo), Some(url(address)));
+        assert_eq!(destination(other, Search::DuckDuckGo), None);
     }
 
     #[test]

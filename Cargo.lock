@@ -5528,6 +5528,7 @@ dependencies = [
  "rustybrowser-vault",
  "seccompiler",
  "serde",
+ "serde_json",
  "servo",
  "servo-base",
  "servo-config",

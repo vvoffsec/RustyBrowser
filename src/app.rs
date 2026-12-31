@@ -40,15 +40,16 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Order, Shown};
-use crate::blocking::BLOCKING;
+use crate::blocking::{self, BLOCKING};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
 use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
-use crate::over::{self, Answer, Deed, Note, Over, Places, Row, Spot, What, Wish};
+use crate::over::{self, Answer, Choices, Deed, Note, Over, Places, Row, Spot, What, Wish};
 use crate::pace::{Pace, Timer};
 use crate::places::{self, Cause, now};
 use crate::printing::{self, Document, Job};
+use crate::settings::{Search, Settings};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Files, Tab, Tabs, Verdict};
 use crate::updates::Updates;
@@ -162,6 +163,7 @@ enum Listed {
     Menu,
     History,
     Bookmarks,
+    Settings,
 }
 
 /// The parts of the window.
@@ -527,14 +529,61 @@ impl Browser {
         };
         let page = page.build();
         page.notify_theme_change(self.theme());
+        page.set_page_zoom(self.memory.borrow().settings.zoom());
         page
     }
 
     fn theme(&self) -> Theme {
-        match self.window.theme() {
+        let chosen = self.memory.borrow().settings.colors.theme();
+        chosen.unwrap_or(match self.window.theme() {
             Some(winit::window::Theme::Dark) => Theme::Dark,
             _ => Theme::Light,
+        })
+    }
+
+    /// The system or the person has chosen between light and dark.
+    fn change_theme(&self) {
+        let theme = self.theme();
+        for tab in self.tabs.borrow().iter() {
+            if let Some(page) = &tab.page {
+                page.notify_theme_change(theme);
+            }
         }
+        let event = WindowEvent::ThemeChanged(window_theme(theme));
+        self.over.borrow_mut().hear(&event);
+        self.note.borrow_mut().hear(&event);
+        self.bar.borrow_mut().hear(&event);
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    /// Does what the person has chosen in the settings.
+    fn set(&self, settings: Settings) {
+        let mut memory = self.memory.borrow_mut();
+        memory.has_changed();
+        let before = std::mem::replace(&mut memory.settings, settings.clone());
+        drop(memory);
+        self.follow_settings(&before);
+    }
+
+    fn follow_settings(&self, before: &Settings) {
+        let settings = self.memory.borrow().settings.clone();
+        if settings.colors != before.colors {
+            // The frame around the window is from the system.
+            self.window
+                .set_theme(settings.colors.theme().map(window_theme));
+            self.change_theme();
+        }
+        if settings.zoom != before.zoom {
+            for tab in self.tabs.borrow().iter() {
+                if let Some(page) = &tab.page {
+                    page.set_page_zoom(settings.zoom());
+                }
+            }
+        }
+        BLOCKING.set_off(settings.with_ads);
+        self.is_changed.set(true);
+        self.draw_soon();
     }
 
     /// Opens an address in the tab in front.
@@ -649,13 +698,16 @@ impl Browser {
     fn carry_out(self: &Rc<Self>, order: Order) {
         let page = self.page();
         match (order, page) {
-            (Order::Open(text), _) => match policy::destination(&text) {
-                Some(url) => {
-                    self.load(url);
-                    self.tabs.borrow_mut().front_mut().cause = Cause::Address;
+            (Order::Open(text), _) => {
+                let search = self.memory.borrow().settings.search;
+                match policy::destination(&text, search) {
+                    Some(url) => {
+                        self.load(url);
+                        self.tabs.borrow_mut().front_mut().cause = Cause::Address;
+                    }
+                    None => self.bar.borrow_mut().edit(&text),
                 }
-                None => self.bar.borrow_mut().edit(&text),
-            },
+            }
             (Order::NewTab, _) => {
                 self.tabs.borrow_mut().open();
                 self.show_front();
@@ -680,6 +732,8 @@ impl Browser {
             (Order::ShowMenu, page) => self.show_menu(page),
             (Order::ShowHistory, page) => self.show_places(page, false),
             (Order::ShowBookmarks, page) => self.show_places(page, true),
+            (Order::ShowSettings, page) => self.show_settings(page),
+            (Order::Set(settings), _) => self.set(settings),
             (Order::Reopen, _) => {
                 let last = self.memory.borrow_mut().reopen();
                 if let Some(last) = last {
@@ -697,8 +751,12 @@ impl Browser {
             }
             (Order::Stop, Some(page)) => self.stop(&page),
             (Order::SwitchBlocking, Some(page)) => {
-                if let Some(url) = page.url() {
-                    BLOCKING.switch(&url);
+                if let Some(site) = page.url().as_ref().and_then(blocking::site) {
+                    let mut settings = self.memory.borrow().settings.clone();
+                    if !settings.with_ads.remove(&site) {
+                        settings.with_ads.insert(site);
+                    }
+                    self.set(settings);
                     return self.carry_out(Order::Reload);
                 }
             }
@@ -1215,6 +1273,7 @@ impl Browser {
             What::Files(_) => Some(Listed::Files),
             What::Places(places) if places.are_marked => Some(Listed::Bookmarks),
             What::Places(_) => Some(Listed::History),
+            What::Settings(_) => Some(Listed::Settings),
             _ => ask.is_browser_menu().then_some(Listed::Menu),
         });
         listed.flatten()
@@ -1262,11 +1321,7 @@ impl Browser {
         // It has a field of its own to type in.
         self.bar.borrow_mut().leave();
         self.leave_full_screen();
-        let warning = self.memory.borrow().problem().map(|reason| {
-            format!(
-                "This is gone once RustyBrowser closes, because it can't be kept safely: {reason}."
-            )
-        });
+        let warning = self.memory_warning();
         let mut places = Places {
             are_marked,
             warning,
@@ -1279,6 +1334,30 @@ impl Browser {
         };
         self.fill_places(&mut places);
         self.ask(Ask::places(self.next_ask(), page, places));
+    }
+
+    /// Says so if nothing outlives this run of the browser.
+    fn memory_warning(&self) -> Option<String> {
+        self.memory.borrow().problem().map(|reason| {
+            format!(
+                "This is gone once RustyBrowser closes, because it can't be kept safely: {reason}."
+            )
+        })
+    }
+
+    fn show_settings(&self, page: Option<WebView>) {
+        if !self.may_list(Listed::Settings) {
+            return;
+        }
+        self.bar.borrow_mut().leave();
+        self.leave_full_screen();
+        let choices = Choices {
+            now: self.memory.borrow().settings.clone(),
+            warning: self.memory_warning(),
+            has_vault: self.vault.is_there(),
+            beside: self.corner(),
+        };
+        self.ask(Ask::settings(self.next_ask(), page, choices));
     }
 
     /// Finds the pages for a list again, if there is something new.
@@ -1400,7 +1479,8 @@ impl Browser {
                 let title = title.unwrap_or_default();
                 // The title never comes later than the address.
                 let is_page = tab.page.is_some() && !title.starts_with(FAILED);
-                if let Some(url) = url.as_ref().filter(|_| is_page) {
+                let is_kept = is_page && memory.settings.keeps_history;
+                if let Some(url) = url.as_ref().filter(|_| is_kept) {
                     if tab.visited.as_ref() == Some(url) {
                         memory.history.call(url, &title);
                     } else {
@@ -1693,7 +1773,8 @@ impl Browser {
     /// Opens a file of the person's in a new tab, because what they've begun in this one would be
     /// lost.
     fn open_file(&self, file: &Path) {
-        match file.to_str().and_then(policy::destination) {
+        let search = Search::default();
+        match (file.to_str()).and_then(|file| policy::destination(file, search)) {
             Some(url) => {
                 self.tabs.borrow_mut().open();
                 self.show_front();
@@ -1807,16 +1888,23 @@ impl Browser {
         match &mut asks[place].what {
             What::Files(files) => files.rows = self.file_rows(),
             What::Places(places) => self.fill_places(places),
+            What::Settings(choices) => choices.now = self.memory.borrow().settings.clone(),
             _ => {}
         }
         let (answer, moves) = over.update(&mut asks[place].what, self.room());
         drop(over);
         // These lists stay, because there can be more to do.
-        if let Some(Answer::File(..) | Answer::Page(_)) = answer {
+        if let Some(Answer::File(..) | Answer::Page(_) | Answer::Do(_)) = answer {
             drop(asks);
             match answer {
                 Some(Answer::File(number, deed)) => self.do_with_file(number, deed),
                 Some(Answer::Page(wish)) => self.do_with_place(wish),
+                Some(Answer::Do(order)) => {
+                    if !matches!(order, Order::Set(_)) {
+                        self.close_lists();
+                    }
+                    self.carry_out(order);
+                }
                 _ => {}
             }
             self.is_changed.set(true);
@@ -2003,7 +2091,11 @@ impl Browser {
                 // The key with the plus often has this below it.
                 "+" | "=" => self.zoom(|zoom| next_zoom(zoom, true)),
                 "-" => self.zoom(|zoom| next_zoom(zoom, false)),
-                "0" => self.zoom(|_| 1.0),
+                "0" => {
+                    let usual = self.memory.borrow().settings.zoom();
+                    self.zoom(|_| usual)
+                }
+                "," if is_first => self.carry_out(Order::ShowSettings),
                 "l" if !modifiers.shift_key() => self.edit_address(),
                 "l" if is_first => self.carry_out(Order::ShowVault),
                 "t" if is_first && modifiers.shift_key() => self.carry_out(Order::Reopen),
@@ -2426,9 +2518,12 @@ impl Browser {
         self.look_for_files();
         self.look_at_logins();
         self.look_at_files();
-        let last = self.memory.borrow_mut().load();
-        if let Some(last) = last {
-            self.restore(&last, false);
+        let found = self.memory.borrow_mut().load();
+        if let Some(last) = found {
+            self.follow_settings(&Settings::default());
+            if let Some(last) = last {
+                self.restore(&last, false);
+            }
         }
         self.go_on_printing();
         if self.pace.is_due() {
@@ -2475,6 +2570,13 @@ fn file_row(file: &Download) -> Row {
 /// Pages choose these, and they end up in what each system's window for files understands.
 fn is_file_kind(kind: &str) -> bool {
     (1..=20).contains(&kind.len()) && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn window_theme(theme: Theme) -> winit::window::Theme {
+    match theme {
+        Theme::Dark => winit::window::Theme::Dark,
+        Theme::Light => winit::window::Theme::Light,
+    }
 }
 
 fn next_zoom(zoom: f32, is_larger: bool) -> f32 {
@@ -2938,16 +3040,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.over.borrow_mut().hear(&event);
                 browser.hear_bar(&event);
             }
-            WindowEvent::ThemeChanged(_) => {
-                for tab in browser.tabs.borrow().iter() {
-                    if let Some(page) = &tab.page {
-                        page.notify_theme_change(browser.theme());
-                    }
-                }
-                browser.over.borrow_mut().hear(&event);
-                browser.note.borrow_mut().hear(&event);
-                browser.hear_bar(&event);
-            }
+            WindowEvent::ThemeChanged(_) => browser.change_theme(),
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
                 if matches!(event, WindowEvent::Focused(_)) {
                     // Not when the window loses the keyboard, because Windows only says after that

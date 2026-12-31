@@ -7,8 +7,11 @@ use egui::{
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use crate::bar::Order;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
+use crate::settings::{Colors, Search, Settings, ZOOMS};
+use crate::versions::Version;
 
 /// How round the corners are, in points.
 pub const ROUND: f32 = 10.0;
@@ -30,6 +33,7 @@ pub enum What {
     Color(Color),
     Files(Files),
     Places(Places),
+    Settings(Choices),
 }
 
 /// Pages that the person was on, or has marked.
@@ -66,6 +70,15 @@ pub enum Wish {
     /// Forgets the last hour, or everything.
     ForgetHour,
     ForgetAll,
+}
+
+/// What the person can choose for the browser.
+pub struct Choices {
+    pub now: Settings,
+    /// Why they don't last longer than the browser is open, if that's so.
+    pub warning: Option<String>,
+    pub has_vault: bool,
+    pub beside: Rect,
 }
 
 /// The files that the person has saved.
@@ -164,6 +177,8 @@ pub enum Answer {
     No,
     File(u64, Deed),
     Page(Wish),
+    /// Something that the whole browser does.
+    Do(Order),
 }
 
 impl What {
@@ -598,6 +613,89 @@ impl Places {
     }
 }
 
+impl Choices {
+    fn show(&mut self, ui: &mut Ui, room: Rect, ready: f32) -> Option<Answer> {
+        look::title(ui, "Settings");
+        ui.add_space(4.0);
+        if let Some(warning) = &self.warning {
+            look::note(ui, look::Tone::Warning, warning);
+        }
+        let before = self.now.clone();
+        let mut order = None;
+        let height = (room.height() - 90.0).clamp(80.0, 560.0);
+        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            let now = &mut self.now;
+            let part = |ui: &mut Ui, name| {
+                ui.add_space(8.0);
+                look::label(ui, name);
+            };
+            look::label(ui, "Colors of the browser, and of websites that offer both");
+            look::choice(ui, &mut now.colors, &Colors::ALL);
+            part(ui, "Size of pages");
+            look::choice(ui, &mut now.zoom, &ZOOMS);
+            part(ui, "Search with");
+            look::choice(ui, &mut now.search, &Search::ALL);
+            part(ui, "At the start, show");
+            let starts = [(false, "An empty tab"), (true, "The tabs from last time")];
+            look::choice(ui, &mut now.brings_tabs_back, &starts);
+            look::divide(ui);
+
+            look::checkbox(ui, &mut now.keeps_history, "Remember the pages that you open");
+            look::small(
+                ui,
+                "For 90 days, encrypted on this computer. Without this, only the tabs from last time \
+                 are remembered.",
+            );
+            if look::link(ui, "Show history").clicked() {
+                order = Some(Order::ShowHistory);
+            }
+            look::divide(ui);
+
+            look::label(ui, "Websites that can show ads and trackers");
+            if now.with_ads.is_empty() {
+                look::small(
+                    ui,
+                    "None. To allow them, click on the shield beside an address.",
+                );
+            }
+            let mut blocked = None;
+            for site in &now.with_ads {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    look::plain(ui, site);
+                    let block = ui.push_id(site, |ui| look::link(ui, "Block again"));
+                    if block.inner.clicked() {
+                        blocked = Some(site.clone());
+                    }
+                });
+            }
+            if let Some(site) = blocked {
+                now.with_ads.remove(&site);
+            }
+            look::divide(ui);
+
+            if self.has_vault && look::link(ui, "Passwords and saved sign-ins").clicked() {
+                order = Some(Order::ShowVault);
+            }
+            if look::link(ui, "Source code and licenses").clicked() {
+                order = Some(Order::Open(env!("CARGO_PKG_REPOSITORY").into()));
+            }
+            look::small(ui, &format!("RustyBrowser {}", Version::own()));
+        });
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            return Some(Answer::No);
+        }
+        if ready < 1.0 {
+            self.now = before;
+            return None;
+        }
+        if self.now != before {
+            order = Some(Order::Set(self.now.clone()));
+        }
+        order.map(Answer::Do)
+    }
+}
+
 impl Page {
     fn show(&self, ui: &mut Ui) -> Option<Wish> {
         let look = Look::of(ui);
@@ -963,6 +1061,12 @@ pub fn show(
                 let left = (places.beside.right() - width).max(room.left() + 8.0);
                 let top = pos2(left, places.beside.bottom());
                 boxed(ui, top, width, |ui| places.show(ui, room, ready))
+            }
+            What::Settings(choices) => {
+                let width = (room.width() - 16.0).clamp(200.0, 460.0);
+                let left = (choices.beside.right() - width).max(room.left() + 8.0);
+                let top = pos2(left, choices.beside.bottom());
+                boxed(ui, top, width, |ui| choices.show(ui, room, ready))
             }
         };
         let shape =

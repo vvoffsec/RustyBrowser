@@ -4,9 +4,12 @@ use egui::epaint::Shape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
 use super::view::{
-    self, Answer, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row, Spot, What,
-    Wish,
+    self, Answer, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row,
+    Spot, What, Wish,
 };
+
+use crate::bar::Order;
+use crate::settings::{Colors, Settings};
 
 const ROOM: Rect = Rect::from_min_max(pos2(0.0, 90.0), pos2(1000.0, 700.0));
 
@@ -396,5 +399,46 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
     assert_eq!(places.words, "ne");
     places.rows.pop();
     assert_eq!(stage.key(Key::Enter), open);
+    assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn settings_are_changed_one_at_a_time() {
+    let corner = pos2(990.0, 94.0);
+    let mut stage = Stage::new(What::Settings(Choices {
+        now: Settings {
+            with_ads: ["a.example".into(), "b.example".into()].into(),
+            ..Settings::default()
+        },
+        warning: None,
+        has_vault: true,
+        beside: Rect::from_min_max(corner, corner),
+    }));
+    assert!(ROOM.contains_rect(stage.place));
+    let mut settings = Settings {
+        with_ads: ["a.example".into(), "b.example".into()].into(),
+        ..Settings::default()
+    };
+    let set = |settings: &Settings| Some(Answer::Do(Order::Set(settings.clone())));
+    settings.colors = Colors::Dark;
+    assert_eq!(stage.click("Dark"), set(&settings));
+    settings.zoom = 125;
+    assert_eq!(stage.click("125%"), set(&settings));
+    settings.keeps_history = false;
+    assert_eq!(stage.click("Remember the pages"), set(&settings));
+    settings.with_ads.remove("a.example");
+    assert_eq!(stage.click("Block again"), set(&settings));
+    // Nothing is new now.
+    assert_eq!(stage.click("125%"), None);
+    assert_eq!(
+        stage.click("Show history"),
+        Some(Answer::Do(Order::ShowHistory))
+    );
+
+    // Nobody can have read it yet.
+    stage.ready = 0.5;
+    assert_eq!(stage.click("Light"), None);
+    stage.ready = 1.0;
+    assert_eq!(stage.pass(vec![]).0, None);
     assert_eq!(stage.key(Key::Escape), Some(Answer::No));
 }

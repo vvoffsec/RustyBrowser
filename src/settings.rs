@@ -1,0 +1,133 @@
+//! What the person has chosen for the browser.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use servo::Theme;
+
+/// The sizes of pages that the person can choose from, in percent.
+pub const ZOOMS: [(u16, &str); 6] = [
+    (80, "80%"),
+    (90, "90%"),
+    (100, "100%"),
+    (110, "110%"),
+    (125, "125%"),
+    (150, "150%"),
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Colors {
+    /// As the system has them.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Colors {
+    pub const ALL: [(Self, &str); 3] = [
+        (Self::System, "Like the system"),
+        (Self::Light, "Light"),
+        (Self::Dark, "Dark"),
+    ];
+
+    pub fn theme(self) -> Option<Theme> {
+        match self {
+            Self::System => None,
+            Self::Light => Some(Theme::Light),
+            Self::Dark => Some(Theme::Dark),
+        }
+    }
+}
+
+/// Where words go that aren't an address.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Search {
+    #[default]
+    DuckDuckGo,
+    Brave,
+    Startpage,
+    Google,
+    Bing,
+}
+
+impl Search {
+    pub const ALL: [(Self, &str); 5] = [
+        (Self::DuckDuckGo, "DuckDuckGo"),
+        (Self::Brave, "Brave"),
+        (Self::Startpage, "Startpage"),
+        (Self::Google, "Google"),
+        (Self::Bing, "Bing"),
+    ];
+
+    /// The words are added to its end.
+    pub fn address(self) -> &'static str {
+        match self {
+            Self::DuckDuckGo => "https://duckduckgo.com/?q=",
+            Self::Brave => "https://search.brave.com/search?q=",
+            Self::Startpage => "https://www.startpage.com/do/search?q=",
+            Self::Google => "https://www.google.com/search?q=",
+            Self::Bing => "https://www.bing.com/search?q=",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub colors: Colors,
+    pub search: Search,
+    /// How large pages are at first, in percent.
+    pub zoom: u16,
+    /// Whether the tabs from last time come back at the start.
+    pub brings_tabs_back: bool,
+    pub keeps_history: bool,
+    /// The websites that can show ads.
+    pub with_ads: BTreeSet<String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            colors: Colors::default(),
+            search: Search::default(),
+            zoom: 100,
+            brings_tabs_back: false,
+            keeps_history: true,
+            with_ads: BTreeSet::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// If they can't be read, all of them are as they were at first.
+    pub fn read(bytes: &[u8]) -> Self {
+        serde_json::from_slice(bytes).unwrap_or_default()
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        serde_json::to_vec(self).expect("this can always be written")
+    }
+
+    pub fn zoom(&self) -> f32 {
+        f32::from(self.zoom.clamp(50, 300)) / 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_of_other_versions_can_be_read() {
+        let chosen = Settings {
+            colors: Colors::Dark,
+            with_ads: ["a.example".into()].into(),
+            ..Settings::default()
+        };
+        assert_eq!(Settings::read(&chosen.write()), chosen);
+        let read = Settings::read(br#"{"zoom": 9, "newer": 1}"#);
+        assert_eq!((read.zoom(), read.keeps_history), (0.5, true));
+        assert_eq!(Settings::read(b"?"), Settings::default());
+    }
+}

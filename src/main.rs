@@ -25,6 +25,7 @@ mod places;
 mod policy;
 mod printing;
 mod sandbox;
+mod settings;
 mod shown_text;
 mod tabs;
 mod updates;
@@ -81,7 +82,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();
-    let start_url = first.as_deref().and_then(policy::destination);
+    let start_url =
+        (first.as_deref()).and_then(|text| policy::destination(text, settings::Search::default()));
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()

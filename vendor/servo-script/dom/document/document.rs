@@ -92,6 +92,7 @@ use style::str::{split_html_space_chars, str_join};
 use style::stylesheet_set::DocumentStylesheetSet;
 use style::stylesheets::{Origin, OriginSet, Stylesheet};
 use style::stylist::Stylist;
+use style::values::specified::ColorScheme;
 use stylo_atoms::Atom;
 use time::Duration as TimeDuration;
 use url::{Host, Position};
@@ -823,9 +824,10 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#doc-history>
     history: MutNullableDom<History>,
 
-    /// Theme specific for this document, set by a meta element
+    /// What a meta element says about light and dark.
     #[no_trace]
-    theme: Cell<Option<Theme>>,
+    #[ignore_malloc_size_of = "Arc"]
+    color_scheme: AtomicRefCell<Option<ColorScheme>>,
 
     /// A theme override provided by devtools.
     #[no_trace]
@@ -4331,6 +4333,11 @@ impl<'dom> LayoutDom<'dom, Document> {
         unsafe { self.unsafe_get().selection.to_layout() }
     }
 
+    pub(crate) fn color_scheme_for_layout(&self) -> Option<ColorScheme> {
+        self.unsafe_get().color_scheme.borrow().clone()
+    }
+
+    #[inline]
     pub(crate) fn default_language_for_layout(&self) -> AtomicRef<'dom, Option<String>> {
         self.unsafe_get().default_language.borrow()
     }
@@ -4611,7 +4618,7 @@ impl Document {
             )),
             image_cache,
             history: Default::default(),
-            theme: Default::default(),
+            color_scheme: Default::default(),
             theme_override: Default::default(),
             default_language: Default::default(),
             window_detached: Default::default(),
@@ -5816,13 +5823,12 @@ impl Document {
         self.iframe_load_in_progress.set(value)
     }
 
-    pub(crate) fn theme(&self) -> Option<Theme> {
-        self.theme.get()
-    }
-
-    pub(crate) fn set_theme(&self, new_theme: Option<Theme>) {
-        self.theme.set(new_theme);
-        self.window.refresh_theme();
+    pub(crate) fn set_color_scheme(&self, no_gc: &NoGC, new: Option<ColorScheme>) {
+        *self.color_scheme.borrow_mut() = new;
+        if let Some(root) = self.GetDocumentElement() {
+            root.dirty_presentational_hints();
+            root.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+        }
     }
 
     pub(crate) fn theme_override(&self) -> Option<Theme> {

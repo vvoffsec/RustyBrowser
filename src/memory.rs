@@ -1,4 +1,5 @@
-//! What the browser remembers from one start to the next: the history, the bookmarks and the tabs.
+//! What the browser remembers from one start to the next: the history, the bookmarks,
+//! the tabs and the settings.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -8,6 +9,7 @@ use url::Url;
 
 use crate::keep::{Found, Keeper, Name};
 use crate::places::{self, Places, now};
+use crate::settings::Settings;
 
 /// The longest time that something new isn't on the disk yet.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -35,6 +37,8 @@ enum Disk {
 pub struct Memory {
     pub history: Places,
     pub bookmarks: Places,
+    pub settings: Settings,
+    kept_settings: Settings,
     keeper: Keeper,
     disk: Disk,
     /// What was on the disk, once it's read.
@@ -62,6 +66,8 @@ impl Memory {
         Self {
             history: Places::new(Name::History),
             bookmarks: Places::new(Name::Bookmarks),
+            settings: Settings::default(),
+            kept_settings: Settings::default(),
             keeper,
             disk: Disk::Waits,
             found,
@@ -74,14 +80,15 @@ impl Memory {
         }
     }
 
-    /// Takes in what was on the disk. Returns the tabs that have to come back now.
-    pub fn load(&mut self) -> Option<Session> {
+    /// Takes in what was on the disk, once it's there. Returns the tabs that have to come back now, if
+    /// there are any.
+    pub fn load(&mut self) -> Option<Option<Session>> {
         let found = self
             .found
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()?;
-        let [history, bookmarks, tabs] = match found {
+        let [history, bookmarks, tabs, settings] = match found {
             Ok(found) => found,
             Err(reason) => {
                 self.disk = Disk::Fails(reason);
@@ -91,21 +98,27 @@ impl Memory {
         self.disk = Disk::Works;
         self.history.load(&history, now());
         self.bookmarks.load(&bookmarks, now());
+        if let Some(settings) = settings.last() {
+            self.kept_settings = Settings::read(settings);
+        }
+        // The person can have changed something already.
+        if self.settings == Settings::default() {
+            self.settings = self.kept_settings.clone();
+        }
         self.has_news = true;
         if self.has_forgotten {
             self.write_tabs();
-            return None;
+            return Some(None);
         }
-        let last = tabs
-            .last()
-            .and_then(|it| postcard::from_bytes::<Session>(it).ok())?;
-        self.kept_tabs = last.clone();
-        if last.goes_on {
+        let last = tabs.last().and_then(|it| postcard::from_bytes(it).ok());
+        self.kept_tabs = last.clone().unwrap_or_default();
+        let comes_back = |last: &Session| last.goes_on || self.settings.brings_tabs_back;
+        if last.as_ref().is_some_and(comes_back) {
             return Some(last);
         }
         // Whatever was closed since the start comes back first.
-        self.closed.insert(0, last);
-        None
+        self.closed.splice(0..0, last);
+        Some(None)
     }
 
     /// Why nothing is kept, if that's so.
@@ -187,6 +200,10 @@ impl Memory {
     fn write(&mut self) {
         self.history.write(&self.keeper, now());
         self.bookmarks.write(&self.keeper, now());
+        if self.settings != self.kept_settings {
+            self.kept_settings = self.settings.clone();
+            self.keeper.replace(Name::Settings, self.settings.write());
+        }
         // Without any page there is nothing to come back to, and the last ones still can.
         if self.tabs != self.kept_tabs && !self.tabs.addresses.is_empty() {
             self.kept_tabs = self.tabs.clone();

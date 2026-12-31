@@ -14,7 +14,7 @@ use url::Url;
 use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
 use crate::logins;
-use crate::over::{Answer, Color, Field, Files, Line, List, Places, Question, Row, What};
+use crate::over::{Answer, Choices, Color, Field, Files, Line, List, Places, Question, Row, What};
 use crate::printing;
 use crate::shown_text::{self, Address};
 
@@ -48,6 +48,7 @@ enum From {
     File(Keep),
     Files,
     Places,
+    Settings,
     Browser,
     Print,
     Close {
@@ -315,6 +316,10 @@ impl Ask {
         Self::own(number, page, What::Places(places), From::Places)
     }
 
+    pub fn settings(number: u64, page: Option<WebView>, choices: Choices) -> Self {
+        Self::own(number, page, What::Settings(choices), From::Settings)
+    }
+
     /// The browser's own menu, below its button.
     pub fn browser(
         number: u64,
@@ -503,7 +508,7 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 11] = [
+const BROWSER: [(&str, Option<Order>); 13] = [
     ("New tab", Some(Order::NewTab)),
     ("Reopen closed tab", Some(Order::Reopen)),
     ("", None),
@@ -515,6 +520,8 @@ const BROWSER: [(&str, Option<Order>); 11] = [
     ("Find in page", Some(Order::Search)),
     ("Print", Some(Order::Print)),
     ("Save page", Some(Order::Save)),
+    ("", None),
+    ("Settings", Some(Order::ShowSettings)),
 ];
 
 /// All that can be in the menu, in the browser's own words. The key of a line is its place here.

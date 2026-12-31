@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::str::FromStr;
 
 use content_security_policy::{Policy, PolicyDisposition, PolicySource};
+use cssparser::Parser;
 use dom_struct::dom_struct;
-use embedder_traits::Theme;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::{JSContext, NoGC};
 use js::rust::HandleObject;
@@ -15,8 +15,13 @@ use net_traits::ReferrerPolicy;
 use paint_api::viewport_description::ViewportDescription;
 use script_bindings::dom::UnrootedDom;
 use servo_config::pref;
+use style::parser::Parse;
 use style::str::HTML_SPACE_CHARACTERS;
+use style::stylesheets::CssRuleType;
+use style::values::specified::ColorScheme;
+use style_traits::ParsingMode;
 
+use crate::css::css::{ANONYMOUS_CONTENT_URL_DATA, parser_context_for_anonymous_content};
 use crate::dom::bindings::codegen::Bindings::HTMLMetaElementBinding::HTMLMetaElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -167,7 +172,12 @@ impl HTMLMetaElement {
         let doc = self.owner_document();
         // Step 1. Let candidate elements be the list of all meta elements
         // that meet the following criteria, in tree order:
-        let new_theme = doc
+        let context = parser_context_for_anonymous_content(
+            CssRuleType::Style,
+            ParsingMode::DEFAULT,
+            &ANONYMOUS_CONTENT_URL_DATA,
+        );
+        let color_scheme = doc
             .upcast::<Node>()
             // Do not traverse shadow trees for optimization, which also implies:
             // > the element is in a document tree;
@@ -191,18 +201,13 @@ impl HTMLMetaElement {
                 // component values given the value of element's content attribute.
                 // Step 2.2. If parsed is a valid CSS 'color-scheme' property value,
                 // then return parsed.
-                // TODO: Allow for more different themes than the ones that embedders can set
-                if content.eq_ignore_ascii_case("dark") {
-                    Some(Theme::Dark)
-                } else if content.eq_ignore_ascii_case("light") {
-                    Some(Theme::Light)
-                } else {
-                    // Step 3. Return null.
-                    None
-                }
+                // Step 3. Return null.
+                Parser::new(&content)
+                    .parse_entirely(|input| ColorScheme::parse(&context, input))
+                    .ok()
             });
 
-        doc.set_theme(new_theme);
+        doc.set_color_scheme(cx.no_gc(), color_scheme);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#attr-meta-http-equiv-content-security-policy>

@@ -37,6 +37,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+H (Cmd+Y on macOS) | History |
 | Ctrl+D | Bookmark the page, or remove its bookmark |
 | Ctrl+Shift+O | Bookmarks |
+| Ctrl+Comma | Settings |
 | Ctrl+S | Save the page or the PDF |
 | Ctrl+P | Print the page or the PDF |
 | F11 | Full screen |
@@ -44,7 +45,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Alt+Left, Alt+Right | Back and forward |
 | Ctrl+Shift+L | Show the vault's window |
 
-There are no settings yet.
+The settings have the colors, the size of pages, the search engine, what comes back at the start, whether the history is kept, and the websites that can show ads.
 
 ## Security defaults
 
@@ -61,7 +62,7 @@ There are no settings yet.
 - Connections use post-quantum encryption (ML-KEM together with an older method) with every website that supports it, so that nobody can record them now and read them with a quantum computer later. Websites still prove who they are with older signatures.
 - Only the browser itself draws the tabs and the address, and what you type there never reaches a page.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk. Only the vault keeps sign-ins longer, encrypted.
-- The history, the bookmarks and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept.
+- The history, the bookmarks, the settings and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept.
 - Page processes end with the browser, even if it crashes.
 
 ## Build and run

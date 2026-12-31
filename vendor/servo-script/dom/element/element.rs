@@ -141,6 +141,7 @@ use crate::dom::html::form_controls::htmlinputelement::HTMLInputElement;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbodyelement::HTMLBodyElement;
+use crate::dom::html::htmlhtmlelement::HTMLHtmlElement;
 use crate::dom::html::htmlbuttonelement::HTMLButtonElement;
 use crate::dom::html::htmlcollection::HTMLCollection;
 use crate::dom::html::htmlelement::{HTMLElement, PopoverState};
@@ -1356,6 +1357,13 @@ impl<'dom> LayoutDom<'dom, Element> {
             push(PropertyDeclaration::XLang(specified::XLang(Atom::from(
                 lang.to_owned(),
             ))));
+        }
+
+        // <https://html.spec.whatwg.org/multipage/#meta-color-scheme>
+        if self.is::<HTMLHtmlElement>() &&
+            let Some(color_scheme) = document.color_scheme_for_layout()
+        {
+            push(PropertyDeclaration::ColorScheme(color_scheme));
         }
 
         let bgcolor = if let Some(this) = self.downcast::<HTMLBodyElement>() {

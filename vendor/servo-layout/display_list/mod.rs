@@ -30,6 +30,7 @@ use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
+use style::device::Device;
 use style::dom::OpaqueNode;
 use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
@@ -42,6 +43,8 @@ use style::values::computed::{
 use style::values::generics::NonNegative;
 use style::values::generics::color::ColorOrAuto;
 use style::values::generics::rect::Rect as StyleRect;
+use style::queries::values::PrefersColorScheme;
+use style::values::specified::color::ColorSchemeFlags;
 use style::values::specified::text::TextDecorationLine;
 use style_traits::{CSSPixel as StyloCSSPixel, DevicePixel as StyloDevicePixel};
 use webrender_api::units::{
@@ -101,6 +104,14 @@ const INSERTION_POINT_LOGICAL_WIDTH: Au = Au(AU_PER_PX);
 static UNFOCUSED_SELECTION_COLOR: LazyLock<AbsoluteColor> =
     LazyLock::new(|| AbsoluteColor::srgb_legacy(200, 200, 200, 1.0));
 
+/// The same as the system color `Canvas` when it's dark.
+const DARK_CANVAS: wr::ColorF = wr::ColorF {
+    r: 30. / 255.,
+    g: 30. / 255.,
+    b: 30. / 255.,
+    a: 1.,
+};
+
 pub(crate) struct DisplayListBuilder<'a> {
     /// The [`FragmentTree`] that we are building a display list for.
     fragment_tree: &'a FragmentTree,
@@ -137,6 +148,9 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// The device pixel ratio used for this `Document`'s display list.
     device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
+
+    /// The person wants dark pages, if a page has both.
+    prefers_dark: bool,
 
     /// Handler for all Paint Timings
     paint_timing_handler: &'a mut PaintTimingHandler,
@@ -216,7 +230,7 @@ impl DisplayListBuilder<'_> {
         stacking_context_tree: &mut StackingContextTree,
         fragment_tree: &FragmentTree,
         image_resolver: Arc<ImageResolver>,
-        device_pixel_ratio: Scale<f32, StyloCSSPixel, StyloDevicePixel>,
+        device: &Device,
         highlighted_dom_node: Option<OpaqueNode>,
         debug: &DiagnosticsLogging,
         paint_timing_handler: &mut PaintTimingHandler,
@@ -266,7 +280,8 @@ impl DisplayListBuilder<'_> {
             paint_body_background: true,
             clip_map: Default::default(),
             image_resolver,
-            device_pixel_ratio,
+            device_pixel_ratio: device.device_pixel_ratio(),
+            prefers_dark: device.color_scheme() == PrefersColorScheme::Dark,
             paint_timing_handler,
             reflow_statistics,
             largest_contentful_paint_enabled: pref!(largest_contentful_paint_enabled),
@@ -1103,12 +1118,6 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             }
         };
 
-        // This can happen if the root fragment does not have a `<body>` child (either because it is
-        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
-        if source_style.background_is_transparent() {
-            return;
-        }
-
         // The painting area is theoretically the infinite 2D plane,
         // but we need a rectangle with finite coordinates.
         //
@@ -1120,6 +1129,21 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .initial_containing_block
             .union(&self.fragment_tree.scrollable_overflow())
             .to_webrender();
+
+        // Text is light by itself on a page that wants to be dark, so what is behind it has to be
+        // dark too: <https://drafts.csswg.org/css-color-adjust/#color-scheme-effect>.
+        let color_scheme = fragment.style().get_inherited_ui().color_scheme.bits;
+        let has_light = color_scheme.contains(ColorSchemeFlags::LIGHT);
+        if color_scheme.contains(ColorSchemeFlags::DARK) && (self.prefers_dark || !has_light) {
+            let common = self.common_properties(state, painting_area, &source_style);
+            self.wr().push_rect(&common, painting_area, DARK_CANVAS);
+        }
+
+        // This can happen if the root fragment does not have a `<body>` child (either because it is
+        // `display: none` or `display: contents`) or if the `<body>`'s background is transparent.
+        if source_style.background_is_transparent() {
+            return;
+        }
 
         let background_color =
             source_style.resolve_color(&source_style.get_background().background_color);

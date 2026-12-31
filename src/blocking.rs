@@ -33,7 +33,7 @@ pub struct Blocking {
 #[derive(Default)]
 struct State {
     /// The sites where the person turned blocking off, by the address of the main page.
-    off: BTreeSet<Host>,
+    off: BTreeSet<String>,
     /// How many requests were blocked in each tab. Closed tabs stay here, with a few bytes each.
     counts: BTreeMap<WebViewId, u32>,
 }
@@ -65,18 +65,13 @@ impl Blocking {
         (!state.off.contains(&site)).then(|| state.counts.get(&tab).copied().unwrap_or(0))
     }
 
-    /// Turns blocking on or off for the site of this page, until the browser closes.
-    pub fn switch(&self, page: &Url) {
-        if let Some(site) = site(page) {
-            let off = &mut self.state().off;
-            if !off.remove(&site) {
-                off.insert(site);
-            }
-        }
+    /// Turns blocking off for these sites, and on for all others.
+    pub fn set_off(&self, sites: BTreeSet<String>) {
+        self.state().off = sites;
     }
 
     fn is_off(&self, top_site: Option<&Host>) -> bool {
-        top_site.is_some_and(|site| self.state().off.contains(site))
+        top_site.is_some_and(|site| self.state().off.contains(&site.to_string()))
     }
 
     fn is_unwanted(&self, load: &Load) -> bool {
@@ -175,11 +170,11 @@ fn start_of(url: &Url) -> &str {
 }
 
 /// As the checkpoint knows it from the address of the main page.
-fn site(page: &Url) -> Option<Host> {
+pub fn site(page: &Url) -> Option<String> {
     match page.host()?.to_owned() {
         _ if !matches!(page.scheme(), "http" | "https") => None,
-        Host::Domain(domain) => Some(Host::Domain(reg_suffix(&domain).to_owned())),
-        address => Some(address),
+        Host::Domain(domain) => Some(reg_suffix(&domain).to_owned()),
+        address => Some(address.to_string()),
     }
 }
 
@@ -342,7 +337,7 @@ mod tests {
         assert!(BLOCKING.blocks(&load));
         assert_eq!(BLOCKING.count(tab, &page), Some(1));
 
-        BLOCKING.switch(&page);
+        BLOCKING.set_off(["turned-off.co.uk".into()].into());
         assert_eq!(BLOCKING.count(tab, &page), None);
         assert!(!BLOCKING.blocks(&load));
         assert!(BLOCKING.style(Some(&site), &page, None).rules.is_empty());
@@ -351,7 +346,7 @@ mod tests {
             ..load
         };
         assert!(BLOCKING.hidden_fields(&video).is_empty());
-        BLOCKING.switch(&page);
+        BLOCKING.set_off(BTreeSet::new());
         assert!(BLOCKING.blocks(&load));
         assert_eq!(BLOCKING.count(tab, &page), Some(2));
     }

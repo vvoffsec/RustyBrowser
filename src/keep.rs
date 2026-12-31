@@ -37,13 +37,14 @@ const LARGEST: u64 = 256 * 1024 * 1024;
 const MOST_OLD: usize = 9;
 
 /// One file for each of these.
-const NAMES: [&str; 3] = ["history", "bookmarks", "tabs"];
+const NAMES: [&str; 4] = ["history", "bookmarks", "tabs", "settings"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Name {
     History,
     Bookmarks,
     Tabs,
+    Settings,
 }
 
 /// What was in the files, each piece as it was added.
@@ -80,7 +81,7 @@ impl Keeper {
                             Order::End => break,
                         };
                         if let Err(error) = result {
-                            eprintln!("Couldn't write the history or the bookmarks: {error}");
+                            eprintln!("Couldn't write what the browser keeps: {error}");
                         }
                     }
                 }
