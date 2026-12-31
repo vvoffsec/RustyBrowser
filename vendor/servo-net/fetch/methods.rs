@@ -29,7 +29,7 @@ use net_traits::request::{
     Request, RequestBody, RequestId, RequestMode, ResponseTainting, UpgradeInsecureNavigations,
     is_cors_safelisted_method, is_cors_safelisted_request_header,
 };
-use net_traits::response::{Response, ResponseBody, ResponseType, TerminationReason};
+use net_traits::response::{Response, ResponseBody, ResponseType};
 use net_traits::{
     FetchTaskTarget, NetworkError, ReferrerPolicy, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType, WebSocketDomAction,
@@ -43,7 +43,10 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
-use tokio::sync::mpsc::{UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender};
+use tokio::sync::mpsc::{
+    UnboundedReceiver as TokioReceiver, UnboundedSender as TokioSender,
+    unbounded_channel as unbounded,
+};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::sleep;
 
@@ -59,6 +62,7 @@ use crate::fetch::fetch_params::{
 };
 use crate::fetch::headers::clean_content_type;
 use crate::filemanager_thread::FileManager;
+use crate::http_cache::ArrivingBody;
 use crate::http_loader::{
     HttpState, MOST_ON_THE_WAY, determine_requests_referrer, http_fetch, set_default_accept,
 };
@@ -870,22 +874,38 @@ pub async fn main_fetch(
     }
 
     // Step 19. If response is not a network error and any of the following returns blocked
-    let mut response_loaded = false;
+    let mut _size_of_body = None;
     if !response.is_network_error() &&
-        let Some(mut check) = IntegrityCheck::new(&request.integrity_metadata)
+        let Some(check) = IntegrityCheck::new(&request.integrity_metadata)
     {
+        let mut held = HeldBody {
+            check,
+            chunks: vec![],
+            size: context.state.http_cache.start_body(request),
+        };
         let is_eligible = is_eligible_for_integrity_validation(&response);
         if is_eligible {
             // Step 19.1.
-            let check = &mut check;
-            wait_for_response(request, &mut response, target, done_chan, context, Some(check))
-                .await;
-            response_loaded = true;
+            let held = Some(&mut held);
+            wait_for_response(request, &mut response, target, done_chan, context, held).await;
         }
 
         // Step 19.2.
-        if !is_eligible || response.termination_reason.is_none() && !check.is_valid() {
-            response = Response::network_error(NetworkError::SubresourceIntegrity);
+        let is_right = is_eligible && held.check.is_valid();
+        let error = response.get_network_error().cloned();
+        if let Some(error) =
+            error.or_else(|| (!is_right).then_some(NetworkError::SubresourceIntegrity))
+        {
+            response = Response::network_error(error);
+        } else {
+            // From here on, it's as if the body arrived only now.
+            let (sender, receiver) = unbounded();
+            for chunk in held.chunks {
+                let _ = sender.send(Data::Payload(chunk, None));
+            }
+            let _ = sender.send(Data::Done);
+            *done_chan = Some((sender, receiver));
+            _size_of_body = Some(held.size);
         }
     }
 
@@ -899,9 +919,7 @@ pub async fn main_fetch(
         // process_response is not supposed to be used
         // by sync fetch, but we overload it here for simplicity
         target.process_response(request, &response);
-        if !response_loaded {
-            wait_for_response(request, &mut response, target, done_chan, context, None).await;
-        }
+        wait_for_response(request, &mut response, target, done_chan, context, None).await;
         // overloaded similarly to process_response
         target.process_response_eof(request, &response);
         return response;
@@ -923,9 +941,7 @@ pub async fn main_fetch(
     send_security_info_to_devtools(request, context, &response);
 
     // Step 23.
-    if !response_loaded {
-        wait_for_response(request, &mut response, target, done_chan, context, None).await;
-    }
+    wait_for_response(request, &mut response, target, done_chan, context, None).await;
 
     // Step 24.
     target.process_response_eof(request, &response);
@@ -939,13 +955,20 @@ pub async fn main_fetch(
     response
 }
 
+/// A body that nobody gets before its hash is known to be right.
+struct HeldBody<'a> {
+    check: IntegrityCheck<'a>,
+    chunks: Vec<Bytes>,
+    size: ArrivingBody,
+}
+
 async fn wait_for_response(
     request: &Request,
     response: &mut Response,
     target: Target<'_>,
     done_chan: &mut DoneChannel,
     context: &FetchContext,
-    mut check: Option<&mut IntegrityCheck<'_>>,
+    mut held: Option<&mut HeldBody<'_>>,
 ) {
     if let Some(ref mut ch) = *done_chan {
         #[cfg(feature = "devtools")]
@@ -956,15 +979,26 @@ async fn wait_for_response(
         loop {
             match ch.1.recv().await {
                 Some(Data::ContentLength(length)) => {
-                    target.process_response_length_hint(request, length);
+                    // This comes after the head too.
+                    if held.is_none() {
+                        target.process_response_length_hint(request, length);
+                    }
                 },
                 Some(Data::Payload(bytes, _space)) => {
-                    if let Some(check) = check.as_mut() {
-                        check.update(&bytes);
-                    }
                     #[cfg(feature = "devtools")]
                     if let Some(body) = devtools_body.as_mut() {
                         body.append_chunk(&bytes);
+                    }
+                    if let Some(held) = held.as_mut() {
+                        // shortcut: a file that is too large for what may be on its way fails as if
+                        // its hash was wrong, check it in the page's process when pages need such.
+                        if !held.size.grow(bytes.len()) {
+                            response.set_network_error(NetworkError::SubresourceIntegrity);
+                            break;
+                        }
+                        held.check.update(&bytes);
+                        held.chunks.push(bytes);
+                        continue;
                     }
                     target.process_response_chunk(request, bytes);
                     // The channel takes everything at once, and is given up when too much waits in it.
@@ -974,9 +1008,6 @@ async fn wait_for_response(
                     }
                 },
                 Some(Data::Error(network_error)) => {
-                    if network_error == NetworkError::DecompressionError {
-                        response.termination_reason = Some(TerminationReason::Fatal);
-                    }
                     response.set_network_error(network_error);
 
                     break;
@@ -1002,13 +1033,16 @@ async fn wait_for_response(
     } else {
         match *response.actual_response().body.lock() {
             ResponseBody::Done(ref vec) if !vec.is_empty() => {
-                if let Some(check) = check.as_mut() {
-                    check.update(vec);
-                }
                 // in case there was no channel to wait for, the body was
                 // obtained synchronously via scheme_fetch for data/file/about/etc
                 // We should still send the body across as a chunk
-                target.process_response_chunk(request, Bytes::copy_from_slice(vec));
+                let bytes = Bytes::copy_from_slice(vec);
+                if let Some(held) = held.as_mut() {
+                    held.check.update(&bytes);
+                    held.chunks.push(bytes);
+                } else {
+                    target.process_response_chunk(request, bytes);
+                }
                 #[cfg(feature = "devtools")]
                 if context.devtools_chan.is_some() {
                     // Now that we've replayed the entire cached body,

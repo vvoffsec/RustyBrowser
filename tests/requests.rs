@@ -202,6 +202,8 @@ fn start(request: RequestBuilder) -> Receiver<Answer> {
     let mut answer = Answer::default();
     let callback = move |message| match message {
         FetchResponseMsg::ProcessResponse(_, Ok(metadata)) => {
+            // The checkpoint throws away what comes before the head.
+            answer.length = 0;
             let headers = metadata.metadata().headers.clone();
             answer.headers = headers.map(|headers| headers.into_inner()).unwrap();
             let tls = metadata.metadata().tls_security_info.as_ref();
@@ -1478,6 +1480,8 @@ fn a_site_only_has_its_share_of_the_web_cache() {
 
 /// The right hash for an answer of 40 MB from [`send_large`].
 const HASH: &str = "sha256-of3k0gHJGogHAPIq2z3lzxfT5z2wwAL9fLxyGxdXH2Y=";
+/// The one for 10 bytes.
+const HASH_OF_SMALL: &str = "sha256-vyy1imj2hNlaO3jvj2Ycmk5bCegsyPnMiMzpBSjK6yc=";
 
 #[test]
 fn a_site_cannot_keep_very_much_that_is_still_arriving() {
@@ -1493,16 +1497,8 @@ fn a_site_cannot_keep_very_much_that_is_still_arriving() {
             }
         })
     });
-    let start_all = || {
-        ["1", "2", "3", "4"].map(|path| {
-            start(
-                get(port, path, "http://many.example")
-                    .mode(RequestMode::CorsMode)
-                    .credentials_mode(CredentialsMode::Omit)
-                    .integrity_metadata(HASH.to_owned()),
-            )
-        })
-    };
+    let start_all =
+        || ["1", "2", "3", "4"].map(|path| start(get(port, path, "http://many.example")));
     let first = start_all();
     servers.wait_for(4);
     let second = start_all();
@@ -1510,7 +1506,6 @@ fn a_site_cannot_keep_very_much_that_is_still_arriving() {
     // The others wait for what is kept.
     assert_eq!(asked.load(Ordering::Relaxed), 5);
     drop(servers);
-    // What isn't kept is still checked.
     for answer in first.into_iter().chain(second) {
         assert!(answer.recv_timeout(LONG).unwrap().is_ok);
     }
@@ -1531,7 +1526,8 @@ fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
     let (port, _requests) = serve_with(move |head, connection| {
         if head[0].contains("last") {
             number.fetch_add(1, Ordering::Relaxed);
-            return send_large(connection, 40 * MB, || {});
+            let is_small = head[0].contains("small");
+            return send_large(connection, if is_small { 10 } else { 40 * MB }, || {});
         }
         send_large(connection, 42 * MB, &wait)
     });
@@ -1544,26 +1540,30 @@ fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
             ))
         })
         .collect();
-    let last = |hash: &str| {
+    let last = |path: &str, hash: &str| {
         send(
-            get(port, "last", "http://last.example")
+            get(port, path, "http://last.example")
                 .mode(RequestMode::CorsMode)
                 .credentials_mode(CredentialsMode::Omit)
                 .integrity_metadata(hash.to_owned()),
         )
     };
     servers.wait_for(24);
-    // It isn't kept, but still checked.
-    let is_right = [last(HASH), last(HASH), last(&HASH.replace("of3k", "gf3k"))];
+    // Nobody gets what can't be kept until its hash is known. There's always room for a little.
+    let is_right = [
+        last("last", HASH),
+        last("last-small", HASH_OF_SMALL),
+        last("last-small", HASH),
+    ];
     let while_full = asked.swap(0, Ordering::Relaxed);
     drop(servers);
     for answer in answers {
         assert!(answer.recv_timeout(LONG).unwrap().is_ok);
     }
-    assert_eq!((is_right, while_full), ([true, true, false], 3));
+    assert_eq!((is_right, while_full), ([false, true, false], 2));
     // There's room again.
     std::thread::sleep(Duration::from_millis(100));
-    assert!(last(HASH) && last(HASH));
+    assert!(last("last", HASH) && last("last", HASH));
     assert_eq!(asked.load(Ordering::Relaxed), 1);
 }
 
@@ -1647,6 +1647,41 @@ fn an_answer_that_is_still_good_can_still_be_arriving() {
     for answer in [file(), first] {
         let answer = answer.recv_timeout(LONG).unwrap();
         assert_eq!((answer.is_ok, answer.length), (true, 8));
+    }
+}
+
+/// Each of the wrong ones starts with the right text.
+#[test]
+fn a_body_with_a_hash_comes_after_its_head_or_not_at_all() {
+    let (port, _requests) = serve_with(|head, connection| {
+        let headers = "HTTP/1.1 200 OK\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n";
+        if head[0].contains("damaged") {
+            write!(connection, "{headers}Content-Encoding: gzip\r\n\r\n")?;
+            connection.write_all(b"\x1f\x8b\x08\0\0\0\0\0\0\xff")?;
+            // A part that isn't compressed, and one of a kind that doesn't exist.
+            connection.write_all(b"\0\x04\0\xfb\xfftext\xff")?;
+        } else if head[0].contains("broken-off") {
+            write!(connection, "{headers}Content-Length: 9\r\n\r\ntext")?;
+        } else if head[0].contains("longer") {
+            write!(connection, "{headers}Content-Length: 5\r\n\r\ntexts")?;
+        } else {
+            write!(connection, "{headers}Content-Length: 4\r\n\r\ntext")?;
+        }
+        Err(io::ErrorKind::ConnectionAborted.into())
+    });
+    for (path, expected) in [
+        ("right", (true, 4)),
+        ("longer", (false, 0)),
+        ("broken-off", (false, 0)),
+        ("damaged", (false, 0)),
+    ] {
+        let hash = "sha256-mC2ePrmW9VnmM/TRlN7zdh2Qn1o7ZH0ahR/q1nwyydE=".to_owned();
+        let request = get(port, path, SITE)
+            .mode(RequestMode::CorsMode)
+            .credentials_mode(CredentialsMode::Omit)
+            .integrity_metadata(hash);
+        let answer = start(request).recv_timeout(LONG).unwrap();
+        assert_eq!((answer.is_ok, answer.length), expected, "{path}");
     }
 }
 

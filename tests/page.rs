@@ -5384,6 +5384,65 @@ fn a_damaged_answer_does_not_end_the_page() {
     assert_eq!(said, ["refused", "cancelled", "alive"]);
 }
 
+/// Nobody gets such a file before all of it has arrived, and its head comes first even then.
+#[test]
+#[ignore = "opens a browser window"]
+fn files_with_the_right_hash_arrive() {
+    let said = say_in_order(
+        "integrity",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+                const ran = [];
+                const done = (name) => () => ran.push(`${name}-loaded`);
+                const failed = (name) => () => ran.push(`${name}-refused`);</script>
+                <script src="/right" onload="done('right')()" integrity="sha256-QYlyat4FQbVxdUOfHCd8iQgZKooHZ4ReIrGHRAIz+yw="></script>
+                <script src="/wrong" onerror="failed('wrong')()" integrity="sha256-QYlyat4FQbVxdUOfHCd8iQgZKooHZ4ReIrGHRAIz+yw="></script>
+                <script src="NEAR/right" onerror="failed('other-origin')()" integrity="sha256-QYlyat4FQbVxdUOfHCd8iQgZKooHZ4ReIrGHRAIz+yw="></script>
+                <script src="/early-kept" integrity="sha256-kaCFm3NUpUn1BXWdtYOJWOZwFRJK1epLoSx39yO4hDA="></script>
+                <script type="module" src="/right" integrity="sha256-QYlyat4FQbVxdUOfHCd8iQgZKooHZ4ReIrGHRAIz+yw="></script>
+                <link rel="stylesheet" href="/style" integrity="sha256-iApWoo5C8ay61ZwEIztgs/jDm6buEZy9WDH1vegNqmk=">
+                <script>onload = async () => {
+                    // The cache still has this one.
+                    const again = document.createElement("script");
+                    again.integrity = "sha256-kaCFm3NUpUn1BXWdtYOJWOZwFRJK1epLoSx39yO4hDA=";
+                    again.src = "/early-kept";
+                    await new Promise((done) => { again.onload = done; document.head.append(again); });
+                    say(ran.join());
+                    say(getComputedStyle(document.body).color.replaceAll(" ", ""));
+                    const load = (integrity) => fetch("/text", { integrity }).then((answer) => answer.text());
+                    say(await load("sha256-mC2ePrmW9VnmM/TRlN7zdh2Qn1o7ZH0ahR/q1nwyydE="));
+                    say(await load("sha256-iApWoo5C8ay61ZwEIztgs/jDm6buEZy9WDH1vegNqmk=").catch(() => "refused"));
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/right",
+                "Content-Type: text/javascript",
+                "ran.push(\"right\");PAUSE\nran.push(\"still-right\");",
+            ),
+            (
+                "/wrong",
+                "Content-Type: text/javascript",
+                "ran.push(\"wrong\");",
+            ),
+            (
+                "/early-kept",
+                "Content-Type: text/javascript\r\nCache-Control: max-age=600",
+                "ran.push(\"kept\");",
+            ),
+            ("/style", "Content-Type: text/css", "body { color: lime }"),
+            ("/text", "Content-Type: text/plain", "text"),
+        ],
+    );
+    let ran = "right,still-right,right-loaded,wrong-refused,other-origin-refused,kept,\
+               right,still-right,kept";
+    let once = "early-kept from ";
+    assert_eq!(said, [once, ran, "rgb(0,255,0)", "text", "refused"]);
+}
+
 /// Some pages of Apple log an element that contains itself, and then try a selector that isn't valid.
 #[test]
 #[ignore = "opens a browser window"]
