@@ -7,6 +7,7 @@ use std::rc::Rc;
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
 use log::{debug, error, warn};
+use net::passwords::remove_from_address;
 use paint_api::{CompositionPipeline, PaintMessage, PaintProxy};
 use rustc_hash::FxHashSet;
 use script_traits::{
@@ -102,7 +103,7 @@ pub struct Pipeline {
 impl Pipeline {
     /// Possibly starts a script thread, in a new process if requested.
     pub(crate) fn spawn<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory>(
-        new_pipeline_info: NewPipelineInfo,
+        mut new_pipeline_info: NewPipelineInfo,
         event_loop: Rc<EventLoop>,
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
@@ -111,6 +112,8 @@ impl Pipeline {
             new_pipeline_info.new_pipeline_id,
             &new_pipeline_info.load_data,
         );
+        // Only the network gets a password that is part of the address.
+        remove_from_address(&mut new_pipeline_info.load_data.url);
         // The rules of the page that started this load can say something about it. The new page's
         // process doesn't need them, because the checkpoint puts them into the request.
         let mut sent = new_pipeline_info.clone();

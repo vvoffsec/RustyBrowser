@@ -16,17 +16,15 @@ use content_security_policy::percent_encoding::{AsciiSet, CONTROLS, utf8_percent
 use devtools_traits::HttpResponseBody as DevtoolsHttpResponseBody;
 use embedder_traits::{AuthenticationResponse, GenericEmbedderProxy};
 use futures::{TryFutureExt, TryStreamExt, future, stream};
-use headers::authorization::Basic;
 use headers::{
     AccessControlAllowCredentials, AccessControlAllowHeaders, AccessControlAllowMethods,
-    AccessControlMaxAge, AccessControlRequestMethod, Authorization, CacheControl, ContentLength,
+    AccessControlMaxAge, AccessControlRequestMethod, CacheControl, ContentLength,
     HeaderMapExt, IfModifiedSince, LastModified, Pragma, Referer, StrictTransportSecurity,
     UserAgent,
 };
 use http::header::{
     self, ACCEPT, ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_REQUEST_HEADERS, AUTHORIZATION,
     CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE, HeaderValue, RANGE,
-    WWW_AUTHENTICATE,
 };
 use http::{HeaderMap, Method, Request as HyperRequest, StatusCode};
 use http_body_util::combinators::BoxBody;
@@ -103,10 +101,10 @@ use crate::fetch::headers::{
 use crate::fetch::methods::{Data, DoneChannel, FetchContext, Target, fetch, main_fetch};
 use crate::hsts::HstsList;
 use crate::http_cache::{
-    ArrivingBody, CacheKey, CachedResourcesOrGuard, HttpCache, ValidationStatus,
+    ArrivingBody, CacheKey, CachePartition, CachedResourcesOrGuard, HttpCache, ValidationStatus,
     construct_response, refresh, size_of_headers,
 };
-use crate::resource_thread::AuthCache;
+use crate::passwords::{self, Passwords};
 use crate::sign_ins::settle;
 use crate::websocket_loader::start_websocket;
 
@@ -131,7 +129,7 @@ pub struct HttpState {
     pub hsts_list: RwLock<HstsList>,
     pub cookie_jar: StdArc<RwLock<CookieStorage>>,
     pub http_cache: HttpCache,
-    pub auth_cache: RwLock<AuthCache>,
+    pub passwords: RwLock<Passwords>,
     pub cors_cache: CorsCache,
     pub history_states: RwLock<FxHashMap<HistoryStateId, Vec<u8>>>,
     pub clients: ServoClients,
@@ -151,11 +149,6 @@ impl HttpState {
                 path: path!["hsts-list", suffix],
                 kind: ReportKind::ExplicitJemallocHeapSize,
                 size: self.hsts_list.read().size_of(ops),
-            },
-            Report {
-                path: path!["auth cache", suffix],
-                kind: ReportKind::ExplicitJemallocHeapSize,
-                size: self.auth_cache.read().size_of(ops),
             },
             Report {
                 path: path!["cookie storage", suffix],
@@ -450,23 +443,6 @@ fn build_tls_security_info(handshake: &TlsHandshakeInfo, hsts_enabled: bool) -> 
     }
 }
 
-fn auth_from_cache(
-    auth_cache: &RwLock<AuthCache>,
-    origin: &ImmutableOrigin,
-) -> Option<Authorization<Basic>> {
-    if let Some(auth_entry) = auth_cache
-        .read()
-        .entries
-        .get(origin.ascii_serialization().as_ref())
-    {
-        let user_name = &auth_entry.user_name;
-        let password = &auth_entry.password;
-        Some(Authorization::basic(user_name, password))
-    } else {
-        None
-    }
-}
-
 /// Messages from the IPC route to the connection,
 /// used to fill the body with bytes coming-in over IPC.
 /// If they end without [`BodyChunk::Done`], a part of the body may be missing.
@@ -618,8 +594,7 @@ async fn obtain_response(
 
     // The user name and the password only go into the `Authorization` header.
     let mut url_to_send = url.clone();
-    let _ = url_to_send.as_mut_url().set_username("");
-    let _ = url_to_send.as_mut_url().set_password(None);
+    passwords::remove_from_address(&mut url_to_send);
     // https://url.spec.whatwg.org/#percent-encoded-bytes
     let encoded_url = utf8_percent_encode(url_to_send.as_str(), FRAGMENT).to_string();
 
@@ -1411,6 +1386,14 @@ async fn http_network_or_cache_fetch(
     done_chan: &mut DoneChannel,
     context: &FetchContext,
 ) -> Response {
+    let request = &mut fetch_params.request;
+    let from_address =
+        passwords::from_address(&request.current_url()).filter(|_| request.use_url_credentials);
+    // Everything in a page can read the page's own address.
+    if request.mode == RequestMode::Navigate {
+        passwords::remove_from_address(request.current_url_mut());
+    }
+
     // Step 2. Let httpFetchParams be null.
     let http_fetch_params: &mut FetchParams;
     let mut fetch_params_copy: FetchParams;
@@ -1625,33 +1608,17 @@ async fn http_network_or_cache_fetch(
         );
         // Substep 2
         if !http_request.headers.contains_key(header::AUTHORIZATION) {
-            // Substep 3
-            let mut authorization_value = None;
-
-            // Substep 4
-            if let Some(basic) = auth_from_cache(&context.state.auth_cache, &current_url.origin()) &&
-                (!http_request.use_url_credentials || !has_credentials(&current_url))
+            // Substeps 3 to 6. After status 401, the request has the header already.
+            let partition = CachePartition::new(http_request);
+            let passwords = context.state.passwords.read();
+            if from_address.is_none() &&
+                let Some(answer) = passwords.newest(&partition, &current_url.origin())
             {
-                authorization_value = Some(basic);
-            }
-
-            // Substep 5
-            if authentication_fetch_flag &&
-                authorization_value.is_none() &&
-                has_credentials(&current_url)
-            {
-                authorization_value = Some(Authorization::basic(
-                    current_url.username(),
-                    current_url.password().unwrap_or(""),
-                ));
-            }
-
-            // Substep 6
-            if let Some(basic) = authorization_value {
-                http_request.headers.typed_insert(basic);
+                http_request.headers.insert(AUTHORIZATION, answer);
             }
         }
     }
+    let tried = http_request.headers.get(AUTHORIZATION).cloned();
 
     // TODO(#33616) Step 8.22 If there’s a proxy-authentication entry, use it as appropriate.
     let should_wait = {
@@ -1843,7 +1810,9 @@ async fn http_network_or_cache_fetch(
     if response.status.try_code() == Some(StatusCode::UNAUTHORIZED) &&
         !cors_flag &&
         include_credentials &&
-        response.headers.contains_key(WWW_AUTHENTICATE)
+        // Neither the second try below nor a page's own header gets another one.
+        !fetch_params.request.headers.contains_key(AUTHORIZATION) &&
+        let Some(challenge) = passwords::challenge(&response.headers)
     {
         // TODO: Step 14.1 Spec says requires testing on multiple WWW-Authenticate headers
 
@@ -1859,51 +1828,69 @@ async fn http_network_or_cache_fetch(
             return Response::network_error(NetworkError::ConnectionFailure);
         }
 
+        let partition = CachePartition::new(&fetch_params.request);
+        let origin = fetch_params.request.current_url().origin();
         // Step 14.3 If request’s use-URL-credentials flag is unset or isAuthenticationFetch is true, then:
-        if !request.use_url_credentials || authentication_fetch_flag {
-            let Some(credentials) = context
+        // The ones in the address and the ones from before can both be wrong, or for another area
+        // of the server.
+        let mut known = [
+            from_address,
+            context
                 .state
-                .request_authentication(request, &response)
-                .await
-            else {
-                return response;
+                .passwords
+                .read()
+                .for_challenge(&partition, &origin, &challenge)
+                .filter(|known| Some(known) != tried.as_ref()),
+        ]
+        .into_iter()
+        .flatten();
+        loop {
+            let answer = match known.next() {
+                Some(answer) => answer,
+                None => {
+                    let asked = context
+                        .state
+                        .request_authentication(&fetch_params.request, &response)
+                        .await;
+                    let Some(asked) = asked else {
+                        return response;
+                    };
+                    passwords::answer(&asked.username, &asked.password)
+                },
             };
 
-            if let Err(err) = request
-                .current_url_mut()
-                .set_username(&credentials.username)
-            {
-                error!("error setting username for url: {:?}", err);
-                return response;
-            };
+            // Make sure this is set to None,
+            // since we're about to start a new `http_network_or_cache_fetch`.
+            *done_chan = None;
 
-            if let Err(err) = request
-                .current_url_mut()
-                .set_password(Some(&credentials.password))
-            {
-                error!("error setting password for url: {:?}", err);
-                return response;
-            };
+            // Step 14.2 (second half): the try before has used up the body.
+            if let Err(error) = extract_source(fetch_params.request.body.as_mut()) {
+                return Response::network_error(error);
+            }
+
+            // Step 14.4 Set response to the result of running HTTP-network-or-cache fetch given fetchParams and true.
+            let headers = &mut fetch_params.request.headers;
+            headers.insert(AUTHORIZATION, answer.clone());
+            response = http_network_or_cache_fetch(
+                fetch_params,
+                true, /* authentication flag */
+                cors_flag,
+                done_chan,
+                context,
+            )
+            .await;
+            // A redirect must not take it along.
+            fetch_params.request.headers.remove(AUTHORIZATION);
+            if response.is_network_error() {
+                break;
+            }
+            if response.status != StatusCode::UNAUTHORIZED {
+                // Step 17. If isAuthenticationFetch is true, then create an authentication entry for request and the given realm.
+                let mut passwords = context.state.passwords.write();
+                passwords.remember(partition, origin, challenge, answer);
+                break;
+            }
         }
-
-        // Make sure this is set to None,
-        // since we're about to start a new `http_network_or_cache_fetch`.
-        *done_chan = None;
-
-        // Step 14.2 (second half): the first try has used up the body.
-        if let Err(error) = extract_source(fetch_params.request.body.as_mut()) {
-            return Response::network_error(error);
-        }
-
-        // Step 14.4 Set response to the result of running HTTP-network-or-cache fetch given fetchParams and true.
-        response = http_network_or_cache_fetch(
-            fetch_params,
-            true, /* authentication flag */
-            cors_flag,
-            done_chan,
-            context,
-        )
-        .await;
     }
 
     // Step 15. If response’s status is 407, then:
@@ -1920,11 +1907,6 @@ async fn http_network_or_cache_fetch(
     // * isNewConnectionFetch is false
     // * request’s body is null, or request’s body is non-null and request’s body’s source is non-null
     // then: [..]
-
-    // Step 17. If isAuthenticationFetch is true, then create an authentication entry for request and the given realm.
-    if authentication_fetch_flag {
-        // TODO(#33616)
-    }
 
     // Step 18. Return response.
     response

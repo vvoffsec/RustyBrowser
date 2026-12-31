@@ -3407,7 +3407,11 @@ fn say_and_look<T>(
             });
             let status = if headers.contains("Location:") {
                 "302 Found"
-            } else if headers.contains("WWW-Authenticate:") {
+            } else if let Some((_, realm)) = headers.split_once("WWW-Authenticate: Basic realm=\"")
+                // The name of the area is also what opens it.
+                && header("authorization").and_then(|it| it.strip_prefix("Basic "))
+                    != realm.split('"').next()
+            {
                 "401 Unauthorized"
             } else if path.is_some_and(|path| path.starts_with("/nothing")) {
                 "204 No Content"
@@ -6939,6 +6943,63 @@ fn a_redirect_asks_for_no_password() {
         ],
     );
     assert_eq!(said, ["refused"]);
+}
+
+/// The page and what others put into it don't get to know the password, wherever it was typed. It
+/// opens the rest of the server without a question, also after another one was used there.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_does_not_know_the_password_that_opened_it() {
+    // "a:b" and "c:d@" in Base64.
+    const FIRST: &str = "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"YTpi\"";
+    const SECOND: &str = "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"YzpkQA==\"";
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            "<script>SAY onload = async () => { await say('end'); await wait(500); location = 'locked'; };</script>",
+        ),
+        (
+            "/locked",
+            FIRST,
+            r#"<a href="more">a</a><script>
+            onmessage = async ({ data }) => {
+                const known = [location.href, document.baseURI, document.links[0].href, data];
+                const { status } = await fetch("more");
+                sessionStorage.first = `${known.some(address => address.includes("@"))}-${status}`;
+                location = "OWN/other".replace("//", "//c:d%40@");
+            };</script>
+            <iframe sandbox="allow-scripts"
+                srcdoc="<script>parent.postMessage(document.baseURI, '*')</script>"></iframe>"#,
+        ),
+        ("/more", FIRST, ""),
+        (
+            "/other",
+            SECOND,
+            r#"<script>
+            (async () => {
+                const statuses = [];
+                for (const address of ["other", "more", "other"]) {
+                    statuses.push((await fetch(address)).status);
+                }
+                const { first } = sessionStorage;
+                document.title = `result: ${first} ${location.href.includes("@")}-${statuses}`;
+            })()</script>"#,
+        ),
+    ];
+    let (_, seen) = say_and_look("password", pages, |browser| {
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(2));
+        // A, Tab, B and Enter.
+        type_keys(browser, &[38, 23, 56, 36]);
+        titles.wait_for(|title| title.contains("result: "))
+    });
+    let last = seen.last().unwrap();
+    assert!(
+        last.contains("result: false-200 false-200,200,200"),
+        "{seen:?}"
+    );
 }
 
 /// The tab stays behind, and hears where the link was unless the link says that it shouldn't.

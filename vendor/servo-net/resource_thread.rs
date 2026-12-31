@@ -16,7 +16,6 @@ use cookie::Cookie;
 use embedder_traits::GenericEmbedderProxy;
 use hyper_serde::Serde;
 use log::{debug, trace};
-use malloc_size_of_derive::MallocSizeOf;
 use net_traits::blob_url_store::{BlobTokenCommunicator, parse_blob_url};
 use net_traits::filemanager_thread::FileTokenCheck;
 use net_traits::pub_domains::public_suffix_list_size_of;
@@ -39,7 +38,6 @@ use profile_traits::time::ProfilerChan;
 use rustc_hash::FxHashMap;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject;
-use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{
     self, CallbackSetter, GenericReceiver, GenericReceiverSet, GenericSelectionResult,
     GenericSender,
@@ -199,9 +197,6 @@ fn create_http_states(
     ignore_certificate_errors: bool,
     embedder_proxy: GenericEmbedderProxy<NetToEmbedderMsg>,
 ) -> (Arc<HttpState>, Arc<HttpState>) {
-    let auth_cache = config_dir
-        .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "auth_cache.json").ok())
-        .unwrap_or_default();
     let hsts_list = config_dir
         .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "hsts_list.json").ok())
         .unwrap_or_default();
@@ -213,7 +208,7 @@ fn create_http_states(
     let http_state = HttpState {
         hsts_list: RwLock::new(hsts_list),
         cookie_jar: sign_ins::keep(cookie_jar),
-        auth_cache: RwLock::new(auth_cache),
+        passwords: RwLock::default(),
         cors_cache: CorsCache::default(),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Public),
@@ -230,7 +225,7 @@ fn create_http_states(
     let private_http_state = HttpState {
         hsts_list: RwLock::new(HstsList::default()),
         cookie_jar: Arc::new(RwLock::new(CookieStorage::new(150))),
-        auth_cache: RwLock::new(AuthCache::default()),
+        passwords: RwLock::default(),
         cors_cache: CorsCache::default(),
         history_states: RwLock::new(FxHashMap::default()),
         http_cache: HttpCache::new(HttpCacheAssignment::Private),
@@ -650,8 +645,6 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::Exit(sender) => {
                 if let Some(ref config_dir) = self.config_dir {
-                    let auth_cache = http_state.auth_cache.read();
-                    servo_base::write_json_to_file(&*auth_cache, config_dir, "auth_cache.json");
                     let jar = http_state.cookie_jar.read();
                     servo_base::write_json_to_file(&*jar, config_dir, "cookie_jar.json");
                     let hsts = http_state.hsts_list.read();
@@ -676,27 +669,6 @@ impl ResourceChannelManager {
         }
         true
     }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
-pub struct AuthCacheEntry {
-    pub user_name: String,
-    pub password: String,
-}
-
-impl Default for AuthCache {
-    fn default() -> Self {
-        Self {
-            version: 1,
-            entries: HashMap::new(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
-pub struct AuthCache {
-    pub version: u32,
-    pub entries: HashMap<String, AuthCacheEntry>,
 }
 
 #[cfg(feature = "devtools")]

@@ -13,6 +13,7 @@ use content_security_policy::sandboxing_directive::{
 };
 use http::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_SECURITY_POLICY};
 use net::http_loader::extract_source;
+use net::passwords::remove_from_address;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::RequestPolicyContainer;
 use net_traits::request::{InsecureRequestsPolicy, Origin, RequestBuilder};
@@ -116,6 +117,8 @@ impl GivenLoads {
             .ok_or(NOT_GIVEN)?;
         load.fill_in(request)?;
         load.step = Step::Asked;
+        load.addresses.iter_mut().for_each(remove_from_address);
+        remove_from_address(&mut load.load_data.url);
         Ok(())
     }
 
@@ -323,6 +326,7 @@ mod tests {
 
     use http::HeaderValue;
     use http::header::{CONTENT_SECURITY_POLICY_REPORT_ONLY, CONTENT_TYPE, HeaderName};
+    use net_traits::request::{Referrer, RequestClient};
     use net_traits::{Metadata, ServoNamedGroup, TlsSecurityInfo};
     use rustls::NamedGroup;
     use servo_base::id::TEST_PIPELINE_ID;
@@ -403,6 +407,35 @@ mod tests {
             assert!(has_own_origin(&[(CONTENT_TYPE, unknown)]), "{unknown}");
         }
         assert!(has_own_origin(&[(RULES, "sandbox")]));
+    }
+
+    #[test]
+    fn only_the_network_gets_a_password_in_an_address() {
+        let loads = GivenLoads::default();
+        let address = ServoUrl::parse("https://a:b@a.example/").unwrap();
+        let load_data = LoadData::new_for_new_unrelated_webview(address.clone());
+        loads.give(TEST_PIPELINE_ID, &load_data);
+        let without_claim = UrlWithBlobClaim::from_url_without_having_claimed_blob;
+        let from_page = without_claim(ServoUrl::parse("https://a.example/").unwrap());
+        let mut request = RequestBuilder::new(None, from_page, Referrer::NoReferrer)
+            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .client(RequestClient {
+                preloaded_resources: Default::default(),
+                policy_container: Default::default(),
+                origin: Origin::Origin(address.origin()),
+                is_nested_browsing_context: false,
+                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
+                upgrade_insecure_navigations_set: Default::default(),
+                has_trustworthy_ancestor_origin: false,
+                network_partition_key: None,
+            });
+        assert_eq!(loads.start(&mut request), Ok(()));
+        assert_eq!(request.url.url(), address);
+        let loads = loads.loads();
+        let load = &loads.running[&TEST_PIPELINE_ID];
+        for left in load.addresses.iter().chain([&load.load_data.url]) {
+            assert_eq!(left.as_str(), "https://a.example/");
+        }
     }
 
     #[test]

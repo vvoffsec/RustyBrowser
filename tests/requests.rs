@@ -976,6 +976,21 @@ fn an_address_is_sent_without_its_user_name_and_password() {
 }
 
 #[test]
+fn a_password_is_only_used_for_the_site_that_it_was_typed_on() {
+    let (port, requests) = serve_securely();
+    for (login, site, expected) in [
+        ("a:x@", SITE, &[false, true][..]),
+        // It's known now, and nothing has to be asked for.
+        ("", SITE, &[true]),
+        ("", "http://b.example", &[false]),
+    ] {
+        assert!(send(secure_request(port, login, "locked", site)));
+        let has_password = requests.try_iter().map(|request| request.has_password);
+        assert_eq!(has_password.collect::<Vec<_>>(), expected, "{login} {site}");
+    }
+}
+
+#[test]
 fn a_body_that_breaks_off_does_not_look_whole_over_http2() {
     let (port, requests) = serve_securely();
     let (short, ..) = pieces(BodySource::Object, Some(3001), 1000, 3);
@@ -1868,7 +1883,11 @@ fn an_answer_ends_when_nobody_needs_it() {
         }
     });
     let ask = |path| get(port, path, SITE);
-    for request in [ask("moved"), ask("secret").use_url_credentials(true)] {
+    let mut secret = ask("secret").use_url_credentials(true);
+    let address = format!("http://a:b@127.0.0.1:{port}/secret");
+    secret.url =
+        UrlWithBlobClaim::from_url_without_having_claimed_blob(ServoUrl::parse(&address).unwrap());
+    for request in [ask("moved"), secret] {
         let answer = start(request).recv_timeout(QUICK).unwrap();
         assert_eq!((answer.is_ok, answer.length), (true, 4));
         closed.recv_timeout(QUICK).unwrap();

@@ -20,11 +20,9 @@ use async_tungstenite::tokio::{ConnectStream, client_async_tls_with_connector_an
 use async_tungstenite::{WebSocketSender, WebSocketStream};
 use bytes::Bytes;
 use futures::stream::StreamExt;
-use headers::{
-    Authorization, Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade,
-};
+use headers::{Connection, HeaderMapExt, SecWebsocketKey, SecWebsocketVersion, Upgrade};
 use http::HeaderMap;
-use http::header::{HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, HeaderName, HeaderValue};
 use log::{debug, trace, warn};
 use net_traits::request::{CacheMode, RedirectMode, RequestBuilder, RequestMode};
 use net_traits::{CookieSource, MessageData, WebSocketDomAction, WebSocketNetworkEvent};
@@ -47,8 +45,9 @@ use tungstenite::{ClientRequestBuilder, Message};
 use crate::async_runtime::spawn_task;
 use crate::connector::TlsConfig;
 use crate::hosts::replace_host;
-use crate::http_cache::{ArrivingBody, Owner};
+use crate::http_cache::{ArrivingBody, CachePartition, Owner};
 use crate::http_loader::{HttpState, LARGEST_PIECE, set_cookies_from_headers};
+use crate::passwords;
 
 /// What a message takes besides its data, roughly.
 const MESSAGE_SIZE: usize = 512;
@@ -121,19 +120,19 @@ pub fn create_handshake_request(
         headers.insert("Cookie", HeaderValue::from_bytes(cookie_list.as_bytes())?);
     }
 
-    if request.url.password().is_some() || request.url.username() != "" {
-        headers.typed_insert(Authorization::basic(
-            request.url.username(),
-            request.url.password().unwrap_or(""),
-        ));
-    }
     // A stored redirect could lead to another site, which would then get these cookies.
-    Ok(request
+    let mut request = request
         .headers(headers)
         .url_list(vec![])
         .cache_mode(CacheMode::NoStore)
         .redirect_mode(RedirectMode::Error)
-        .build())
+        .build();
+    let partition = CachePartition::new(&request);
+    let known = || http_state.passwords.read().newest(&partition, &origin);
+    if let Some(answer) = passwords::from_address(&request.current_url()).or_else(known) {
+        request.headers.insert(AUTHORIZATION, answer);
+    }
+    Ok(request)
 }
 
 /// Process an HTTP response resulting from a WS handshake.
