@@ -21,7 +21,9 @@ use std::thread;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Select, Sender, never, unbounded};
-use embedder_traits::{EmbedderControlResponse, EmbedderMsg, EventLoopWaker, ScriptToEmbedderChan};
+use embedder_traits::{
+    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EventLoopWaker, ScriptToEmbedderChan,
+};
 use http::Method;
 use http::header::{
     ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, CONTENT_LANGUAGE, CONTENT_TYPE, COOKIE, HOST,
@@ -136,6 +138,12 @@ pub(crate) enum GateMessage {
     ),
     /// A message for the window. The channel is for the answer if it's refused.
     Embedder(ScriptEventLoopId, EmbedderMsg, Sender<SendAnswer>),
+    /// A page wants the person to pick files. This goes on once it's told whether it may.
+    PickFiles(
+        ScriptEventLoopId,
+        EmbedderControlId,
+        Box<dyn FnOnce(bool) + Send>,
+    ),
 }
 
 impl fmt::Debug for GateMessage {
@@ -151,6 +159,7 @@ impl fmt::Debug for GateMessage {
                 let name: &'static str = message.into();
                 write!(formatter, "Embedder({id:?}, {name})")
             }
+            Self::PickFiles(id, ..) => write!(formatter, "PickFiles({id:?})"),
         }
     }
 }
@@ -814,10 +823,42 @@ impl Gate {
         let mut answer: Option<PassOn> = None;
         let mut gone = None;
         match &mut message {
-            // There is no window for picking files yet, and the page would wait for the thread of
-            // the one that it's in.
-            FileManagerThreadMsg::SelectFiles(_, _, page) => {
-                let _ = page.send(EmbedderControlResponse::FilePicker(None));
+            FileManagerThreadMsg::SelectFiles(id, request, page) => {
+                self.check_origin(&request.origin)?;
+                // Only the person says which files.
+                request.current_paths.clear();
+                request.accept_current_paths_for_testing = false;
+                let (process, id) = (self.event_loop_id, *id);
+                let origin = request.origin.clone();
+                let (files, claims) = (self.files.clone(), self.real.claims.clone());
+                look_and_pass_on(page, &self.later, move |answer| {
+                    let EmbedderControlResponse::FilePicker(Some(picked)) = answer else {
+                        return;
+                    };
+                    let mut files = lock(&files);
+                    // The page can't use any more than that.
+                    let room = MOST_FILES.saturating_sub(files.len());
+                    for file in picked.iter().take(room) {
+                        claims.hold_file(process, file.id, &origin);
+                        let held = HeldFile {
+                            origin: origin.clone(),
+                            has_object: true,
+                            has_address: false,
+                        };
+                        files.insert(file.id, held);
+                    }
+                })?;
+                let page = page.clone();
+                let network = self.real.resources.core_thread.clone();
+                let go_on = move |is_allowed| {
+                    if is_allowed {
+                        let _ = network.send(CoreResourceMsg::ToFileManager(message));
+                    } else {
+                        let _ = page.send(EmbedderControlResponse::FilePicker(None));
+                    }
+                };
+                let ask = GateMessage::PickFiles(process, id, Box::new(go_on));
+                let _ = self.real.constellation.send(ask);
                 return Ok(());
             }
             FileManagerThreadMsg::GetTokenForFile(file, page) => {
@@ -1698,7 +1739,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use content_security_policy::sandboxing_directive::SandboxingFlagSet;
-    use embedder_traits::{EmbedderControlId, FilePickerRequest, GenericEmbedderProxy};
+    use embedder_traits::{FilePickerRequest, GenericEmbedderProxy, SelectedFile};
     use http::HeaderValue;
     use http::header::SET_COOKIE;
     use net::filemanager_thread::FileManager;
@@ -3702,10 +3743,10 @@ mod tests {
     }
 
     #[test]
-    fn nobody_can_pick_files() {
+    fn only_the_person_says_which_files() {
         let between = between();
-        let request = FilePickerRequest {
-            origin: origin(OWN),
+        let request = |from| FilePickerRequest {
+            origin: origin(from),
             current_paths: vec!["/etc/passwd".into()],
             filter_patterns: vec![],
             allow_select_multiple: false,
@@ -3719,12 +3760,58 @@ mod tests {
         };
         let (sender, answered) = unbounded();
         let page = ProfiledCallback::new(move |answer| {
-            let is_none = matches!(answer, Ok(EmbedderControlResponse::FilePicker(None)));
-            let _ = sender.send(is_none);
-        });
-        let ask = FileManagerThreadMsg::SelectFiles(control, request, page.unwrap());
-        let passed = between.network(CoreResourceMsg::ToFileManager(ask));
-        assert!(passed.is_none());
-        assert!(answered.recv_timeout(Duration::from_secs(10)).unwrap());
+            let Ok(EmbedderControlResponse::FilePicker(files)) = answer else {
+                panic!("this isn't an answer about files");
+            };
+            let _ = sender.send(files.map(|files| files.len()));
+        })
+        .unwrap();
+        let answer = || answered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let ask = |request| {
+            let ask = FileManagerThreadMsg::SelectFiles(control, request, page.clone());
+            between.network(CoreResourceMsg::ToFileManager(ask))
+        };
+        let go_on = |is_allowed| {
+            let message = between.constellation.recv_timeout(Duration::from_secs(10));
+            let Ok(GateMessage::PickFiles(_, id, go_on)) = message else {
+                panic!("the constellation isn't asked");
+            };
+            assert_eq!(id, control);
+            go_on(is_allowed);
+        };
+
+        assert!(ask(request(OWN)).is_none());
+        go_on(false);
+        assert_eq!(answer(), None);
+
+        // Another site would get the files.
+        assert!(ask(request(OTHER)).is_none());
+        assert!(between.constellation.try_recv().is_err());
+
+        assert!(ask(request(OWN)).is_none());
+        go_on(true);
+        let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::SelectFiles(_, asked, page))) =
+            between.network.try_recv_timeout(Duration::from_secs(10))
+        else {
+            panic!("the network code isn't asked");
+        };
+        assert!(asked.current_paths.is_empty() && !asked.accept_current_paths_for_testing);
+        let file = SelectedFile {
+            id: Uuid::new_v4(),
+            filename: "picture.png".into(),
+            modified: std::time::SystemTime::now(),
+            size: 1,
+            type_string: "image/png".to_owned(),
+            relative_path: None,
+        };
+        let id = file.id;
+        page.send(EmbedderControlResponse::FilePicker(Some(vec![file])))
+            .unwrap();
+        assert_eq!(answer(), Some(1));
+        // The page can let go of it, as of a file that it made itself.
+        assert!(!between.claims.is_foreign_file(TEST_SCRIPT_EVENT_LOOP_ID, id));
+        let (sender, _) = generic_channel::channel().unwrap();
+        let drop = FileManagerThreadMsg::DecRef(id, origin(OWN), sender);
+        assert!(between.network(CoreResourceMsg::ToFileManager(drop)).is_some());
     }
 }

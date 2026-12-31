@@ -14,6 +14,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::{
     EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, JavaScriptEvaluationError,
+    NewWebViewDetails, Theme,
 };
 use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
@@ -23,14 +24,14 @@ use net_traits::request::Referrer;
 use net_traits::{CoreResourceThread, NetworkError, ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
 use script_traits::{DiscardBrowsingContext, DocumentActivity, ScriptThreadMessage};
-use servo_base::generic_channel::SendError;
+use servo_base::generic_channel::{self, SendError};
 use servo_base::id::{
     BrowsingContextId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
     ScriptEventLoopId, WebViewId,
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
+    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -38,8 +39,10 @@ use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot};
 
 use super::{Constellation, NeedsToReload, SessionHistoryChange, is_page_sandboxed};
 use crate::blob_tokens;
+use crate::constellation_webview::ConstellationWebView;
 use crate::display_lists::can_exist;
-use crate::embedder_messages::{self, Decision, MainPage, Pages};
+use crate::embedder::ConstellationToEmbedderMsg;
+use crate::embedder_messages::{self, Decision, MainPage, Pages, PersonInput};
 use crate::event_loop::EventLoop;
 use crate::font_messages;
 use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
@@ -138,7 +141,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Pages for Pages
             .get(&browsing_context_id)
             .map(|context| context.pipeline_id);
         if shown.is_some_and(|page| self.tab_of(page).is_some()) {
-            return Some(MainPage::Shown);
+            return shown.map(MainPage::Shown);
         }
         self.constellation
             .webviews
@@ -246,6 +249,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             GateMessage::Embedder(event_loop_id, message, later) => {
                 self.handle_embedder_message(event_loop_id, message, later);
             },
+            GateMessage::PickFiles(event_loop_id, id, go_on) => {
+                let may = self.check_input(event_loop_id, |pages, input, now| {
+                    embedder_messages::may_pick_files(event_loop_id, &id, pages, input, now)
+                });
+                if let Err(reason) = may {
+                    warn!("A page process may not let the person pick files: {reason}");
+                }
+                go_on(may.is_ok());
+            },
         }
     }
 
@@ -292,21 +304,32 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         id
     }
 
-    fn handle_embedder_message(
+    /// Checks something that depends on what the person did in the pages of a process.
+    fn check_input<T>(
         &mut self,
         process: ScriptEventLoopId,
-        mut message: EmbedderMsg,
-        later: Sender<SendAnswer>,
-    ) {
+        check: impl FnOnce(&PagesOf<'_, STF, SWF>, &mut PersonInput, Instant) -> T,
+    ) -> T {
         // Taken out because the check also needs the rest of the constellation.
         let mut input = std::mem::take(&mut self.person_input);
         let pages = PagesOf {
             constellation: self,
             process,
         };
-        let now = Instant::now();
-        let decision = embedder_messages::check(process, &mut message, &pages, &mut input, now);
+        let result = check(&pages, &mut input, Instant::now());
         self.person_input = input;
+        result
+    }
+
+    fn handle_embedder_message(
+        &mut self,
+        process: ScriptEventLoopId,
+        mut message: EmbedderMsg,
+        later: Sender<SendAnswer>,
+    ) {
+        let decision = self.check_input(process, |pages, input, now| {
+            embedder_messages::check(process, &mut message, pages, input, now)
+        });
 
         let reason = match decision {
             Ok(Decision::Pass) => return self.embedder_proxy.send(message),
@@ -414,6 +437,95 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 }
             })
             .then(|| process(event_loop))
+    }
+
+    /// Opens another tab for a page, if the person has just pressed something in it. Everybody waits
+    /// for the thread of the window here, so this happens at most once for each press.
+    pub(super) fn open_tab_for_page(&mut self, request: AuxiliaryWebViewCreationRequest) {
+        let AuxiliaryWebViewCreationRequest {
+            load_data,
+            opener_webview_id,
+            opener_pipeline_id,
+            response_sender,
+        } = request;
+        let refuse = |reason| {
+            warn!("No new tab for a page: {reason}");
+            let _ = response_sender.send(None);
+        };
+        let Some(opener) = self.pipelines.get(&opener_pipeline_id) else {
+            return refuse("it has closed");
+        };
+        let (event_loop, opener_frame) = (opener.event_loop.clone(), opener.browsing_context_id);
+        let Some(group) = self.browsing_context_group_for_webview_id(&opener_webview_id) else {
+            return refuse("its tab has closed");
+        };
+        let Some(frame) = self.browsing_contexts.get(&opener_frame) else {
+            return refuse("its frame has closed");
+        };
+        let (is_private, is_secure, upgrades) = (
+            frame.is_private,
+            frame.inherited_secure_context,
+            frame.upgrade_insecure_navigations_set.clone(),
+        );
+        if !self.person_input.take_press(event_loop.id(), Instant::now()) {
+            return refuse("nobody has pressed anything in it");
+        }
+        let Some((sender, answer)) = generic_channel::channel() else {
+            return refuse("there is no channel left");
+        };
+        let ask = ConstellationToEmbedderMsg::AllowOpeningWebView(opener_webview_id, sender);
+        self.constellation_to_embedder_proxy.send(ask);
+        let Ok(Some(NewWebViewDetails {
+            webview_id,
+            viewport_details,
+            user_content_manager_id,
+        })) = answer.recv()
+        else {
+            return refuse("the window doesn't want one");
+        };
+
+        // From here on as in Servo.
+        let browsing_context_id = BrowsingContextId::from(webview_id);
+        let pipeline_id = PipelineId::new();
+        self.paint_rules
+            .page_opened(pipeline_id, event_loop.id(), webview_id, None);
+        let pipeline = Pipeline::new_already_spawned(
+            pipeline_id,
+            browsing_context_id,
+            webview_id,
+            Some(opener_frame),
+            event_loop,
+            self.paint_proxy.clone(),
+            false,
+            load_data,
+        );
+        let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
+            new_webview_id: webview_id,
+            new_pipeline_id: pipeline_id,
+            user_content_manager_id,
+        }));
+        self.pipelines.insert(pipeline_id, pipeline);
+        let mut webview = ConstellationWebView::new(
+            webview_id,
+            group,
+            browsing_context_id,
+            user_content_manager_id,
+        );
+        // The page has taken it over too.
+        let theme = self.webviews.get(&opener_webview_id);
+        webview.set_theme(theme.map_or(Theme::Light, |opener| opener.theme()));
+        self.webviews.insert(webview_id, webview);
+        self.new_browsing_context(
+            browsing_context_id,
+            webview_id,
+            pipeline_id,
+            None,
+            viewport_details,
+            is_private,
+            is_secure,
+            upgrades,
+        );
+        self.set_frame_tree_for_webview(webview_id);
     }
 
     fn check_ports(
@@ -644,9 +756,23 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 )?;
                 check_load(&load.load_data)
             },
-            // Everybody would wait for the thread of the window here, which always says no.
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(_) => {
-                Err("pages can't open windows in this browser")
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
+                let opener = request.opener_pipeline_id;
+                ensure(owns(opener) && self.pipelines.contains_key(&opener), OTHER_PAGE)?;
+                ensure(is_tab_of(opener, request.opener_webview_id), OTHER_TAB)?;
+                ensure(
+                    self.get_activity(opener) == DocumentActivity::FullyActive,
+                    "its page isn't shown any more",
+                )?;
+                // Nothing here would remember later that the pages in the new tab need the flags too.
+                let kept_in = SandboxingFlagSet::SANDBOXED_AUXILIARY_NAVIGATION_BROWSING_CONTEXT_FLAG
+                    | SandboxingFlagSet::SANDBOX_PROPOGATES_TO_AUXILIARY_BROWSING_CONTEXTS_FLAG;
+                ensure(
+                    !self.sandboxing_flags(opener).intersects(kept_in),
+                    "a page in a sandbox can't open tabs outside of it",
+                )?;
+                ensure(starts_empty(&request.load_data), NOT_EMPTY)?;
+                check_load(&request.load_data)
             },
             ScriptToConstellationMessage::RemoveIFrame(frame, _) => ensure(
                 self.browsing_contexts.get(frame).is_none_or(|frame| {

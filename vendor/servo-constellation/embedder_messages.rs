@@ -9,12 +9,15 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
-    AllowOrDeny, ClipboardAction, EmbedderMsg, GeolocationError, InputEvent, InputEventAndId,
-    InputEventId, MouseButtonAction, TouchEventType,
+    AllowOrDeny, ClipboardAction, ContextMenuAction, EmbedderControlId, EmbedderControlRequest,
+    EmbedderMsg, GeolocationError, InputEvent, InputEventAndId, InputEventId, MouseButton,
+    MouseButtonAction, SimpleDialogRequest, TouchEventType,
 };
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use servo_base::id::{PipelineId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
+
+use crate::questions;
 
 type Refused = &'static str;
 
@@ -36,7 +39,7 @@ pub(crate) trait Pages {
 }
 
 pub(crate) enum MainPage {
-    Shown,
+    Shown(PipelineId),
     /// The tab still shows the page before it.
     Loading(PipelineId),
 }
@@ -60,6 +63,14 @@ pub(crate) struct PersonInput {
     copies: HashMap<ScriptEventLoopId, Instant>,
     /// Each time that the person pressed the keys for pasting, until the page has pasted.
     pastes: Vec<(ScriptEventLoopId, Instant)>,
+    /// When the person last pressed a key or button, if nothing was opened because of it yet.
+    presses: HashMap<ScriptEventLoopId, Instant>,
+    /// The same, for the button that opens the menu of what is under the mouse.
+    menu_presses: HashMap<ScriptEventLoopId, Instant>,
+    /// Processes where the person pressed something since they last showed a dialog.
+    may_ask: HashSet<ScriptEventLoopId>,
+    /// The main pages that have already shown a dialog.
+    asked: HashMap<PipelineId, ScriptEventLoopId>,
 }
 
 impl PersonInput {
@@ -73,6 +84,13 @@ impl PersonInput {
         self.events.insert(event.id, (to, tab));
         if is_choice(&event.event) {
             self.chose(to, now);
+        }
+        if is_press(&event.event) {
+            self.presses.insert(to, now);
+            self.may_ask.insert(to);
+        }
+        if opens_menu(&event.event) {
+            self.menu_presses.insert(to, now);
         }
         match clipboard_action(&event.event) {
             Some(ClipboardAction::Copy | ClipboardAction::Cut) => {
@@ -93,6 +111,11 @@ impl PersonInput {
         self.choices.retain(|process, _| running.contains(process));
         self.copies.retain(|process, _| running.contains(process));
         self.pastes.retain(|(process, _)| running.contains(process));
+        self.presses.retain(|process, _| running.contains(process));
+        self.menu_presses
+            .retain(|process, _| running.contains(process));
+        self.may_ask.retain(|process| running.contains(process));
+        self.asked.retain(|_, process| running.contains(process));
     }
 
     pub(crate) fn chose(&mut self, process: ScriptEventLoopId, now: Instant) {
@@ -103,10 +126,9 @@ impl PersonInput {
     /// <https://html.spec.whatwg.org/multipage/#transient-activation> is for, but stricter, also for
     /// the header `Sec-Fetch-User`.
     pub(crate) fn has_chosen(&self, process: ScriptEventLoopId, now: Instant) -> bool {
-        let time = pref!(dom_transient_activation_duration_ms).max(0) as u64;
-        self.choices.get(&process).is_some_and(|chosen| {
-            now.saturating_duration_since(*chosen) < Duration::from_millis(time)
-        })
+        self.choices
+            .get(&process)
+            .is_some_and(|chosen| is_active(*chosen, now))
     }
 
     /// Each choice is good for opening one page. Otherwise a page could try many websites after one
@@ -115,6 +137,45 @@ impl PersonInput {
         let has_chosen = self.has_chosen(process, now);
         self.choices.remove(&process);
         has_chosen
+    }
+
+    /// Each press is good for opening one thing over the page or beside it: a list, a window for
+    /// files, the whole screen or another tab.
+    pub(crate) fn take_press(&mut self, process: ScriptEventLoopId, now: Instant) -> bool {
+        let press = self.presses.remove(&process);
+        press.is_some_and(|pressed| is_active(pressed, now))
+    }
+
+    fn take_menu_press(&mut self, process: ScriptEventLoopId, now: Instant) -> bool {
+        let press = self.menu_presses.remove(&process);
+        press.is_some_and(|pressed| is_active(pressed, now))
+    }
+
+    /// A page can show one dialog by itself, one more after the person did something in it, however
+    /// long ago, and one more after each answer. The window decides whether an answer counts.
+    fn take_question(&mut self, process: ScriptEventLoopId, tab: WebViewId, page: PipelineId) -> bool {
+        let is_first = self.asked.insert(page, process).is_none();
+        is_first || questions::take_answer(tab) || self.may_ask.remove(&process)
+    }
+
+    /// The person picked this in the menu that the browser shows for a page. It's as good as the
+    /// keys for it.
+    pub(crate) fn picked(
+        &mut self,
+        process: ScriptEventLoopId,
+        action: ContextMenuAction,
+        now: Instant,
+    ) {
+        match action {
+            ContextMenuAction::Copy
+            | ContextMenuAction::Cut
+            | ContextMenuAction::CopyLink
+            | ContextMenuAction::CopyImageLink => {
+                self.copies.insert(process, now);
+            }
+            ContextMenuAction::Paste => self.pastes.push((process, now)),
+            _ => {}
+        }
     }
 
     fn may_copy(&self, process: ScriptEventLoopId, now: Instant) -> bool {
@@ -135,6 +196,30 @@ impl PersonInput {
 
 fn is_recent(pressed: Instant, now: Instant) -> bool {
     now.saturating_duration_since(pressed) < CLIPBOARD_TIME
+}
+
+fn is_active(pressed: Instant, now: Instant) -> bool {
+    let time = pref!(dom_transient_activation_duration_ms).max(0) as u64;
+    now.saturating_duration_since(pressed) < Duration::from_millis(time)
+}
+
+/// Whether this is something that a person does once, and that a page may answer.
+/// <https://html.spec.whatwg.org/multipage/#activation-triggering-input-event>
+fn is_press(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::Keyboard(event) => {
+            event.event.state == KeyState::Down
+                && event.event.key != Key::Named(NamedKey::Escape)
+                && !event.event.repeat
+        }
+        _ => is_choice(event),
+    }
+}
+
+/// Servo's pages show the menu for what is under the mouse when the second button goes down.
+fn opens_menu(event: &InputEvent) -> bool {
+    matches!(event, InputEvent::MouseButton(event)
+        if event.action == MouseButtonAction::Down && event.button == MouseButton::Secondary)
 }
 
 /// Whether the person may want to open something with this. Pages count all keys but Escape:
@@ -183,7 +268,7 @@ pub(crate) fn check(
 ) -> Result<Decision, Refused> {
     let has_page_in = |tab| pages.has_page_in(tab).then_some(()).ok_or(OTHER_TAB);
     let main_page = |tab| match pages.main_page(tab) {
-        Some(MainPage::Shown) => Ok(Decision::Pass),
+        Some(MainPage::Shown(_)) => Ok(Decision::Pass),
         Some(MainPage::Loading(page)) => Ok(Decision::WaitFor(page)),
         None => Err(NOT_MAIN_PAGE),
     };
@@ -191,8 +276,14 @@ pub(crate) fn check(
     match message {
         EmbedderMsg::Status(tab, _)
         | EmbedderMsg::SetCursor(tab, _)
-        | EmbedderMsg::NotifyFullscreenStateChanged(tab, _)
+        | EmbedderMsg::NotifyFullscreenStateChanged(tab, false)
         | EmbedderMsg::ShowConsoleApiMessage(Some(tab), ..) => has_page_in(*tab)?,
+        EmbedderMsg::NotifyFullscreenStateChanged(tab, true) => {
+            has_page_in(*tab)?;
+            if !input.take_press(from, now) {
+                return Err(NOT_ASKED);
+            }
+        }
         // Some kinds of workers don't know their tab.
         EmbedderMsg::ShowConsoleApiMessage(None, ..) => {}
 
@@ -213,9 +304,45 @@ pub(crate) fn check(
             }
         }
 
-        EmbedderMsg::HideEmbedderControl(id) => {
-            if pages.tab_of(id.pipeline_id) != Some(id.webview_id) {
+        EmbedderMsg::HideEmbedderControl(id) => is_own_control(id, pages)?,
+
+        // These look like a part of the page. The page doesn't wait for them, and hears what the
+        // person picked only once they have, so it can't tell from the time what other sites do.
+        EmbedderMsg::ShowEmbedderControl(id, place, control) => {
+            is_own_control(id, pages)?;
+            if place.pipeline_id != id.pipeline_id {
                 return Err(OTHER_PAGE);
+            }
+            let is_wanted = match control {
+                EmbedderControlRequest::SelectElement(_)
+                | EmbedderControlRequest::ColorPicker(_) => input.take_press(from, now),
+                EmbedderControlRequest::ContextMenu(_) => input.take_menu_press(from, now),
+                // Nobody answers these.
+                EmbedderControlRequest::InputMethod(_) | EmbedderControlRequest::Tooltip(_) => true,
+                EmbedderControlRequest::FilePicker(_) => return Err("files have another way"),
+            };
+            if !is_wanted {
+                return Err(NOT_ASKED);
+            }
+        }
+
+        // Only the main page of the tab may ask, because the person takes it for a question from
+        // the site in the address bar. The page waits, but for a person, and never in a loop.
+        EmbedderMsg::ShowSimpleDialog(tab, dialog) => {
+            let (SimpleDialogRequest::Alert { id, .. }
+            | SimpleDialogRequest::Confirm { id, .. }
+            | SimpleDialogRequest::Prompt { id, .. }) = dialog;
+            is_own_control(id, pages)?;
+            if id.webview_id != *tab {
+                return Err(OTHER_TAB);
+            }
+            match pages.main_page(*tab).ok_or(NOT_MAIN_PAGE)? {
+                MainPage::Loading(page) => return Ok(Decision::WaitFor(page)),
+                MainPage::Shown(page) => {
+                    if !input.take_question(from, *tab, page) {
+                        return Err(NOT_ASKED);
+                    }
+                }
             }
         }
 
@@ -231,15 +358,11 @@ pub(crate) fn check(
         // Pages also send it to the constellation, which knows whether they are shown.
         EmbedderMsg::ChangePageTitle(..) => return Err("the title comes from the constellation"),
 
-        // The time until the window's thread answers would tell what other sites do. The window has
-        // no dialogs and menus yet, and gives no permissions. Once it does, only the main page of
-        // the tab may ask, because the person takes it for a question from the site in the address
-        // bar, and only after the person has chosen something, so that a page can't ask in a loop.
+        // The time until the window's thread answers would tell what other sites do. The window gives
+        // no permissions yet. Once it does, the rules have to be like those for dialogs.
         EmbedderMsg::GetWindowRect(..)
         | EmbedderMsg::GetScreenMetrics(..)
         | EmbedderMsg::AllowUnload(..)
-        | EmbedderMsg::ShowSimpleDialog(..)
-        | EmbedderMsg::ShowEmbedderControl(..)
         | EmbedderMsg::PromptPermission(..)
         | EmbedderMsg::RequestPermission(..) => return Err("pages may not wait for the window"),
 
@@ -248,6 +371,24 @@ pub(crate) fn check(
         _ => return Err("pages have no use for it in this browser"),
     }
     Ok(Decision::Pass)
+}
+
+fn is_own_control(id: &EmbedderControlId, pages: &impl Pages) -> Result<(), Refused> {
+    let is_own = pages.tab_of(id.pipeline_id) == Some(id.webview_id);
+    is_own.then_some(()).ok_or(OTHER_PAGE)
+}
+
+/// Whether a page of the process `from` may let the person pick files now.
+pub(crate) fn may_pick_files(
+    from: ScriptEventLoopId,
+    id: &EmbedderControlId,
+    pages: &impl Pages,
+    input: &mut PersonInput,
+    now: Instant,
+) -> Result<(), Refused> {
+    is_own_control(id, pages)?;
+    let is_wanted = input.take_press(from, now);
+    is_wanted.then_some(()).ok_or(NOT_ASKED)
 }
 
 /// Answers a message that was refused, because the page can be waiting for it.
@@ -277,9 +418,9 @@ pub(crate) fn refuse(message: EmbedderMsg) {
 #[cfg(test)]
 mod tests {
     use embedder_traits::{
-        AlertResponse, Cursor, EmbedderControlId, EmbedderControlRequest, InputEventOutcome,
-        KeyboardEvent, LoadStatus, MouseButton, MouseButtonEvent, PermissionFeature, PipelineRect,
-        RgbColor, SimpleDialogRequest, TouchEvent, TouchId, TouchPointerType, WebViewPoint,
+        AlertResponse, ContextMenuRequest, Cursor, InputEventOutcome, KeyboardEvent, LoadStatus,
+        MouseButtonEvent, PermissionFeature, PipelineRect, RgbColor, TooltipRequest, TouchEvent,
+        TouchId, TouchPointerType, WebViewPoint,
     };
     use euclid::Rect;
     use keyboard_types::{Code, Location};
@@ -298,7 +439,7 @@ mod tests {
     }
 
     const MAIN: OnePage = OnePage {
-        main_page: Some(|| MainPage::Shown),
+        main_page: Some(|| MainPage::Shown(TEST_PIPELINE_ID)),
     };
     const LOADING: OnePage = OnePage {
         main_page: Some(|| MainPage::Loading(TEST_PIPELINE_ID)),
@@ -418,19 +559,6 @@ mod tests {
                 PermissionFeature::Camera,
                 generic_channel::channel().unwrap().0,
             ),
-            alert(tab, TEST_PIPELINE_ID),
-            EmbedderMsg::ShowEmbedderControl(
-                control(tab, TEST_PIPELINE_ID),
-                PipelineRect {
-                    rect: Rect::zero(),
-                    pipeline_id: TEST_PIPELINE_ID,
-                },
-                EmbedderControlRequest::ColorPicker(RgbColor {
-                    red: 0,
-                    green: 0,
-                    blue: 0,
-                }),
-            ),
         ];
         for message in messages {
             assert!(decide(&MAIN, message).is_err());
@@ -463,6 +591,137 @@ mod tests {
         };
         assert_eq!(hide(TEST_PIPELINE_ID), Ok(Decision::Pass));
         assert!(hide(other_page()).is_err());
+    }
+
+    fn show(page: PipelineId, control: EmbedderControlRequest) -> EmbedderMsg {
+        let place = PipelineRect {
+            rect: Rect::zero(),
+            pipeline_id: page,
+        };
+        EmbedderMsg::ShowEmbedderControl(self::control(TEST_WEBVIEW_ID, page), place, control)
+    }
+
+    fn color() -> EmbedderControlRequest {
+        let (red, green, blue) = (0, 0, 0);
+        EmbedderControlRequest::ColorPicker(RgbColor { red, green, blue })
+    }
+
+    fn menu() -> EmbedderControlRequest {
+        EmbedderControlRequest::ContextMenu(ContextMenuRequest {
+            element_info: Default::default(),
+            items: vec![],
+        })
+    }
+
+    fn mouse_down(button: MouseButton) -> InputEventAndId {
+        let point = WebViewPoint::Page(Default::default());
+        InputEvent::MouseButton(MouseButtonEvent::new(MouseButtonAction::Down, button, point))
+            .into()
+    }
+
+    #[test]
+    fn each_press_opens_one_thing() {
+        let process = ScriptEventLoopId::new();
+        let start = Instant::now();
+        let mut input = PersonInput::default();
+        let try_to = |input: &mut PersonInput, mut message, now| {
+            check(process, &mut message, &FRAME, input, now).is_ok()
+        };
+        let tab = TEST_WEBVIEW_ID;
+        let full = || EmbedderMsg::NotifyFullscreenStateChanged(tab, true);
+        let list = || show(TEST_PIPELINE_ID, color());
+        let right_menu = || show(TEST_PIPELINE_ID, menu());
+
+        for message in [full(), list(), right_menu()] {
+            assert!(!try_to(&mut input, message, start));
+        }
+        // Nobody has to do anything for these.
+        let text = "text".to_owned();
+        let tooltip = EmbedderControlRequest::Tooltip(TooltipRequest { text });
+        assert!(try_to(&mut input, show(TEST_PIPELINE_ID, tooltip), start));
+        let leave = EmbedderMsg::NotifyFullscreenStateChanged(tab, false);
+        assert!(try_to(&mut input, leave, start));
+
+        let mut press_and_try = |event: InputEventAndId, message, now| {
+            input = PersonInput::default();
+            input.sent(process, tab, &event, start);
+            assert!(!try_to(&mut input, show(other_page(), color()), now));
+            let first = try_to(&mut input, message, now);
+            assert!(!try_to(&mut input, full(), now) || !first);
+            first
+        };
+        let click = || mouse_down(MouseButton::Primary);
+        assert!(press_and_try(click(), list(), start));
+        assert!(press_and_try(press(" ", Modifiers::empty()), full(), start));
+        assert!(!press_and_try(click(), right_menu(), start));
+        let time = Duration::from_millis(pref!(dom_transient_activation_duration_ms) as u64);
+        assert!(!press_and_try(click(), list(), start + time));
+
+        let mut input = PersonInput::default();
+        input.sent(process, tab, &mouse_down(MouseButton::Secondary), start);
+        assert!(try_to(&mut input, right_menu(), start));
+        assert!(!try_to(&mut input, right_menu(), start));
+    }
+
+    #[test]
+    fn files_are_picked_after_a_press() {
+        let process = ScriptEventLoopId::new();
+        let now = Instant::now();
+        let mut input = PersonInput::default();
+        let may_pick = |input: &mut PersonInput, page| {
+            may_pick_files(process, &control(TEST_WEBVIEW_ID, page), &FRAME, input, now).is_ok()
+        };
+        assert!(!may_pick(&mut input, TEST_PIPELINE_ID));
+        input.sent(process, TEST_WEBVIEW_ID, &mouse_down(MouseButton::Primary), now);
+        assert!(!may_pick(&mut input, other_page()));
+        assert!(may_pick(&mut input, TEST_PIPELINE_ID));
+        assert!(!may_pick(&mut input, TEST_PIPELINE_ID));
+    }
+
+    #[test]
+    fn only_the_main_page_asks_and_never_in_a_loop() {
+        let tab = TEST_WEBVIEW_ID;
+        let ask = || alert(tab, TEST_PIPELINE_ID);
+        assert!(decide(&FRAME, ask()).is_err());
+        assert!(decide(&MAIN, alert(tab, other_page())).is_err());
+        assert!(decide(&MAIN, alert(other_tab(), TEST_PIPELINE_ID)).is_err());
+        assert_eq!(
+            decide(&LOADING, ask()),
+            Ok(Decision::WaitFor(TEST_PIPELINE_ID))
+        );
+
+        let process = ScriptEventLoopId::new();
+        let start = Instant::now();
+        let mut input = PersonInput::default();
+        let may_ask = |input: &mut PersonInput, now| {
+            check(process, &mut ask(), &MAIN, input, now).is_ok()
+        };
+        assert!(may_ask(&mut input, start));
+        assert!(!may_ask(&mut input, start));
+        questions::answered(tab);
+        assert!(may_ask(&mut input, start));
+        assert!(!may_ask(&mut input, start));
+        // A site can take long to answer before the page says that all went well.
+        for _ in 0..3 {
+            input.sent(process, tab, &mouse_down(MouseButton::Primary), start);
+        }
+        let later = start + Duration::from_secs(60);
+        assert!(may_ask(&mut input, later));
+        assert!(!may_ask(&mut input, later));
+    }
+
+    #[test]
+    fn the_browsers_menu_is_as_good_as_the_keys() {
+        let process = ScriptEventLoopId::new();
+        let now = Instant::now();
+        let mut input = PersonInput::default();
+        input.picked(process, ContextMenuAction::SelectAll, now);
+        assert!(!input.may_copy(process, now) && !input.take_paste(process, now));
+        input.picked(process, ContextMenuAction::Paste, now);
+        assert!(!input.may_copy(process, now) && input.take_paste(process, now));
+        assert!(!input.take_paste(process, now));
+        input.picked(process, ContextMenuAction::CopyLink, now);
+        assert!(input.may_copy(process, now));
     }
 
     #[test]

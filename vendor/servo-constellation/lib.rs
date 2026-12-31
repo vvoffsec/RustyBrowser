@@ -16,6 +16,7 @@ mod browsingcontext;
 mod canvases;
 mod claims;
 pub mod connections;
+pub mod questions;
 mod constellation;
 mod constellation_webview;
 mod display_lists;

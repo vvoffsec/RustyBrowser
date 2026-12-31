@@ -1946,8 +1946,9 @@ where
             ScriptToConstellationMessage::ScriptNewIFrame(load_info) => {
                 self.handle_script_new_iframe(load_info);
             },
-            // Always refused before, see `page_messages.rs`.
-            ScriptToConstellationMessage::CreateAuxiliaryWebView(_) => {},
+            ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
+                self.open_tab_for_page(request);
+            },
             ScriptToConstellationMessage::ChangeRunningAnimationsState(animation_state) => {
                 self.handle_change_running_animations_state(source_pipeline_id, animation_state)
             },
@@ -7313,7 +7314,7 @@ where
     }
 
     fn handle_embedder_control_response(
-        &self,
+        &mut self,
         id: EmbedderControlId,
         response: EmbedderControlResponse,
     ) {
@@ -7322,6 +7323,10 @@ where
             warn!("Not sending embedder control response for unknown pipeline {pipeline_id:?}");
             return;
         };
+        if let EmbedderControlResponse::ContextMenu(Some(action)) = response {
+            let process = pipeline.event_loop.id();
+            self.person_input.picked(process, action, Instant::now());
+        }
 
         if let Err(error) = pipeline
             .event_loop

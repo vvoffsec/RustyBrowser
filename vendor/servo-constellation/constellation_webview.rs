@@ -149,6 +149,10 @@ impl ConstellationWebView {
     }
 
     /// Set the [`Theme`] on this [`ConstellationWebView`] returning true if the theme changed.
+    pub(crate) fn theme(&self) -> Theme {
+        self.theme
+    }
+
     pub(crate) fn set_theme(&mut self, new_theme: Theme) -> bool {
         let old_theme = std::mem::replace(&mut self.theme, new_theme);
         old_theme != self.theme
