@@ -10,7 +10,6 @@ use std::sync::Arc;
 use std::{mem, thread_local};
 
 use embedder_traits::resources::ResourceBytes;
-use imsz::imsz_from_reader;
 use log::{debug, error, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf as MallocSizeOfTrait, MallocSizeOfOps};
 use malloc_size_of_derive::MallocSizeOf;
@@ -26,7 +25,7 @@ use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
 use parking_lot::Mutex;
 use pixels::{
     CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, has_allowed_size,
-    load_from_memory,
+    load_from_memory, read_size,
 };
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
@@ -1336,12 +1335,7 @@ impl ImageCache for ImageCacheImpl {
 
                     // jmr0 TODO: possibly move to another task?
                     if pending_load.metadata.is_none() {
-                        let mut reader = std::io::Cursor::new(pending_load.bytes.as_slice());
-                        if let Ok(info) = imsz_from_reader(&mut reader) {
-                            let img_metadata = ImageMetadata {
-                                width: info.width as u32,
-                                height: info.height as u32,
-                            };
+                        if let Some(img_metadata) = read_size(pending_load.bytes.as_slice()) {
                             for listener in &pending_load.listeners {
                                 listener.respond(ImageResponse::MetadataLoaded(img_metadata));
                             }

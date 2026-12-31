@@ -272,6 +272,41 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
     }
 }
 
+/// The size of a picture. The end of its file may still be missing.
+pub(crate) fn read_size(format: ImageFormat, start: &[u8]) -> ImageResult<(u32, u32)> {
+    let reader = Cursor::new(start);
+    Ok(match format {
+        ImageFormat::Png => png::PngDecoder::with_limits(reader, Limits::default())?.dimensions(),
+        ImageFormat::Gif => gif::GifDecoder::new(reader)?.dimensions(),
+        ImageFormat::Jpeg => jpeg::JpegDecoder::new(reader)?.dimensions(),
+        ImageFormat::Bmp => bmp::BmpDecoder::new(reader)?.dimensions(),
+        ImageFormat::Ico => ico::IcoDecoder::new(reader)?.dimensions(),
+        _ => {
+            return Err(ImageError::Unsupported(
+                ImageFormatHint::Exact(format).into(),
+            ));
+        },
+    })
+}
+
+/// The decoder wants to see all parts of a WebP file before it says the size.
+pub(crate) fn read_webp_size(start: &[u8]) -> Option<(u32, u32)> {
+    let data = start.get(20..30)?;
+    let number = |at: usize| u32::from(data[at]) | u32::from(data[at + 1]) << 8;
+    Some(match start.get(8..16)? {
+        b"WEBPVP8X" => (
+            (number(4) | u32::from(data[6]) << 16) + 1,
+            (number(7) | u32::from(data[9]) << 16) + 1,
+        ),
+        b"WEBPVP8L" => (
+            (number(1) & 0x3fff) + 1,
+            ((number(1) >> 14 | number(3) << 2) & 0x3fff) + 1,
+        ),
+        b"WEBPVP8 " => (number(6) & 0x3fff, number(8) & 0x3fff),
+        _ => return None,
+    })
+}
+
 /// Whether the EXIF part of a WebP file claims to be longer than the file.
 fn claims_too_much_exif(buffer: &[u8]) -> bool {
     let mut rest = buffer.get(12..).unwrap_or_default();

@@ -599,6 +599,18 @@ pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<Raster
     }
 }
 
+/// The size of a picture whose file is still arriving, as soon as enough of it is there.
+pub fn read_size(buffer: &[u8]) -> Option<ImageMetadata> {
+    // This is tried again with each new part, and some decoders copy all that they get.
+    let start = &buffer[..buffer.len().min(256 * 1024)];
+    let (width, height) = if start.starts_with(b"RIFF") {
+        decoding::read_webp_size(start)?
+    } else {
+        decoding::read_size(detect_image_format(start).ok()?, start).ok()?
+    };
+    Some(ImageMetadata { width, height })
+}
+
 /// Whether another decoder can unpack this picture without taking too much memory.
 pub fn has_allowed_size(buffer: &[u8]) -> bool {
     let Ok(format) = detect_image_format(buffer) else {
