@@ -3561,6 +3561,21 @@ impl Window {
         (element, response.rect)
     }
 
+    /// The size of the element's first border box, without transforms. This needs no more than
+    /// `clientWidth`, so not all that `offset_parent_query` asks for.
+    pub(crate) fn offset_size_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+    ) -> Size2D<Au, CSSPixel> {
+        if !self.has_current_layout(cx, QueryMsg::ClientRectQuery) {
+            return Default::default();
+        }
+        let layout = self.layout.borrow();
+        let response = layout.query_offset_parent(node.to_trusted_node_address());
+        response.rect.size
+    }
+
     pub(crate) fn scroll_container_query(
         &self,
         cx: &mut JSContext,

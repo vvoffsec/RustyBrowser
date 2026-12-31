@@ -6756,6 +6756,39 @@ onload = () => {
     assert_eq!(say_in_order("few-restyles", pages), ["quick"]);
 }
 
+/// Asking for a size does less than asking for a place, in any order.
+#[test]
+#[ignore = "opens a browser window"]
+fn sizes_and_places_are_right_after_each_change() {
+    let said = say_in_order(
+        "sizes-and-places",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0; height: 5000px } p { margin: 0; height: 100px }
+            div { width: 100px; height: 50px; position: sticky; top: 0 } p + div + p { width: 10px; scale: 2 }</style>
+            <p></p><div></div><p></p><script>SAY
+            const [above, box] = ["p", "div"].map(name => document.querySelector(name));
+            const size = () => [box.offsetWidth, box.offsetHeight], place = () => [box.offsetLeft, box.offsetTop];
+            onload = async () => {
+                const scaled = document.querySelector("div + p");
+                const got = [scaled.offsetWidth, scaled.getBoundingClientRect().width, size(), place()];
+                box.style.width = "150px";
+                got.push(size(), box.getBoundingClientRect().width);
+                scrollTo(0, 400);
+                above.style.height = "200px";
+                got.push(size(), box.getBoundingClientRect().top);
+                box.style.display = "none";
+                got.push(size());
+                await say(got.flat().join("-"));
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["10-20-100-50-0-100-150-50-150-150-50-0-0-0"]);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn only_html_pages_load_scripts_early() {

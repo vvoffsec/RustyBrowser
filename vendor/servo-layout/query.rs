@@ -661,7 +661,7 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
 #[inline]
 pub fn process_offset_parent_query(
     layout_thread: &LayoutThread,
-    scroll_tree: &ScrollTree,
+    scroll_tree: Option<&ScrollTree>,
     node: ServoLayoutNode<'_>,
 ) -> Option<OffsetParentResponse> {
     // Only consider the first fragment of the node found as per a
@@ -683,12 +683,11 @@ pub fn process_offset_parent_query(
     let fragment = node.fragments_for_pseudo(None).first().cloned()?;
     let mut border_box =
         fragment.cumulative_box_area_rect(BoxAreaType::Border, layout_thread.into())?;
-    let cumulative_sticky_offsets = fragment.spatial_tree_node().map(|node_id| {
-        scroll_tree
-            .cumulative_sticky_offsets(node_id)
-            .map(Au::from_f32_px)
-            .cast_unit()
-    });
+    let sticky_offsets = |node_id| {
+        let offsets = scroll_tree?.cumulative_sticky_offsets(node_id);
+        Some(offsets.map(Au::from_f32_px).cast_unit())
+    };
+    let cumulative_sticky_offsets = fragment.spatial_tree_node().and_then(sticky_offsets);
     border_box = border_box.translate(cumulative_sticky_offsets.unwrap_or_default());
 
     // 2.  If the offsetParent of the element is null return the x-coordinate of the left
@@ -746,12 +745,7 @@ pub fn process_offset_parent_query(
     .translate(
         cumulative_sticky_offsets
             .and_then(|_| parent_fragment.spatial_tree_node())
-            .map(|node_id| {
-                scroll_tree
-                    .cumulative_sticky_offsets(node_id)
-                    .map(Au::from_f32_px)
-                    .cast_unit()
-            })
+            .and_then(sticky_offsets)
             .unwrap_or_default(),
     );
 

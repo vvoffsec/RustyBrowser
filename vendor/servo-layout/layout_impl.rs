@@ -587,8 +587,12 @@ impl Layout for LayoutThread {
         with_layout_state(|| {
             let node = unsafe { ServoLayoutNode::new(&node) };
             let stacking_context_tree = self.stacking_context_tree.borrow();
-            let stacking_context_tree = stacking_context_tree.as_ref()?;
-            process_offset_parent_query(self, &stacking_context_tree.paint_info.scroll_tree, node)
+            // Who only asks for the size doesn't need this tree, so it may be missing or old.
+            let scroll_tree = stacking_context_tree
+                .as_ref()
+                .filter(|_| !self.need_new_stacking_context_tree.get())
+                .map(|tree| &tree.paint_info.scroll_tree);
+            process_offset_parent_query(self, scroll_tree, node)
         })
         .unwrap_or_default()
     }

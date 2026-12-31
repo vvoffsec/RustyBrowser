@@ -1604,18 +1604,14 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
     fn OffsetWidth(&self, cx: &mut JSContext) -> i32 {
         let node = self.upcast::<Node>();
         let window = self.owner_window();
-        let (_, rect) = window.offset_parent_query(cx, node);
-
-        rect.size.width.to_nearest_px()
+        window.offset_size_query(cx, node).width.to_nearest_px()
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetheight>
     fn OffsetHeight(&self, cx: &mut JSContext) -> i32 {
         let node = self.upcast::<Node>();
         let window = self.owner_window();
-        let (_, rect) = window.offset_parent_query(cx, node);
-
-        rect.size.height.to_nearest_px()
+        window.offset_size_query(cx, node).height.to_nearest_px()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#the-innertext-idl-attribute>
