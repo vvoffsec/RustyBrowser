@@ -37,6 +37,8 @@ use crate::render_task_graph::{RenderTaskId, RenderTaskGraphBuilder};
 use crate::render_task_cache::{RenderTaskCache, RenderTaskCacheKey, RenderTaskParent};
 use crate::render_task_cache::{RenderTaskCacheEntry, RenderTaskCacheEntryHandle};
 use crate::renderer::{GpuBufferAddress, GpuBufferBuilder, GpuBufferBuilderF, GpuBufferHandle};
+use crate::shared_limit::SharedLimit;
+use crate::spatial_tree::SpatialTree;
 use crate::surface::SurfaceBuilder;
 use euclid::point2;
 use smallvec::SmallVec;
@@ -57,7 +59,7 @@ use crate::picture_textures::PictureTextures;
 use peek_poke::PeekPoke;
 
 /// How many bytes the letters of one frame can need. A large screen full of different ones needs half.
-const MOST_GLYPH_BYTES: usize = 1 << 28;
+const MOST_GLYPH_BYTES: i64 = 1 << 28;
 
 // Counter for generating unique native surface ids
 static NEXT_NATIVE_SURFACE_ID: AtomicUsize = AtomicUsize::new(0);
@@ -482,8 +484,8 @@ pub struct ResourceCache {
     cached_glyph_dimensions: GlyphDimensionsCache,
     glyph_rasterizer: GlyphRasterizer,
 
-    /// How many bytes the letters of this frame need
-    glyph_bytes: usize,
+    /// For the bytes that the letters of this frame need
+    pub glyph_limit: SharedLimit,
 
     /// Whether letters weren't drawn because of that
     pub skipped_glyphs: bool,
@@ -557,7 +559,7 @@ impl ResourceCache {
                 weak_fonts: WeakTable::new(),
             },
             cached_glyph_dimensions: FastHashMap::default(),
-            glyph_bytes: 0,
+            glyph_limit: SharedLimit::new(0, &SpatialTree::new()),
             skipped_glyphs: false,
             font_bitmap_strikes: FastHashMap::default(),
             texture_cache,
@@ -1319,7 +1321,10 @@ impl ResourceCache {
             let mut known_bytes = None;
             match glyph_key_cache.try_get(&cache_key) {
                 Some(GlyphCacheEntry::Cached(glyph)) => {
-                    self.glyph_bytes += texture_cache.bytes_for_use(&glyph.texture_cache_handle);
+                    // Another page can have needed it first, so this isn't left out.
+                    let bytes = texture_cache.bytes_for_use(&glyph.texture_cache_handle) as i64;
+                    self.glyph_limit.has_room(bytes);
+                    self.glyph_limit.count(bytes);
                     if !texture_cache.request(&glyph.texture_cache_handle, gpu_buffer) {
                         continue;
                     }
@@ -1327,9 +1332,7 @@ impl ResourceCache {
                     // glyph has been evicted from the texture cache. Just force it to
                     // pending so it gets rematerialized.
                 }
-                Some(GlyphCacheEntry::Skipped(frame, bytes)) if *frame != self.current_frame_id => {
-                    known_bytes = Some(*bytes);
-                }
+                Some(GlyphCacheEntry::Skipped(bytes)) => known_bytes = Some(*bytes),
                 None => {}
                 // Otherwise, skip the entry if it is blank or pending.
                 Some(_) => continue,
@@ -1342,16 +1345,16 @@ impl ResourceCache {
                     let versions = if key.subpixel_dir() == SubpixelDirection::None { 1 } else { 4 };
                     self.glyph_rasterizer
                         .get_glyph_dimensions(&font, key.index())
-                        .map_or(0, |size| size.width as usize * size.height as usize * 4 * versions)
+                        .map_or(0, |size| size.width as i64 * size.height as i64 * 4 * versions)
                 }
             };
-            let entry = if self.glyph_bytes + bytes > MOST_GLYPH_BYTES {
-                self.skipped_glyphs = true;
-                GlyphCacheEntry::Skipped(self.current_frame_id, bytes)
-            } else {
-                self.glyph_bytes += bytes;
+            let entry = if self.glyph_limit.has_room(bytes) {
+                self.glyph_limit.count(bytes);
                 new_glyphs.push(*key);
                 GlyphCacheEntry::Pending
+            } else {
+                self.skipped_glyphs = true;
+                GlyphCacheEntry::Skipped(bytes)
             };
             glyph_key_cache.add_glyph(cache_key, entry);
         }
@@ -1522,7 +1525,12 @@ impl ResourceCache {
         })
     }
 
-    pub fn begin_frame(&mut self, stamp: FrameStamp, profile: &mut TransactionProfile) {
+    pub fn begin_frame(
+        &mut self,
+        stamp: FrameStamp,
+        profile: &mut TransactionProfile,
+        spatial_tree: &SpatialTree,
+    ) {
         profile_scope!("begin_frame");
         debug_assert_eq!(self.state, State::Idle);
         self.state = State::AddResources;
@@ -1536,7 +1544,7 @@ impl ResourceCache {
         );
         self.cached_render_tasks.begin_frame(&mut self.texture_cache);
         self.current_frame_id = stamp.frame_id();
-        self.glyph_bytes = 0;
+        self.glyph_limit = SharedLimit::new(MOST_GLYPH_BYTES, spatial_tree);
 
         // Pop the old frame and push a new one.
         // Recycle the allocation if any.

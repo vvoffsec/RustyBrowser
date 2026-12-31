@@ -5744,6 +5744,68 @@ fn effects_have_a_limit_for_memory() {
     }
 }
 
+/// The frame uses more effects or letters than there's room for, so its last one is left out. The
+/// page around it keeps its own part. It uses another letter, because one that is drawn for a page
+/// is there for all.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_frame_leaves_room_for_the_page_around_it() {
+    const STYLE: &str = r#"
+        body { margin: 0; overflow: hidden }
+        div, iframe { position: absolute; border: 0; left: 0; top: 0; width: 250px; height: 500px }
+        .effect { background: var(--c); opacity: .999 }
+        .letter { color: var(--c); font-size: 400px; line-height: 500px; overflow: hidden }"#;
+    let page = r#"<style>STYLE
+        #own { --c: red; left: 250px }
+        </style><iframe src="NEAR/frame"></iframe><script>SAY
+        onmessage = () => setTimeout(() => {
+            document.body.insertAdjacentHTML("beforeend", `<div id="own" class="KIND">M</div>`);
+            say("end");
+        }, 1000);</script>"#;
+    let frame = r#"<style>STYLE
+        .many { --c: #0f01 }
+        .many.effect { opacity: .5 }
+        .many.letter { font-size: calc(300px - var(--i) * .1px); white-space: nowrap }
+        </style><body><script>
+        onload = () => {
+            for (let i = 0; i < 2500; i++) {
+                const box = document.createElement("div");
+                box.className = "many KIND";
+                box.style.setProperty("--i", i % 500);
+                box.textContent = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                document.body.append(box);
+            }
+            document.body.insertAdjacentHTML(
+                "beforeend", `<div class="KIND" style="--c: blue">H</div>`);
+            parent.postMessage("", "*");
+        };</script>"#;
+    for kind in ["effect", "letter"] {
+        let [page, frame] =
+            [page, frame].map(|page| &*page.replace("STYLE", STYLE).replace("KIND", kind).leak());
+        let html = "Content-Type: text/html";
+        let pages = vec![("/", html, page), ("/frame", html, frame)].leak();
+        say_and_look("shared-limit", pages, |browser| {
+            let shows = |x, color| {
+                let (display, root) = browser.1.connect();
+                let window = window_of(&display, root, browser.0.id()).unwrap();
+                let row = display.get_image(ImageFormat::Z_PIXMAP, window, x, 300, 250, 1, !0);
+                let row = row.unwrap().reply().unwrap().data;
+                row.chunks(4).any(|pixel| pixel[..3] == color)
+            };
+            let end = Instant::now() + Duration::from_secs(60);
+            loop {
+                let shown = (shows(0, [255, 0, 0]), shows(250, RED));
+                if shown == (false, true) {
+                    break;
+                }
+                assert!(Instant::now() < end, "{kind}: {shown:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+    }
+}
+
 /// The boxes at the bottom need more than the limit, so the one above isn't drawn. Later the page
 /// only takes the first ones away. WebRender draws the page in tiles that are 512 pixels high, and
 /// the box above is in another one, so the window has to be larger than that.

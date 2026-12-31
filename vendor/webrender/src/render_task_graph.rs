@@ -8,7 +8,7 @@
 //! module.
 
 use api::units::*;
-use api::ImageFormat;
+use api::{ImageFormat, PipelineId};
 use crate::gpu_types::ImageSource;
 use crate::internal_types::{TextureSource, CacheTextureId, FastHashMap, FastHashSet, FrameId};
 use crate::internal_types::size_of_frame_vec;
@@ -18,6 +18,8 @@ use crate::render_task::{RenderTaskData, RenderTaskKind};
 use crate::renderer::GpuBufferAddress;
 use crate::renderer::GpuBufferBuilder;
 use crate::resource_cache::ResourceCache;
+use crate::shared_limit::SharedLimit;
+use crate::spatial_tree::SpatialTree;
 use crate::texture_pack::GuillotineAllocator;
 use crate::prim_store::DeferredResolve;
 use crate::image_source::{resolve_image, resolve_cached_render_task};
@@ -45,7 +47,7 @@ const TEXTURE_DIMENSION_MASK: i32 = 0xFF;
 /// render tasks.
 pub struct RenderTaskAllocation<'a> {
     pub alloc: Allocation<'a, RenderTask>,
-    pixels: &'a mut i64,
+    limit: &'a mut SharedLimit,
 }
 
 /// Every effect, such as opacity or a blur, draws to textures of its own, and all of them can exist
@@ -57,7 +59,7 @@ impl<'l> RenderTaskAllocation<'l> {
     #[inline(always)]
     pub fn init(self, value: RenderTask) -> RenderTaskId {
         if let RenderTaskLocation::Unallocated { size } = value.location {
-            *self.pixels += size.to_i64().area();
+            self.limit.count(size.to_i64().area());
         }
         RenderTaskId::from_index(self.alloc.init(value))
     }
@@ -296,8 +298,8 @@ pub struct RenderTaskGraphBuilder {
     /// Current frame id, used for debug validation
     frame_id: FrameId,
 
-    /// How many pixels are in the textures of this frame, also in those from earlier frames
-    pixels: i64,
+    /// For the pixels in the textures of this frame, also in those from earlier frames
+    pub limit: SharedLimit,
 
     /// Whether something wasn't drawn because of that, in this frame and in the one before
     skipped: bool,
@@ -327,7 +329,7 @@ impl RenderTaskGraphBuilder {
             sub_rects: Vec::new(),
             roots: FastHashSet::default(),
             frame_id: FrameId::INVALID,
-            pixels: 0,
+            limit: SharedLimit::new(0, &SpatialTree::new()),
             skipped: false,
             skipped_before: false,
             textures_to_free: FastHashSet::default(),
@@ -341,21 +343,18 @@ impl RenderTaskGraphBuilder {
     }
 
     /// Begin a new frame
-    pub fn begin_frame(&mut self, frame_id: FrameId) {
+    pub fn begin_frame(&mut self, frame_id: FrameId, spatial_tree: &SpatialTree) {
         self.frame_id = frame_id;
         self.roots.clear();
-        self.pixels = 0;
+        self.limit = SharedLimit::new(MOST_PIXELS, spatial_tree);
         self.skipped_before = std::mem::take(&mut self.skipped);
     }
 
-    /// Counts pixels in textures that no new task draws
-    pub fn count(&mut self, pixels: i64) {
-        self.pixels += pixels;
-    }
-
-    /// Whether to leave out something that needs a texture, because this frame has too many
-    pub fn must_skip(&mut self) -> bool {
-        let is_full = self.pixels >= MOST_PIXELS;
+    /// Whether to leave out something of the page that needs a texture, because this frame has too
+    /// many
+    pub fn must_skip(&mut self, page: PipelineId) -> bool {
+        self.limit.page = page;
+        let is_full = !self.limit.has_room(1);
         self.skipped |= is_full;
         is_full
     }
@@ -389,7 +388,7 @@ impl RenderTaskGraphBuilder {
 
         RenderTaskAllocation {
             alloc: self.tasks.alloc(),
-            pixels: &mut self.pixels,
+            limit: &mut self.limit,
         }
     }
 

@@ -330,7 +330,7 @@ impl RenderTaskCache {
         }
 
         if is_first_use {
-            rg_builder.count(size.to_i64().area());
+            rg_builder.limit.count(size.to_i64().area());
         }
         let target_kind = cache_entry.target_kind;
         let mut task = RenderTask::new(

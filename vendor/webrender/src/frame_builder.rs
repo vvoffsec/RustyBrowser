@@ -699,7 +699,7 @@ impl FrameBuilder {
         profile.set(profiler::PRIMITIVES, scene.prim_instances.len());
         profile.set(profiler::PICTURE_CACHE_SLICES, scene.tile_cache_config.picture_cache_slice_count);
         scratch.begin_frame();
-        resource_cache.begin_frame(stamp, profile);
+        resource_cache.begin_frame(stamp, profile, spatial_tree);
 
         // TODO(gw): Follow up patches won't clear this, as they'll be assigned
         //           statically during scene building.
@@ -711,7 +711,7 @@ impl FrameBuilder {
         let mut transform_palette = spatial_tree.build_transform_palette(&frame_memory);
         scene.clip_store.begin_frame(&mut scratch.clip_store);
 
-        rg_builder.begin_frame(stamp.frame_id());
+        rg_builder.begin_frame(stamp.frame_id(), spatial_tree);
 
         // TODO(dp): Remove me completely!!
         let global_device_pixel_scale = DevicePixelScale::new(1.0);

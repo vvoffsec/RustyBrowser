@@ -128,6 +128,7 @@ mod scene_builder_thread;
 mod scene_building;
 mod screen_capture;
 mod segment;
+mod shared_limit;
 mod spatial_node;
 mod surface;
 mod texture_pack;

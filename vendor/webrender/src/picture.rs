@@ -819,7 +819,8 @@ impl PictureInstance {
                     None => return None,
                 };
 
-                if frame_state.rg_builder.must_skip() {
+                let page = frame_context.spatial_tree.get_spatial_node(self.spatial_node_index).pipeline_id;
+                if frame_state.rg_builder.must_skip(page) {
                     return None;
                 }
 

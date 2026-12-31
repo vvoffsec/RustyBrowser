@@ -30,8 +30,8 @@ pub enum GlyphCacheEntry {
     // but is still pending a result.
     #[allow(dead_code)]
     Pending,
-    // A glyph that was too much for this frame, and its size in bytes. The next frame tries it again.
-    Skipped(FrameId, usize),
+    // A glyph that was too much for a page in a frame, and its size in bytes. It's tried again.
+    Skipped(i64),
 }
 
 impl GlyphCacheEntry {
