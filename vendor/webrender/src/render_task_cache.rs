@@ -297,6 +297,7 @@ impl RenderTaskCache {
             cache_entries.insert(entry)
         });
         let cache_entry = cache_entries.get_mut(entry_handle);
+        let is_first_use = cache_entry.frame_id != self.frame_id;
         cache_entry.frame_id = self.frame_id;
 
         // Check if this texture cache handle is valid.
@@ -328,6 +329,9 @@ impl RenderTaskCache {
             return (render_task_id, true);
         }
 
+        if is_first_use {
+            rg_builder.count(size.to_i64().area());
+        }
         let target_kind = cache_entry.target_kind;
         let mut task = RenderTask::new(
             RenderTaskLocation::CacheRequest { size, },

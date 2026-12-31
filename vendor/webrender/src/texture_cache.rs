@@ -999,6 +999,14 @@ impl TextureCache {
         })
     }
 
+    /// How many bytes this frame adds by using the item. That's nothing if it has used it already.
+    pub fn bytes_for_use(&self, handle: &TextureCacheHandle) -> usize {
+        match self.get_entry_opt(handle) {
+            Some(entry) if entry.last_access != self.now => self.get_allocated_size(handle).unwrap_or(0),
+            _ => 0,
+        }
+    }
+
     // Retrieve the details of an item in the cache. This is used
     // during batch creation to provide the resource rect address
     // to the shaders and texture ID to the batching logic.

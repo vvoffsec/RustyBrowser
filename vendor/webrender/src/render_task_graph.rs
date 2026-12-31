@@ -296,7 +296,7 @@ pub struct RenderTaskGraphBuilder {
     /// Current frame id, used for debug validation
     frame_id: FrameId,
 
-    /// How many pixels this frame's tasks draw together
+    /// How many pixels are in the textures of this frame, also in those from earlier frames
     pixels: i64,
 
     /// Whether something wasn't drawn because of that, in this frame and in the one before
@@ -346,6 +346,11 @@ impl RenderTaskGraphBuilder {
         self.roots.clear();
         self.pixels = 0;
         self.skipped_before = std::mem::take(&mut self.skipped);
+    }
+
+    /// Counts pixels in textures that no new task draws
+    pub fn count(&mut self, pixels: i64) {
+        self.pixels += pixels;
     }
 
     /// Whether to leave out something that needs a texture, because this frame has too many

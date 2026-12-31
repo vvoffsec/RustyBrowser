@@ -406,7 +406,9 @@ impl FrameBuilder {
                 scene_properties,
                 config: FrameBuilderConfig {
                     // What wasn't drawn is missing in tiles that otherwise count as valid.
-                    force_invalidation: scene.config.force_invalidation || rg_builder.skipped_before,
+                    force_invalidation: scene.config.force_invalidation
+                        || rg_builder.skipped_before
+                        || std::mem::take(&mut resource_cache.skipped_glyphs),
                     ..scene.config
                 },
                 root_spatial_node_index,

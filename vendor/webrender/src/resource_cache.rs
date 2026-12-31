@@ -57,6 +57,9 @@ use crate::picture_textures::PictureTextures;
 use peek_poke::PeekPoke;
 
 // Counter for generating unique native surface ids
+/// How many bytes the letters of one frame can need, enough to fill a large screen many times
+const MOST_GLYPH_BYTES: usize = 1 << 28;
+
 static NEXT_NATIVE_SURFACE_ID: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg_attr(feature = "capture", derive(Serialize))]
@@ -479,6 +482,12 @@ pub struct ResourceCache {
     cached_glyph_dimensions: GlyphDimensionsCache,
     glyph_rasterizer: GlyphRasterizer,
 
+    /// How many bytes the letters of this frame need
+    glyph_bytes: usize,
+
+    /// Whether letters weren't drawn because of that
+    pub skipped_glyphs: bool,
+
     /// Whether each font template contains embedded bitmap strikes. Computed
     /// once when the template is added (on the render backend thread, the same
     /// thread that builds frames) so text runs can decide lock-free at frame
@@ -548,6 +557,8 @@ impl ResourceCache {
                 weak_fonts: WeakTable::new(),
             },
             cached_glyph_dimensions: FastHashMap::default(),
+            glyph_bytes: 0,
+            skipped_glyphs: false,
             font_bitmap_strikes: FastHashMap::default(),
             texture_cache,
             picture_textures,
@@ -1300,31 +1311,42 @@ impl ResourceCache {
         self.glyph_rasterizer.prepare_font(&mut font);
         let glyph_key_cache = self.cached_glyphs.insert_glyph_key_cache_for_font(&font);
         let texture_cache = &mut self.texture_cache;
-        self.glyph_rasterizer.request_glyphs(
-            font,
-            glyph_keys,
-            |key| {
-                let cache_key = key.cache_key();
-                if let Some(entry) = glyph_key_cache.try_get(&cache_key) {
-                    match entry {
-                        GlyphCacheEntry::Cached(ref glyph) => {
-                            if !texture_cache.request(&glyph.texture_cache_handle, gpu_buffer) {
-                                return false;
-                            }
-                            // This case gets hit when we already rasterized the glyph, but the
-                            // glyph has been evicted from the texture cache. Just force it to
-                            // pending so it gets rematerialized.
-                        }
-                        // Otherwise, skip the entry if it is blank or pending.
-                        GlyphCacheEntry::Blank | GlyphCacheEntry::Pending => return false,
+
+        // A font decides how large its letters really are, so each new one is measured.
+        let mut new_glyphs = Vec::new();
+        for key in glyph_keys {
+            let cache_key = key.cache_key();
+            match glyph_key_cache.try_get(&cache_key) {
+                Some(GlyphCacheEntry::Cached(glyph)) => {
+                    self.glyph_bytes += texture_cache.bytes_for_use(&glyph.texture_cache_handle);
+                    if !texture_cache.request(&glyph.texture_cache_handle, gpu_buffer) {
+                        continue;
                     }
-                };
-
-                glyph_key_cache.add_glyph(cache_key, GlyphCacheEntry::Pending);
-
-                true
+                    // This case gets hit when we already rasterized the glyph, but the
+                    // glyph has been evicted from the texture cache. Just force it to
+                    // pending so it gets rematerialized.
+                }
+                Some(GlyphCacheEntry::Skipped(frame)) if *frame != self.current_frame_id => {}
+                None => {}
+                // Otherwise, skip the entry if it is blank or pending.
+                Some(_) => continue,
             }
-        );
+
+            // Four bytes for each pixel, also for four versions with one byte each
+            let bytes = self.glyph_rasterizer
+                .get_glyph_dimensions(&font, key.index())
+                .map_or(0, |size| size.width as usize * size.height as usize * 4);
+            let entry = if self.glyph_bytes + bytes > MOST_GLYPH_BYTES {
+                self.skipped_glyphs = true;
+                GlyphCacheEntry::Skipped(self.current_frame_id)
+            } else {
+                self.glyph_bytes += bytes;
+                new_glyphs.push(*key);
+                GlyphCacheEntry::Pending
+            };
+            glyph_key_cache.add_glyph(cache_key, entry);
+        }
+        self.glyph_rasterizer.request_glyphs(font, &new_glyphs, |_| true);
     }
 
     pub fn pending_updates(&mut self) -> ResourceUpdateList {
@@ -1359,7 +1381,7 @@ impl ResourceCache {
                 GlyphCacheEntry::Cached(ref glyph) => {
                     (self.texture_cache.get(&glyph.texture_cache_handle), glyph.format, glyph.is_packed_glyph)
                 }
-                GlyphCacheEntry::Blank | GlyphCacheEntry::Pending => continue,
+                GlyphCacheEntry::Blank | GlyphCacheEntry::Pending | GlyphCacheEntry::Skipped(_) => continue,
             };
             if current_texture_id != cache_item.texture_id ||
                 current_glyph_format != glyph_format {
@@ -1505,6 +1527,7 @@ impl ResourceCache {
         );
         self.cached_render_tasks.begin_frame(&mut self.texture_cache);
         self.current_frame_id = stamp.frame_id();
+        self.glyph_bytes = 0;
 
         // Pop the old frame and push a new one.
         // Recycle the allocation if any.

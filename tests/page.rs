@@ -5674,11 +5674,25 @@ fn pictures_go_when_nothing_shows_them() {
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
 fn effects_have_a_limit_for_memory() {
+    // The A of this font is 2,000 times as wide as its size says.
+    const FONT: &str = "\
+        AAEAAAAKAIAAAwAgT1MvMkFIP6UAAAEoAAAAYGNtYXAADACUAAABkAAAADRnbHlmTy4RTgAAAcwAAAA0aGVhZC3L\
+        0loAAACsAAAANmhoZWF9EYMiAAAA5AAAACRobXR4ABAAAAAAAYgAAAAGbG9jYQAaAAwAAAHEAAAABm1heHAABAAG\
+        AAABCAAAACBuYW1lyMHGdgAAAgAAAABOcG9zdAAoAAAAAAJQAAAAJgABAAAAAQAAnKnBm18PPPUAAQAQAAAAAOdb\
+        SqkAAAAA51tKqcGAwYA+gD6AAAAAAwACAAAAAAAAAAEAAAAQAAAAAAAQAACDEH0AAAEAAAAAAAAAAAAAAAAAAAAB\
+        AAEAAAACAAQAAQAAAAAAAgAAAAAAAAAAAAAAAAAAAAAAAwAQAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+        AAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAAAEEAQQAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAgAAAAEAAA\
+        AAAAAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAABAAAAQf//AAAAQf///8AAAQAAAAAAAAAMABoAAAAB\
+        /////wABAAEAAwAABzUzFQECAQICAAABwYDBgD6APoAAAwAAAREhEcGAfQDBgH0AgwAAAAAEADYAAQAAAAAAAQAB\
+        AAAAAQAAAAAAAgAHAAEAAwABBAkAAQACAAgAAwABBAkAAgAOAApHUmVndWxhcgBHAFIAZQBnAHUAbABhAHIAAAAC\
+        AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAkAAA=";
     let page = r#"<style>
+        @font-face { font-family: G; src: url(data:font/ttf;base64,FONT) }
         * { margin: 0 }
         div { position: fixed; inset: 0 }
         .normal { background: red; opacity: .5 }
-        .many { STYLE }
+        .many { white-space: nowrap; STYLE }
+        #moves { background: #0f01; inset: 0 90% 90% 0 }
         </style><script>SAY
         const add = (kind, count) => {
             const boxes = [...Array(count)].map((_, i) => {
@@ -5686,24 +5700,31 @@ fn effects_have_a_limit_for_memory() {
                 box.className = kind;
                 box.style.setProperty("--i", i);
                 box.style.setProperty("--c", `rgb(${i % 256} ${i >> 8} 0 / .1)`);
-                if (kind === "many") box.textContent = "text";
+                if (kind === "many") box.textContent = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
                 return box;
             });
             document.body.replaceChildren(...boxes);
         };
         onload = () => {
             add("many", 1000);
-            setTimeout(() => add("normal", 20), 3000);
-            setTimeout(() => say("end"), 4000);
+            // Everything is drawn again for each step.
+            const moves = document.createElement("div");
+            moves.id = "moves";
+            document.body.append(moves);
+            for (let i = 1; i < 30; i++) setTimeout(() => moves.style.left = i + "px", i * 100);
+            setTimeout(() => add("normal", 20), 4000);
+            setTimeout(() => say("end"), 5000);
         };</script><body>"#;
     for style in [
         "background: rgb(255 0 0 / .01); opacity: .9",
         "background: rgb(255 0 0 / .01); filter: blur(1px)",
         "background: linear-gradient(45deg, #f001, #0f01); clip-path: circle(calc(300px + var(--i) * .1px))",
         "border: 9px dashed var(--c); border-radius: 300px",
+        "font-size: calc(250px + var(--i) * .07px)",
+        "font: calc(1px + var(--i) * .007px) G",
         "font-size: 90px; text-decoration: underline wavy calc(1px + var(--i) * 1px) var(--c)",
     ] {
-        let page: &str = page.replace("STYLE", style).leak();
+        let page: &str = page.replace("STYLE", style).replace("FONT", FONT).leak();
         let pages = vec![("/", "Content-Type: text/html", page)].leak();
         let (_, megabytes) = say_and_look("effects", pages, |browser| {
             wait_for_color(browser, RED);
