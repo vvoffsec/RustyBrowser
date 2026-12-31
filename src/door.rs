@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ipc_channel::ipc::{self, IpcOneShotServer, IpcSender};
@@ -38,6 +38,7 @@ pub struct Door {
     folder: PathBuf,
     /// Empty once it's closed.
     lock: Arc<Mutex<Option<File>>>,
+    waiting: Mutex<Option<JoinHandle<()>>>,
 }
 
 /// What a browser finds when it starts.
@@ -103,13 +104,14 @@ impl Door {
         Ok(Self {
             folder: folder.into(),
             lock: Arc::new(Mutex::new(Some(lock))),
+            waiting: Mutex::default(),
         })
     }
 
     /// Calls `tell` from another thread with what each visit brings.
     pub fn open(&self, tell: impl Fn(Option<String>) + Send + 'static) {
         let (folder, lock) = (self.folder.clone(), self.lock.clone());
-        thread::spawn(move || {
+        let waiting = thread::spawn(move || {
             loop {
                 let visit = match wait(&folder) {
                     Ok(visit) => visit,
@@ -125,19 +127,32 @@ impl Door {
                 if lock.is_none() {
                     return;
                 }
-                if let Some(visit) = visit {
-                    tell(visit.text);
-                    let _ = visit.answer.send(());
+                match visit {
+                    Some(visit) => {
+                        tell(visit.text);
+                        let _ = visit.answer.send(());
+                    }
+                    None => thread::sleep(PAUSE),
                 }
             }
         });
+        *self.waiting.lock().unwrap_or_else(PoisonError::into_inner) = Some(waiting);
     }
 
     /// From now on, others start by themselves.
     pub fn close(&self) {
-        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-        if lock.take().is_some() {
-            let _ = fs::remove_file(self.folder.join(NAME));
+        let file = self.folder.join(NAME);
+        let name = fs::read_to_string(&file);
+        let _ = fs::remove_file(file);
+        drop((self.lock.lock().unwrap_or_else(PoisonError::into_inner)).take());
+        // An empty visit ends the wait, which otherwise leaves its connection behind on the disk.
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(waiting) = waiting.take()
+            && let Ok(name) = name
+            && let Some((_, name)) = name.split_once('\n')
+            && IpcSender::<Visit>::connect(name.into()).is_ok()
+        {
+            let _ = waiting.join();
         }
     }
 }
@@ -148,11 +163,7 @@ fn wait(folder: &Path) -> io::Result<Option<Visit>> {
     let new = folder.join("name.new");
     fs::write(&new, format!("{}\n{name}", std::process::id()))?;
     fs::rename(&new, folder.join(NAME))?;
-    let visit = server.accept().ok();
-    if visit.is_none() {
-        thread::sleep(PAUSE);
-    }
-    Ok(visit.map(|(_, visit)| visit))
+    Ok(server.accept().ok().map(|(_, visit)| visit))
 }
 
 #[cfg(test)]

@@ -11,6 +11,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use rustybrowser_vault::data_folder;
+#[cfg(windows)]
+use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 /// Tells a version that it was chosen. Without it, the browser first looks for a newer one.
 pub const START: &str = "RUSTYBROWSER_START";
@@ -119,7 +121,12 @@ pub fn start(version: &Path) -> io::Error {
     return std::os::unix::process::CommandExt::exec(&mut command);
     #[cfg(windows)]
     match command.spawn() {
-        Ok(_) => std::process::exit(0),
+        Ok(browser) => {
+            // Otherwise it can't bring the window of one that already runs to the front.
+            // SAFETY: always works.
+            unsafe { AllowSetForegroundWindow(browser.id()) };
+            std::process::exit(0)
+        }
         Err(error) => error,
     }
 }

@@ -176,6 +176,8 @@ pub struct App {
 }
 
 type DefaultNews = (Option<bool>, Option<String>);
+/// Whose data gets deleted, as in [`Then::ForgetData`], and whether its saved sign-ins are gone.
+type Forgotten = (Option<String>, bool);
 
 /// The lists that the browser itself opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,11 +313,7 @@ struct Browser {
     is_default: Cell<Option<bool>>,
     /// The same when it's found out, and what the person has to hear about it.
     defaults: (Sender<DefaultNews>, Receiver<DefaultNews>),
-    /// Whose data gets deleted, as in [`Then::ForgetData`], and whether its saved sign-ins are gone.
-    forgotten: (
-        Sender<(Option<String>, bool)>,
-        Receiver<(Option<String>, bool)>,
-    ),
+    forgotten: (Sender<Forgotten>, Receiver<Forgotten>),
     /// What stands on the bookmark bar, and the versions of the bookmarks and folders that it's from.
     marks: RefCell<Option<Marks>>,
     /// The person drags files over the window.
@@ -936,8 +934,7 @@ impl Browser {
             (Order::ShowHistory, page) => self.show_places(page, Collection::History),
             (Order::ShowBookmarks, page) => self.show_places(page, Collection::Bookmarks),
             (Order::ForgetData, _) => {
-                let address = address(self.tabs.borrow().front());
-                if let Some(site) = address.and_then(|url| registered(&url)) {
+                if let Some(site) = self.site_in_front() {
                     self.ask(Ask::data(self.next_ask(), Some(site)));
                 }
             }
@@ -1806,9 +1803,8 @@ impl Browser {
         }
         self.bar.borrow_mut().leave();
         self.leave_full_screen();
-        let site = address(self.tabs.borrow().front()).and_then(|url| registered(&url));
         let choices = Choices {
-            site: site.map(|site| shown_text::clean(&site, 40)),
+            site: self.site_in_front(),
             now: self.memory.borrow().settings.clone(),
             warning: self.memory_warning(),
             is_default: self.is_default.get(),
@@ -1938,6 +1934,11 @@ impl Browser {
         }
     }
 
+    /// The registrable domain of the page in front.
+    fn site_in_front(&self) -> Option<String> {
+        address(self.tabs.borrow().front()).and_then(|url| registered(&url))
+    }
+
     /// Deletes what a website has stored, or what all have. The vault comes first, because it may have to
     /// ask, and a page that loads again would get its saved sign-in back.
     fn forget_data(&self, site: Option<String>) {
@@ -1986,8 +1987,9 @@ impl Browser {
     }
 
     fn become_default(&self) {
-        // Some desktops take a few seconds.
-        self.tell("Making RustyBrowser your default browser …".into(), LONG);
+        // Some desktops need several seconds. What comes of it takes the place of this.
+        let text = "Making RustyBrowser your default browser …";
+        self.tell(text.into(), Duration::from_secs(30));
         self.ask_system(|| {
             let text = match default_browser::become_default() {
                 Ok(text) => text.to_owned(),
@@ -2678,6 +2680,7 @@ impl Browser {
             What::Settings(choices) => {
                 choices.now = self.memory.borrow().settings.clone();
                 choices.is_default = self.is_default.get();
+                choices.site = self.site_in_front();
             }
             _ => {}
         }
@@ -3977,9 +3980,6 @@ impl ApplicationHandler<Wake> for App {
     /// Comes when the window has closed, and when macOS ends the browser from its menu, which never
     /// returns to `main`.
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        if let Some(door) = &self.door {
-            door.close();
-        }
         self.vault.close();
         let (vault, updates) = (self.vault, self.updates);
         let finish = move || {
@@ -3990,6 +3990,10 @@ impl ApplicationHandler<Wake> for App {
             }
         };
         lifetime::exit_within(Duration::from_secs(2), finish);
+        // Before the browser starts again.
+        if let Some(door) = &self.door {
+            door.close();
+        }
         if let Some(browser) = &self.browser {
             // A file can wait for an answer, which won't come any more.
             drop(browser.asks.take());

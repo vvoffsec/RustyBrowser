@@ -821,16 +821,6 @@ impl Choices {
             if let Some(warning) = &self.warning {
                 look::note(ui, look::Tone::Warning, warning);
             }
-            match self.is_default {
-                Some(true) => look::small(ui, "RustyBrowser is your default browser."),
-                Some(false) if look::link(ui, "Make RustyBrowser your default browser").clicked() => {
-                    order = Some(Order::BecomeDefault);
-                }
-                _ => {}
-            }
-            if self.is_default.is_some() {
-                look::divide(ui);
-            }
             look::label(ui, "Colors of the browser, and of websites that offer both");
             look::choice(ui, &mut now.colors, &Colors::ALL);
             part(ui, "Size of pages");
@@ -908,7 +898,7 @@ impl Choices {
 
             look::label(ui, "Cookies and other data of websites");
             if let Some(site) = &self.site
-                && look::link(ui, &format!("Delete the data of {site}")).clicked()
+                && look::link(ui, &format!("Delete the data of {}", shown_text::clean(site, 40))).clicked()
             {
                 order = Some(Order::ForgetData);
             }
@@ -917,13 +907,24 @@ impl Choices {
             }
             look::divide(ui);
 
+            // Down here, because it can come a moment after the rest.
+            if self.is_default == Some(false)
+                && look::link(ui, "Make RustyBrowser your default browser").clicked()
+            {
+                order = Some(Order::BecomeDefault);
+            }
             if self.has_vault && look::link(ui, "Passwords and saved sign-ins").clicked() {
                 order = Some(Order::ShowVault);
             }
             if look::link(ui, "Source code and licenses").clicked() {
                 order = Some(Order::Open(env!("CARGO_PKG_REPOSITORY").into()));
             }
-            look::small(ui, &format!("RustyBrowser {}", Version::own()));
+            let version = format!("RustyBrowser {}", Version::own());
+            let version = match self.is_default {
+                Some(true) => version + ", your default browser",
+                _ => version,
+            };
+            look::small(ui, &version);
         });
         if ui.input(|input| input.key_pressed(Key::Escape)) {
             return Some(Answer::No);
