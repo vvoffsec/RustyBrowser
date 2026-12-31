@@ -5417,8 +5417,9 @@ where
             self.update_pipeline_history_state(pipeline_id, history_state_id, url);
         }
 
-        self.trim_history(webview_id);
         self.set_frame_tree_for_webview(webview_id);
+        // This has to know which page is shown now.
+        self.trim_history(webview_id);
         // Last, so that the window hardly ever has the new address before the new page.
         self.notify_history_changed(webview_id);
 
@@ -6453,13 +6454,12 @@ where
             },
         }
 
-        if let Some(webview_id) = webview_id {
-            self.trim_history(webview_id);
-        }
-
         self.notify_focus_state(change.new_pipeline_id);
 
         self.set_frame_tree_for_webview(change.webview_id);
+        if let Some(webview_id) = webview_id {
+            self.trim_history(webview_id);
+        }
         // Last, as in the function for the history.
         self.notify_history_changed(change.webview_id);
     }
@@ -6589,11 +6589,17 @@ where
 
     #[servo_tracing::instrument(skip_all)]
     fn trim_history(&mut self, webview_id: WebViewId) {
+        // Those pages load again if someone goes back to them.
+        let is_crowded = self.paint_rules.is_crowded(webview_id);
         let pipelines_to_evict = {
             let Some(webview) = self.webviews.get_mut(&webview_id) else {
                 return warn!("Not trimming history for non-existent WebView ({webview_id:}");
             };
-            let history_length = pref!(session_history_max_length) as usize;
+            let history_length = if is_crowded {
+                0
+            } else {
+                pref!(session_history_max_length) as usize
+            };
 
             // The past is stored with older entries at the front.
             // We reverse the iter so that newer entries are at the front and then

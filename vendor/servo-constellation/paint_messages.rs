@@ -14,6 +14,7 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::Duration;
 
 use fonts::FontIdentifier;
 use log::{error, warn};
@@ -26,6 +27,7 @@ use paint_api::{
 use servo_base::Epoch;
 use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSharedMemory, ReceiveError, SendError,
+    TryReceiveError,
 };
 use servo_base::id::{PainterId, PipelineId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
@@ -71,8 +73,13 @@ const MESSAGES_PER_BATCH: usize = 256;
 /// when the window is busy with other sites, so that must not happen to one that sends little.
 const MOST_UNHANDLED_BATCHES: usize = 16;
 const MOST_UNHANDLED_BYTES: usize = 16 << 20;
-/// A frame of a large canvas has many bytes, but they are quickly handled.
+/// New images have many bytes, but they are quickly handled.
 const IMAGE_BYTES_PER_COUNTED_BYTE: usize = 8;
+/// After so many bytes of changes to images, only the newest change of each image is kept until the
+/// window has handled those. The page doesn't wait.
+const MOST_UNHANDLED_CHANGES: usize = 4 << 20;
+/// How often to look whether the window has, if the process sends nothing.
+const PAUSE: Duration = Duration::from_millis(5);
 
 const BROWSER_ONLY: Refused = "only the browser itself may send it";
 const OTHER_PAGE: Refused = "it's about a page that the process doesn't have";
@@ -205,7 +212,7 @@ impl Process {
     fn check_image_update(
         &mut self,
         painter: PainterId,
-        update: &ImageUpdate,
+        update: &mut ImageUpdate,
         most_bytes: u64,
     ) -> Result<(), Refused> {
         let (ImageUpdate::AddImage(key, ..)
@@ -228,11 +235,18 @@ impl Process {
             ImageUpdate::UpdateImage(_, descriptor, data, epoch) => {
                 // Also if it's refused, because a page may wait for it.
                 image.seen = image.seen.max(*epoch);
-                ensure(image.exists, OTHER_IMAGE)?;
                 let length = check_image(descriptor, data)? as u64;
                 // The limit can get lower, but what is there stays.
                 let has_room = self.bytes - image.bytes + length <= most_bytes;
                 ensure(has_room || length <= image.bytes, TOO_MANY)?;
+                if !image.exists {
+                    // There was no room for it when it was new.
+                    image.exists = true;
+                    let whole = std::mem::replace(update, ImageUpdate::DeleteImage(key));
+                    if let ImageUpdate::UpdateImage(_, descriptor, data, _) = whole {
+                        *update = ImageUpdate::AddImage(key, descriptor, data, false);
+                    }
+                }
                 length
             }
             ImageUpdate::UpdateImageForAnimation(_, descriptor) => {
@@ -250,11 +264,10 @@ impl Process {
     }
 }
 
-fn image_bytes(update: &ImageUpdate) -> usize {
-    match update {
-        ImageUpdate::AddImage(_, _, SerializableImageData::Raw(data), _)
-        | ImageUpdate::UpdateImage(_, _, SerializableImageData::Raw(data), _) => data.len(),
-        _ => 0,
+fn length_of(data: &SerializableImageData) -> usize {
+    match data {
+        SerializableImageData::Raw(data) => data.len(),
+        SerializableImageData::External(_) => 0,
     }
 }
 
@@ -341,13 +354,30 @@ impl Rules {
         let taken: u64 = others()
             .map(|(id, process)| process.bytes.saturating_sub(part(id)))
             .sum();
-        // The parts get smaller with each tab, and pages in the history had one.
+        // The parts get smaller with each tab, and pages in the history had one, so a page can get
+        // less than its part.
         let left = 3 * half
             - others()
                 .map(|(_, process)| process.bytes)
                 .sum::<u64>()
                 .min(3 * half);
         left.min(part(&id) + half.saturating_sub(taken))
+    }
+
+    /// Whether pages that only the history of a tab still has should give back their bytes: if half
+    /// of all is taken, and the processes of those pages have more than the part of this tab.
+    fn is_crowded(&self, tab: WebViewId) -> bool {
+        let half = self.most_bytes / 2;
+        let tabs = self.pages.values().filter(|page| page.is_shown).count() as u64;
+        let hidden = self.pages.values().filter(|page| {
+            page.tab == tab && page.parent.is_none() && !page.is_shown && !page.is_early
+        });
+        let hidden: HashSet<_> = hidden.map(|page| page.process).collect();
+        let bytes = |is_counted: &dyn Fn(&ScriptEventLoopId) -> bool| -> u64 {
+            let counted = self.processes.iter().filter(|(id, _)| is_counted(id));
+            counted.map(|(_, process)| process.bytes).sum()
+        };
+        bytes(&|_| true) > half && bytes(&|id| hidden.contains(id)) > half / tabs.max(1)
     }
 
     /// Makes a key that no process has.
@@ -957,6 +987,9 @@ impl PaintRules {
             unhandled_messages: 0,
             unhandled_bytes: 0,
             batches: VecDeque::new(),
+            changed_bytes: 0,
+            changes_handled: None,
+            kept_changes: HashMap::new(),
         };
         thread::Builder::new()
             .name("PagePaint".to_owned())
@@ -1013,6 +1046,11 @@ impl PaintRules {
                 page.is_shown = *other == id;
             }
         }
+    }
+
+    /// See [`Rules::is_crowded`].
+    pub(crate) fn is_crowded(&self, tab: WebViewId) -> bool {
+        self.lock().is_crowded(tab)
     }
 
     /// Has to be called after the browser has told `Paint`.
@@ -1182,12 +1220,24 @@ struct Checkpoint {
     unhandled_bytes: usize,
     /// The batches that the window may not have handled yet. Each answers when it has.
     batches: VecDeque<(GenericReceiver<FontKeys>, usize)>,
+    /// The bytes of changes to images since the last question about them.
+    changed_bytes: usize,
+    /// Answers when the window has handled the last changes to images.
+    changes_handled: Option<GenericReceiver<FontKeys>>,
+    /// The newest changes since then, for each image.
+    kept_changes: HashMap<ImageKey, ImageUpdate>,
 }
 
 impl Checkpoint {
     fn run(mut self, messages: GenericReceiver<PaintMessage>) {
         loop {
-            match messages.recv() {
+            let message = if self.kept_changes.is_empty() {
+                messages.recv().map_err(TryReceiveError::ReceiveError)
+            } else {
+                messages.try_recv_timeout(PAUSE)
+            };
+            self.pass_on_kept_changes();
+            match message {
                 Ok(message) => {
                     let name: &'static str = (&message).into();
                     if let Err(reason) = self.handle(message) {
@@ -1195,10 +1245,85 @@ impl Checkpoint {
                     }
                     self.wait_if_far_ahead();
                 }
-                Err(ReceiveError::Disconnected) => return,
-                Err(error) => warn!("Bad message from a page process: {error}"),
+                Err(TryReceiveError::Empty) => {}
+                Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => return,
+                Err(TryReceiveError::ReceiveError(error)) => {
+                    warn!("Bad message from a page process: {error}");
+                }
             }
         }
+    }
+
+    fn pass_on_images(
+        &mut self,
+        rules: &MutexGuard<'_, Rules>,
+        painter: PainterId,
+        updates: impl IntoIterator<Item = ImageUpdate>,
+    ) {
+        let mut now = Vec::new();
+        for update in updates {
+            match &update {
+                ImageUpdate::UpdateImage(key, ..) if self.changes_handled.is_some() => {
+                    self.kept_changes.insert(*key, update);
+                    continue;
+                }
+                ImageUpdate::UpdateImage(_, _, data, _) => self.changed_bytes += length_of(data),
+                ImageUpdate::AddImage(_, _, data, _) => {
+                    self.unhandled_bytes += length_of(data) / IMAGE_BYTES_PER_COUNTED_BYTE;
+                }
+                ImageUpdate::DeleteImage(key) => {
+                    self.kept_changes.remove(key);
+                }
+                ImageUpdate::UpdateImageForAnimation(..) => {}
+            }
+            now.push(update);
+        }
+        if !now.is_empty() {
+            let message = PaintMessage::UpdateImages(painter, now.into_iter().collect());
+            self.rules.send_all(rules, vec![message]);
+        }
+        if self.changed_bytes >= MOST_UNHANDLED_CHANGES {
+            self.changed_bytes = 0;
+            self.changes_handled = self.ask_window();
+        }
+    }
+
+    fn pass_on_kept_changes(&mut self) {
+        let answer = self.changes_handled.as_ref();
+        if answer.is_some_and(|answer| matches!(answer.try_recv(), Err(TryReceiveError::Empty))) {
+            return;
+        }
+        self.changes_handled = None;
+        if self.kept_changes.is_empty() {
+            return;
+        }
+        let rules = self.rules.clone();
+        let mut rules = rules.lock();
+        let mut changes: HashMap<PainterId, Vec<ImageUpdate>> = HashMap::new();
+        for (key, change) in self.kept_changes.drain() {
+            // The process may have ended.
+            let process = rules.processes.get(&self.process);
+            if process.is_some_and(|process| process.images.contains_key(&key)) {
+                changes.entry(key.into()).or_default().push(change);
+            }
+        }
+        for (painter, changes) in changes {
+            self.pass_on_images(&rules, painter, changes);
+            let frame = PaintMessage::GenerateFrame(vec![painter]);
+            if let Ok(messages) = rules.check(self.process, frame) {
+                self.rules.send_all(&rules, messages);
+            }
+        }
+    }
+
+    /// Asks for no fonts at all, just to get an answer when the window has handled what came before.
+    fn ask_window(&self) -> Option<GenericReceiver<FontKeys>> {
+        let (sender, receiver) = generic_channel::channel()?;
+        let painter = PainterId::from(IdNamespace(u32::MAX));
+        self.rules
+            .paint
+            .send(PaintMessage::GenerateFontKeys(0, 0, sender, painter));
+        Some(receiver)
     }
 
     fn handle(&mut self, message: PaintMessage) -> Result<(), Refused> {
@@ -1238,20 +1363,16 @@ impl Checkpoint {
                 self.add_font(painter, key, &data, index)
             }
             message => {
-                if let PaintMessage::UpdateImages(_, updates) = &message {
-                    let bytes: usize = updates.iter().map(image_bytes).sum();
-                    self.unhandled_bytes += bytes / IMAGE_BYTES_PER_COUNTED_BYTE;
-                }
-                let mut rules = self.rules.lock();
-                let mut messages = rules.check(self.process, message)?;
-                // The window would tell the page later while it's busy with other sites.
-                let is_for_page =
-                    |message: &mut _| matches!(message, PaintMessage::DelayNewFrameForCanvas(..));
-                let for_pages: Vec<_> = messages.extract_if(.., is_for_page).collect();
-                self.rules.send_all(&rules, messages);
-                for message in for_pages {
-                    if let PaintMessage::DelayNewFrameForCanvas(_, page, ..) = message {
-                        (self.go_on)(page);
+                let rules = self.rules.clone();
+                let mut rules = rules.lock();
+                for message in rules.check(self.process, message)? {
+                    match message {
+                        // The window would tell the page later while it's busy with other sites.
+                        PaintMessage::DelayNewFrameForCanvas(_, page, ..) => (self.go_on)(page),
+                        PaintMessage::UpdateImages(painter, updates) => {
+                            self.pass_on_images(&rules, painter, updates);
+                        }
+                        message => self.rules.send_all(&rules, vec![message]),
                     }
                 }
                 Ok(())
@@ -1269,20 +1390,21 @@ impl Checkpoint {
         ensure(PainterId::from(key) == painter && index == 0, OTHER_FONT)?;
         {
             let mut rules = self.rules.lock();
-            let most_bytes = rules.most_bytes_of(self.process);
             let process = rules.process(self.process)?;
             ensure(
                 process.fonts.get(&key).is_some_and(Option::is_none)
                     && !process.leaving_fonts.contains(&key),
                 OTHER_FONT,
             )?;
-            ensure(process.bytes + data.len() as u64 <= most_bytes, TOO_MANY)?;
         }
         let font = font_messages::clean_web_font(data)?;
 
         let mut rules = self.rules.lock();
+        let most_bytes = rules.most_bytes_of(self.process);
         let process = rules.process(self.process)?;
+        // Many fonts are packed, so only this is their real size.
         let bytes = font.len() as u64;
+        ensure(process.bytes + bytes <= most_bytes, TOO_MANY)?;
         process.fonts.insert(key, Some(bytes));
         process.bytes += bytes;
         let message = PaintMessage::AddFont(painter, key, Arc::new(font), 0);
@@ -1336,18 +1458,14 @@ impl Checkpoint {
         }
         self.unhandled_messages = 0;
         let bytes = std::mem::take(&mut self.unhandled_bytes);
-        let (sender, receiver) = match generic_channel::channel() {
-            Some(channel) => channel,
-            None => return,
+        let Some(receiver) = self.ask_window() else {
+            return;
         };
-        // Asks for no fonts at all, just to get an answer.
-        let painter = PainterId::from(IdNamespace(u32::MAX));
-        self.rules
-            .paint
-            .send(PaintMessage::GenerateFontKeys(0, 0, sender, painter));
         self.batches.push_back((receiver, bytes));
+        // Never for the last batch, which the window can't have handled yet.
         while self.batches.len() > MOST_UNHANDLED_BATCHES
-            || self.batches.iter().map(|batch| batch.1).sum::<usize>() >= MOST_UNHANDLED_BYTES
+            || self.batches.len() > 1
+                && self.batches.iter().map(|batch| batch.1).sum::<usize>() >= MOST_UNHANDLED_BYTES
         {
             let Some((answer, _)) = self.batches.pop_front() else {
                 return;
@@ -1414,6 +1532,9 @@ pub(crate) mod tests {
             unhandled_messages: 0,
             unhandled_bytes: 0,
             batches: VecDeque::new(),
+            changed_bytes: 0,
+            changes_handled: None,
+            kept_changes: HashMap::new(),
         }
     }
 
@@ -2014,9 +2135,77 @@ pub(crate) mod tests {
         );
         assert_eq!(rules.most_bytes_of(browser.a.process), 16);
         assert_eq!(rules.most_bytes_of(other.process), 16);
-        // Nothing gets past the limit for everything together.
+        // Only pages in the history can give something back.
+        assert!(!rules.is_crowded(browser.tab));
+        let hidden = Page::new(browser.a.process, browser.tab, None);
+        rules.pages.insert(page(1, 4), hidden);
+        assert!(rules.is_crowded(browser.tab) && !rules.is_crowded(other_tab));
+        // The limit for everything together.
         rules.process(browser.b.process).unwrap().bytes = 64;
         assert_eq!(rules.most_bytes_of(other.process), 0);
+    }
+
+    #[test]
+    fn an_image_without_room_comes_later() {
+        let mut browser = Browser::new();
+        browser.rules.lock().most_bytes = 0;
+        let key = browser.image_key(&browser.a, 1);
+        let (descriptor, data) = pixels(2, 2, 16);
+        let painter = browser.painter();
+        let add = ImageUpdate::AddImage(key, descriptor, copy(&data), false);
+        assert_eq!(browser.a.handle(update(painter, add)), Err(TOO_MANY));
+        browser.rules.lock().most_bytes = 64;
+        let mut change = || {
+            let change = ImageUpdate::UpdateImage(key, descriptor, copy(&data), None);
+            assert_eq!(browser.a.handle(update(painter, change)), Ok(()));
+            let Some(Ok(PaintMessage::UpdateImages(_, updates))) = browser.paint.try_iter().next()
+            else {
+                panic!("no update");
+            };
+            matches!(updates[..], [ImageUpdate::AddImage(..)])
+        };
+        assert!(change());
+        assert!(!change());
+    }
+
+    #[test]
+    fn only_the_newest_changes_wait_for_the_window() {
+        let mut browser = Browser::new();
+        let (small, large) = (pixels(2, 2, 16), pixels(1024, 1024, MOST_UNHANDLED_CHANGES));
+        let [first, second] = [1, 2].map(|key| browser.image_key(&browser.a, key));
+        let painter = browser.painter();
+        let mut send = |change| browser.a.handle(update(painter, change)).unwrap();
+        for key in [first, second] {
+            send(ImageUpdate::AddImage(key, small.0, copy(&small.1), false));
+        }
+        let change = |key, (descriptor, data): &(_, _)| {
+            ImageUpdate::UpdateImage(key, *descriptor, copy(data), None)
+        };
+        send(change(first, &large));
+        for _ in 0..3 {
+            send(change(first, &small));
+            send(change(second, &small));
+        }
+        send(ImageUpdate::DeleteImage(second));
+        browser.a.pass_on_kept_changes();
+        let sent: Vec<_> = browser.paint.try_iter().flatten().collect();
+        // Two new images, the large change, the question and the end of an image.
+        assert_eq!(sent.len(), 5);
+        for message in sent {
+            if let PaintMessage::GenerateFontKeys(_, _, answer, _) = message {
+                answer.send((vec![], vec![])).unwrap();
+            }
+        }
+        browser.a.pass_on_kept_changes();
+        let sent: Vec<_> = browser.paint.try_iter().flatten().collect();
+        let [
+            PaintMessage::UpdateImages(_, changes),
+            PaintMessage::GenerateFrame(_),
+        ] = &sent[..]
+        else {
+            panic!("not passed on");
+        };
+        assert!(matches!(changes[..], [ImageUpdate::UpdateImage(key, ..)] if key == first));
     }
 
     #[test]
@@ -2255,6 +2444,10 @@ pub(crate) mod tests {
     #[test]
     fn a_process_waits_only_for_what_it_sent_long_ago() {
         let mut browser = Browser::new();
+        // Nobody answers this, but it's the newest.
+        browser.b.unhandled_bytes = MOST_UNHANDLED_BYTES;
+        browser.b.wait_if_far_ahead();
+        browser.sent();
         let part = MOST_UNHANDLED_BYTES / MOST_UNHANDLED_BATCHES;
         for _ in 1..MOST_UNHANDLED_BATCHES {
             browser.a.unhandled_bytes = part;
