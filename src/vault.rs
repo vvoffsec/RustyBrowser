@@ -66,6 +66,8 @@ struct State {
     clicked: Vec<(String, Instant)>,
     /// The host of the last address that they opened themselves.
     opened: Option<String>,
+    /// Whether the vault's window is dark, if the vault doesn't know it yet.
+    theme: Option<Request>,
 }
 
 /// Starts the vault on a thread of its own, so that the window doesn't wait for it. Call this once,
@@ -114,6 +116,7 @@ impl Vault {
                 led: vec![],
                 clicked: vec![],
                 opened: None,
+                theme: None,
             }),
             changed: Condvar::new(),
         }));
@@ -124,8 +127,8 @@ impl Vault {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits until nobody else talks to the vault. Nothing if it's gone, or if it waits for the
-    /// person.
+    /// Waits until nobody else talks to the vault, and tells it the theme if that has changed. Nothing
+    /// if it's gone, or if it waits for the person.
     fn turn(&'static self) -> Option<Turn> {
         self.turn_after(false)
     }
@@ -137,7 +140,14 @@ impl Vault {
         loop {
             if let Some(line) = state.line.take() {
                 let line = Some(line);
-                return Some(Turn { vault: self, line });
+                let mut turn = Turn { vault: self, line };
+                let theme = state.theme.take();
+                drop(state);
+                // Before anything that opens a window. If the vault ends here, the next request fails.
+                if let Some(theme) = theme {
+                    turn.ask(&theme);
+                }
+                return Some(turn);
             }
             if state.is_gone || (state.is_asking && !question) {
                 return None;
@@ -239,6 +249,13 @@ impl Vault {
     /// Whether the person may be typing the master password.
     pub fn is_asking(&self) -> bool {
         self.state().is_asking
+    }
+
+    /// The person has chosen whether windows are dark, or leaves it to the system.
+    pub fn set_theme(&'static self, is_dark: Option<bool>) {
+        self.state().theme = Some(Request::SetTheme { is_dark });
+        // It may take until the person has answered a question.
+        thread::spawn(move || drop(self.turn_after(true)));
     }
 
     /// Brings the vault's own window to the front. If it has asked the person something, that

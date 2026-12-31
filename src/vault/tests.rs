@@ -61,10 +61,11 @@ impl MadeUpVault {
     }
 }
 
-const REFUSALS: [Reason; 8] = [
+const REFUSALS: [Reason; 9] = [
     Reason::Invalid,
     Reason::Locked,
     Reason::Declined,
+    Reason::Never,
     Reason::Paused,
     Reason::NotAllowed,
     Reason::NotFound,
@@ -563,6 +564,24 @@ fn the_window_comes_when_the_vault_is_free() {
     other_end.says(&status(false, false).1);
     other_end.plays(&[(Request::ShowWindow, Answer::Done)]);
     assert_eq!(page.join().unwrap(), "nothing");
+}
+
+#[test]
+fn the_vault_hears_about_the_theme_before_anything_else() {
+    let (vault, other_end) = MadeUpVault::start();
+    let theme = |is_dark| (Request::SetTheme { is_dark }, Answer::Done);
+    let page = loading(vault, "example.com");
+    other_end.gets(&Request::Status);
+    // Only the last one counts.
+    vault.set_theme(Some(false));
+    vault.set_theme(Some(true));
+    vault.show_window();
+    other_end.says(&status(false, false).1);
+    other_end.plays(&[theme(Some(true)), (Request::ShowWindow, Answer::Done)]);
+    assert_eq!(page.join().unwrap(), "nothing");
+    vault.set_theme(None);
+    other_end.plays(&[theme(None)]);
+    other_end.got_nothing_else();
 }
 
 /// Two threads do the last save if the window closes and Servo takes long to shut down. Whoever is

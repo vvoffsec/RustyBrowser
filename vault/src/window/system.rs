@@ -102,6 +102,13 @@ fn has_libraries() -> bool {
     true
 }
 
+/// The look of the frame around the window, or `None` for the system's own. On Linux, winit doesn't
+/// know what that is, so the window is light then, and the frame has to be too.
+fn frame(chosen_dark: Option<bool>) -> Option<Theme> {
+    let is_dark = chosen_dark.or(cfg!(target_os = "linux").then_some(false))?;
+    Some(if is_dark { Theme::Dark } else { Theme::Light })
+}
+
 type Surface = softbuffer::Surface<Rc<Window>, Rc<Window>>;
 
 pub struct Shell {
@@ -114,6 +121,8 @@ pub struct Shell {
     size: LogicalSize<f32>,
     has_question: bool,
     cursor: egui::CursorIcon,
+    /// As [`View::chosen_dark`], for the frame around the window, which is from the system.
+    chosen_dark: Option<bool>,
     text_at: Option<TextAt>,
     secure_input: Option<SecureInput>,
     beat: Beat,
@@ -172,11 +181,13 @@ impl Shell {
         opener: &Opener,
         size: LogicalSize<f32>,
         smallest: LogicalSize<f32>,
+        chosen_dark: Option<bool>,
     ) -> Option<Self> {
         let attributes = Window::default_attributes()
             .with_title("RustyBrowser vault")
             .with_inner_size(size)
             .with_min_inner_size(smallest)
+            .with_theme(frame(chosen_dark))
             // Screen readers have to be connected first.
             .with_visible(false)
             .with_content_protected(true);
@@ -205,6 +216,7 @@ impl Shell {
             size,
             has_question: false,
             cursor: egui::CursorIcon::Default,
+            chosen_dark,
             text_at: None,
             secure_input: None,
         })
@@ -324,14 +336,14 @@ impl All {
         size: LogicalSize<f32>,
         smallest: LogicalSize<f32>,
     ) -> Option<()> {
-        let shell = Shell::open(events, &self.opener, size, smallest)?;
+        let shell = Shell::open(events, &self.opener, size, smallest, self.view.chosen_dark)?;
         let shell = self.shell.insert(shell);
         let now = Instant::now();
         self.view.handle = shell.handle();
         let pixels = shell.window.inner_size();
         let scale = shell.window.scale_factor() as f32;
         self.view
-            .set_dark(shell.window.theme() == Some(Theme::Dark), now);
+            .set_dark(events.system_theme() == Some(Theme::Dark), now);
         self.view.set_still(wants_less_motion(), now);
         self.view.resize(pixels.into(), scale, now);
         // So that the window doesn't start empty.
@@ -410,6 +422,12 @@ impl All {
                 egui::CursorIcon::Text => CursorIcon::Text,
                 _ => CursorIcon::Default,
             });
+        }
+        if shell.chosen_dark != self.view.chosen_dark {
+            shell.chosen_dark = self.view.chosen_dark;
+            shell.window.set_theme(frame(shell.chosen_dark));
+            let is_dark = events.system_theme() == Some(Theme::Dark);
+            self.view.set_dark(is_dark, Instant::now());
         }
         let is_secret = self.view.wants_secret();
         let text_at = if is_secret {

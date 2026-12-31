@@ -291,6 +291,8 @@ pub struct View {
     unfinished: Zeroizing<String>,
     typed: Typed,
     screen: Screen,
+    /// What the person has chosen in the browser.
+    pub chosen_dark: Option<bool>,
     start: Instant,
     pointer: Pos2,
     modifiers: Modifiers,
@@ -337,6 +339,7 @@ impl View {
                 ready: 1.0,
                 time: 0.0,
             },
+            chosen_dark: None,
             start: now,
             pointer: AWAY,
             modifiers: Modifiers::default(),
@@ -460,6 +463,8 @@ impl View {
                 // The person is doing something in the browser, and may click just now.
                 self.guard();
             }
+            // It's drawn once the system's side calls `set_dark`, however often the browser sends it.
+            Message::Theme(is_dark) => self.chosen_dark = is_dark,
             Message::Pasted(number, text) => {
                 let is_awaited = self.awaits_paste.take_if(|it| *it == number).is_some();
                 match text.filter(|_| is_awaited) {
@@ -634,7 +639,17 @@ impl View {
         self.refresh(now);
     }
 
-    pub fn set_dark(&mut self, is_dark: bool, now: Instant) {
+    #[cfg(test)]
+    pub fn is_dark(&self) -> bool {
+        self.screen.is_dark
+    }
+
+    /// What the system says. It only counts if the person hasn't chosen anything in the browser.
+    pub fn set_dark(&mut self, is_system_dark: bool, now: Instant) {
+        let is_dark = self.chosen_dark.unwrap_or(is_system_dark);
+        if self.screen.is_dark == is_dark {
+            return;
+        }
         self.screen.is_dark = is_dark;
         let top = self.top.as_mut().map(|top| &mut top.layer);
         for layer in self.main.iter_mut().chain(top) {

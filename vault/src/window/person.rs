@@ -26,6 +26,8 @@ pub enum Message {
     Locked,
     /// Open the window with everything that is in the vault, or bring it to the front.
     Show,
+    /// Whether the person wants dark windows. Otherwise the system decides.
+    Theme(Option<bool>),
     /// What was in the clipboard, if it was text, with the number of the request.
     Pasted(u64, Option<SecretString>),
     /// The display has shown a picture that was drawn when [`super::view::View::unseen`] was this.
@@ -231,6 +233,10 @@ impl Surroundings for Person {
 
     fn show_window(&mut self) {
         self.0.send(Message::Show);
+    }
+
+    fn set_theme(&mut self, is_dark: Option<bool>) {
+        self.0.send(Message::Theme(is_dark));
     }
 }
 

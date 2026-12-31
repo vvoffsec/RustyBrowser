@@ -139,6 +139,11 @@ pub enum Request {
     /// The answer is always `Done`, also if it's too early for that: only once a second, and not
     /// right after a question.
     ShowWindow,
+    /// Whether the vault's window is dark. Without this, or with `None`, the system decides. The
+    /// answer is always `Done`.
+    SetTheme {
+        is_dark: Option<bool>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

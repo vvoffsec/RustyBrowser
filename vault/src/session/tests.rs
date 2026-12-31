@@ -753,6 +753,7 @@ fn without_a_vault_nobody_is_asked() {
         ),
         (remove, Answer::Refused(Reason::Locked)),
         (Request::ShowWindow, Answer::Done),
+        (Request::SetTheme { is_dark: None }, Answer::Done),
     ] {
         assert_eq!(setup.session.handle(request), expected);
     }

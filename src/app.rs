@@ -572,6 +572,8 @@ impl Browser {
             // The frame around the window is from the system.
             self.window
                 .set_theme(settings.colors.theme().map(window_theme));
+            let is_dark = settings.colors.theme().map(|theme| theme == Theme::Dark);
+            self.vault.set_theme(is_dark);
             self.change_theme();
         }
         if settings.zoom != before.zoom {

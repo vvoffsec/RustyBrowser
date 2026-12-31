@@ -86,10 +86,12 @@ fn be_the_browser(folder: &Path) {
 }
 
 fn show(vault: &Vault) {
+    request(vault, &Request::ShowWindow);
+}
+
+fn request(vault: &Vault, request: &Request) {
     let connection = &vault.connection;
-    connection
-        .send(&encode(&Request::ShowWindow).unwrap())
-        .unwrap();
+    connection.send(&encode(request).unwrap()).unwrap();
     let answer = connection.receive().unwrap().expect("the vault has ended");
     assert_eq!(decode::<Answer>(&answer).unwrap(), Answer::Done);
 }
@@ -144,6 +146,15 @@ fn the_settings_are_read_again_only_in_front() {
     person::has_a_display(
         "the_settings_are_read_again_only_in_front",
         person::goes_to_another_window,
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_window_is_as_dark_as_the_person_wants() {
+    person::has_a_display(
+        "the_window_is_as_dark_as_the_person_wants",
+        person::chooses_dark,
     );
 }
 
@@ -438,6 +449,26 @@ mod person {
         assert!(!were_read());
         person.focus(person.window);
         wait_for("the settings", were_read);
+        drop(vault.connection);
+        assert!(vault.child.wait(PLENTY).unwrap());
+    }
+
+    pub fn chooses_dark(folder: &Path) {
+        let mut vault = launch::start(&folder.join("vault.exe")).unwrap();
+        let choose = |is_dark| request(&vault, &Request::SetTheme { is_dark });
+        choose(Some(true));
+        show(&vault);
+        let mut person = Person::new();
+        person.find(TITLE);
+        // The corner is only background.
+        let is_dark = || person.part(2, 2, 1)[0] < 0x80;
+        // Before the first picture, it could be anything.
+        person.still_picture();
+        assert!(is_dark());
+        choose(None);
+        wait_for("a light window", || !is_dark());
+        choose(Some(true));
+        wait_for("a dark window", is_dark);
         drop(vault.connection);
         assert!(vault.child.wait(PLENTY).unwrap());
     }

@@ -226,6 +226,8 @@ pub trait Surroundings {
     /// The person wants to see the vault's window, or so the browser says. Never comes while a
     /// question is open, and doesn't wait for anything.
     fn show_window(&mut self) {}
+    /// The person has chosen in the browser whether windows are dark, or leaves it to the system.
+    fn set_theme(&mut self, _is_dark: Option<bool>) {}
     fn time(&self) -> Time {
         Time::now()
     }
@@ -732,6 +734,10 @@ impl<S: Surroundings> Session<S> {
                     self.window_used = Some(now);
                     self.surroundings.show_window();
                 }
+                Ok(Answer::Done)
+            }
+            Request::SetTheme { is_dark } => {
+                self.surroundings.set_theme(is_dark);
                 Ok(Answer::Done)
             }
         }

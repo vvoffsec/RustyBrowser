@@ -4654,3 +4654,21 @@ fn damage_to_the_device_secret_is_said_each_time() {
         assert_eq!(stage.view.size(), None);
     }
 }
+
+#[test]
+fn the_choice_in_the_browser_comes_before_the_system() {
+    let mut stage = Stage::new(overview(None));
+    let is_dark = |stage: &mut Stage, system: bool| {
+        stage.view.set_dark(system, stage.now);
+        stage.view.is_dark()
+    };
+    assert!(!is_dark(&mut stage, false) && is_dark(&mut stage, true));
+    for chosen in [true, false] {
+        // Also before the first window is there.
+        stage.hear(Message::Theme(Some(chosen)));
+        assert_eq!(is_dark(&mut stage, true), chosen);
+        assert_eq!(is_dark(&mut stage, false), chosen);
+    }
+    stage.hear(Message::Theme(None));
+    assert!(is_dark(&mut stage, true) && !is_dark(&mut stage, false));
+}
