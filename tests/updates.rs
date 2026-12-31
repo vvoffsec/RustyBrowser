@@ -128,11 +128,17 @@ impl Stage {
     }
 
     fn start(&self) -> Running {
+        Running(self.command().spawn().unwrap())
+    }
+
+    fn command(&self) -> Command {
         let program = self
             .folder
             .join("programs")
             .join(format!("start{EXE_SUFFIX}"));
-        Running(Command::new(program).arg("about:blank").spawn().unwrap())
+        let mut command = Command::new(program);
+        command.arg("about:blank");
+        command
     }
 
     /// As if the last start had been a while ago.
@@ -465,6 +471,18 @@ fn the_browser_updates_itself() {
     fs::remove_file(place.join("complete")).unwrap();
     drop(in_use);
     wait("no other version started", || stage.notes().len() > count);
+    drop(browser);
+
+    // This version has no program, and nobody reads what the start program says about that.
+    fs::create_dir(stage.place("0.1.4")).unwrap();
+    File::create(stage.place("0.1.4").join("complete")).unwrap();
+    let count = stage.notes().len();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let browser = Running(stage.command().stderr(writer).spawn().unwrap());
+    wait("the version before it didn't start", || {
+        stage.notes().len() > count
+    });
     drop(browser);
 
     // On Windows, a program that has just ended can't always be removed yet.

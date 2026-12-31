@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
@@ -57,7 +58,7 @@ pub struct Updates {
     own: Option<PathBuf>,
     is_ready: AtomicBool,
     has_news: AtomicBool,
-    starts_again: AtomicBool,
+    starts_again: Mutex<bool>,
 }
 
 struct Source {
@@ -119,7 +120,7 @@ impl Updates {
             own,
             is_ready: AtomicBool::new(false),
             has_news: AtomicBool::new(false),
-            starts_again: AtomicBool::new(false),
+            starts_again: Mutex::new(false),
         })))
     }
 
@@ -179,12 +180,18 @@ impl Updates {
 
     /// Has [`Self::finish`] start the browser again.
     pub fn start_again(&self) {
-        self.starts_again.store(true, Ordering::Relaxed);
+        *self.starts_again() = true;
     }
 
-    /// Call this last, when the browser closes.
+    fn starts_again(&self) -> MutexGuard<'_, bool> {
+        (self.starts_again.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Call this last, when the browser closes. If two threads do, neither returns before the other
+    /// browser has started, because the process ends right after that.
     pub fn finish(&self) {
-        if self.starts_again.swap(false, Ordering::Relaxed)
+        let mut starts_again = self.starts_again();
+        if std::mem::take(&mut *starts_again)
             && let Err(error) = lifetime::start_outliving_browser(&self.program)
         {
             log(&format!("The browser couldn't start again: {error}"));
@@ -430,7 +437,7 @@ mod tests {
             own: Some(folder.clone()),
             is_ready: AtomicBool::new(false),
             has_news: AtomicBool::new(false),
-            starts_again: AtomicBool::new(false),
+            starts_again: Mutex::new(false),
         };
         updates.works();
         assert!(versions::is_usable(&folder) && !folder.join(TRIES[0]).exists());

@@ -83,7 +83,9 @@ pub fn start_newest() {
     for version in all(&folder) {
         let place = folder.join(version.to_string());
         if version > Version::own() && may_start(&place) {
-            eprintln!("{version} didn't start: {}", start(&place));
+            // Says nothing if that fails. Unix ends this program for it if nobody reads the messages,
+            // because the failed start has reset how it treats that.
+            let _ = start(&place);
         }
     }
 }
