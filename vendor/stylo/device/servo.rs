@@ -35,6 +35,7 @@ use mime::Mime;
 use parking_lot::RwLock;
 use servo_arc::Arc;
 use siphasher::sip::SipHasher13;
+use std::collections::HashSet;
 use std::fmt::Debug;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -66,6 +67,9 @@ pub(super) struct ExtraDeviceData {
     font_metrics_provider: Box<dyn FontMetricsProvider>,
     /// Document-scoped key for hashing the inputs of CSS `random()` functions.
     document_random_hasher_key: (u64, u64),
+    /// All names of animations that styles had so far.
+    #[ignore_malloc_size_of = "Only a few names"]
+    used_animation_names: RwLock<HashSet<KeyframesName>>,
 }
 
 #[derive(Debug, MallocSizeOf, Clone, PartialEq)]
@@ -134,6 +138,7 @@ impl Device {
                 media_data,
                 font_metrics_provider,
                 document_random_hasher_key,
+                used_animation_names: Default::default(),
             },
         }
     }
@@ -177,9 +182,18 @@ impl Device {
     }
 
     /// Whether a given animation name may be referenced from style.
-    pub fn animation_name_may_be_referenced(&self, _: &KeyframesName) -> bool {
-        // Assume it is, since we don't have any good way to prove it's not.
-        true
+    pub fn animation_name_may_be_referenced(&self, name: &KeyframesName) -> bool {
+        self.extra.used_animation_names.read().contains(name)
+    }
+
+    /// Notes that a style has an animation of this name.
+    pub fn set_used_animation_name(&self, name: &KeyframesName) {
+        if !self.animation_name_may_be_referenced(name) {
+            self.extra
+                .used_animation_names
+                .write()
+                .insert(name.clone());
+        }
     }
 
     /// Get the [`MediaData`] associated with this [`Device`].

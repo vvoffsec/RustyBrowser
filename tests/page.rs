@@ -6516,7 +6516,8 @@ onload = () => {
     const all = time(() => last.sheet.insertRule(".none { }"));
     const few = time(i => {
         const style = document.createElement("style");
-        style.textContent = `.not-here-${i} { color: red }`;
+        style.textContent =
+            `.not-here-${i} { color: red } @keyframes not-here-${i} { from { color: red } }`;
         document.head.append(style);
     });
     say(few * 2 < all ? "quick" : `${few} and ${all} ms`);

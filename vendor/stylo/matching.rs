@@ -242,6 +242,10 @@ trait PrivateMatchMethods: TElement {
     ) -> bool {
         let new_ui_style = new_style.get_ui();
         let new_style_specifies_animations = new_ui_style.specifies_animations();
+        #[cfg(feature = "servo")]
+        for name in new_ui_style.animation_name_iter().filter(|name| !name.is_none()) {
+            context.shared.stylist.device().set_used_animation_name(&name.0);
+        }
 
         let has_animations = self.has_css_animations(context.shared, pseudo_element);
         if !new_style_specifies_animations && !has_animations {
