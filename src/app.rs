@@ -1323,7 +1323,7 @@ impl Browser {
                     memory.bookmarks.remove(address);
                 }
                 memory.has_changed();
-                self.is_changed.set(true);
+                self.all.show_changes();
             }
             (Order::ShowOtherMarks(first, left), page) => {
                 if let Some(marks) = self.marks() {
@@ -2195,7 +2195,7 @@ impl Browser {
         let mut memory = self.all.memory.borrow_mut();
         memory.folders.rename(name, new);
         memory.has_changed();
-        self.is_changed.set(true);
+        self.all.show_changes();
     }
 
     /// Lets the person change a bookmark.
