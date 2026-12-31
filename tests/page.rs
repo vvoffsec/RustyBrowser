@@ -7194,7 +7194,8 @@ fn color(browser: &Browser) -> [u8; 3] {
 
 #[cfg(target_os = "linux")]
 fn wait_for_color(browser: &Browser, expected: [u8; 3]) {
-    let end = Instant::now() + Duration::from_secs(20);
+    // Without a graphics card, a page full of effects can take a minute on a busy computer.
+    let end = Instant::now() + Duration::from_secs(120);
     while color(browser) != expected {
         assert!(Instant::now() < end, "it is still {:?}", color(browser));
         std::thread::sleep(Duration::from_millis(20));
