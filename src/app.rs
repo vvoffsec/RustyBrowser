@@ -53,6 +53,7 @@ use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
 use crate::places::{self, Cause, now};
 use crate::printing::{self, Document, Job};
+use crate::private;
 use crate::settings::{Search, Settings};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Files, Tab, Tabs, Verdict};
@@ -154,6 +155,8 @@ impl EventLoopWaker for Waker {
 
 pub struct App {
     start: Option<String>,
+    /// With what a private window starts. Nothing for the others.
+    private: Option<Settings>,
     waker: Waker,
     vault: &'static Vault,
     updates: Option<&'static Updates>,
@@ -185,6 +188,8 @@ const CALM: Duration = Duration::from_millis(500);
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
 const SEARCH_WAITS: &str = "The search starts once your system has opened the settings.";
+const PRIVATE_LIST: &str = "This window is private. It doesn't show what your other windows keep, \
+     and what you change here is gone once it closes.";
 /// How long the mouse has to be over something before its tooltip comes.
 const HOVER: Duration = Duration::from_millis(600);
 
@@ -352,11 +357,17 @@ impl App {
     pub fn new(
         event_loop: &EventLoop<Wake>,
         start: Option<String>,
+        private: Option<private::Start>,
         vault: &'static Vault,
         updates: Option<&'static Updates>,
     ) -> Self {
+        let (start, settings) = match private {
+            Some(private) => (private.address, Some(private.settings)),
+            None => (start, None),
+        };
         Self {
             start,
+            private: settings,
             waker: Waker::new(event_loop.create_proxy()),
             vault,
             updates,
@@ -370,6 +381,7 @@ impl Browser {
         event_loop: &ActiveEventLoop,
         waker: Waker,
         start: Option<String>,
+        private: Option<Settings>,
         vault: &'static Vault,
         updates: Option<&'static Updates>,
     ) -> Rc<Self> {
@@ -454,7 +466,10 @@ impl Browser {
         });
 
         let wake = waker.clone();
-        let memory = Memory::new(move || wake.wake());
+        let memory = match private {
+            Some(settings) => Memory::private(settings),
+            None => Memory::new(move || wake.wake()),
+        };
 
         let browser = Rc::new_cyclic(|this| Self {
             this: this.clone(),
@@ -522,6 +537,10 @@ impl Browser {
             has_new_address: Cell::new(false),
             is_over: Cell::new(false),
         });
+        if browser.is_private() {
+            // Those of any other window come from the disk.
+            browser.follow_settings(&Settings::default());
+        }
         if let Some(text) = start {
             browser.open_text(text, Cause::Page);
         }
@@ -529,6 +548,19 @@ impl Browser {
             browser.show_front();
         }
         browser
+    }
+
+    fn is_private(&self) -> bool {
+        self.memory.borrow().is_private()
+    }
+
+    /// Opens a private window with the page at this address, or an empty one.
+    fn open_private(&self, address: Option<Url>) {
+        let settings = self.memory.borrow().settings.clone();
+        if let Err(error) = private::open(settings, address) {
+            log(&format!("Could not open a private window: {error}"));
+            self.tell("The private window couldn't be opened".into(), LONG);
+        }
     }
 
     /// The page in front, unless the tab is empty.
@@ -763,6 +795,7 @@ impl Browser {
                 self.tabs.borrow_mut().open();
                 self.show_front();
             }
+            (Order::OpenPrivate, _) => self.open_private(None),
             (Order::ShowTab(number), _) => self.go_to(|tabs| tabs.show(number)),
             (Order::CloseTab(number), _) => self.close(number),
             (Order::MoveTab(number, place), _) => {
@@ -1495,6 +1528,7 @@ impl Browser {
         let warning = self.memory_warning();
         let mut places = Places {
             are_marked,
+            is_private: self.is_private(),
             warning,
             words: String::new(),
             state: None,
@@ -1509,6 +1543,9 @@ impl Browser {
 
     /// Says so if nothing outlives this run of the browser.
     fn memory_warning(&self) -> Option<String> {
+        if self.is_private() {
+            return Some(PRIVATE_LIST.into());
+        }
         self.memory.borrow().problem().map(|reason| {
             format!(
                 "This is gone once RustyBrowser closes, because it can't be kept safely: {reason}."
@@ -1610,7 +1647,10 @@ impl Browser {
     /// Marks the page, or takes the mark away.
     fn mark(&self, page: &WebView) {
         let url = page.url().filter(|url| places::whole(url).is_some());
-        let Some(url) = url else { return };
+        // It would be gone with the window.
+        let Some(url) = url.filter(|_| !self.is_private()) else {
+            return;
+        };
         let mut memory = self.memory.borrow_mut();
         if memory.bookmarks.has(&url) {
             memory.bookmarks.remove_url(&url);
@@ -1651,7 +1691,7 @@ impl Browser {
                 let title = title.unwrap_or_default();
                 // The title never comes later than the address.
                 let is_page = tab.page.is_some() && !title.starts_with(FAILED);
-                let is_kept = is_page && memory.settings.keeps_history;
+                let is_kept = is_page && memory.settings.keeps_history && !memory.is_private();
                 if let Some(url) = url.as_ref().filter(|_| is_kept) {
                     if tab.visited.as_ref() == Some(url) {
                         memory.history.call(url, &title);
@@ -2169,6 +2209,11 @@ impl Browser {
                         self.load_behind(url);
                     }
                 }
+                Then::OpenPrivate(url) => {
+                    if policy::page_may_navigate_to(&url, None) {
+                        self.open_private(Some(url));
+                    }
+                }
                 Then::Fetch(url) => {
                     if let Some(page) = page {
                         self.fetch(&page, url);
@@ -2364,6 +2409,7 @@ impl Browser {
                 "l" if !modifiers.shift_key() => self.edit_address(),
                 "l" if is_first => self.carry_out(Order::ShowVault),
                 "t" if is_first && modifiers.shift_key() => self.carry_out(Order::Reopen),
+                "n" if is_first && modifiers.shift_key() => self.carry_out(Order::OpenPrivate),
                 "t" if is_first => self.carry_out(Order::NewTab),
                 "j" if is_first => self.carry_out(Order::ShowFiles),
                 "w" if is_first => {
@@ -2550,7 +2596,9 @@ impl Browser {
             can_go_back: page.is_some_and(WebView::can_go_back),
             can_go_forward: page.is_some_and(WebView::can_go_forward),
             has_vault: self.vault.is_there(),
-            has_update: self.updates.is_some_and(Updates::is_ready),
+            is_private: self.is_private(),
+            // It would come back as another window.
+            has_update: !self.is_private() && self.updates.is_some_and(Updates::is_ready),
             keeps_tabs: self.memory.borrow().works(),
             can_fill: places.has_saved,
             can_make_up: places.longest_new.is_some(),
@@ -2558,10 +2606,13 @@ impl Browser {
             has_files: downloads.iter().next().is_some(),
             arriving: downloads.part(),
             found: self.found.get(),
-            is_marked: page.and_then(WebView::url).and_then(|url| {
-                let is_marked = self.memory.borrow().bookmarks.has(&url);
-                places::whole(&url).map(|_| is_marked)
-            }),
+            is_marked: page
+                .and_then(WebView::url)
+                .filter(|_| !self.is_private())
+                .and_then(|url| {
+                    let is_marked = self.memory.borrow().bookmarks.has(&url);
+                    places::whole(&url).map(|_| is_marked)
+                }),
             suggested: self.suggested.borrow().clone(),
         }
     }
@@ -2830,7 +2881,10 @@ impl Browser {
             let page = self.page();
             let title = page.as_ref().and_then(WebView::page_title);
             let url = page.and_then(|page| page.url());
-            let title = shown_text::window_title(url.as_ref(), title.as_deref());
+            let mut title = shown_text::window_title(url.as_ref(), title.as_deref());
+            if self.is_private() {
+                title += " (private)";
+            }
             if *self.title.borrow() != title {
                 self.window.set_title(&title);
                 self.title.replace(title);
@@ -3181,7 +3235,8 @@ impl ApplicationHandler<Wake> for App {
             self.browser = Some(Browser::open(
                 event_loop,
                 self.waker.clone(),
-                self.start.clone(),
+                self.start.take(),
+                self.private.take(),
                 self.vault,
                 self.updates,
             ));

@@ -1062,6 +1062,9 @@ impl Drop for Browser {
         // Content processes notice that the browser is gone, and end too.
         let _ = self.0.kill();
         let _ = self.0.wait();
+        // Private windows stay, and what they print would never end.
+        #[cfg(target_os = "linux")]
+        let _ = self.1.server.kill();
         // Why a page crashed, for example.
         if std::thread::panicking()
             && let Some(errors) = self.0.stderr.take()
@@ -10994,6 +10997,111 @@ fn tabs_can_be_moved_and_pinned() {
         write(browser, CONTROL, "1");
         next("] one");
     });
+}
+
+/// It gets nothing from the window that opened it, stays when that one closes, and writes nothing about
+/// its pages on the disk, not even when it's stopped by force.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_private_window_knows_nothing_and_leaves_nothing() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<title>first</title><body style="margin: 0">
+            <a href="/unusualname" style="display: block; height: 100vh">a</a><script>SAY
+            document.cookie = "from=first; max-age=9999";
+            localStorage.from = "first";
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/unusualname",
+            "Content-Type: text/html\r\nCache-Control: max-age=9999\r\n\
+             Set-Cookie: is=unusualcookie; max-age=9999",
+            r#"<script>
+            const before = document.cookie + localStorage.length + document.referrer;
+            localStorage.is = document.cookie;
+            document.title = `second ${before}, ${localStorage.is}`;
+            </script>"#,
+        ),
+    ];
+    const SOON: Duration = Duration::from_secs(60);
+    say_and_look("private", pages, |browser| {
+        let (display, root) = browser.1.connect();
+        let title = |process: &String| title_of_window(&display, root, process.parse().ok()?);
+        let windows = || {
+            let mut all = page_processes(browser);
+            all.retain(|process| title(process).is_some());
+            all
+        };
+        let wait_until = |what: &str, is_it: &dyn Fn() -> bool| {
+            let end = Instant::now() + SOON;
+            while !is_it() {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+
+        Titles::new(browser).wait_for(|title| title.contains("] first"));
+        std::thread::sleep(Duration::from_secs(1));
+        click_with(browser, 3, 300, 200);
+        std::thread::sleep(Duration::from_secs(1));
+        // The second line of the menu.
+        click(browser, 340, 250);
+        wait_until("no window from the link", &|| windows().len() == 1);
+        let from_link = windows().remove(0);
+        let is_loaded = || title(&from_link).is_some_and(|title| title.contains("second"));
+        wait_until("no page in the window", &is_loaded);
+        let seen = title(&from_link).unwrap();
+        let expected = "] second is=unusualcookie0, is=unusualcookie - RustyBrowser (private)";
+        assert!(seen.ends_with(expected), "{seen}");
+        // Everyone on the computer can read this.
+        let arguments = std::fs::read(format!("/proc/{from_link}/cmdline")).unwrap();
+        assert!(arguments.ends_with(b"\0--private\0-\0"), "{arguments:?}");
+
+        write(browser, &[37, 50], "n");
+        wait_until("no window from the keys", &|| windows().len() == 2);
+        let from_keys = windows().into_iter().find(|it| *it != from_link).unwrap();
+        let is_private = || title(&from_keys).is_some_and(|title| title.ends_with("(private)"));
+        wait_until("it isn't private", &is_private);
+
+        close_window(browser);
+        let is_closed = || title(&browser.0.id().to_string()).is_none();
+        wait_until("the first window stays", &is_closed);
+        std::thread::sleep(Duration::from_secs(1));
+        for process in [&from_link, &from_keys] {
+            assert!(title(process).is_some(), "it went with the first window");
+        }
+        assert!(!files_with(&browser.2, &["XDG_DOWNLOAD_DIR"]).is_empty());
+        let written = || files_with(&browser.2, &["unusualname", "unusualcookie"]);
+        assert_eq!(written(), Vec::<PathBuf>::new());
+        assert!(send("-KILL", &from_link));
+        wait_until("it's still there", &|| title(&from_link).is_none());
+        assert_eq!(written(), Vec::<PathBuf>::new());
+        send("-KILL", &from_keys);
+    });
+}
+
+/// The files in this folder with one of these words in them or in their names.
+#[cfg(target_os = "linux")]
+fn files_with(folder: &Path, words: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for file in std::fs::read_dir(folder).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_dir() {
+            found.extend(files_with(&path, words));
+        }
+        let mut content = path.as_os_str().as_encoded_bytes().to_vec();
+        if path.is_file() {
+            content.extend(std::fs::read(&path).unwrap_or_default());
+        }
+        let has = |word: &&str| content.windows(word.len()).any(|it| it == word.as_bytes());
+        if words.iter().any(has) {
+            found.push(path);
+        }
+    }
+    found
 }
 
 /// The icon of a page is there as long as the page, and comes back with it.

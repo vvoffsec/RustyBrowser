@@ -34,6 +34,8 @@ enum Disk {
     Waits,
     Works,
     Fails(String),
+    /// The window is private, so nothing should.
+    Private,
 }
 
 pub struct Memory {
@@ -65,6 +67,15 @@ impl Memory {
     /// Calls `wake` when there is something for `load`.
     pub fn new(wake: impl FnOnce() + Send + 'static) -> Self {
         Self::with(Keeper::start, wake)
+    }
+
+    /// What a private window remembers until it closes.
+    pub fn private(settings: Settings) -> Self {
+        Self {
+            settings,
+            disk: Disk::Private,
+            ..Self::with(|_| Keeper::nobody(), || {})
+        }
     }
 
     fn with(
@@ -181,6 +192,10 @@ impl Memory {
             Disk::Fails(reason) => Some(reason),
             _ => None,
         }
+    }
+
+    pub fn is_private(&self) -> bool {
+        matches!(self.disk, Disk::Private)
     }
 
     /// Whether what is here outlives the browser.

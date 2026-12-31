@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -192,7 +193,7 @@ impl Updates {
     pub fn finish(&self) {
         let mut starts_again = self.starts_again();
         if std::mem::take(&mut *starts_again)
-            && let Err(error) = lifetime::start_outliving_browser(&self.program)
+            && let Err(error) = lifetime::start_outliving_browser(&mut Command::new(&self.program))
         {
             log(&format!("The browser couldn't start again: {error}"));
         }

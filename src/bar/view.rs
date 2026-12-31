@@ -56,6 +56,8 @@ const PULL: f32 = 45.0;
 pub enum Order {
     Open(String),
     NewTab,
+    /// Opens a window that keeps nothing.
+    OpenPrivate,
     ShowTab(u64),
     CloseTab(u64),
     /// Puts a tab in another place.
@@ -119,6 +121,8 @@ pub struct Shown {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub has_vault: bool,
+    /// This window keeps nothing.
+    pub is_private: bool,
     /// A newer version is ready to start.
     pub has_update: bool,
     /// The tabs come back when the browser starts again.
@@ -171,6 +175,8 @@ struct Drag {
 enum Question {
     Encryption(Connection),
     Blocking,
+    /// What a private window does.
+    Private,
 }
 
 impl Question {
@@ -179,6 +185,7 @@ impl Question {
         match self {
             Self::Encryption(_) => lock(),
             Self::Blocking => shield(),
+            Self::Private => Id::unique("private"),
         }
     }
 }
@@ -409,7 +416,12 @@ impl View {
     fn show_tabs(&mut self, ui: &mut Ui, all: Rect, shown: &Shown, orders: &mut Vec<Order>) {
         let look = Look::of(ui);
         let bottom = all.bottom();
-        let room = all.width() - 16.0 - BUTTON - 4.0;
+        let sign = if shown.is_private {
+            self.show_private(ui, all)
+        } else {
+            0.0
+        };
+        let room = all.width() - 16.0 - BUTTON - 4.0 - sign;
         let pinned = shown.tabs.iter().take_while(|tab| tab.is_pinned).count();
         let others = shown.tabs.len() - pinned;
         // Even many pinned ones leave some room.
@@ -549,6 +561,25 @@ impl View {
         if plus.clicked() {
             orders.push(Order::NewTab);
         }
+    }
+
+    /// Shows at the end of the tabs that the window is private. Returns how much room that takes.
+    fn show_private(&mut self, ui: &Ui, all: Rect) -> f32 {
+        let look = Look::of(ui);
+        let text = ui
+            .painter()
+            .layout_no_wrap("Private".into(), look::strong(13.0), look.page);
+        let size = text.size() + vec2(18.0, 8.0);
+        let middle = pos2(all.right() - 8.0 - size.x / 2.0, all.center().y + 2.0);
+        let rect = Rect::from_center_size(middle, size);
+        let response = ui.interact(rect, Question::Private.id(), Sense::click());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 7, look.text);
+        painter.galley(rect.center() - text.size() / 2.0, text, look.page);
+        look::focus_ring(ui, rect.expand(2.0), &response, 9);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, "Private window"));
+        self.hear_question(&response, String::new(), Question::Private);
+        size.x + 8.0
     }
 
     /// Finds out which tab the person moves now.
@@ -1078,8 +1109,14 @@ impl View {
     /// Answers below the bar what the person asked, over the page. It goes away with the keyboard,
     /// such as after a click somewhere else.
     fn show_drawer(&mut self, ui: &mut Ui, all: Rect, shown: &Shown, orders: &mut Vec<Order>) {
+        // An empty tab has room to say it.
+        let is_first = shown.is_private && shown.address.is_none();
+        if is_first && self.asked.is_none() {
+            self.asked = Some((String::new(), Question::Private));
+        }
         let is_same = |(site, question): &(String, Question)| {
             let is_true = match question {
+                Question::Private => return shown.is_private,
                 Question::Encryption(connection) => shown.connection == Some(*connection),
                 Question::Blocking => shown.address.as_ref().is_some_and(is_from_web),
             };
@@ -1098,7 +1135,8 @@ impl View {
         }
         let focused = ui.memory(|memory| memory.focused());
         let is_open = (self.asked.as_ref())
-            .is_some_and(|(_, it)| focused.is_some_and(|id| [it.id(), self.switch].contains(&id)));
+            .is_some_and(|(_, it)| focused.is_some_and(|id| [it.id(), self.switch].contains(&id)))
+            || is_first;
         let open = f32::from(u8::from(is_open));
         let open = self.drawer.follow(ui, open, motion::CHANGE);
         if open == 0.0 && !is_open {
@@ -1109,6 +1147,7 @@ impl View {
             return;
         };
         let (answer, button) = match question {
+            Question::Private => (PRIVATE.to_owned(), None),
             Question::Encryption(connection) => (blurb(*connection).to_owned(), None),
             Question::Blocking => {
                 let turn = if shown.blocked.is_some() { "off" } else { "on" };
@@ -1202,6 +1241,12 @@ fn blurb(connection: Connection) -> &'static str {
         }
     }
 }
+
+/// It promises no more than there is.
+const PRIVATE: &str = "This window is private. When you close it, it forgets the pages you visited, \
+     cookies and sign-ins. Files that you download stay. Websites, your internet provider and whoever \
+     runs your network can still see what you do. Saved passwords and bookmarks aren't available \
+     here.";
 
 fn count_blurb(site: &str, blocked: Option<u32>) -> String {
     match blocked {

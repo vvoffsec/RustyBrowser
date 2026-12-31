@@ -1,8 +1,7 @@
 //! Makes sure web content processes never outlive the browser, even if it crashes, and that the
 //! browser never outlives its window.
 
-use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command};
 #[cfg(windows)]
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
@@ -135,10 +134,9 @@ fn limit_job(flags: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Starts a program that goes on after the browser has ended. Only call this right before that:
-/// from then on, others that the browser starts could do the same on Windows.
-pub fn start_outliving_browser(program: &Path) -> std::io::Result<()> {
-    let mut command = Command::new(program);
+/// Starts a program that goes on after the browser has ended. On Windows, others that the browser
+/// starts at the same moment could do that too. Pages can't start any.
+pub fn start_outliving_browser(command: &mut Command) -> std::io::Result<Child> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -151,7 +149,10 @@ pub fn start_outliving_browser(program: &Path) -> std::io::Result<()> {
         limit_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
         command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
     }
-    command.spawn().map(|_| ())
+    let started = command.spawn();
+    #[cfg(windows)]
+    limit_job(windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+    started
 }
 
 /// Called in the browser process. On other systems, content processes do this for themselves.

@@ -41,6 +41,8 @@ pub enum What {
 /// Pages that the person was on, or has marked.
 pub struct Places {
     pub are_marked: bool,
+    /// The window keeps none.
+    pub is_private: bool,
     /// Why they don't last longer than the browser is open, if that's so.
     pub warning: Option<String>,
     pub words: String,
@@ -546,6 +548,11 @@ impl Places {
             ("Bookmarks", "Mark a page with the star beside its address.")
         } else {
             ("History", "The pages that you open will be here.")
+        };
+        let nothing = if self.is_private {
+            "There are none in a private window."
+        } else {
+            nothing
         };
         look::title(ui, title);
         ui.add_space(4.0);

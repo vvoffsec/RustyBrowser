@@ -302,6 +302,26 @@ fn the_shield_says_what_was_blocked_and_turns_it_off() {
 }
 
 #[test]
+fn a_private_window_says_what_it_does() {
+    let mut stage = Stage::new("");
+    assert_eq!(answer(&mut stage), None);
+    stage.shown.is_private = true;
+    // While there is no page, nobody has to ask.
+    assert!(answer(&mut stage).is_some_and(|text| text.contains("window is private")));
+    stage.shown.address = Url::parse("https://example.com/").ok();
+    assert_eq!(answer(&mut stage), None);
+    let sign = find(&stage.settle(), "Private").rect.center();
+    stage.click(sign, PointerButton::Primary);
+    assert!(answer(&mut stage).is_some_and(|text| text.contains("window is private")));
+    // The tabs leave room for it.
+    stage.shown.tabs = (1..40).map(|number| tab(number, "Name")).collect();
+    let texts = stage.settle();
+    let sign = find(&texts, "Private").rect;
+    let tabs = texts.iter().filter(|text| text.text == "Name");
+    assert!(tabs.into_iter().all(|tab| tab.clip.right() < sign.left()));
+}
+
+#[test]
 fn the_shield_can_be_used_with_keys() {
     let mut stage = Stage::new("https://example.com/");
     stage.click(SHIELD, PointerButton::Primary);

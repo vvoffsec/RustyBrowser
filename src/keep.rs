@@ -79,6 +79,12 @@ impl Keeper {
         Self::start_in(folder, system::key, tell)
     }
 
+    /// Neither reads nor writes anything.
+    pub fn nobody() -> Self {
+        let ((orders, _), (_, done)) = (channel(), channel());
+        Self { orders, done }
+    }
+
     pub(crate) fn start_in(
         folder: Option<PathBuf>,
         ask: impl FnOnce(&Path) -> Result<Key, String> + Send + 'static,

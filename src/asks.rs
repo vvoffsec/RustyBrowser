@@ -75,6 +75,7 @@ pub enum Then {
     /// The page may ask once more.
     MayAskAgain,
     OpenTab(Url),
+    OpenPrivate(Url),
     /// Get the file at this address.
     Fetch(Url),
     Do(Order),
@@ -628,8 +629,9 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 13] = [
+const BROWSER: [(&str, Option<Order>); 14] = [
     ("New tab", Some(Order::NewTab)),
+    ("New private window", Some(Order::OpenPrivate)),
     ("Reopen closed tab", Some(Order::Reopen)),
     ("", None),
     ("History", Some(Order::ShowHistory)),
@@ -645,11 +647,12 @@ const BROWSER: [(&str, Option<Order>); 13] = [
 ];
 
 /// All that can be in the menu, in the browser's own words. The key of a line is its place here.
-const MENU: [(Action, &str); 15] = [
+const MENU: [(Action, &str); 16] = [
     (
         Action::Page(ContextMenuAction::OpenLinkInNewWebView),
         "Open link in new tab",
     ),
+    (Action::OpenPrivate, "Open link in private window"),
     (Action::SaveLink, "Save link"),
     (
         Action::Page(ContextMenuAction::CopyLink),
@@ -679,6 +682,7 @@ const MENU: [(Action, &str); 15] = [
 enum Action {
     /// Servo has these too.
     Page(ContextMenuAction),
+    OpenPrivate,
     SaveLink,
     SaveImage,
     SavePage,
@@ -693,7 +697,7 @@ fn menu_lines(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) -> Ve
         Action::Page(wanted) => menu.items().iter().any(|item| {
             matches!(item, ContextMenuItem::Item { action, enabled: true, .. } if *action == wanted)
         }),
-        Action::SaveLink => is_there(&info.link_url),
+        Action::OpenPrivate | Action::SaveLink => is_there(&info.link_url),
         Action::SaveImage => is_there(&info.image_url),
         Action::SavePage | Action::Print => true,
     }
@@ -707,11 +711,12 @@ fn lines_for(
     can_go_forward: bool,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
-    let groups = [0..3, 3..6, 6..10, 10..15];
+    let groups = [0..4, 4..7, 7..11, 11..16];
     let is_editable = offers(Action::Page(ContextMenuAction::Paste));
     for (number, group) in groups.into_iter().enumerate() {
         // Whoever points at something wants to do something with it.
-        if number == 3 && !lines.is_empty() && !matches!(lines[..], [Line::Choice { key: 9, .. }]) {
+        if number == 3 && !lines.is_empty() && !matches!(lines[..], [Line::Choice { key: 10, .. }])
+        {
             break;
         }
         let first = lines.len();
@@ -748,6 +753,7 @@ fn pick(menu: ContextMenu, action: Action) -> Then {
         Action::Page(ContextMenuAction::GoBack) => Then::Do(Order::Back),
         Action::Page(ContextMenuAction::GoForward) => Then::Do(Order::Forward),
         Action::Page(ContextMenuAction::Reload) => Then::Do(Order::Reload),
+        Action::OpenPrivate => go(&info.link_url, Then::OpenPrivate),
         Action::SaveLink => go(&info.link_url, Then::Fetch),
         Action::SaveImage => go(&info.image_url, Then::Fetch),
         Action::SavePage => Then::Do(Order::Save),
@@ -824,7 +830,7 @@ mod tests {
         use ContextMenuAction::*;
         let offers = |action| match action {
             Action::Page(action) => offered.contains(&action),
-            Action::SaveLink => offered.contains(&CopyLink),
+            Action::OpenPrivate | Action::SaveLink => offered.contains(&CopyLink),
             Action::SaveImage => offered.contains(&CopyImageLink),
             Action::SavePage | Action::Print => true,
         };
@@ -862,6 +868,7 @@ mod tests {
             texts(&[OpenLinkInNewWebView, CopyLink, Copy, SelectAll], true),
             [
                 "Open link in new tab",
+                "Open link in private window",
                 "Save link",
                 "Copy link address",
                 "-",

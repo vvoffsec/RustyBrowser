@@ -11,6 +11,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Drop-down lists, calendars for date fields, messages from pages, colour choosers, file uploads and server sign-ins
 - Files that you drag into a page. What the page has no use for opens in a new tab
 - History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list.
+- Private windows, which forget the pages, cookies and sign-ins once they close. They start without those of your other windows, and have no saved passwords, passkeys or bookmarks. Downloaded files stay, and what you copy stays in the clipboard. Websites and your network can still see what you do.
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
 - Downloads, with a list of them behind a button next to the address bar
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
@@ -26,6 +27,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | --- | --- |
 | Ctrl+T, Ctrl+W | Open and close a tab |
 | Ctrl+Shift+T | Open the last closed tab again, or the tabs from the last time |
+| Ctrl+Shift+N | Open a private window |
 | Ctrl+Tab, Ctrl+Shift+Tab, or Ctrl+Page Down, Ctrl+Page Up | Next and previous tab |
 | Ctrl+Shift+Page Up, Ctrl+Shift+Page Down | Move the tab. The mouse can drag it too |
 | Right click on a tab | Pin it, open it twice, or close the others |
@@ -48,7 +50,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Alt+Left, Alt+Right | Back and forward |
 | Ctrl+Shift+L | Show the vault's window |
 
-The settings have the colors, the size of pages, the search engine, what comes back at the start, whether the history is kept, and the websites that can show ads. Words that you give RustyBrowser when it starts, as in `rustybrowser "some words"`, always go to DuckDuckGo.
+The settings have the colors, the size of pages, the search engine, what comes back at the start, whether the history is kept, and the websites that can show ads. Words that you give RustyBrowser when it starts, as in `rustybrowser "some words"`, always go to DuckDuckGo. `rustybrowser --private` opens a private window.
 
 ## Security defaults
 

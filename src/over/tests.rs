@@ -528,6 +528,7 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
     let corner = pos2(990.0, 94.0);
     let mut stage = Stage::new(What::Places(Places {
         are_marked: false,
+        is_private: false,
         warning: Some("This is gone soon.".into()),
         words: String::new(),
         state: None,

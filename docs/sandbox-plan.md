@@ -189,9 +189,12 @@ The page code also keeps some things from pages. They can't see what the style s
 
 Each address and state in the history of a tab belongs to the page that made it (`session_history.rs`). When another page takes its place, also because the server now sends the browser somewhere else, the new page only gets the current entry. The others stay with the old page, which loads again when someone goes back to it. The same happens when one of the two pages is in a sandbox, even at the same address, because a sandboxed page has the address of its site but not its origin. The browser process reads that from the server's answer itself. A file of a type that the browser can't show counts as a sandboxed page as well. Besides that, both the browser process and the page code only take an address from the history if it has the origin of the page.
 
+A private window (`src/private.rs`) is a browser process of its own, with its own network code, cookies, storage and web cache, all in memory. So no page there can reach what another window has, and closing the window ends all of it. It gets the settings and the address of a link through its input, because others on the computer can see a program's arguments. It doesn't start the vault, and has no key for the history, the bookmarks or the last tabs. A page test looks for its pages in all files that the browser has written, also after the process was killed.
+
 Known limits:
 
 - The `http` and `https` pages of a site share a process.
+- A private window doesn't hide what the system keeps by itself, such as memory that Windows moves to the disk, the history of its clipboard, or names that it looked up in the network. Each private window has its own cookies, so a sign-in in one doesn't count in the next.
 - `Cross-Origin-Opener-Policy` does nothing. A page that opens another one without `noopener` can count its frames and send it messages, whatever that page asks for.
 - If the type and the first bytes of an answer from another site don't show that it's private, the page's process gets it, as in Chrome. Sites can prevent that with the `Cross-Origin-Resource-Policy` header.
 - A page has at most 200 processes together with all its frames. A new frame beyond that stays empty, if it needs one of its own. If a tab has that many with the pages in its history, those close, and load again when the person goes back. The person can always go on to another page.

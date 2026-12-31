@@ -25,6 +25,7 @@ mod passkeys;
 mod places;
 mod policy;
 mod printing;
+mod private;
 mod sandbox;
 mod settings;
 mod shown_text;
@@ -80,6 +81,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         std::env::set_var("RUST_MIN_STACK", STACK_SIZE);
     }
     let updates = updates::Updates::new();
+    // A newer version that has started instead reads it for itself.
+    let private = (first.as_deref() == Some(private::FLAG))
+        .then(|| private::Start::read(args.next(), io::stdin()));
     sandbox::check()?;
     let wants_less_motion = less_motion::wants_less_motion();
     // SAFETY: Windows allows this at any time. Elsewhere, the browser has no other threads yet, and
@@ -91,7 +95,12 @@ fn main() -> Result<(), Box<dyn Error>> {
             std::env::set_var(sandbox::MOTION, "1");
         }
     }
-    let vault = vault::start();
+    // A private window neither gets sign-ins nor saves any.
+    let vault = if private.is_some() {
+        vault::Vault::nobody()
+    } else {
+        vault::start()
+    };
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();
@@ -111,7 +120,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     net::blocker::block_with(&blocking::BLOCKING);
 
     let event_loop = EventLoop::with_user_event().build()?;
-    let mut app = app::App::new(&event_loop, first, vault, updates);
+    let mut app = app::App::new(&event_loop, first, private, vault, updates);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

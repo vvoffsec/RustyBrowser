@@ -123,6 +123,11 @@ impl Vault {
         (vault, Turn { vault, line: None })
     }
 
+    /// One that is gone from the start, for a browser that mustn't have any.
+    pub fn nobody() -> &'static Self {
+        Self::new().0
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
