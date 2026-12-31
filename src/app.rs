@@ -610,8 +610,7 @@ impl Browser {
         }
         let end = notice.as_ref().map(|(_, end)| *end);
         let mut tooltip = self.tooltip.borrow_mut();
-        let is_over =
-            |tooltip: &mut Tooltip| tooltip.is_shown && !questions::is_under_mouse(tooltip.id);
+        let is_over = |tooltip: &mut Tooltip| !questions::is_under_mouse(tooltip.id);
         if tooltip.take_if(is_over).is_some() {
             self.draw_soon();
         }
@@ -1628,7 +1627,7 @@ impl WebViewDelegate for Browser {
             }
             EmbedderControl::Tooltip(tooltip) => {
                 let text = shown_text::clean(&tooltip.text, 300);
-                if !text.is_empty() {
+                if !text.is_empty() && self.page().as_ref() == Some(&page) {
                     let from = Instant::now() + HOVER;
                     let tooltip = Tooltip {
                         id,
@@ -1885,6 +1884,13 @@ impl ApplicationHandler<Wake> for App {
                 browser.hear_bar(&event);
             }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
+                if matches!(event, WindowEvent::CursorLeft { .. })
+                    && browser.part.get() == Part::Page
+                    && browser.buttons_down.get() == 0
+                {
+                    let left = MouseLeftViewportEvent::default();
+                    browser.page_input(InputEvent::MouseLeftViewport(left));
+                }
                 browser.over.borrow_mut().hear(&event);
                 browser.note.borrow_mut().hear(&event);
                 browser.hear_bar(&event);

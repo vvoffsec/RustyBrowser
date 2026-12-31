@@ -8001,23 +8001,43 @@ fn the_lock_shows_how_a_page_was_encrypted() {
     let _ = std::fs::remove_dir_all(&temporary);
 }
 
-/// The frame is too busy to say that the mouse has left it.
+/// One frame is too busy to say that the mouse has left it, another one goes away under the mouse.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
-fn a_tooltip_goes_when_the_mouse_leaves_its_frame() {
+fn a_tooltip_goes_when_the_mouse_is_not_over_its_page() {
     const HTML: &str = "Content-Type: text/html";
     let pages = &[
         (
             "/",
             HTML,
-            r#"<body style="margin: 0"><script>SAY say("end");</script>
-            <iframe src="FAR/frame" style="border: 0; width: 700px; height: 200px"></iframe>"#,
+            r#"<style>
+                body { margin: 0; }
+                body > * { position: absolute; border: 0; width: 700px; height: 100px; }
+            </style>
+            <iframe src="FAR/busy"></iframe>
+            <iframe id="going" src="FAR/going" style="top: 150px"></iframe>
+            <div title="a tooltip" style="top: 300px"></div>
+            <script>
+                SAY
+                onmessage = () => setTimeout(() => going.remove(), 3000);
+                say("end");
+            </script>"#,
         ),
         (
-            "/frame",
+            "/going",
             HTML,
-            r#"<div title="a tooltip" style="height: 150px"></div><script>
+            r#"<div title="a tooltip" style="height: 90px"></div><script>
+            onmousemove = () => {
+                onmousemove = null;
+                parent.postMessage("", "*");
+            };
+            </script>"#,
+        ),
+        (
+            "/busy",
+            HTML,
+            r#"<div title="a tooltip" style="height: 90px"></div><script>
             onmousemove = () => {
                 onmousemove = null;
                 setTimeout(() => {
@@ -8045,15 +8065,18 @@ fn a_tooltip_goes_when_the_mouse_leaves_its_frame() {
                 std::thread::sleep(Duration::from_millis(50));
             }
         };
-        let move_to = |y| {
-            let input = display.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, 300, y, 0);
+        let move_to = |x, y| {
+            let input = display.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, x, y, 0);
             input.unwrap().check().unwrap();
         };
         wait_for(false);
-        move_to(BAR + 50);
-        wait_for(true);
-        move_to(BAR + 300);
-        wait_for(false);
+        // The second place to go to is outside the window.
+        for (from, to) in [(200, (300, 200)), (350, (1270, 350)), (50, (300, 120))] {
+            move_to(300, BAR + from);
+            wait_for(true);
+            move_to(to.0, BAR + to.1);
+            wait_for(false);
+        }
     });
 }
 

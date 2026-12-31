@@ -201,6 +201,7 @@ use crate::page_loads::{
     change_address, is_sandboxed, keep_what_fits, may_have_address, shorten_referrer,
 };
 use crate::ports::{Ports, Queue, TransferState};
+use crate::questions;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 use crate::session_history::{
     ClosedPage, NeedsToReload, SessionHistoryChange, SessionHistoryDiff,
@@ -6604,6 +6605,9 @@ where
         };
         let has_focus = is_inside(webview.focused_browsing_context_id);
         let has_mouse = webview.hovered_browsing_context_id.is_some_and(is_inside);
+        if has_mouse || webview.hovered_browsing_context_id == Some(browsing_context_id) {
+            questions::move_mouse(webview_id, None);
+        }
         if has_mouse && let Some(webview) = self.webviews.get_mut(&webview_id) {
             webview.hovered_browsing_context_id = None;
         }
@@ -6952,6 +6956,10 @@ where
         };
 
         webview.close_browsing_context(browsing_context_id);
+        if webview.hovered_browsing_context_id == Some(browsing_context_id) {
+            webview.hovered_browsing_context_id = None;
+            questions::move_mouse(webview_id, None);
+        }
         self.relayed_frame_loads.remove(&browsing_context_id);
 
         let Some(browsing_context) = self.browsing_contexts.remove(&browsing_context_id) else {
