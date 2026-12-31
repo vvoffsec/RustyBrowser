@@ -488,7 +488,9 @@ impl Job {
                     return State::Failed("The connection was lost before all of it was here");
                 }
                 Part::End(End::Refused) => {
-                    return State::Failed("The website doesn't have this file");
+                    return State::Failed(
+                        "The website doesn't have this file, or Google warns about it",
+                    );
                 }
             }
         }

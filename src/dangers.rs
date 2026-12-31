@@ -19,7 +19,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use servo::WebViewId;
 use tokio::runtime::{Builder, Runtime};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use url::Url;
 
 use crate::app::log;
@@ -79,8 +79,9 @@ struct Source {
     client: ServoClient,
 }
 
-#[derive(Default)]
 struct State {
+    /// Whether the lists have been read, or the person doesn't want any.
+    is_ready: bool,
     updates: Option<JoinHandle<()>>,
     lists: BTreeMap<&'static str, List>,
     /// What Google has said about hashes that begin like this, and until when that counts.
@@ -99,6 +100,7 @@ pub struct Dangers {
 pub static DANGERS: Dangers = Dangers {
     source: OnceLock::new(),
     state: Mutex::new(State {
+        is_ready: false,
         updates: None,
         lists: BTreeMap::new(),
         answers: BTreeMap::new(),
@@ -149,6 +151,7 @@ impl Dangers {
     /// Begins or stops to get the lists. Without them, no page is checked.
     pub fn switch(&'static self, is_on: bool) {
         let mut state = self.state();
+        state.is_ready |= !is_on;
         if is_on == state.updates.is_some() {
             return;
         }
@@ -175,7 +178,11 @@ impl Dangers {
                 .map(|(age, own)| age.max(own));
             lists.insert(name, list.unwrap_or_default());
         }
-        self.state().lists = lists;
+        {
+            let mut state = self.state();
+            state.lists = lists;
+            state.is_ready = true;
+        }
         // Another window, or this browser before its last start, may just have done it.
         if let Some(rest) = age.and_then(|age| FRESH.checked_sub(age)) {
             tokio::time::sleep(rest).await;
@@ -245,20 +252,49 @@ impl Dangers {
 
     /// Whether the person has to be warned about this page. Nothing if it's in none of the lists.
     pub fn check(&'static self, tab: WebViewId, page: &Url) -> Option<Later> {
+        let source = self.source()?;
         let mut state = self.state();
         state.found.remove(&tab);
-        if state.updates.is_none() || !matches!(page.scheme(), "http" | "https") {
+        let is_off = state.is_ready && state.updates.is_none();
+        if is_off || !matches!(page.scheme(), "http" | "https") {
             return None;
         }
+        if state.is_ready {
+            drop(state);
+            return self.look_up(source, tab, page);
+        }
+        drop(state);
+        // The browser has just started, and the lists come from the disk in a moment.
+        let page = page.clone();
+        Some(Box::pin(async move {
+            let end = Instant::now() + LONGEST_CHECK;
+            while !self.state().is_ready && Instant::now() < end {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            match self.look_up(source, tab, &page) {
+                Some(answer) => answer.await,
+                None => false,
+            }
+        }))
+    }
+
+    fn look_up(
+        &'static self,
+        source: &'static Source,
+        tab: WebViewId,
+        page: &Url,
+    ) -> Option<Later> {
         let host = page.host_str()?.to_owned();
-        if state.accepted.contains(&host) {
-            return None;
-        }
+        // Not while others wait, because an address can be very long.
         let names = addresses::names(page);
         let hashes: Vec<Hash> = (names.iter())
             .map(|name| digest(&SHA256, name.as_bytes()))
             .map(|hash| hash.as_ref().try_into().expect("a SHA-256 is that long"))
             .collect();
+        let mut state = self.state();
+        if state.updates.is_none() || state.accepted.contains(&host) {
+            return None;
+        }
         let now = Instant::now();
         let mut unknown = BTreeSet::new();
         for start in hashes.iter().map(start) {
@@ -279,8 +315,9 @@ impl Dangers {
             return None;
         }
         drop(state);
-        let source = self.source()?;
-        let search = source.runtime.spawn(async move {
+        // It ends with the load.
+        let mut search = JoinSet::new();
+        let ask = async move {
             let search = self.search(source, unknown, &hashes);
             let kind = match tokio::time::timeout(LONGEST_CHECK, search).await {
                 Ok(Ok(kind)) => kind?,
@@ -293,9 +330,10 @@ impl Dangers {
                 Err(_) => return None,
             };
             Some(Danger { host, kind })
-        });
+        };
+        search.spawn_on(ask, source.runtime.handle());
         Some(Box::pin(async move {
-            let danger = search.await.ok().flatten();
+            let danger = search.join_next().await.and_then(|it| it.ok().flatten());
             let is_dangerous = danger.is_some();
             if let Some(danger) = danger {
                 self.state().found.insert(tab, danger);
@@ -317,9 +355,8 @@ impl Dangers {
             cache_duration: String,
         }
 
-        let start = |it: &u32| BASE64_STANDARD.encode(it.to_be_bytes());
         let asked: Vec<_> = (starts.iter())
-            .map(|it| ("hashPrefixes", start(it)))
+            .map(|it| ("hashPrefixes", BASE64_STANDARD.encode(it.to_be_bytes())))
             .collect();
         let answer = source.ask::<Answer>("hashes:search", &asked).await?;
         let known: Vec<_> = (answer.full_hashes.into_iter())
@@ -332,9 +369,9 @@ impl Dangers {
         if state.answers.len() > MOST_ANSWERS {
             state.answers.clear();
         }
-        for start in starts {
-            let own = known.iter().filter(|(hash, _)| self::start(hash) == start);
-            state.answers.insert(start, (end, own.copied().collect()));
+        for first in starts {
+            let own = known.iter().filter(|(hash, _)| start(hash) == first);
+            state.answers.insert(first, (end, own.copied().collect()));
         }
         Ok(kind)
     }

@@ -1415,6 +1415,10 @@ impl Gate {
         if matches!(request.url.scheme(), "ws" | "wss") {
             return Err("there are no pages at this kind of address");
         }
+        // The browser may have to warn the person there.
+        if request.target_webview_id.is_none() {
+            return Err("it doesn't say which tab it's for");
+        }
         // Each redirect has to come by here.
         if request.redirect_mode != RedirectMode::Manual {
             return Err("page loads can't follow redirects by themselves");
@@ -2112,10 +2116,12 @@ mod tests {
             has_trustworthy_ancestor_origin: false,
             network_partition_key: None,
         };
-        request(address, RequestMode::Navigate)
+        let mut request = request(address, RequestMode::Navigate)
             .client(client)
             .redirect_mode(RedirectMode::Manual)
-            .pipeline_id(Some(TEST_PIPELINE_ID))
+            .pipeline_id(Some(TEST_PIPELINE_ID));
+        request.target_webview_id = Some(TEST_WEBVIEW_ID);
+        request
     }
 
     fn redirect_to(address: &str) -> ResponseInit {
@@ -2392,6 +2398,12 @@ mod tests {
         assert_eq!(passed.origin, Origin::Origin(origin(OTHER)));
         // It gets each page once.
         assert!(between.fetch(page_load(OWN)).is_none());
+
+        // The browser couldn't warn the person in the right tab.
+        give(&load_data);
+        let mut without_tab = page_load(OWN);
+        without_tab.target_webview_id = None;
+        assert!(between.fetch(without_tab).is_none());
 
         // Otherwise the network code would go to another site by itself.
         give(&load_data);

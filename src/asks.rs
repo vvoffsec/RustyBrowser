@@ -385,30 +385,25 @@ impl Ask {
     }
 
     /// Google asks for these words not to sound as if it was sure.
-    pub fn danger(number: u64, page: WebView, danger: Danger) -> Self {
-        let text = match danger.kind {
-            Kind::Phishing => {
+    pub fn danger(number: u64, page: WebView, danger: Danger, site: &str) -> Self {
+        let (text, more) = match danger.kind {
+            Kind::Phishing => (
                 "Google suspects that this website pretends to be another one, to get your \
-                 passwords, your money or other personal data."
-            }
-            Kind::Malware => {
-                "Google suspects that this website puts harmful programs on computers."
-            }
-            Kind::UnwantedPrograms => {
+                 passwords, your money or other personal data.",
+                "https://developers.google.com/search/docs/monitor-debug/security/social-engineering",
+            ),
+            Kind::Malware => (
+                "Google suspects that this website puts harmful programs on computers.",
+                "https://developers.google.com/search/docs/monitor-debug/security/malware",
+            ),
+            Kind::UnwantedPrograms => (
                 "Google suspects that this website offers programs that change your computer in \
-                 ways you may not want."
-            }
-        };
-        let more = match danger.kind {
-            Kind::Phishing => {
-                "https://developers.google.com/search/docs/monitor-debug/security/social-engineering"
-            }
-            Kind::Malware | Kind::UnwantedPrograms => {
-                "https://developers.google.com/search/docs/monitor-debug/security/malware"
-            }
+                 ways you may not want.",
+                "https://developers.google.com/search/docs/monitor-debug/security/malware",
+            ),
         };
         let question = Question {
-            title: format!("{} may be dangerous", shown_text::clean(&danger.host, 60)),
+            title: format!("{site} may be dangerous"),
             text: text.into(),
             links: vec![
                 ("What this means", more),

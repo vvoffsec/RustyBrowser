@@ -1365,6 +1365,11 @@ impl Browser {
                 settings.shows_bookmarks = !settings.shows_bookmarks;
                 self.set(settings);
             }
+            (Order::OpenBeside(address), _) => {
+                if let Ok(url) = Url::parse(&address) {
+                    self.load_beside(url, Cause::Address);
+                }
+            }
             (Order::OpenBehind(address), _) => {
                 if let Ok(url) = Url::parse(&address) {
                     self.load_behind(by_person(url));
@@ -3029,7 +3034,18 @@ impl Browser {
 
     /// Tells the person why the page in front didn't open, if that's because it may be dangerous.
     fn warn(&self) {
-        let Some(page) = self.page() else { return };
+        let front = self.page();
+        // The tab can have gone elsewhere meanwhile.
+        let is_over = |ask: &Ask| {
+            let is_gone = |page: &WebView| DANGERS.found(page.id()).is_none();
+            ask.is_about_danger() && ask.page.as_ref().is_some_and(is_gone)
+        };
+        let was_shown = (self.asks.borrow().iter()).any(|ask| is_over(ask) && ask.page == front);
+        self.take_asks(is_over);
+        if was_shown {
+            self.keep_calm();
+        }
+        let Some(page) = front else { return };
         let Some(danger) = DANGERS.found(page.id()) else {
             return;
         };
@@ -3037,8 +3053,11 @@ impl Browser {
         let is_asked =
             (self.asks.borrow().iter()).any(|ask| ask.is_about_danger() && ask.fits(Some(&page)));
         // The page before can still be there.
-        if has_failed && !is_asked {
-            self.ask(Ask::danger(self.next_ask(), page, danger));
+        if has_failed
+            && !is_asked
+            && let Some(site) = website(&format!("https://{}", danger.host))
+        {
+            self.ask(Ask::danger(self.next_ask(), page, danger, &site));
         }
     }
 
@@ -3213,16 +3232,18 @@ impl Browser {
         None
     }
 
+    fn load_beside(&self, url: Url, cause: Cause) {
+        self.tabs.borrow_mut().open();
+        self.show_front();
+        self.load(url, cause);
+    }
+
     /// Opens a file of the person's in a new tab, because what they've begun in this one would be
     /// lost.
     fn open_file(&self, file: &Path) {
         let search = Search::default();
         match (file.to_str()).and_then(|file| policy::destination(file, search)) {
-            Some(url) => {
-                self.tabs.borrow_mut().open();
-                self.show_front();
-                self.load(url, Cause::Person);
-            }
+            Some(url) => self.load_beside(url, Cause::Person),
             None => self.tell("This file can't be opened.".into(), LONG),
         }
     }

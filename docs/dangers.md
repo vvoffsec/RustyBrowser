@@ -18,10 +18,10 @@ Google works to provide the most accurate and up-to-date information about unsaf
 
 ## Limits
 
-- If Google doesn't answer within 3 seconds, the page opens.
-- Only pages that open in a tab are looked up, also after each redirect, but not frames, pictures or scripts.
+- If Google doesn't answer within 3 seconds, the page opens. Right after a start, each page and each redirect also waits up to 3 seconds for the settings and the lists on your disk. If your system asks you for the key first and that takes longer, the page opens without a check.
+- Only pages that open in a tab and files that are saved are looked up, also after each redirect, but not frames, pictures or scripts. A dangerous file isn't saved, and nobody asks whether you want it anyway.
 - Until the lists have come for the first time, there are no warnings.
-- Google counts the requests of all browsers with the same key together. If there are too many, it stops to answer, and the lists get old.
+- Google counts the requests of all browsers with the same key together. If there are too many, it stops to answer, and the lists get old. A website could cause that on purpose.
 
 ## The key
 

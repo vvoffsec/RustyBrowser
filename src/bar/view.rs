@@ -152,6 +152,8 @@ pub enum Order {
     SwitchMarks,
     /// Opens it in a tab behind this one.
     OpenBehind(String),
+    /// In a new tab that comes to the front.
+    OpenBeside(String),
     /// Opens the tab again that was closed last, or the tabs from before the start.
     Reopen,
     ShowMenu,

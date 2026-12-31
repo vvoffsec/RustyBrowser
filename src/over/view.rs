@@ -535,7 +535,8 @@ impl Question {
         }
         for (name, address) in &self.links {
             if look::link(ui, name).clicked() {
-                answer = Some(Answer::Do(Order::Open((*address).into())));
+                // The question comes back with its tab.
+                answer = Some(Answer::Do(Order::OpenBeside((*address).into())));
             }
         }
         let is_entered = ui.input(|input| {
