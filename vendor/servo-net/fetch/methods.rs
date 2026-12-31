@@ -692,7 +692,7 @@ pub async fn main_fetch(
                 // Substep 2. Let corsWithPreflightResponse be the result of running override fetch
                 // given "http-fetch", fetchParams, and true.
                 let cors_with_preflight_response =
-                    http_fetch(fetch_params, true, true, false, target, done_chan, context).await;
+                    http_fetch(fetch_params, true, true, target, done_chan, context).await;
                 // Substep 3. If corsWithPreflightResponse is a network error, then clear cache entries using request.
                 if cors_with_preflight_response.is_network_error() {
                     context.state.cors_cache.clear(&cors_cache_keys);
@@ -704,7 +704,7 @@ pub async fn main_fetch(
                 request.response_tainting = ResponseTainting::CorsTainting;
 
                 // Substep 2. Return the result of running override fetch given "http-fetch" and fetchParams.
-                http_fetch(fetch_params, true, false, false, target, done_chan, context).await
+                http_fetch(fetch_params, true, false, target, done_chan, context).await
             }
         },
     };
@@ -1227,7 +1227,6 @@ async fn scheme_fetch(
         "http" | "https" => {
             http_fetch(
                 fetch_params,
-                false,
                 false,
                 false,
                 target,

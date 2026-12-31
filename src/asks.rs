@@ -24,7 +24,7 @@ pub struct Ask {
     pub page: WebView,
     /// What the page calls it. A server's question has none.
     pub id: Option<EmbedderControlId>,
-    /// The page or frame that asks. A server isn't one.
+    /// The page or frame that asks. For a server, the page that the tab shows meanwhile.
     pub asker: Option<Asker>,
     pub what: What,
     from: From,

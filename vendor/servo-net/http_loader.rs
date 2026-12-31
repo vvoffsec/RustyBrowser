@@ -849,7 +849,6 @@ pub(crate) async fn http_fetch(
     fetch_params: &mut FetchParams,
     cors_flag: bool,
     cors_preflight_flag: bool,
-    authentication_fetch_flag: bool,
     target: Target<'async_recursion>,
     done_chan: &mut DoneChannel,
     context: &FetchContext,
@@ -955,7 +954,6 @@ pub(crate) async fn http_fetch(
         // running HTTP-network-or-cache fetch given fetchParams.
         let mut fetch_result = http_network_or_cache_fetch(
             fetch_params,
-            authentication_fetch_flag,
             cors_flag,
             done_chan,
             context,
@@ -1381,7 +1379,6 @@ pub(crate) fn request_includes_credentials(request: &Request) -> bool {
 #[servo_tracing::instrument(skip_all,fields(url=fetch_params.request.url().as_str()))]
 async fn http_network_or_cache_fetch(
     fetch_params: &mut FetchParams,
-    authentication_fetch_flag: bool,
     cors_flag: bool,
     done_chan: &mut DoneChannel,
     context: &FetchContext,
@@ -1721,7 +1718,6 @@ async fn http_network_or_cache_fetch(
                         fetch_params.request.cache_mode = CacheMode::Reload;
                         return http_network_or_cache_fetch(
                             fetch_params,
-                            authentication_fetch_flag,
                             cors_flag,
                             done_chan,
                             context,
@@ -1779,7 +1775,6 @@ async fn http_network_or_cache_fetch(
             }
             return http_network_or_cache_fetch(
                 fetch_params,
-                authentication_fetch_flag,
                 cors_flag,
                 done_chan,
                 context,
@@ -1883,7 +1878,6 @@ async fn http_network_or_cache_fetch(
             headers.insert(AUTHORIZATION, answer.clone());
             response = http_network_or_cache_fetch(
                 fetch_params,
-                true, /* authentication flag */
                 cors_flag,
                 done_chan,
                 context,
@@ -2734,7 +2728,7 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
     send_early_httprequest_to_devtools(&preflight, context);
 
     let response =
-        http_network_or_cache_fetch(&mut fetch_params, false, false, &mut None, context).await;
+        http_network_or_cache_fetch(&mut fetch_params, false, &mut None, context).await;
 
     send_response_to_devtools(&preflight, context, &response, None);
     send_security_info_to_devtools(&preflight, context, &response);
