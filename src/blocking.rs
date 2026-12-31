@@ -9,11 +9,12 @@ use net::blocker::{Blocker, Load, Style};
 use net_traits::pub_domains::reg_suffix;
 use net_traits::request::Destination;
 use servo::WebViewId;
-use url::{Host, Url};
+use url::{Host, Position, Url};
 
-/// A page can make up an address of any length, and looking at all of it would keep the network code
-/// busy. Hardly any rule is about what comes this late.
-const LONGEST: usize = 8192;
+/// A page can make up an address of any length. Looking at all of it would keep every other request
+/// waiting, because the engine looks at one address at a time. Hardly any rule is about what comes
+/// this late.
+const LONGEST: usize = 1024;
 
 /// YouTube's player reads from these fields which ads to show, and when. The ads come from the same
 /// servers as the videos, so the filter lists can't tell them apart.
@@ -88,11 +89,9 @@ impl Blocking {
             Destination::Style => "stylesheet",
             _ => "other",
         };
-        let url = load.url.as_str();
-        let url = url.get(..LONGEST).unwrap_or(url);
         let from = (load.from).map_or(String::new(), |host| format!("https://{host}/"));
         // It fails for addresses without a server, which are nothing to block.
-        Request::new(url, &from, kind, "")
+        Request::new(start_of(load.url), &from, kind, "")
             .is_ok_and(|request| self.engine.check_network_request(&request).should_block())
     }
 }
@@ -130,7 +129,7 @@ impl Blocker for Blocking {
         if self.is_off(top_site) {
             return Style::default();
         }
-        let page = self.engine.url_cosmetic_resources(page.as_str());
+        let page = self.engine.url_cosmetic_resources(start_of(page));
         let selectors = match names {
             None => page.hide_selectors.into_iter().collect(),
             Some(_) if page.generichide => vec![],
@@ -147,6 +146,12 @@ impl Blocker for Blocking {
             needs_names: !page.generichide,
         }
     }
+}
+
+/// What the rules look at.
+fn start_of(url: &Url) -> &str {
+    let url = &url[..Position::AfterQuery];
+    url.get(..LONGEST).unwrap_or(url)
 }
 
 /// As the checkpoint knows it from the address of the main page.
@@ -260,6 +265,19 @@ mod tests {
             !rules.contains(".text") && !rules.contains("#main"),
             "{rules}"
         );
+    }
+
+    /// Other pages would wait for it. Some words in an address make the engine search all of it again.
+    #[test]
+    fn a_very_long_address_takes_no_longer() {
+        let start = "https://example.com/";
+        for sign in ["#", "?", ""] {
+            let words = format!("{sign}{}{}", "10/".repeat(254), "://10.0.0".repeat(1 << 20));
+            let page = Url::parse(&format!("{start}{words}")).unwrap();
+            assert!(start_of(&page).len() <= LONGEST);
+        }
+        let page = Url::parse(&format!("{start}?a#b")).unwrap();
+        assert_eq!(start_of(&page), "https://example.com/?a");
     }
 
     /// The rules become a style sheet, and must not be able to do more than hide.

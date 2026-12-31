@@ -14,13 +14,14 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Select, Sender, never, unbounded};
+use crossbeam_channel::{Receiver, Select, Sender, bounded, never, unbounded};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EventLoopWaker, ScriptToEmbedderChan,
 };
@@ -48,7 +49,9 @@ use net_traits::{
 };
 use profile_traits::generic_callback::GenericCallback as ProfiledCallback;
 use serde::{Deserialize, Serialize};
-use servo_base::generic_channel::{self, GenericCallback, GenericSend, GenericSender, SendError};
+use servo_base::generic_channel::{
+    self, GenericCallback, GenericSend, GenericSender, ReceiveError, ReceiveResult, SendError,
+};
 use servo_base::id::{
     CookieStoreId, HistoryStateId, PipelineId, PipelineNamespaceRequest, ScriptEventLoopId,
     WebViewId,
@@ -101,6 +104,10 @@ const FEW_WAITING: usize = 100;
 
 /// The most classes and ids that a page can ask about at once.
 const MOST_NAMES: usize = 10_000;
+
+/// How many messages of the page code can wait here. Each can keep a file of the browser open. Some
+/// take a while, and a process could send them faster than that.
+const MOST_UNREAD: usize = 16;
 
 type Routed<T> = Receiver<Result<T, SendError>>;
 type FromScript = (WebViewId, PipelineId, ScriptToConstellationMessage);
@@ -244,7 +251,8 @@ pub(crate) fn start(
     given_loads: GivenLoads,
     real: RealChannels,
 ) -> Result<GatedChannels, SendError> {
-    let (script, from_script) = routed()?;
+    let (script, script_messages) = generic_channel::channel().ok_or(SendError::Disconnected)?;
+    let from_script = read_in_turn(move || script_messages.recv())?;
     let (namespaces, from_namespaces) = routed()?;
     let (embedder, from_embedder) = unbounded();
     let (later, from_constellation) = unbounded();
@@ -324,6 +332,34 @@ where
 {
     let (sender, receiver) = generic_channel::channel().ok_or(SendError::Disconnected)?;
     Ok((sender, receiver.route_preserving_errors()))
+}
+
+/// Stops reading while too much waits, so that only the process itself has to wait then.
+fn read_in_turn<T: Send + 'static>(
+    mut receive: impl FnMut() -> ReceiveResult<T> + Send + 'static,
+) -> Result<Routed<T>, SendError> {
+    let (sender, messages) = bounded(MOST_UNREAD);
+    thread::Builder::new()
+        .name("PageMessages".to_owned())
+        .spawn(move || {
+            loop {
+                let message = match receive() {
+                    Ok(message) => Ok(message),
+                    Err(ReceiveError::DeserializationFailed(error)) => {
+                        Err(SendError::SerializationError(error))
+                    }
+                    // It couldn't be read, for example because the browser has no files left.
+                    Err(ReceiveError::Io(error)) if error.kind() == ErrorKind::InvalidData => {
+                        continue;
+                    }
+                    Err(_) => return,
+                };
+                if sender.send(message).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(messages)
 }
 
 struct Inputs {
@@ -549,7 +585,7 @@ impl Gate {
             let _ = canvases.send(message);
             return Ok(());
         }
-        // Only this checkpoint is held up by the search.
+        // Only this process has to wait for the search.
         if let ScriptToConstellationMessage::GetHidingStyle(url, names, answer) = message {
             let style = self.hiding_style(tab, pipeline_id, &url, names.as_deref());
             let (style, result) = match style {
@@ -2056,6 +2092,26 @@ mod tests {
                 needs_names: true,
             }
         }
+    }
+
+    #[test]
+    fn a_process_waits_while_too_many_of_its_messages_do() {
+        let (count, seen) = unbounded();
+        let mut sent = 0;
+        let messages = read_in_turn(move || {
+            sent += 1;
+            count.send(sent).unwrap();
+            Ok(sent)
+        })
+        .unwrap();
+        // One more is on its way.
+        let read = || {
+            let long = Duration::from_millis(200);
+            std::iter::from_fn(|| seen.recv_timeout(long).ok()).last()
+        };
+        assert_eq!(read(), Some(MOST_UNREAD + 1));
+        assert_eq!(messages.recv().unwrap().unwrap(), 1);
+        assert_eq!(read(), Some(MOST_UNREAD + 2));
     }
 
     #[test]
