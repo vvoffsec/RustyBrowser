@@ -62,11 +62,21 @@ const buttons = {
             throw { name: [...noticed].join() };
         });
     },
+    // The same for the page after this one.
+    left: () => {
+        const allowCredentials = [{ type: "public-key", id: Uint8Array.of(1) }];
+        use(sessionStorage.left ? { allowCredentials } : {}).catch(() => {});
+        sessionStorage.left = true;
+        setTimeout(() => location = "/next", 150);
+        return new Promise(() => {});
+    },
 };
 let uses = 0;
 Object.entries(buttons).forEach(([name, act], place) => {
     const button = document.createElement("button");
-    button.style.top = place * 60 + "px";
+    // The last one has room in another column.
+    button.style.top = (place > 8 ? 2 : place) * 60 + "px";
+    if (place > 8) button.style.left = "450px";
     button.textContent = name;
     button.onclick = () => {
         act().then(key => {
@@ -107,6 +117,22 @@ const name = promise => promise.then(() => "worked", error => error.name);
     });
 })();
 </script><body>"#;
+
+/// Says what it has noticed four seconds after it opened. Goes back at the next move of the mouse.
+const NEXT: &str = r#"<!DOCTYPE html><style>* { margin: 0 }</style><body style="height: 2000px"><script>
+const noticed = new Set;
+const send = (name, what) => fetch(name, { method: "POST", body: JSON.stringify(what) });
+for (const type of ["mousemove", "mouseout", "mousedown", "wheel", "scroll", "keydown", "blur"])
+    addEventListener(type, () => noticed.add(type), true);
+setTimeout(async () => {
+    await send("noticed_next", [...noticed].join());
+    onmousemove = async () => {
+        onmousemove = null;
+        await send("moved", 1);
+        history.back();
+    };
+}, 4000);
+</script>"#;
 
 /// In the page, but from another server on the same website.
 const FRAME: &str = r#"<!DOCTYPE html><style>* { margin: 0 }</style>
@@ -158,7 +184,11 @@ fn answer(mut connection: TcpStream, page: &str, seen: &Sender<(String, Value)>)
     if let Ok(said) = serde_json::from_slice(&body) {
         let _ = seen.send((path[1..].into(), said));
     }
-    let page = if path == "/" { page } else { "" };
+    let page = match path {
+        "/" => page,
+        "/next" => NEXT,
+        _ => "",
+    };
     let _ = write!(
         connection,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
@@ -344,6 +374,38 @@ fn a_page_makes_passkeys_and_signs_in_with_them() {
             seen.recv_timeout(pause).ok()
         });
         assert_eq!(noticed, ("noticed".into(), "".into()), "{has_passkey}");
+    }
+
+    // Nor does the page after it, so leaving doesn't help.
+    for has_passkey in [true, false] {
+        if has_passkey {
+            computer.person_is_away();
+        }
+        person.click((500, button(2).1));
+        thread::sleep(Duration::from_secs(2));
+        for place in [(600, 500), (400, 300), (600, 20), (600, 480)] {
+            person.does(6, 0, place);
+        }
+        for (event, detail) in [(4, 1), (5, 1), (4, 5), (5, 5), (2, 38), (3, 38)] {
+            person.does(event, detail, (600, 480));
+        }
+        assert_eq!(wait_for("noticed_next"), "", "{has_passkey}");
+        if has_passkey {
+            computer.person_knows(PASSWORD);
+        } else {
+            person.does(2, 36, (0, 0));
+            person.does(3, 36, (0, 0));
+        }
+        // From then on, it gets everything again.
+        repeat_until(|pause| {
+            person.does(6, 0, (600, 400));
+            person.does(6, 0, (600, 480));
+            seen.recv_timeout(pause).ok().filter(|it| it.0 == "moved")
+        });
+        repeat_until(|pause| {
+            person.click(button(7));
+            seen.recv_timeout(pause).ok().filter(|it| it.0 == "empty")
+        });
     }
 
     // Only a page that the person sees can ask.

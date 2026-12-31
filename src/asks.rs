@@ -342,8 +342,9 @@ impl Ask {
         Self::own(number, Some(page), What::Question(question), From::Print)
     }
 
-    /// Tells the person why a page gets no passkey. It waits until they have read that.
-    pub fn no_passkey(number: u64, page: WebView, refusal: Refusal) -> Self {
+    /// Tells the person why a page gets no passkey. It waits until they have read that. Like the
+    /// vault's question, this stays when the page goes. Otherwise the next one could tell them apart.
+    pub fn no_passkey(number: u64, refusal: Refusal) -> Self {
         let question = Question {
             title: refusal.title,
             text: refusal.text.into(),
@@ -353,7 +354,7 @@ impl Ask {
         let from = From::Passkey {
             _reply: refusal.reply,
         };
-        Self::own(number, Some(page), What::Question(question), from).by(refusal.asker)
+        Self::own(number, None, What::Question(question), from)
     }
 
     /// The list of saved files, below its button.

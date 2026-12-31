@@ -1024,7 +1024,10 @@ impl Browser {
             let is_front = self.page().as_ref() == Some(&page);
             match print {
                 Print::Now
-                    if is_front && self.has_keyboard() && self.printing.borrow().is_none() =>
+                    if is_front
+                        && self.has_keyboard()
+                        && !self.is_page_held()
+                        && self.printing.borrow().is_none() =>
                 {
                     self.print();
                 }
@@ -1258,22 +1261,17 @@ impl Browser {
             || (asks.iter()).any(|ask| ask.is_question() && ask.fits(front.as_ref()))
     }
 
-    /// Whether the vault works on a passkey for the page in front.
+    /// Whether the vault works on a passkey.
     fn waits_for_vault(&self) -> bool {
-        self.page().is_some_and(|page| {
-            let is_front = |tab, asker: &Asker| tab == page.id() && questions::is_shown(tab, asker);
-            self.passkeys.borrow().is_waiting(is_front)
-        })
+        self.passkeys.borrow().is_waiting()
     }
 
-    /// The page in front has asked for a passkey, and has no answer yet. Until then it gets nothing
-    /// from the person, and shows them nothing new. Otherwise it could tell what they see now: the
-    /// window of the vault, or that there is no passkey.
+    /// A page has asked for a passkey, and has no answer yet. Until then, no page gets anything from
+    /// the person, or shows them anything new. Otherwise it could tell what they see now: the window
+    /// of the vault, or that there is no passkey. The one that asked can have led to another, or have
+    /// closed its tab.
     fn is_page_held(&self) -> bool {
-        let front = self.page();
-        let asks = self.asks.borrow();
-        self.waits_for_vault()
-            || (asks.iter()).any(|ask| ask.is_about_passkey() && ask.fits(front.as_ref()))
+        self.waits_for_vault() || self.asks.borrow().iter().any(Ask::is_about_passkey)
     }
 
     /// Which one is over the page now.
@@ -1778,7 +1776,7 @@ impl Browser {
     fn pick_files(&self, page: WebView, picker: FilePicker, asker: Asker) {
         // One at a time, and only for what the person looks at.
         let is_front = self.page().as_ref() == Some(&page) && self.has_keyboard();
-        if self.picking.borrow().is_some() || !is_front {
+        if self.picking.borrow().is_some() || !is_front || self.is_page_held() {
             return;
         }
         self.leave_full_screen();
@@ -1920,7 +1918,7 @@ impl Browser {
         let is_seen = |tab, asker: &Asker| {
             front.as_ref().is_some_and(|page| page.id() == tab) && questions::is_shown(tab, asker)
         };
-        let is_busy = self.shown_question() || self.asks.borrow().iter().any(Ask::is_about_passkey);
+        let is_busy = self.shown_question();
         let was_waiting = self.waits_for_vault();
         let refusal = self.passkeys.borrow_mut().look(is_busy, is_seen);
         let waits = self.waits_for_vault();
@@ -1932,11 +1930,11 @@ impl Browser {
         if waits != was_waiting {
             self.is_changed.set(true);
         }
-        // Dropping it is a no.
-        if let Some(refusal) = refusal.filter(|it| is_seen(it.tab, &it.asker))
-            && let Some(page) = &front
-        {
-            self.ask(Ask::no_passkey(self.next_ask(), page.clone(), refusal));
+        if let Some(mut refusal) = refusal {
+            if self.is_private() {
+                refusal.text = "Private windows have no passkeys.";
+            }
+            self.ask(Ask::no_passkey(self.next_ask(), refusal));
         }
     }
 

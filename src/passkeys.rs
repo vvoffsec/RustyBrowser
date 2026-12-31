@@ -35,8 +35,6 @@ struct Waiting {
 
 /// Where the answer goes.
 struct From {
-    tab: WebViewId,
-    asker: Asker,
     /// The website, as the person knows it.
     site: String,
     reply: Reply,
@@ -45,8 +43,6 @@ struct From {
 /// Why there is no passkey, if the person doesn't know it yet. The page only hears of it once they
 /// have closed this. Otherwise it could tell from the time whether they have a passkey for it.
 pub struct Refusal {
-    pub tab: WebViewId,
-    pub asker: Asker,
     pub title: String,
     pub text: &'static str,
     pub reply: Reply,
@@ -65,10 +61,9 @@ impl Passkeys {
         }
     }
 
-    /// Whether the vault works on something for one of these pages.
-    pub fn is_waiting(&self, for_page: impl Fn(WebViewId, &Asker) -> bool) -> bool {
-        let is_for = |(waiting, _): &(Waiting, _)| for_page(waiting.from.tab, &waiting.from.asker);
-        self.waiting.as_ref().is_some_and(is_for)
+    /// Whether the vault works on something. The page that asked for it can be gone by now.
+    pub fn is_waiting(&self) -> bool {
+        self.waiting.is_some()
     }
 
     /// Asks the vault for what a page wants, if the person sees that page and isn't busy, and passes
@@ -98,8 +93,6 @@ impl Passkeys {
         let origin = asked.origins.last()?;
         let site = Address::of(&Url::parse(origin).ok()?).site;
         let from = From {
-            tab: asked.tab,
-            asker: asked.asker,
             site,
             reply: asked.answer,
         };
@@ -166,8 +159,6 @@ impl Passkeys {
 impl From {
     fn refuse(self, title: String, text: &'static str) -> Refusal {
         Refusal {
-            tab: self.tab,
-            asker: self.asker,
             title,
             text,
             reply: self.reply,
