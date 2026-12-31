@@ -2,12 +2,12 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 use std::thread;
@@ -46,6 +46,7 @@ use crate::bar::{self, Bar, Order, Shown};
 use crate::blocking::{self, BLOCKING};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
+use crate::import;
 use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
 use crate::over::{self, Answer, Choices, Deed, Note, Over, Places, Row, Spot, What, Wish};
@@ -198,6 +199,9 @@ const ZOOMS: [f32; 17] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
+/// What is in the file with bookmarks that the person has chosen, or nothing if they chose none.
+type Imported = Option<io::Result<import::Found>>;
+
 type Picked = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
 
 /// The system's window for choosing files is open.
@@ -265,6 +269,8 @@ struct Browser {
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
     picking: RefCell<Option<Picking>>,
+    /// The person chooses a file with bookmarks, or it's being read.
+    importing: RefCell<Option<Receiver<Imported>>>,
     /// The person drags files over the window.
     drag: RefCell<Option<Drag>>,
     /// A file that was dropped on a page that has no use for it.
@@ -493,6 +499,7 @@ impl Browser {
             notice: RefCell::default(),
             tooltip: RefCell::default(),
             picking: RefCell::default(),
+            importing: RefCell::default(),
             drag: RefCell::default(),
             unwanted: RefCell::default(),
             printing: RefCell::default(),
@@ -1533,6 +1540,7 @@ impl Browser {
             rows: Vec::new(),
             count: 0,
             is_sure: false,
+            imported: None,
             beside: self.corner(),
         };
         self.fill_places(&mut places);
@@ -1620,7 +1628,63 @@ impl Browser {
                 self.memory.borrow_mut().forget_since(start);
             }
             Wish::ForgetAll => self.memory.borrow_mut().forget_since(0),
+            Wish::Import => self.import_bookmarks(),
         }
+    }
+
+    /// Lets the person choose a file with bookmarks, and reads it on another thread.
+    fn import_bookmarks(&self) {
+        if self.importing.borrow().is_some() {
+            return;
+        }
+        let file = rfd::AsyncFileDialog::new()
+            .set_parent(&*self.window)
+            .set_title("Choose the bookmarks that another browser has exported")
+            .add_filter("Bookmarks", &["html", "htm"])
+            .pick_file();
+        let (sender, imported) = channel();
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let file = runtime.ok().and_then(|runtime| runtime.block_on(file));
+            let _ = sender.send(file.map(|file| import::read(file.path(), now())));
+            waker.wake();
+        });
+        self.importing.replace(Some(imported));
+    }
+
+    /// Adds the bookmarks from the file, once they are there.
+    fn look_at_import(&self) {
+        let imported = match self.importing.borrow().as_ref().map(Receiver::try_recv) {
+            None | Some(Err(TryRecvError::Empty)) => return,
+            Some(imported) => imported.ok().flatten(),
+        };
+        self.importing.replace(None);
+        let Some(imported) = imported else { return };
+        let text = match imported {
+            Ok(found) => {
+                let mut memory = self.memory.borrow_mut();
+                let added = memory.bookmarks.add(&found.places);
+                let is_full = memory.bookmarks.is_full();
+                memory.has_changed();
+                import::result(&found, added, is_full)
+            }
+            Err(error) => {
+                log(&format!("Could not read the bookmarks: {error}"));
+                "This file couldn't be read.".into()
+            }
+        };
+        let mut asks = self.asks.borrow_mut();
+        let list = asks.iter_mut().find_map(|ask| match &mut ask.what {
+            What::Places(list) if list.are_marked => Some(list),
+            _ => None,
+        });
+        match list {
+            Some(list) => list.imported = Some(text),
+            None => self.tell(text, LONG),
+        }
+        self.is_changed.set(true);
+        self.draw_soon();
     }
 
     fn suggest(&self, text: &str) -> Vec<bar::Suggestion> {
@@ -2840,6 +2904,7 @@ impl Browser {
         self.look_for_files();
         self.look_at_logins();
         self.look_at_passkeys();
+        self.look_at_import();
         self.look_at_dates();
         self.look_at_files();
         if icons::CHANGED.take().is_some() {

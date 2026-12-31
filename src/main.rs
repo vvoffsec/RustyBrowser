@@ -9,6 +9,7 @@ mod bar;
 mod blocking;
 mod downloads;
 mod drag;
+mod import;
 mod input;
 mod keep;
 #[allow(dead_code, unused_imports)]

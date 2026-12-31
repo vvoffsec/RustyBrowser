@@ -10,9 +10,10 @@ use crate::keep::{Keeper, Name};
 use crate::shown_text::Address;
 
 const DAY: u64 = 24 * 60 * 60;
+const YEAR: u64 = 365 * DAY;
 /// How long the browser remembers a page after the last visit, in seconds.
 const LONGEST: u64 = 90 * DAY;
-/// How many pages it remembers, and how many of them from one site. A page can give itself any
+/// How many pages it remembers or takes from another browser, and how many of them from one site. A page can give itself any
 /// number of addresses, and mustn't push out all others.
 const MOST: usize = 20_000;
 const MOST_OF_ONE: usize = 2_000;
@@ -53,6 +54,17 @@ pub enum Cause {
 }
 
 impl Place {
+    /// A bookmark for this address, if there can be one.
+    pub fn marked(address: &Url, title: &str, time: u64) -> Option<Self> {
+        Some(Self {
+            address: whole(address)?,
+            title: title.chars().take(LONGEST_TITLE).collect(),
+            time,
+            visits: 1,
+            is_typed: false,
+        })
+    }
+
     /// How likely the person wants to go there again. A day-old visit counts more than several from
     /// last month.
     fn weight(&self, now: u64) -> u64 {
@@ -191,6 +203,26 @@ impl Places {
         if self.all.len() > MOST + MOST_OF_ONE {
             self.trim(now);
         }
+    }
+
+    /// Adds bookmarks from elsewhere. Those that are here already stay as they are. Returns how many
+    /// are new.
+    pub fn add(&mut self, places: &[Place]) -> usize {
+        let count = self.all.len();
+        for place in places {
+            // Finding one among more takes too long while the person types.
+            if !self.is_full() && !self.all.contains_key(&place.address) {
+                self.changed.insert(place.address.clone());
+                self.all.insert(place.address.clone(), place.clone());
+            }
+        }
+        self.version += 1;
+        self.all.len() - count
+    }
+
+    /// Whether there is no room for other bookmarks from elsewhere.
+    pub fn is_full(&self) -> bool {
+        self.all.len() >= MOST
     }
 
     /// The page has a new title.
@@ -399,7 +431,9 @@ pub fn ago(time: u64, now: u64) -> String {
         0..60 => return "Just now".into(),
         seconds @ 60..3600 => (seconds / 60, "minute"),
         seconds @ 3600..DAY => (seconds / 3600, "hour"),
-        seconds => (seconds / DAY, "day"),
+        seconds @ DAY..YEAR => (seconds / DAY, "day"),
+        // Bookmarks can be old.
+        seconds => (seconds / YEAR, "year"),
     };
     let more = if count == 1 { "" } else { "s" };
     format!("{count} {unit}{more} ago")
@@ -425,6 +459,33 @@ mod tests {
 
     fn addresses(places: Vec<&Place>) -> Vec<&str> {
         places.into_iter().map(|it| &*it.address).collect()
+    }
+
+    #[test]
+    fn bookmarks_from_elsewhere_change_none_that_are_here() {
+        let mut bookmarks = Places::new(Name::Bookmarks);
+        bookmarks.load(&[], NOW);
+        bookmarks.visit(&url("https://a.example"), "Own", NOW, Cause::Person);
+        let marked = |address: &str, time| Place::marked(&url(address), "New", time);
+        let new = [
+            "https://a.example",
+            "https://b.example",
+            "https://b.example",
+        ];
+        let new = new.map(|address| marked(address, 5).unwrap());
+        let version = bookmarks.version;
+        assert_eq!(bookmarks.add(&new), 1);
+        assert_ne!(bookmarks.version, version);
+        let titles: Vec<_> = bookmarks.list("").iter().map(|it| &*it.title).collect();
+        assert_eq!(titles, ["Own", "New"]);
+        assert!(bookmarks.changed.contains("https://b.example/"));
+        assert_eq!(marked("javascript:a", 5), None);
+
+        let many = (0..=MOST).map(|number| marked(&format!("https://c.example/{number}"), 5));
+        let many: Vec<_> = many.map(Option::unwrap).collect();
+        assert!(!bookmarks.is_full());
+        assert_eq!(bookmarks.add(&many), MOST - 2);
+        assert!(bookmarks.is_full());
     }
 
     #[test]
@@ -632,5 +693,6 @@ mod tests {
         assert_eq!(ago(60), "1 minute ago");
         assert_eq!(ago(2 * 3600), "2 hours ago");
         assert_eq!(ago(3 * DAY), "3 days ago");
+        assert_eq!(ago(800 * DAY), "2 years ago");
     }
 }

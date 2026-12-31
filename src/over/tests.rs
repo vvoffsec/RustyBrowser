@@ -535,6 +535,7 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
         rows: vec![page("news.test", "News"), page("net.test", "")],
         count: 5,
         is_sure: false,
+        imported: None,
         beside: Rect::from_min_max(corner, corner),
     }));
     assert!(ROOM.contains_rect(stage.place));
@@ -566,6 +567,39 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
     places.rows.pop();
     assert_eq!(stage.key(Key::Enter), open);
     assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn bookmarks_can_come_from_another_browser() {
+    let corner = pos2(990.0, 94.0);
+    let list = |are_marked, is_private| {
+        Stage::new(What::Places(Places {
+            are_marked,
+            is_private,
+            warning: None,
+            words: String::new(),
+            state: None,
+            rows: Vec::new(),
+            count: 0,
+            is_sure: false,
+            imported: None,
+            beside: Rect::from_min_max(corner, corner),
+        }))
+    };
+    let mut stage = list(true, false);
+    assert_eq!(stage.click("Import from another browser"), None);
+    let import = Some(Answer::Page(Wish::Import));
+    assert_eq!(stage.click("Choose the exported file"), import);
+    stage.find("Import from another browser");
+    let What::Places(places) = &mut stage.what else {
+        unreachable!()
+    };
+    places.imported = Some("Added 2 bookmarks.".into());
+    stage.find("Added 2 bookmarks.");
+    for (are_marked, is_private) in [(false, false), (true, true)] {
+        let texts = list(are_marked, is_private).pass(vec![]).1;
+        assert!(!texts.iter().any(|(text, _)| text.starts_with("Import")));
+    }
 }
 
 #[test]

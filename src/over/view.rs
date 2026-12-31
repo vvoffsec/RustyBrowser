@@ -51,8 +51,10 @@ pub struct Places {
     /// Those with these words. `count` is how many there are, also if not all are listed.
     pub rows: Vec<Page>,
     pub count: usize,
-    /// The person has already asked once to forget everything.
+    /// The person has already asked once to forget everything, or to import bookmarks.
     pub is_sure: bool,
+    /// What came of the import.
+    pub imported: Option<String>,
     pub beside: Rect,
 }
 
@@ -74,6 +76,8 @@ pub enum Wish {
     /// Forgets the last hour, or everything.
     ForgetHour,
     ForgetAll,
+    /// Adds bookmarks from a file.
+    Import,
 }
 
 /// What the person can choose for the browser.
@@ -573,8 +577,7 @@ impl Places {
             look::quiet(ui, nothing);
         }
         let mut answer = None;
-        let below = if self.are_marked { 170.0 } else { 210.0 };
-        let height = (room.height() - below).clamp(80.0, 460.0);
+        let height = (room.height() - 210.0).clamp(80.0, 460.0);
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for page in &self.rows {
@@ -591,7 +594,26 @@ impl Places {
                 look::quiet(ui, &text);
             }
         });
-        if !self.are_marked && !self.rows.is_empty() {
+        if self.are_marked && !self.is_private {
+            ui.add_space(4.0);
+            if let Some(imported) = &self.imported {
+                look::small(ui, imported);
+            }
+            if !self.is_sure {
+                self.is_sure = look::link(ui, "Import from another browser").clicked();
+            } else {
+                look::small(
+                    ui,
+                    "Export the bookmarks there first. Most browsers have that in the menu of their \
+                     bookmark manager.",
+                );
+                if look::link(ui, "Choose the exported file").clicked() {
+                    self.is_sure = false;
+                    self.imported = None;
+                    answer = Some(Answer::Page(Wish::Import));
+                }
+            }
+        } else if !self.are_marked && !self.rows.is_empty() {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 20.0;

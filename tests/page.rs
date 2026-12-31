@@ -11102,6 +11102,40 @@ fn a_private_window_knows_nothing_and_leaves_nothing() {
     });
 }
 
+/// The person exports them there first, and then chooses the file here.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn bookmarks_of_another_browser_can_be_opened() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (port, reports) = serve();
+    let temporary = temporary_folder("import");
+    let file = temporary.join("bookmarks.html");
+    let link = format!(r#"<DT><A HREF="http://127.0.0.1:{port}/odd_title">Odd</A>"#);
+    std::fs::write(&file, link).unwrap();
+    // It opens the window for files where the desktop has none, and says what was chosen.
+    let chooser = temporary.join("zenity");
+    std::fs::write(&chooser, format!("#!/bin/sh\necho '{}'\n", file.display())).unwrap();
+    std::fs::set_permissions(&chooser, PermissionsExt::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let path = format!("{}:{path}", temporary.display());
+    let browser = Browser::start(Browser::command("about:blank", &temporary).env("PATH", path));
+    let titles = Titles::new(&browser);
+    titles.wait_for(|title| title.contains("RustyBrowser"));
+    std::thread::sleep(Duration::from_secs(2));
+    write(&browser, &[37, 50], "o");
+    // Twice from the field to the link below it, the second time for the file.
+    for keys in ["\t\n", "\t\n", "\n"] {
+        std::thread::sleep(Duration::from_secs(1));
+        write(&browser, &[], keys);
+    }
+    let opened = reports.recv_timeout(Duration::from_secs(60));
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    assert!(opened.is_ok(), "the bookmark didn't open");
+}
+
 /// The files in this folder with one of these words in them or in their names.
 #[cfg(target_os = "linux")]
 fn files_with(folder: &Path, words: &[&str]) -> Vec<PathBuf> {
