@@ -271,8 +271,20 @@ fn browser() -> Result<(), Box<dyn Error>> {
     assert_eq!((first + rest, starts().len()), (PICTURES, 2));
     println!("a video goes on after its decoder process has crashed");
 
-    // The browser stops after some, so that a video can't make it start processes forever.
     let mut crashes = 1;
+    #[cfg(unix)]
+    {
+        // SAFETY: the call takes no pointers.
+        assert_eq!(
+            unsafe { libc::kill(*starts().last().unwrap() as i32, libc::SIGSTOP) },
+            0
+        );
+        assert_eq!(page.order(Order::Play(1)), [Some(PICTURES)]);
+        crashes += 1;
+        println!("a decoder process that hangs is replaced");
+    }
+
+    // The browser stops after some, so that a video can't make it start processes forever.
     while page.order(Order::Play(1)) == [Some(PICTURES)] {
         crash(*starts().last().unwrap());
         crashes += 1;

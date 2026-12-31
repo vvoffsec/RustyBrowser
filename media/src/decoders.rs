@@ -29,6 +29,8 @@ const MOST_DECODERS: usize = 16;
 const IDLE: Duration = Duration::from_secs(30);
 /// How long a new process may take to connect, as for page processes.
 const TIME_TO_START: Duration = Duration::from_secs(60);
+/// How long a running process may take to accept a request, which it does at once.
+const TIME_TO_TAKE: Duration = Duration::from_secs(10);
 /// In bytes. The descriptions in real files have less than a hundred.
 const LONGEST_SETUP: usize = 64 << 10;
 
@@ -63,6 +65,8 @@ enum Answer {
     Pictures(Vec<SharedFrame>),
     Sound(Samples),
     Broken,
+    /// The process ended before it took the request. This comes from the browser process.
+    Gone,
 }
 
 /// The planes are large, so they aren't copied into the message. `GenericSharedMemory` would only
@@ -77,15 +81,25 @@ struct SharedFrame {
     planes: IpcSharedMemory,
 }
 
-/// What a new decoder process sends to the browser process: where it takes requests, and where it
-/// says goodbye.
-type Connection = (IpcSender<IpcReceiver<Open>>, IpcReceiver<()>);
+/// What a decoder process tells the browser process.
+#[derive(Debug, Deserialize, Serialize)]
+enum Note {
+    /// It took a request.
+    Taken,
+    /// It ends, because it has nothing to do.
+    Idle,
+}
+
+/// What a new decoder process sends to the browser process: where it takes requests, and where its
+/// notes come from.
+type Connection = (IpcSender<IpcReceiver<Open>>, IpcReceiver<Note>);
 
 /// How a decoder process ended.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
     /// It had nothing to do.
     Idle,
+    /// Or it doesn't answer.
     Crash,
 }
 
@@ -95,7 +109,7 @@ pub struct DecoderProcess {
     process: Child,
     requests: IpcSender<Open>,
     /// Closes when the process ends, on every system.
-    goodbye: IpcReceiver<()>,
+    notes: IpcReceiver<Note>,
 }
 
 impl DecoderProcess {
@@ -122,12 +136,12 @@ impl DecoderProcess {
             .accept_from(process.id(), || {
                 !has_failed(&mut process) && Instant::now() < end
             })
-            .and_then(|(_, (connect, goodbye))| connect.send(for_process).map(|()| goodbye));
+            .and_then(|(_, (connect, notes))| connect.send(for_process).map(|()| notes));
         match connection {
-            Ok(goodbye) => Ok(Self {
+            Ok(notes) => Ok(Self {
                 process,
                 requests,
-                goodbye,
+                notes,
             }),
             Err(error) => {
                 stop(&mut process);
@@ -136,16 +150,26 @@ impl DecoderProcess {
         }
     }
 
-    /// If it fails, the page process notices that the channels are closed.
-    pub fn open(&self, request: Open) {
+    /// Returns how the process has ended, if it didn't take the request any more. The page process
+    /// hears of that here, because on Windows, the channels in a request that nobody takes stay
+    /// open.
+    pub fn open(&self, request: Open) -> Option<End> {
+        let answers = request.answers.clone();
         let _ = self.requests.send(request);
+        let end = match self.notes.try_recv_timeout(TIME_TO_TAKE) {
+            Ok(Note::Taken) => return None,
+            Ok(Note::Idle) => End::Idle,
+            Err(_) => End::Crash,
+        };
+        let _ = answers.send(Answer::Gone);
+        Some(end)
     }
 
     /// `None` while it runs.
     pub fn end(&self) -> Option<End> {
-        match self.goodbye.try_recv() {
-            Err(TryRecvError::Empty) => None,
-            Ok(()) => Some(End::Idle),
+        match self.notes.try_recv() {
+            Err(TryRecvError::Empty) | Ok(Note::Taken) => None,
+            Ok(Note::Idle) => Some(End::Idle),
             Err(_) => Some(End::Crash),
         }
     }
@@ -172,13 +196,16 @@ fn stop(process: &mut Child) {
 /// Everything that a decoder process does. It has to be locked down already.
 pub fn run(token: String) -> Result<(), Box<dyn std::error::Error>> {
     let (sender, requests) = ipc::channel()?;
-    let (goodbye, for_browser) = ipc::channel()?;
+    let (notes, for_browser) = ipc::channel()?;
     IpcSender::connect(token)?.send((sender, for_browser))?;
     let requests: IpcReceiver<Open> = requests.recv().map_err(|error| error.to_string())?;
     let mut threads: Vec<thread::JoinHandle<()>> = vec![];
     loop {
         let request = requests.try_recv_timeout(IDLE);
         threads.retain(|thread| !thread.is_finished());
+        if request.is_ok() {
+            notes.send(Note::Taken)?;
+        }
         match request {
             Ok(request) if threads.len() < MOST_DECODERS => {
                 threads.push(thread::spawn(move || serve(&request)));
@@ -187,7 +214,7 @@ pub fn run(token: String) -> Result<(), Box<dyn std::error::Error>> {
                 let _ = request.answers.send(Answer::Busy);
             }
             Err(TryRecvError::Empty) if threads.is_empty() => {
-                goodbye.send(())?;
+                notes.send(Note::Idle)?;
                 return Ok(());
             }
             Err(TryRecvError::Empty) => {}
@@ -353,8 +380,8 @@ fn connect(track: &Track) -> Result<Link, Missing> {
                 });
             }
             Ok(Answer::Busy) => Missing::Busy,
+            Ok(Answer::Gone) | Err(_) => Missing::Gone,
             Ok(_) => return Err(Missing::Unsupported),
-            Err(_) => Missing::Gone,
         };
     }
     Err(missing)

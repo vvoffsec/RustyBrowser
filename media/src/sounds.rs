@@ -197,8 +197,10 @@ fn open_decoders() -> Option<SyncSender<Open>> {
                     }
                 }
             }
-            if let Some(decoders) = &decoders {
-                decoders.open(request);
+            // If it has just ended, the page asks again.
+            if let Some(end) = decoders.as_ref().and_then(|process| process.open(request)) {
+                crashes += usize::from(end == End::Crash);
+                decoders = None;
             }
         }
     };
