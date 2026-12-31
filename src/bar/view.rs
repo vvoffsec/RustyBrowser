@@ -46,6 +46,8 @@ pub enum Order {
     ShowVault,
     /// Close the browser, and start its newest version.
     Update,
+    /// Turn blocking off for the site in front, or on again.
+    SwitchBlocking,
 }
 
 /// What there is to show.
@@ -59,6 +61,8 @@ pub struct Shown {
     pub address: Option<Url>,
     /// Of the connection that this page came through. Nothing if it isn't known.
     pub connection: Option<Connection>,
+    /// How many ads and trackers were blocked in this tab. Nothing if that is turned off for the site.
+    pub blocked: Option<u32>,
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub has_vault: bool,
@@ -71,6 +75,23 @@ pub struct Tab {
     pub number: u64,
     pub name: String,
     pub is_loading: bool,
+}
+
+/// What the person asked about by clicking a sign beside the address.
+#[derive(Clone, Copy, PartialEq)]
+enum Question {
+    Encryption(Connection),
+    Blocking,
+}
+
+impl Question {
+    /// Of the sign.
+    fn id(self) -> Id {
+        match self {
+            Self::Encryption(_) => lock(),
+            Self::Blocking => shield(),
+        }
+    }
 }
 
 pub struct View {
@@ -93,8 +114,10 @@ pub struct View {
     /// How far the line has come that shows that a page is loading, and how well it can be seen.
     line: Tween,
     line_ink: Tween,
-    /// What the person asked about by clicking the lock: the site, and how its page was encrypted.
-    asked: Option<(String, Connection)>,
+    /// What the person asked, and about which site.
+    asked: Option<(String, Question)>,
+    /// The button below the answer.
+    switch: Id,
     /// How far the answer has come out from behind the bar.
     drawer: Tween,
     /// How high it is when it's open. Zero while there is none.
@@ -126,6 +149,7 @@ impl View {
             line: Tween::resting(1.0),
             line_ink: Tween::resting(0.0),
             asked: None,
+            switch: Id::NULL,
             drawer: Tween::resting(0.0),
             drawer_height: 0.0,
             reach: HEIGHT,
@@ -204,7 +228,7 @@ impl View {
             let edge = Stroke::new(1.0, look.line);
             ui.painter().hline(all.x_range(), all.bottom() - 0.5, edge);
             self.show_line(ui, all, shown);
-            self.show_drawer(ui, all, shown);
+            self.show_drawer(ui, all, shown, &mut orders);
         });
         self.front = shown.front;
         self.width = width;
@@ -336,16 +360,22 @@ impl View {
         let response = ui
             .interact(rect, id, Sense::focusable_noninteractive())
             .on_hover_cursor(egui::CursorIcon::Text);
+        // After the address, so that the Tab key leads from it to the button in the drawer.
+        let shield = self.show_shield(ui, rect, shown);
         // Not a click, because its end would take the selection from the field that comes here.
-        let is_on_lock = lock.is_some_and(|lock| ui.rect_contains_pointer(lock));
+        let mut signs = [lock, shield].into_iter().flatten();
+        let is_on_sign = signs.any(|sign| ui.rect_contains_pointer(sign));
         let is_pressed = response.contains_pointer()
-            && !is_on_lock
+            && !is_on_sign
             && ui.input(|input| input.pointer.button_pressed(PointerButton::Primary));
         if is_pressed || response.gained_focus() {
             self.edit(&shown_text::to_edit(address));
             return;
         }
         let mut inside = rect.shrink2(vec2(12.0, 0.0));
+        if let Some(shield) = shield {
+            inside.max.x = shield.left() - 5.0;
+        }
         let painter = ui.painter_at(inside);
         let Some(address) = address.map(Address::of) else {
             draw_hint(ui, &painter, inside);
@@ -359,8 +389,7 @@ impl View {
             }
             WidgetInfo::labeled(Role::Button, true, name)
         });
-        // The site comes first in a narrow window.
-        let has_room = rect.width() > 320.0;
+        let has_room = has_room(rect);
         if !address.is_secure {
             let galley = painter.layout_no_wrap(
                 "Not secure".into(),
@@ -476,59 +505,110 @@ impl View {
             Connection::PostQuantum => lattice_lock(painter, at, blue),
         };
         let response = small_sign_button(ui, lock(), center, 26.0, name, true, sign);
-        if response.clicked() {
-            if self.asked.is_some() && response.has_focus() {
-                response.surrender_focus();
-            } else {
-                self.asked = Some((address.site, connection));
-                response.request_focus();
-            }
-        }
+        self.hear_question(&response, address.site, Question::Encryption(connection));
         Some(response.rect)
     }
 
-    /// Says below the bar what the lock means, over the page. It goes away with the keyboard, such
-    /// as after a click somewhere else.
-    fn show_drawer(&mut self, ui: &Ui, all: Rect, shown: &Shown) {
-        let is_same = |(site, connection): &(String, Connection)| {
-            shown.connection == Some(*connection)
-                && (shown.address.as_ref()).is_some_and(|it| Address::of(it).site == *site)
+    /// Returns where the shield is, if there is one.
+    fn show_shield(&mut self, ui: &Ui, field: Rect, shown: &Shown) -> Option<Rect> {
+        let address = shown.address.as_ref().filter(|it| is_from_web(it))?;
+        if !has_room(field) {
+            return None;
+        }
+        let center = field.right_center() - vec2(18.0, 0.0);
+        let is_on = shown.blocked.is_some();
+        let name = if is_on {
+            "Ads and trackers are blocked"
+        } else {
+            "Ads and trackers are not blocked"
+        };
+        let sign = |painter: &Painter, at, ink| draw_shield(painter, at, ink, is_on);
+        let response = small_sign_button(ui, shield(), center, 26.0, name, true, sign);
+        self.hear_question(&response, Address::of(address).site, Question::Blocking);
+        Some(response.rect)
+    }
+
+    fn hear_question(&mut self, sign: &Response, site: String, question: Question) {
+        if sign.clicked() {
+            if self.asked.is_some() && sign.has_focus() {
+                sign.surrender_focus();
+            } else {
+                self.asked = Some((site, question));
+                sign.request_focus();
+            }
+        }
+    }
+
+    /// Answers below the bar what the person asked, over the page. It goes away with the keyboard,
+    /// such as after a click somewhere else.
+    fn show_drawer(&mut self, ui: &mut Ui, all: Rect, shown: &Shown, orders: &mut Vec<Order>) {
+        let is_same = |(site, question): &(String, Question)| {
+            let is_true = match question {
+                Question::Encryption(connection) => shown.connection == Some(*connection),
+                Question::Blocking => shown.address.as_ref().is_some_and(is_from_web),
+            };
+            is_true && (shown.address.as_ref()).is_some_and(|it| Address::of(it).site == *site)
         };
         // An answer about another page would be a wrong one.
         if !self.asked.as_ref().is_some_and(is_same) {
-            if self.asked.take().is_some() {
-                // The next page has the keyboard, whether it has a lock or not.
-                ui.memory_mut(|memory| memory.surrender_focus(lock()));
+            if let Some((_, question)) = self.asked.take() {
+                // The next page has the keyboard, whether it has such a sign or not.
+                ui.memory_mut(|memory| {
+                    memory.surrender_focus(question.id());
+                    memory.surrender_focus(self.switch);
+                });
             }
             self.drawer = Tween::resting(0.0);
         }
-        let has_focus = ui.memory(|memory| memory.has_focus(lock()));
-        let is_open = self.asked.is_some() && has_focus;
+        let focused = ui.memory(|memory| memory.focused());
+        let is_open = (self.asked.as_ref())
+            .is_some_and(|(_, it)| focused.is_some_and(|id| [it.id(), self.switch].contains(&id)));
         let open = f32::from(u8::from(is_open));
         let open = self.drawer.follow(ui, open, motion::CHANGE);
         if open == 0.0 && !is_open {
             self.asked = None;
         }
-        let Some((_, connection)) = self.asked else {
+        let Some((site, question)) = &self.asked else {
             (self.drawer_height, self.reach) = (0.0, HEIGHT);
             return;
         };
+        let (answer, button) = match question {
+            Question::Encryption(connection) => (blurb(*connection).to_owned(), None),
+            Question::Blocking => {
+                let turn = if shown.blocked.is_some() { "off" } else { "on" };
+                let button = format!("Turn {turn} for this site");
+                (count_blurb(site, shown.blocked), Some(button))
+            }
+        };
         let look = Look::of(ui);
         let left = 126.0;
-        let painter = ui.painter();
+        let painter = ui.painter().clone();
         let text = painter.layout(
-            blurb(connection).into(),
+            answer.clone(),
             FontId::proportional(14.0),
             look.text,
             (all.width() - left - 16.0).clamp(100.0, 860.0),
         );
-        self.drawer_height = (text.size().y + 24.0).min(HIGHEST_DRAWER).ceil();
+        let top = text.size().y + 24.0;
+        let below = if button.is_some() { 46.0 } else { 0.0 };
+        self.drawer_height = (top + below).min(HIGHEST_DRAWER).ceil();
         let size = vec2(all.width(), self.drawer_height);
         let drawer = Rect::from_min_size(all.left_bottom(), size);
         ui.interact(drawer, lock().with("answer"), Sense::hover())
-            .widget_info(|| WidgetInfo::labeled(Role::Label, true, blurb(connection)));
+            .widget_info(|| WidgetInfo::labeled(Role::Label, true, &answer));
         painter.rect_filled(drawer, 0, look.page);
         painter.galley(drawer.min + vec2(left, 12.0), text, look.text);
+        if let Some(button) = button {
+            let place = drawer.with_min_x(drawer.left() + left);
+            let place = place.with_min_y(drawer.top() + top);
+            let mut inner = ui.new_child(UiBuilder::new().id_salt("switch").max_rect(place));
+            let response = look::button(&mut inner, look::Kind::Quiet, &button);
+            self.switch = response.id;
+            if response.clicked() {
+                orders.push(Order::SwitchBlocking);
+                response.surrender_focus();
+            }
+        }
         // The rest of it is still behind the bar.
         self.reach = HEIGHT + self.drawer_height * open;
         let edge = Stroke::new(1.0, look.line);
@@ -587,6 +667,26 @@ fn blurb(connection: Connection) -> &'static str {
     }
 }
 
+fn count_blurb(site: &str, blocked: Option<u32>) -> String {
+    match blocked {
+        None => format!(
+            "Ads and trackers are not blocked on {site}. That lasts until you close the browser."
+        ),
+        Some(0) => "Ads and trackers are blocked. There were none in this tab yet.".into(),
+        Some(1) => "1 ad or tracker was blocked in this tab.".into(),
+        Some(count) => format!("{count} ads and trackers were blocked in this tab."),
+    }
+}
+
+fn is_from_web(address: &Url) -> bool {
+    matches!(address.scheme(), "http" | "https")
+}
+
+/// The site comes first in a narrow window.
+fn has_room(field: Rect) -> bool {
+    field.width() > 320.0
+}
+
 /// The text field with the address.
 fn field() -> Id {
     Id::unique("typed address")
@@ -594,6 +694,10 @@ fn field() -> Id {
 
 fn lock() -> Id {
     Id::unique("lock")
+}
+
+fn shield() -> Id {
+    Id::unique("shield")
 }
 
 fn draw_hint(ui: &Ui, painter: &Painter, inside: Rect) {
@@ -794,6 +898,28 @@ fn reload(painter: &Painter, center: Pos2, ink: Color32) {
         .collect();
     let corner = [(5.8, -6.4), (5.8, -2.1), (1.5, -2.1)];
     draw_lines(painter, center, ink, &[&round, &corner]);
+}
+
+/// It's struck through while nothing is blocked.
+fn draw_shield(painter: &Painter, center: Pos2, ink: Color32, is_on: bool) {
+    let edge = [
+        (0.0, -7.0),
+        (5.5, -5.0),
+        (5.5, 0.0),
+        (4.2, 3.4),
+        (0.0, 7.0),
+        (-4.2, 3.4),
+        (-5.5, 0.0),
+        (-5.5, -5.0),
+        (0.0, -7.0),
+        (0.6, -6.8),
+    ];
+    let within: &[_] = if is_on {
+        &[(-2.4, -0.2), (-0.5, 1.8), (2.6, -2.2)]
+    } else {
+        &[(-6.5, 6.5), (6.5, -6.5)]
+    };
+    draw_lines(painter, center, ink, &[&edge, within]);
 }
 
 /// For a page that anybody on the way can read. The shackle has come out on one side.

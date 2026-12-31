@@ -890,6 +890,34 @@ onload = async () => {
 </script>
 "#;
 
+/// Has ads that the lists in `lists` know, and says which of them can be seen.
+const PAGE_WITH_ADS: &str = r#"<!DOCTYPE html>
+<body><div class="ad-banner-300">parsed</div><div id="late">late</div><div id="around"></div>
+<div id="fine">fine</div><iframe src="/ad_right.html"></iframe>
+<script>
+const load = address => new Promise(done => {
+    const image = new Image();
+    image.onload = () => done("loaded");
+    image.onerror = () => done("blocked");
+    image.src = address;
+});
+const frame = () => new Promise(done => requestAnimationFrame(done));
+onload = async () => {
+    const report = new URLSearchParams();
+    report.set("image", await load("/image.svg"));
+    report.set("ad", await load("/x-ad-sidebar.png"));
+    report.set("moved", await load("/moved_to_ad"));
+    late.className = "ad-banner-250x600";
+    around.innerHTML = '<p><b class="ad-banner-5">inner</b>';
+    await frame();
+    await frame();
+    for (const each of document.querySelectorAll("div:not(#around), b"))
+        report.set(each.textContent, getComputedStyle(each).display);
+    fetch("/report/page?" + report);
+};
+</script>
+"#;
+
 /// What [`PAGE`] reports when everything works.
 const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=true&image=true\
      &ports=true&broadcast=true";
@@ -1014,6 +1042,24 @@ fn pages_and_frames_from_other_sites_work() {
     let expected = ["127.0.0.1", "localhost"].map(|site| (site.to_owned(), GOOD.to_owned()));
     assert_eq!(results, BTreeMap::from(expected));
     assert!(!cache_on_disk, "the web cache was written to disk");
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn ads_are_not_loaded_or_shown() {
+    let (port, reports) = serve();
+    let temporary = temporary_folder("ads");
+    // The lists leave ads on `localhost` and 127.0.0.1 alone.
+    let hosts = temporary.join("hosts");
+    std::fs::write(&hosts, "127.0.0.1 site.example").unwrap();
+    let address = format!("http://site.example:{port}/with_ads");
+    let browser = Browser::start(Browser::command(&address, &temporary).env("HOST_FILE", hosts));
+    let mut results = wait_for_reports(&reports, 1);
+    results.extend(reports.try_iter());
+    drop(browser);
+    let _ = std::fs::remove_dir_all(&temporary);
+    let good = "image=loaded&ad=blocked&moved=blocked&parsed=none&late=none&inner=none&fine=block";
+    assert_eq!(results, BTreeMap::from([("page".into(), good.into())]));
 }
 
 #[test]
@@ -2748,6 +2794,13 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
         );
         return;
     }
+    if path == "/moved_to_ad" {
+        let _ = write!(
+            connection,
+            "HTTP/1.1 302 Found\r\nLocation: /x-ad-sidebar.png\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
     if let Some(name) = path.strip_prefix("/moved") {
         let _ = write!(
             connection,
@@ -2838,6 +2891,12 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     }
     if path == "/" {
         body += "<iframe src=\"/movedframe\"></iframe>";
+    }
+    if path == "/with_ads" {
+        body = PAGE_WITH_ADS.to_owned();
+    }
+    if ["/ad_right.html", "/x-ad-sidebar.png"].contains(&path) {
+        let _ = reports.send(("ad".to_owned(), path.to_owned()));
     }
     if path == "/with_frames" {
         body = PAGE_WITH_FRAMES.replace("OTHER_SITE", &other_site);

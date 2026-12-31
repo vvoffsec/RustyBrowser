@@ -32,6 +32,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Order, Shown};
+use crate::blocking::BLOCKING;
 use crate::over::{Note, Over, Spot};
 use crate::pace::{Pace, Timer};
 use crate::shown_text::{self, Address};
@@ -524,6 +525,13 @@ impl Browser {
                 page.reload();
             }
             (Order::Stop, Some(page)) => self.stop(&page),
+            (Order::SwitchBlocking, Some(page)) => {
+                if let Some(url) = page.url() {
+                    BLOCKING.switch(&url);
+                    self.drop_asks(&page);
+                    page.reload();
+                }
+            }
             (Order::Back, Some(page)) if page.can_go_back() => {
                 self.drop_asks(&page);
                 page.go_back(1);
@@ -1172,6 +1180,7 @@ impl Browser {
             front: front.number,
             address: address(front),
             connection: connection(front),
+            blocked: page.and_then(|page| BLOCKING.count(page.id(), &page.url()?)),
             can_go_back: page.is_some_and(WebView::can_go_back),
             can_go_forward: page.is_some_and(WebView::can_go_forward),
             has_vault: self.vault.is_there(),

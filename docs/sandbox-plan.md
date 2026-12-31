@@ -132,6 +132,7 @@ Servo doesn't do this itself, so it's in our changed copy of its `servo-constell
 - holds back answers with pages and data that another site didn't agree to share, and headers that aren't for the page (`private_answers.rs`). Images, scripts, styles and media can still be used without that agreement, as on every browser. A style sheet of another site has to have the type `text/css`.
 - never shows an answer as a page if the server says that it's a file to save, or that it has no known type and shouldn't be guessed. A type still counts if only its parameters can't be read, and a type that can't be read at all is taken for text, so text never runs as a page. XML only opens as a page if it has one of the usual types for that. Other kinds, such as news feeds, are shown as text. There are no downloads yet, so nothing happens then, and a frame stays empty.
 - limits how many requests of a process, and of all of them together, run at once. A process with only a few can always start another. It also limits how much may wait for a process that doesn't take its answers (`answers.rs`), and how much a process can have the browser keep for it.
+- tells a process which ads to hide only for an address of its own site, because the answer shows if the person turned blocking off there. A page can ask about 10,000 classes and ids at once.
 - passes on the answers about cookies, storage and files itself, so that a page that doesn't read them only holds up itself (`page_answers.rs`).
 - refuses messages that only the browser itself should send, and those for features that are turned off by a preference, as service workers, IndexedDB, the Cache API, the storage manager and the cookie store are.
 
@@ -150,6 +151,8 @@ The browser process also checks what a content process says about pages and fram
 - **Fonts** (`font_messages.rs`). A font from the web is checked and written anew before the browser opens it.
 
 Servo draws canvases in the browser process. Here, each content process draws its own (`canvases.rs`), and only the finished pictures go to the browser process, with the same checks as other images. The window doesn't wait for them, only the process that draws them does, so it can't stop the window from showing the pages of others.
+
+The browser process also decides which requests are for ads and trackers (`src/blocking.rs`). The network code asks it about each address, also after a redirect, before it looks into the cache or connects to a server. It decides by the site that the checkpoint names for the tab, so a page can't turn blocking off. A blocked request fails as if the server couldn't be reached, and a blocked frame stays empty. The browser's own requests and the page that a tab opens are never blocked. The page process hides the ads that are part of the page itself, so a hacked page can show them again.
 
 Each site has its own part of the web cache. An answer is only used again for the same site, in a tab whose main page is from the same site as before. So a page and its frames from other sites share nothing, and a frame shares nothing with the same frame in a page of another site. The site that asks counts with `http` or `https`. For every request, the checkpoint says which site the main page is from, whatever the content process says. Sandboxed frames, files and pages without a site have a part for their process alone, and so do requests that could belong to several pages, or that come from an origin without a name. The same goes for what the browser remembers about which requests another site allows.
 
@@ -178,6 +181,7 @@ Known limits:
 - When a form has led to another site, the rules of its page about forms don't count for further redirects from there.
 - When someone goes back to a frame that has to load again, the referrer rules of its `iframe` element aren't applied again. The normal rules are.
 - A request from a style sheet of another site doesn't say where it comes from (`Referer`).
+- Only the first 8,192 bytes of an address count when the browser decides whether it's for an ad. A website can also show ads from its own server in ways that no list knows, and it can find out that they are hidden.
 - What a page preloads is loaded a second time when the page uses it.
 - While a page waits for a script, the scripts and style sheets after it already load, but not what comes after a drawing or after a rule in the page itself, such as a `meta` element with a policy. Each page can have 100 of these early loads. Servers that don't allow storing an answer are asked twice.
 - A site keeps at most 1000 states for the back and forward buttons. After that the oldest ones are lost. There's no limit for all sites together.

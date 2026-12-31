@@ -162,6 +162,7 @@ mod from_script {
                     target!("FocusAncestorBrowsingContextsForFocusingSteps")
                 },
                 Self::FocusRemoteBrowsingContext(..) => target!("FocusRemoteBrowsingContext"),
+                Self::GetHidingStyle(..) => target!("GetHidingStyle"),
                 Self::GetTopForBrowsingContext(..) => target!("GetTopForBrowsingContext"),
                 Self::GetBrowsingContextInfo(..) => target!("GetBrowsingContextInfo"),
                 Self::GetDocumentOrigin(..) => target!("GetDocumentOrigin"),

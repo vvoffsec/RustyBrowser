@@ -70,7 +70,7 @@ sign-updates make KEY src/updates/public-key
 
 ### For each release
 
-1. Raise `version` in `Cargo.toml` and `Cargo.lock`, and bring that to `main`. Wait until all tests have passed.
+1. [Update the filter lists](../lists/README.md#how-to-update-them). Raise `version` in `Cargo.toml` and `Cargo.lock`, and bring that to `main`. Wait until all tests have passed.
 2. Look at what has changed since the last release, on your own computer, and above all at both files `Cargo.lock`: `git diff v0.1.0 COMMIT`. `COMMIT` is the full name of the commit that you have looked at. Never take it from GitHub's pages or from the draft, because someone who has taken over the account decides what is there.
 3. Start the workflow "Release" on `main`. It makes a draft with the archives. Each system is built by a job of its own, and another job compares the archives with the hashes from those jobs, and makes sure that all of them ran on GitHub's machines.
 4. Download only these, into an empty folder: `gh release download v0.2.0 --pattern 'rustybrowser-*.tar.gz' --dir FOLDER`

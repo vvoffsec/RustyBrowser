@@ -2110,6 +2110,8 @@ where
                     );
                 }
             },
+            // The checkpoint has answered it.
+            ScriptToConstellationMessage::GetHidingStyle(..) => {},
             ScriptToConstellationMessage::GetTopForBrowsingContext(
                 browsing_context_id,
                 response_sender,

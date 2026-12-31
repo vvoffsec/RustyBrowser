@@ -6,6 +6,7 @@
 mod app;
 mod asks;
 mod bar;
+mod blocking;
 mod input;
 #[path = "../vault/src/window/less_motion.rs"]
 mod less_motion;
@@ -83,6 +84,8 @@ fn main() -> Result<(), Box<dyn Error>> {
     if let Some(bytes) = lifetime::memory() {
         constellation::set_memory(bytes);
     }
+
+    net::blocker::block_with(&blocking::BLOCKING);
 
     let event_loop = EventLoop::with_user_event().build()?;
     let mut app = app::App::new(&event_loop, start_url, vault, updates);

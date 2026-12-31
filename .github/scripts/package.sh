@@ -18,6 +18,8 @@ esac
 
 mkdir -p "$programs/files" "$texts"
 cp LICENSE "$texts"
+# The license of the filter lists asks for the names of their authors.
+cp lists/README.md "$texts/filter-lists.md"
 cp "$built/start$end" "$programs/RustyBrowser$end"
 cp "$built/rustybrowser$end" "$built/rustybrowser-vault$end" "$programs/files"
 if [ "$RUNNER_OS" = Windows ]; then

@@ -1,4 +1,11 @@
-//! On Windows, puts the libraries that draw through Direct3D next to the program.
+//! Makes the filter lists ready for the program. On Windows, also puts the libraries that draw
+//! through Direct3D next to it.
+
+use std::fs;
+use std::path::PathBuf;
+
+use adblock::Engine;
+use adblock::lists::{FilterSet, ParseOptions};
 
 // Only here so that cargo builds the libraries before it runs this.
 #[cfg(windows)]
@@ -6,8 +13,21 @@ use mozangle as _;
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
+    prepare_lists();
     #[cfg(windows)]
     windows::copy_drawing_libraries();
+}
+
+/// Reading the lists takes a tenth of a second, and what comes out of it only a few milliseconds.
+fn prepare_lists() {
+    let mut rules = FilterSet::new(false);
+    for list in ["lists/easylist.txt", "lists/easyprivacy.txt"] {
+        println!("cargo::rerun-if-changed={list}");
+        rules.add_filter_list(fs::read_to_string(list).unwrap(), ParseOptions::default());
+    }
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let engine = Engine::new_with_filter_set(rules).serialize();
+    fs::write(out.join("lists.bin"), engine).unwrap();
 }
 
 #[cfg(windows)]

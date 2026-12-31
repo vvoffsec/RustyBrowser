@@ -140,7 +140,7 @@ use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
 };
 use crate::dom::document::focus::FocusableArea;
-use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument};
+use crate::dom::document::{AbortReason, Document, HasBrowsingContext, IsHTMLDocument, hiding};
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
@@ -3544,6 +3544,20 @@ impl ScriptThread {
             })
             .unwrap_or_default();
 
+        let (ads, needs_names) = hiding::at_start(
+            &script_to_constellation_chan,
+            &final_url,
+            &self.shared_style_locks.ua_or_user,
+        );
+        let user_stylesheets = match ads {
+            Some(ads) => {
+                let mut all = user_stylesheets.to_vec();
+                all.push(DocumentStyleSheet(ads));
+                Rc::new(all)
+            },
+            None => user_stylesheets,
+        };
+
         let mut random_bytes = [0u8; 16];
         SysRng
             .try_fill_bytes(&mut random_bytes)
@@ -3740,6 +3754,9 @@ impl ScriptThread {
         //   navigation start time set to navigationParams's response's timing
         //   info's start time.
         document.set_navigation_start(incomplete.navigation_start);
+        if needs_names {
+            document.needs_names_for_hiding();
+        }
 
         let referrer_policy = metadata
             .headers

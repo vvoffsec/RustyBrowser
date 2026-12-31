@@ -152,6 +152,7 @@ use crate::dom::customevent::CustomEvent;
 use crate::dom::document::accessibility_data::AccessibilityData;
 use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
+use crate::dom::document::hiding::{self, Names};
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::document::websocket::WebSocket;
@@ -726,6 +727,10 @@ pub(crate) struct Document {
     ///     more rendering updates.
     #[no_trace]
     current_rendering_epoch: Cell<Epoch>,
+    /// Only there if more ads can be hidden once their classes and ids are known.
+    #[no_trace]
+    #[ignore_malloc_size_of = "small"]
+    names_for_hiding: OnceCell<RefCell<Names>>,
     /// The global custom element reaction stack for this script thread.
     #[conditional_malloc_size_of]
     custom_element_reaction_stack: Rc<CustomElementReactionStack>,
@@ -1148,6 +1153,29 @@ impl Document {
         self.browsing_context().is_some() &&
             !self.window_detached() &&
             self.activity.get() != DocumentActivity::Inactive
+    }
+
+    pub(crate) fn names_for_hiding(&self) -> Option<&RefCell<Names>> {
+        self.names_for_hiding.get()
+    }
+
+    pub(crate) fn needs_names_for_hiding(&self) {
+        let _ = self.names_for_hiding.set(Default::default());
+    }
+
+    /// Asks about the classes and ids that are new since the last time.
+    fn hide_ads_with_new_names(&self, no_gc: &NoGC) {
+        let Some(names) = self.names_for_hiding() else {
+            return;
+        };
+        let browser = self.window.as_global_scope().script_to_constellation_chan();
+        let lock = &self.shared_style_locks.ua_or_user;
+        for sheet in hiding::because_of(names, &browser, &self.url(), lock) {
+            self.add_stylesheet_to_stylist(sheet, None);
+            if let Some(element) = self.GetDocumentElement() {
+                element.upcast::<Node>().dirty(no_gc, NodeDamage::Style);
+            }
+        }
     }
 
     #[inline]
@@ -3448,6 +3476,8 @@ impl Document {
         // Step 21. For each doc of docs, mark paint timing for doc.
         self.mark_paint_timing();
 
+        self.hide_ads_with_new_names(cx.no_gc());
+
         // Step 22: For each doc of docs, update the rendering or user interface of
         // doc and its node navigable to reflect the current state.
         let mut phases = ReflowPhasesRun::empty();
@@ -4507,6 +4537,7 @@ impl Document {
             waiting_on_canvas_image_updates: Cell::new(false),
             root_removal_noted: Cell::new(true),
             current_rendering_epoch: Default::default(),
+            names_for_hiding: Default::default(),
             custom_element_reaction_stack,
             active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),

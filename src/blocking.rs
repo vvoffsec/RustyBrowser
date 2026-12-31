@@ -1,0 +1,260 @@
+//! Blocks ads and trackers, with the rules of the filter lists in `lists`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+use adblock::Engine;
+use adblock::request::Request;
+use net::blocker::{Blocker, Load, Style};
+use net_traits::pub_domains::reg_suffix;
+use net_traits::request::Destination;
+use servo::WebViewId;
+use url::{Host, Url};
+
+/// A page can make up an address of any length, and looking at all of it would keep the network code
+/// busy. Hardly any rule is about what comes this late.
+const LONGEST: usize = 8192;
+
+pub struct Blocking {
+    /// The first page makes it ready, which takes a few milliseconds.
+    engine: LazyLock<Engine>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    /// The sites where the person turned blocking off, by the address of the main page.
+    off: BTreeSet<Host>,
+    /// How many requests were blocked in each tab. Closed tabs stay here, with a few bytes each.
+    counts: BTreeMap<WebViewId, u32>,
+}
+
+pub static BLOCKING: Blocking = Blocking {
+    engine: LazyLock::new(|| {
+        let mut engine = Engine::default();
+        engine
+            .deserialize(include_bytes!(concat!(env!("OUT_DIR"), "/lists.bin")))
+            .expect("build.rs made this with the same version");
+        engine
+    }),
+    state: Mutex::new(State {
+        off: BTreeSet::new(),
+        counts: BTreeMap::new(),
+    }),
+};
+
+impl Blocking {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// How many requests were blocked in this tab. Nothing if the person turned blocking off for the
+    /// site of its page, or if the page isn't from the web.
+    pub fn count(&self, tab: WebViewId, page: &Url) -> Option<u32> {
+        let site = site(page)?;
+        let state = self.state();
+        (!state.off.contains(&site)).then(|| state.counts.get(&tab).copied().unwrap_or(0))
+    }
+
+    /// Turns blocking on or off for the site of this page, until the browser closes.
+    pub fn switch(&self, page: &Url) {
+        if let Some(site) = site(page) {
+            let off = &mut self.state().off;
+            if !off.remove(&site) {
+                off.insert(site);
+            }
+        }
+    }
+
+    fn is_off(&self, top_site: Option<&Host>) -> bool {
+        top_site.is_some_and(|site| self.state().off.contains(site))
+    }
+
+    fn is_unwanted(&self, load: &Load) -> bool {
+        let kind = match load.destination {
+            _ if load.is_web_socket => "websocket",
+            Destination::Audio | Destination::Track | Destination::Video => "media",
+            Destination::Embed | Destination::Object => "object",
+            Destination::Font => "font",
+            Destination::Frame | Destination::IFrame => "subdocument",
+            Destination::Image => "image",
+            Destination::None => "xmlhttprequest",
+            Destination::Report => "csp_report",
+            Destination::Script => "script",
+            Destination::Style => "stylesheet",
+            _ => "other",
+        };
+        let url = load.url.as_str();
+        let url = url.get(..LONGEST).unwrap_or(url);
+        let from = (load.from).map_or(String::new(), |host| format!("https://{host}/"));
+        // It fails for addresses without a server, which are nothing to block.
+        Request::new(url, &from, kind, "")
+            .is_ok_and(|request| self.engine.check_network_request(&request).should_block())
+    }
+}
+
+impl Blocker for Blocking {
+    fn blocks(&self, load: &Load) -> bool {
+        // The person wants to go to a document.
+        if load.destination == Destination::Document
+            || self.is_off(load.top_site)
+            || !self.is_unwanted(load)
+        {
+            return false;
+        }
+        if let Some(tab) = load.tab {
+            *self.state().counts.entry(tab).or_default() += 1;
+        }
+        true
+    }
+
+    fn style(&self, top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> Style {
+        if self.is_off(top_site) {
+            return Style::default();
+        }
+        let page = self.engine.url_cosmetic_resources(page.as_str());
+        let selectors = match names {
+            None => page.hide_selectors.into_iter().collect(),
+            Some(_) if page.generichide => vec![],
+            Some(names) => {
+                let with = |sign| names.iter().filter_map(move |name| name.strip_prefix(sign));
+                (self.engine).hidden_class_id_selectors(with('.'), with('#'), &page.exceptions)
+            }
+        };
+        Style {
+            // One rule for each, because a mistake in one spoils the whole rule.
+            rules: (selectors.iter())
+                .map(|selector| format!("{selector}{{display:none!important}}\n"))
+                .collect(),
+            needs_names: !page.generichide,
+        }
+    }
+}
+
+/// As the checkpoint knows it from the address of the main page.
+fn site(page: &Url) -> Option<Host> {
+    match page.host()?.to_owned() {
+        _ if !matches!(page.scheme(), "http" | "https") => None,
+        Host::Domain(domain) => Some(Host::Domain(reg_suffix(&domain).to_owned())),
+        address => Some(address),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Brings the list of domains that are shared by several people.
+    use servo as _;
+
+    use super::*;
+
+    fn blocks(url: &str, from: &str, destination: Destination) -> bool {
+        BLOCKING.blocks(&Load {
+            tab: None,
+            top_site: None,
+            from: Some(&Host::Domain(from.into())),
+            url: &Url::parse(url).unwrap(),
+            destination,
+            is_web_socket: false,
+        })
+    }
+
+    fn style(page: &str, names: Option<&[String]>) -> Style {
+        BLOCKING.style(None, &Url::parse(page).unwrap(), names)
+    }
+
+    #[test]
+    fn ads_and_trackers_are_blocked() {
+        use Destination::*;
+        for (url, kind) in [
+            (
+                "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+                Script,
+            ),
+            ("https://www.google-analytics.com/analytics.js", Script),
+            ("https://connect.facebook.net/en_US/fbevents.js", Script),
+            ("https://alb.reddit.com/a.gif", Image),
+            ("https://ad.doubleclick.net/ddm/adi/a", IFrame),
+        ] {
+            assert!(blocks(url, "www.reddit.com", kind), "{url}");
+        }
+    }
+
+    #[test]
+    fn everything_else_still_loads() {
+        use Destination::*;
+        for (url, kind) in [
+            ("https://www.redditstatic.com/shreddit/en-US/app.js", Script),
+            ("https://www.google.com/recaptcha/api.js", Script),
+            (
+                "https://challenges.cloudflare.com/turnstile/v0/api.js",
+                Script,
+            ),
+            ("https://upload.wikimedia.org/a.png", Image),
+            ("https://fonts.gstatic.com/s/a.woff2", Font),
+            // The person wants to go there.
+            ("https://ad.doubleclick.net/ddm/adi/a", Document),
+        ] {
+            assert!(!blocks(url, "www.reddit.com", kind), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_very_long_address_is_blocked_by_its_start() {
+        let url = format!("https://www.google-analytics.com/{}", "ad/".repeat(1 << 20));
+        assert!(blocks(&url, "example.com", Destination::Image));
+    }
+
+    #[test]
+    fn ads_of_the_page_itself_are_hidden() {
+        let reddit = style("https://www.reddit.com/r/rust/", None);
+        let rule = "shreddit-ad-post{display:none!important}\n";
+        assert!(reddit.rules.contains(rule), "{}", reddit.rules);
+
+        let page = "https://example.com/";
+        assert!(style(page, None).needs_names);
+        let names = [".ad-banner-top", "#ad_top", ".text", "#main"].map(String::from);
+        let rules = style(page, Some(&names)).rules;
+        assert!(rules.contains("ad_top"), "{rules}");
+        assert!(
+            !rules.contains(".text") && !rules.contains("#main"),
+            "{rules}"
+        );
+    }
+
+    /// The rules become a style sheet, and must not be able to do more than hide.
+    #[test]
+    fn the_lists_have_only_selectors() {
+        for page in ["https://www.reddit.com/", "https://example.com/"] {
+            for rule in style(page, None).rules.lines() {
+                let selector = rule.strip_suffix("{display:none!important}").unwrap();
+                assert!(!selector.contains(['{', '}', '@']), "{selector}");
+            }
+        }
+    }
+
+    #[test]
+    fn blocking_can_be_turned_off_for_a_site() {
+        let page = Url::parse("https://www.turned-off.co.uk/a").unwrap();
+        let tab = servo_base::id::TEST_WEBVIEW_ID;
+        let site = Host::Domain("turned-off.co.uk".into());
+        let load = Load {
+            tab: Some(tab),
+            top_site: Some(&site),
+            from: Some(&site),
+            url: &Url::parse("https://www.google-analytics.com/analytics.js").unwrap(),
+            destination: Destination::Script,
+            is_web_socket: false,
+        };
+        assert_eq!(BLOCKING.count(tab, &page), Some(0));
+        assert!(BLOCKING.blocks(&load));
+        assert_eq!(BLOCKING.count(tab, &page), Some(1));
+
+        BLOCKING.switch(&page);
+        assert_eq!(BLOCKING.count(tab, &page), None);
+        assert!(!BLOCKING.blocks(&load));
+        assert!(BLOCKING.style(Some(&site), &page, None).rules.is_empty());
+        BLOCKING.switch(&page);
+        assert!(BLOCKING.blocks(&load));
+        assert_eq!(BLOCKING.count(tab, &page), Some(2));
+    }
+}

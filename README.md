@@ -10,6 +10,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
 - Drop-down lists, messages from pages, colour choosers, file uploads and server sign-ins
 - A menu on the right mouse button, links that open in new tabs, full screen, and zoom for each tab
+- Ads and trackers are blocked on every site, with the lists of [EasyList](https://easylist.to/). Click the shield in the address bar to see how many, or to turn it off for a site if something is missing there.
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
 - [Automatic updates](docs/updates.md) for releases. There is no release yet.
 - When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
@@ -80,4 +81,4 @@ The key at the right end of the bar shows its window, where you make a vault fir
 
 ## License
 
-[MPL-2.0](https://www.mozilla.org/MPL/2.0/), the same as Servo.
+[MPL-2.0](https://www.mozilla.org/MPL/2.0/), the same as Servo. The filter lists in `lists` are by [The EasyList authors](https://easylist.to/), under the [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). [More about them](lists/README.md).

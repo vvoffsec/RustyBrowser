@@ -171,6 +171,8 @@ fn the_site_can_always_be_read() {
 }
 
 const LOCK: Pos2 = pos2(134.0, 60.0);
+/// In a window that is 1000 points wide.
+const SHIELD: Pos2 = pos2(936.0, 60.0);
 
 fn encrypted(address: &str, connection: Connection) -> Stage {
     let mut stage = Stage::new(address);
@@ -265,6 +267,53 @@ fn only_an_encrypted_page_has_a_lock_to_click() {
     for mut stage in [without, plain] {
         stage.click(LOCK, PointerButton::Primary);
         assert_eq!(answer(&mut stage), None);
+    }
+}
+
+#[test]
+fn the_shield_says_what_was_blocked_and_turns_it_off() {
+    let mut stage = Stage::new("https://example.com/");
+    for (blocked, words, button) in [
+        (Some(0), "none in this tab yet", "Turn off for this site"),
+        (Some(1), "1 ad or", "Turn off for this site"),
+        (Some(12), "12 ads and", "Turn off for this site"),
+        (None, "not blocked on example.com", "Turn on for this site"),
+    ] {
+        stage.shown.blocked = blocked;
+        stage.click(SHIELD, PointerButton::Primary);
+        assert!(answer(&mut stage).is_some_and(|text| text.contains(words)));
+        assert!(stage.view.has_keyboard());
+        let button = find(&stage.settle(), button).rect.center();
+        let orders = stage.click(button, PointerButton::Primary);
+        assert_eq!(orders, [Order::SwitchBlocking]);
+        assert_eq!(answer(&mut stage), None);
+        assert!(!stage.view.has_keyboard());
+    }
+}
+
+#[test]
+fn the_shield_can_be_used_with_keys() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.click(SHIELD, PointerButton::Primary);
+    stage.settle();
+    stage.press(Key::Tab);
+    assert!(answer(&mut stage).is_some());
+    assert_eq!(stage.press(Key::Enter), [Order::SwitchBlocking]);
+}
+
+#[test]
+fn only_a_page_from_the_web_has_a_shield() {
+    for (address, width) in [
+        ("", 1000.0),
+        ("file:///a.html", 1000.0),
+        // The site needs the room.
+        ("https://example.com/", 400.0),
+    ] {
+        let mut stage = Stage::new(address);
+        stage.width = width;
+        stage.settle();
+        stage.click(SHIELD - vec2(1000.0 - width, 0.0), PointerButton::Primary);
+        assert_eq!(answer(&mut stage), None, "{address}");
     }
 }
 

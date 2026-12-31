@@ -31,6 +31,7 @@ use http::header::{
     REFERER,
 };
 use log::{error, warn};
+use net::blocker::{self, Style};
 use net::http_loader::is_name_too_long;
 use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
 use net_traits::fetch::headers::is_forbidden_method;
@@ -97,6 +98,9 @@ const MOST_WAITING: usize = 1000;
 
 /// A process of a site can have this many of them whatever the others do, enough for most pages.
 const FEW_WAITING: usize = 100;
+
+/// The most classes and ids that a page can ask about at once.
+const MOST_NAMES: usize = 10_000;
 
 type Routed<T> = Receiver<Result<T, SendError>>;
 type FromScript = (WebViewId, PipelineId, ScriptToConstellationMessage);
@@ -532,7 +536,7 @@ impl Gate {
         self.real.claims.forget_origins(self.event_loop_id);
     }
 
-    fn script(&mut self, (_, pipeline_id, message): FromScript) -> Result<(), Refused> {
+    fn script(&mut self, (tab, pipeline_id, message): FromScript) -> Result<(), Refused> {
         if matches!(
             message,
             ScriptToConstellationMessage::CreateCanvasPaintThread(..)
@@ -544,6 +548,16 @@ impl Gate {
                 .ok_or("it can't have canvases")?;
             let _ = canvases.send(message);
             return Ok(());
+        }
+        // Only this checkpoint is held up by the search.
+        if let ScriptToConstellationMessage::GetHidingStyle(url, names, answer) = message {
+            let style = self.hiding_style(tab, pipeline_id, &url, names.as_deref());
+            let (style, result) = match style {
+                Ok(style) => (style, Ok(())),
+                Err(reason) => (Style::default(), Err(reason)),
+            };
+            let _ = answer.send((style.rules, style.needs_names));
+            return result;
         }
         if matches!(message, ScriptToConstellationMessage::PipelineExited) {
             // The page code only ends what the page itself has asked for. Its own load can also
@@ -594,6 +608,23 @@ impl Gate {
             self.copies.clone(),
         ));
         Ok(())
+    }
+
+    fn hiding_style(
+        &self,
+        tab: WebViewId,
+        page: PipelineId,
+        url: &ServoUrl,
+        names: Option<&[String]>,
+    ) -> Result<Style, Refused> {
+        if !self.site.may_show(url) {
+            return Err(OTHER_SITE);
+        }
+        if names.is_some_and(|names| names.len() > MOST_NAMES) {
+            return Err("it asks about too many names at once");
+        }
+        let top_site = (self.real.pages).top_site(self.event_loop_id, Some(page), Some(tab));
+        Ok(blocker::style(top_site.as_ref(), url.as_url(), names))
     }
 
     fn namespace(&mut self, request: PipelineNamespaceRequest) -> Result<(), Refused> {
@@ -1748,6 +1779,7 @@ mod tests {
     use embedder_traits::{FilePickerRequest, GenericEmbedderProxy, SelectedFile};
     use http::HeaderValue;
     use http::header::SET_COOKIE;
+    use net::blocker::Blocker;
     use net::filemanager_thread::FileManager;
     use net_traits::blob_url_store::BlobBuf;
     use net_traits::http_status::HttpStatus;
@@ -1764,9 +1796,10 @@ mod tests {
     use servo_config::prefs::{self, Preferences};
     use servo_constellation_traits::LoadOrigin;
     use servo_constellation_traits::{NavigationHistoryBehavior, TargetSnapshotParams};
-    use servo_url::MutableOrigin;
+    use servo_url::{Host, MutableOrigin};
     use storage_traits::client_storage::StorageType;
     use storage_traits::webstorage_thread::WebStorageType;
+    use url::Url;
     use uuid::Uuid;
 
     use super::*;
@@ -2003,6 +2036,43 @@ mod tests {
             referrer: None,
             location_url: Some(Ok(url(address))),
         }
+    }
+
+    /// Says what it was asked.
+    struct Asked;
+
+    impl Blocker for Asked {
+        fn blocks(&self, _: &blocker::Load) -> bool {
+            false
+        }
+
+        fn style(&self, top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> Style {
+            Style {
+                rules: format!("{top_site:?} {page} {:?}", names.map(<[_]>::len)),
+                needs_names: true,
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_only_learns_what_to_hide_on_its_own_site() {
+        blocker::block_with(&Asked);
+        let between = between();
+        let ask = |address, names: Option<usize>| {
+            let (sender, answer) = generic_channel::channel().unwrap();
+            let names = names.map(|count| vec![".a".to_owned(); count]);
+            let message = ScriptToConstellationMessage::GetHidingStyle(url(address), names, sender);
+            let message = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID, message);
+            between.page.script.send(message).unwrap();
+            answer.recv().unwrap()
+        };
+        let own = |names| (format!("Some(Domain(\"a.example\")) {OWN} {names}"), true);
+        let nothing = (String::new(), false);
+        assert_eq!(ask(OWN, None), own("None"));
+        assert_eq!(ask(OWN, Some(MOST_NAMES)), own("Some(10000)"));
+        assert_eq!(ask(OWN, Some(MOST_NAMES + 1)), nothing);
+        assert_eq!(ask(OTHER, None), nothing);
+        assert_eq!(ask(OTHER, Some(1)), nothing);
     }
 
     #[test]

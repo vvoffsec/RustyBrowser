@@ -3149,6 +3149,20 @@ impl Element {
                 })
     }
 
+    fn note_names_for_hiding(&self, no_gc: &NoGC) {
+        let document = self.owner_document_unrooted(no_gc);
+        let Some(names) = document.names_for_hiding() else {
+            return;
+        };
+        let mut names = names.borrow_mut();
+        if let Some(id) = &*self.id_attribute.borrow() {
+            names.add('#', id);
+        }
+        self.with_tokenlist_attribute(&local_name!("class"), |classes| {
+            classes.iter().for_each(|class| names.add('.', class));
+        });
+    }
+
     pub(crate) fn register_current_id_and_name_attribute(&self, cx: &mut JSContext) {
         if let Some(shadow_root) = self.containing_shadow_root() {
             if let Some(ref id) = *self.id_attribute.borrow() {
@@ -5438,6 +5452,14 @@ impl VirtualMethods for Element {
             },
         };
 
+        if matches!(
+            *attr.local_name(),
+            local_name!("class") | local_name!("id")
+        ) && node.is_connected()
+        {
+            self.note_names_for_hiding(cx.no_gc());
+        }
+
         // TODO: This should really only take into account the actual attributes that are used
         // for the content attribute property.
         if self
@@ -5513,6 +5535,7 @@ impl VirtualMethods for Element {
         }
 
         self.register_current_id_and_name_attribute(cx);
+        self.note_names_for_hiding(cx.no_gc());
     }
 
     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {

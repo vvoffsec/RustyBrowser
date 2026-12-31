@@ -50,6 +50,7 @@ use tokio::sync::mpsc::{
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::sleep;
 
+use crate::blocker;
 use crate::connector::CACertificates;
 #[cfg(feature = "devtools")]
 use crate::devtools::{DevtoolsBodyBuffer, body_for_devtools};
@@ -566,6 +567,17 @@ pub async fn main_fetch(
     }
     if should_request_be_blocked_as_mixed_content(request, &context.protocols) {
         response = Some(Response::network_error(NetworkError::MixedContent));
+    }
+    if response.is_none() && blocker::blocks(request) {
+        response = Some(match request.destination {
+            // An empty frame, because the page about an error would take the place of the ad.
+            Destination::Frame | Destination::IFrame => {
+                create_blank_reply(request.current_url(), request.timing_type())
+            },
+            _ => Response::network_error(NetworkError::ResourceLoadError(
+                "The browser blocks this address".into(),
+            )),
+        });
     }
 
     // Step 8: If request’s referrer policy is the empty string, then set request’s referrer policy

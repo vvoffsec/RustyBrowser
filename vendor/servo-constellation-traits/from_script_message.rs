@@ -772,6 +772,10 @@ pub enum ScriptToConstellationMessage {
     FocusRemoteBrowsingContext(BrowsingContextId, RemoteFocusOperation),
     /// Get the top-level browsing context info for a given browsing context.
     GetTopForBrowsingContext(BrowsingContextId, GenericSender<Option<WebViewId>>),
+    /// Asks which ads to hide in the page with this address. The names are the classes and ids that
+    /// are new in it, each with its `.` or `#` in front, or nothing at the start of the page. The
+    /// answer is a style sheet, and whether the page has to ask again when it has new names.
+    GetHidingStyle(ServoUrl, Option<Vec<String>>, GenericSender<(String, bool)>),
     /// Get the browsing context id of the browsing context in which pipeline is
     /// embedded and the parent pipeline id of that browsing context.
     GetBrowsingContextInfo(

@@ -14,6 +14,8 @@ default-run = "rustybrowser"
 test-updates = []
 
 [dependencies]
+# Knows from filter lists what is an ad or a tracker. The same one makes them ready in build.rs.
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver"] }
 # Checks who made an update. Its version and features are those of rustls.
 aws-lc-rs = { version = "1.20", default-features = false }
 constellation = { package = "servo-constellation", version = "=0.9.0" }
@@ -97,6 +99,9 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [target.'cfg(windows)'.dev-dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_IO", "Win32_System_Memory", "Win32_System_Pipes"] }
+
+[build-dependencies]
+adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver"] }
 
 # For build.rs. The features are the ones that Servo uses, so that it's built only once.
 [target.'cfg(windows)'.build-dependencies]
