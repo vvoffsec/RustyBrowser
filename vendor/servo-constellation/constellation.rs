@@ -1088,25 +1088,44 @@ where
             return None;
         };
 
+        // The tab can have left the group that the page around a frame is from, and all frames of a site
+        // in one page belong together.
+        if let Some(parent) = parent_pipeline_id.and_then(|parent| self.pipelines.get(&parent)) {
+            let site = Site::for_load(load_data);
+            let page = self.outermost_page(parent);
+            let mut others = self.pipelines.values();
+            let other = others.find(|other| {
+                other.webview_id == webview_id
+                    && *other.event_loop.site() == site
+                    && self.outermost_page(other) == page
+            });
+            if let Some(other) = other {
+                return Some(other.event_loop.clone());
+            }
+        }
+
         self.get_event_loop(registered_domain_name, &webview_id)
             .ok()?
             .upgrade()
+    }
+
+    /// The page that this one is in, or itself.
+    fn outermost_page(&self, pipeline: &Pipeline) -> PipelineId {
+        self.ancestor_pipelines_of_browsing_context_iter(pipeline.browsing_context_id)
+            .last()
+            .map_or(pipeline.id, |outermost| outermost.id)
     }
 
     /// Whether the page that has this one in it uses as many processes as it may, with all its frames.
     /// Pages that it left behind in the history don't count, but those that are about to close do.
     #[cfg(feature = "multiprocess")]
     fn has_most_processes(&self, webview_id: WebViewId, pipeline_id: PipelineId) -> bool {
-        let page_around = |pipeline: &Pipeline| {
-            self.ancestor_pipelines_of_browsing_context_iter(pipeline.browsing_context_id)
-                .last()
-                .map_or(pipeline.id, |outermost| outermost.id)
-        };
-        let Some(page) = self.pipelines.get(&pipeline_id).map(page_around) else {
+        let page = self.pipelines.get(&pipeline_id);
+        let Some(page) = page.map(|page| self.outermost_page(page)) else {
             return false;
         };
         self.uses_processes(MOST_PROCESSES_OF_A_PAGE, webview_id, |other| {
-            other.is_closing || page_around(other) == page
+            other.is_closing || self.outermost_page(other) == page
         })
     }
 

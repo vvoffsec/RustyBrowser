@@ -10275,7 +10275,20 @@ fn no_other_tab_follows_the_person_to_an_address() {
             }, 100);
             onload = () => say("end");</script>"#,
         ),
-        ("/new", "Content-Type: text/html", "<title>new</title>"),
+        (
+            "/new",
+            "Content-Type: text/html",
+            r#"<title>new</title><script>
+            onpageshow = event => {
+                if (!event.persisted) return;
+                // It's still the same process.
+                const frame = document.createElement("iframe");
+                frame.src = "/frame";
+                frame.onload = () => document.title = `frame: ${!!frame.contentDocument}`;
+                document.body.append(frame);
+            };</script>"#,
+        ),
+        ("/frame", "Content-Type: text/html", "a"),
         (
             "/other",
             "Content-Type: text/html",
@@ -10298,6 +10311,10 @@ fn no_other_tab_follows_the_person_to_an_address() {
         write(browser, &[], &format!("{other}\n"));
         let seen = titles.wait_for(|seen| seen.contains("result: "));
         let is_right = (seen.last()).is_some_and(|seen| seen.contains("result: false false false"));
+        assert!(is_right, "{seen:?}");
+        write(browser, &[64], "←");
+        let seen = titles.wait_for(|seen| seen.contains("frame: "));
+        let is_right = (seen.last()).is_some_and(|seen| seen.contains("frame: true"));
         assert!(is_right, "{seen:?}");
     });
 }

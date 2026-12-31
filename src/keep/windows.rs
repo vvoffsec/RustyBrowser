@@ -14,16 +14,13 @@ use windows_sys::Win32::Security::Cryptography::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{KEY_LENGTH, Key, new_key, old};
+use super::{Key, new_key, old};
 
 pub fn key(folder: &Path) -> Result<Key, String> {
     let path = folder.join("key");
     match fs::read(&path) {
-        Ok(sealed) => match dpapi(&sealed, false) {
-            Ok(key) if key.len() == KEY_LENGTH => {
-                let key = key.as_slice().try_into().map(Zeroizing::new);
-                key.map_err(|_| "the key is damaged".into())
-            }
+        Ok(sealed) => match dpapi(&sealed, false).map(|key| key.as_slice().try_into()) {
+            Ok(Ok(key)) => Ok(Zeroizing::new(key)),
             Err(error) if !is_lost(&error) => Err(error.to_string()),
             // Nothing opens it any more, and nothing could be kept without a new one.
             _ => {

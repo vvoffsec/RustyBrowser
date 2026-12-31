@@ -1,5 +1,6 @@
 //! Files and the player, without a page.
 
+use std::ffi::c_void;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -309,6 +310,28 @@ fn a_hole_in_the_sound_is_silent() {
             "jumped by {step} s with pictures: {has_pictures}"
         );
     }
+}
+
+/// The speakers only take two seconds at once, and would lose the rest.
+#[test]
+fn slow_silence_comes_bit_by_bit() {
+    let wire = Wire::new(48_000.);
+    let (player, _events, _) = player(Some(wire.clone()));
+    let file = packets(vec![(0, SOUND), (3000, SOUND)]);
+    player
+        .push_data([webm(&[SOUND], 0), file].concat())
+        .unwrap();
+    player.end_of_stream().unwrap();
+    player.set_playback_rate(1. / 16.).unwrap();
+    player.play().unwrap();
+    thread::sleep(Duration::from_secs(1));
+    unsafe extern "C" fn nothing(_: *const c_void) -> usize {
+        0
+    }
+    let mut ops = MallocSizeOfOps::new(nothing, None, None);
+    let seconds = wire.size_of(&mut ops) / size_of::<[f32; 2]>() / 48_000;
+    // It can have twice the room that it needs.
+    assert!(seconds < 4, "{seconds} s");
 }
 
 /// Some live streams don't start at zero.

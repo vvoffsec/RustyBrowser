@@ -417,6 +417,8 @@ pub struct Remote {
     kept_size: usize,
     /// If something is missing there, only the next key picture can be decoded by a new one.
     is_complete: bool,
+    /// The decoder is empty, and can't go on in the middle.
+    is_finished: bool,
     /// Nothing can be decoded any more.
     pub is_gone: bool,
 }
@@ -441,6 +443,7 @@ impl Remote {
             kept: vec![],
             kept_size: 0,
             is_complete: true,
+            is_finished: false,
             is_gone: false,
         })
     }
@@ -554,6 +557,10 @@ impl Remote {
 
 impl pictures::Decoder for Remote {
     fn decode(&mut self, packet: &Packet, show: &mut dyn Show) -> Result<(), Broken> {
+        if std::mem::take(&mut self.is_finished) {
+            // A new one gets everything that this packet needs.
+            *lock(&self.link) = None;
+        }
         if self.kept_size + packet.data.len() > MOST_KEPT {
             self.forget();
             self.is_complete = false;
@@ -576,13 +583,13 @@ impl pictures::Decoder for Remote {
 
     fn finish(&mut self, show: &mut dyn Show) {
         let _ = self.work(Some(Command::Finish), show);
-        // It's empty then. If something follows, a new one gets what that needs.
-        *lock(&self.link) = None;
+        self.is_finished = true;
     }
 
     fn reset(&mut self) {
         self.forget();
         self.is_complete = true;
+        self.is_finished = false;
         Remote::reset(self);
     }
 
