@@ -6311,7 +6311,7 @@ fn a_script_is_only_confirmed_once_for_a_page() {
                 "/",
                 "Content-Type: text/html",
                 r#"<script>SAY</script><script src="/early-slower"></script>
-                <script>location = "/again"</script>"#,
+                <script>ran.then(() => location = "/again")</script>"#,
             ),
             (
                 "/again",
@@ -6323,7 +6323,7 @@ fn a_script_is_only_confirmed_once_for_a_page() {
             (
                 "/early-slower",
                 "Content-Type: text/javascript\r\nCache-Control: no-cache\r\nETag: \"1\"",
-                "say('ran')",
+                "ran = say('ran')",
             ),
         ],
     );
@@ -9222,7 +9222,7 @@ fn a_middle_click_opens_a_tab_as_the_link_says() {
         (
             "/",
             "Content-Type: text/html",
-            r#"<style>body { margin: 0 } a { display: block; height: 45vh }</style>
+            r#"<style>body { margin: 0; background: red } a { display: block; height: 45vh }</style>
             <a href="/new?1">1</a><a href="/new?2" rel="noreferrer">2</a><script>SAY
             onstorage = ({ key, newValue }) => { document.title = `new: ${key} ${newValue}`; };
             onload = () => { document.title = "ready"; say("end"); };</script>"#,
@@ -9236,6 +9236,8 @@ fn a_middle_click_opens_a_tab_as_the_link_says() {
     say_and_look("middle", pages, |browser| {
         let titles = Titles::new(browser);
         titles.wait_for(|seen| seen.contains("ready"));
+        // A click on a page that isn't drawn yet goes nowhere.
+        wait_for_color(browser, RED);
         for (y, expected) in [(200, "new: ?1 true"), (500, "new: ?2 false")] {
             click_with(browser, 2, 300, y);
             let seen = titles.wait_for(|seen| seen.contains(&expected[..7]));
