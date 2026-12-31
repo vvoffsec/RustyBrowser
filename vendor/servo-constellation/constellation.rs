@@ -1607,6 +1607,12 @@ where
                     load_data.download = Some(String::new());
                 } else {
                     self.forget_choices_in(webview_id);
+                    // The person goes there, and not the page that opened this tab, or one that this
+                    // tab opened.
+                    self.forget_opener(webview_id);
+                    if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                        webview.leave_group();
+                    }
                 }
                 load_data.headers.extend(headers);
                 let ctx_id = BrowsingContextId::from(webview_id);
@@ -2034,14 +2040,7 @@ where
                 self.open_tab_for_page(request);
             },
             ScriptToConstellationMessage::Print => self.print(source_pipeline_id),
-            ScriptToConstellationMessage::DisownOpener => {
-                // Pages that come later, or again, mustn't find it either.
-                for page in self.pipelines.values_mut() {
-                    if page.webview_id == webview_id && page.browsing_context_id == webview_id {
-                        page.opener = None;
-                    }
-                }
-            },
+            ScriptToConstellationMessage::DisownOpener => self.forget_opener(webview_id),
             ScriptToConstellationMessage::ChangeRunningAnimationsState(animation_state) => {
                 self.handle_change_running_animations_state(source_pipeline_id, animation_state)
             },
@@ -4019,6 +4018,15 @@ where
             TargetSnapshotParams::default(),
             None,
         );
+    }
+
+    /// Pages that come later in this tab, or again, mustn't find it either.
+    fn forget_opener(&mut self, webview_id: WebViewId) {
+        for page in self.pipelines.values_mut() {
+            if page.webview_id == webview_id && page.browsing_context_id == webview_id {
+                page.opener = None;
+            }
+        }
     }
 
     /// Opens a page in a new tab instead of the first one, which `change` stands for.

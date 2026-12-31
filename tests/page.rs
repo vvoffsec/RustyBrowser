@@ -10243,6 +10243,52 @@ fn other_address(titles: &Titles) -> String {
     title[start..].split(' ').next().unwrap().to_owned()
 }
 
+/// Even if another page has opened that tab.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn no_other_tab_follows_the_person_to_an_address() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<title>FAR/other first got ()</title><body style="background: red"><script>SAY
+            let tab;
+            onclick = () => tab = open("/new");
+            setInterval(() => {
+                if (!tab) return;
+                tab.postMessage("", "*");
+                if (tab.length === 2) say("measured");
+            }, 100);
+            onload = () => say("end");</script>"#,
+        ),
+        ("/new", "Content-Type: text/html", "<title>new</title>"),
+        (
+            "/other",
+            "Content-Type: text/html",
+            r#"<iframe></iframe><iframe></iframe><script>
+            let heard = false;
+            onmessage = () => heard = true;
+            setTimeout(async () => {
+                const said = await (await fetch("/said")).text();
+                document.title = `result: ${!!opener} ${heard} ${said.includes("measured")}`;
+            }, 4000);</script>"#,
+        ),
+    ];
+    say_and_look("tab-left", pages, |browser| {
+        let titles = Titles::new(browser);
+        let other = other_address(&titles);
+        wait_for_color(browser, RED);
+        click(browser, 300, 300);
+        titles.wait_for(|seen| seen.contains("new"));
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{other}\n"));
+        let seen = titles.wait_for(|seen| seen.contains("result: "));
+        let is_right = (seen.last()).is_some_and(|seen| seen.contains("result: false false false"));
+        assert!(is_right, "{seen:?}");
+    });
+}
+
 /// The browser remembers the field, but that must not keep the page.
 #[test]
 #[ignore = "opens a browser window"]
