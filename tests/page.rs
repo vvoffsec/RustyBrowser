@@ -1666,20 +1666,21 @@ fn requests_are_sent_with_their_whole_body_each_time() {
         "again 4 of 4",
         "moved 4 of 4",
         "again 4 of 4",
-        "cancelled broke off",
         "moved 6 of 6",
         "again 6 of 6",
         "small 2 of 2",
         "form 10 of 10",
         "form 10 of 10 with a password",
     ];
-    let bodies: Vec<String> = expected
-        .iter()
+    let mut bodies: Vec<String> = (0..=expected.len())
         .map_while(|_| reports.recv_timeout(Duration::from_secs(60)).ok())
         .map(|(_, report)| report)
         .collect();
     drop(browser);
     let _ = std::fs::remove_dir_all(&temporary);
+    // The server can notice this one after the next requests.
+    let cancelled = bodies.iter().position(|body| body == "cancelled broke off");
+    bodies.remove(cancelled.expect("the cancelled one arrived whole"));
     assert_eq!(bodies, expected);
 }
 
