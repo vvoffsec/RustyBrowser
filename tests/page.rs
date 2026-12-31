@@ -6766,6 +6766,38 @@ fn a_page_opens_one_tab_for_each_click() {
     });
 }
 
+/// The tab stays behind, and hears where the link was unless the link says that it shouldn't.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_middle_click_opens_a_tab_as_the_link_says() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } a { display: block; height: 45vh }</style>
+            <a href="/new?1">1</a><a href="/new?2" rel="noreferrer">2</a><script>SAY
+            onstorage = ({ key, newValue }) => { document.title = `new: ${key} ${newValue}`; };
+            onload = () => { document.title = "ready"; say("end"); };</script>"#,
+        ),
+        (
+            "/new",
+            "Content-Type: text/html",
+            r#"<script>localStorage.setItem(location.search, !!document.referrer);</script>"#,
+        ),
+    ];
+    say_and_look("middle", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|seen| seen.contains("ready"));
+        for (y, expected) in [(200, "new: ?1 true"), (500, "new: ?2 false")] {
+            click_with(browser, 2, 300, y);
+            let seen = titles.wait_for(|seen| seen.contains(&expected[..7]));
+            let is_right = seen.last().is_some_and(|seen| seen.contains(expected));
+            assert!(is_right, "{seen:?}");
+        }
+    });
+}
+
 /// The page around a frame doesn't want to tell where it is, and a window that the frame opens could
 /// use its own size to find out.
 #[test]
@@ -7231,11 +7263,17 @@ const CONTROL: &[u8] = &[37];
 /// Presses the left button in this place of the screen, and lets go of it.
 #[cfg(target_os = "linux")]
 fn click(browser: &Browser, x: i16, y: i16) {
+    click_with(browser, 1, x, y);
+}
+
+/// The buttons have the numbers 1 to 3, from the left to the right.
+#[cfg(target_os = "linux")]
+fn click_with(browser: &Browser, button: u8, x: i16, y: i16) {
     let (display, root) = browser.1.connect();
     for (event, detail) in [
         (MOTION_NOTIFY_EVENT, 0),
-        (BUTTON_PRESS_EVENT, 1),
-        (BUTTON_RELEASE_EVENT, 1),
+        (BUTTON_PRESS_EVENT, button),
+        (BUTTON_RELEASE_EVENT, button),
     ] {
         let input = display.xtest_fake_input(event, detail, 0, root, x, y, 0);
         input.unwrap().check().unwrap();

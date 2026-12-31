@@ -14,8 +14,9 @@ use embedder_traits::{
 };
 use euclid::{Point2D, Rect, Size2D};
 use js::context::JSContext;
-use net_traits::CoreResourceMsg;
+use net_traits::{CoreResourceMsg, ReferrerPolicy};
 use net_traits::filemanager_thread::FileManagerThreadMsg;
+use net_traits::request::Referrer;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::codegen::GenericBindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
@@ -508,7 +509,12 @@ impl ContextMenuNodes {
                     return;
                 };
                 if let Some(url) = anchor_element.full_href_url_for_user_interface() {
-                    document.event_handler().open_url_in_new_webview(cx, url);
+                    document.event_handler().open_url_in_new_webview(
+                        cx,
+                        url,
+                        Referrer::NoReferrer,
+                        ReferrerPolicy::EmptyString,
+                    );
                 };
             },
             ContextMenuAction::CopyImageLink => {
@@ -527,7 +533,12 @@ impl ContextMenuNodes {
                     return;
                 };
                 if let Some(url) = image_element.full_image_url_for_user_interface() {
-                    document.event_handler().open_url_in_new_webview(cx, url);
+                    document.event_handler().open_url_in_new_webview(
+                        cx,
+                        url,
+                        Referrer::NoReferrer,
+                        ReferrerPolicy::EmptyString,
+                    );
                 }
             },
             ContextMenuAction::Cut => {

@@ -43,6 +43,8 @@ use script_bindings::num::Finite;
 use script_bindings::root::{Dom, DomRoot, DomSlice};
 use script_bindings::str::DOMString;
 use script_traits::{ConstellationInputEvent, MouseButtons};
+use net_traits::ReferrerPolicy;
+use net_traits::request::Referrer;
 use servo_config::pref;
 use servo_constellation_traits::{
     KeyboardScroll, LoadData, NavigationHistoryBehavior, ScriptToConstellationMessage,
@@ -74,7 +76,9 @@ use crate::dom::html::htmldialogelement::HTMLDialogElement;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::keyboardevent::KeyboardEvent;
+use crate::dom::element::referrer_policy_for_element;
 use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
+use crate::dom::links::relations::LinkRelations;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{self, Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
@@ -3248,27 +3252,41 @@ impl DocumentEventHandler {
     /// of an auxiliary click.
     fn maybe_activate_link_due_to_auxiliary_click(&self, cx: &mut JSContext, node: &Node) {
         let no_gc = cx.no_gc();
-        let Some(url) = node
+        let Some((url, referrer, policy)) = node
             .inclusive_ancestors_unrooted(no_gc, ShadowIncluding::Yes)
             .find_map(|node| {
-                if let Some(anchor) = node.downcast::<HTMLAnchorElement>() {
-                    return anchor.full_href_url_for_user_interface();
-                }
-                if let Some(area) = node.downcast::<HTMLAreaElement>() {
-                    return area.full_href_url_for_user_interface();
-                }
-                None
+                let url = if let Some(anchor) = node.downcast::<HTMLAnchorElement>() {
+                    anchor.full_href_url_for_user_interface()?
+                } else {
+                    let area = node.downcast::<HTMLAreaElement>()?;
+                    area.full_href_url_for_user_interface()?
+                };
+                // The same as after a normal click, see `follow_hyperlink`.
+                let link = node.downcast::<Element>()?;
+                let relations = LinkRelations::for_element(link);
+                let referrer = if relations.contains(LinkRelations::NO_REFERRER) {
+                    Referrer::NoReferrer
+                } else {
+                    self.window.as_global_scope().get_referrer()
+                };
+                Some((url, referrer, referrer_policy_for_element(link)))
             })
         else {
             return;
         };
-        self.open_url_in_new_webview(cx, url);
+        self.open_url_in_new_webview(cx, url, referrer, policy);
     }
 
     /// Open the URL in a new WebView, if possible.
     ///
     /// TODO: This should not be setting `noopener`.
-    pub(crate) fn open_url_in_new_webview(&self, cx: &mut JSContext, url: ServoUrl) {
+    pub(crate) fn open_url_in_new_webview(
+        &self,
+        cx: &mut JSContext,
+        url: ServoUrl,
+        referrer: Referrer,
+        referrer_policy: ReferrerPolicy,
+    ) {
         // This is only for links, and the script of one belongs to this page.
         if url.scheme() == "javascript" {
             return;
@@ -3293,7 +3311,8 @@ impl DocumentEventHandler {
         let target_window = target_document.window();
         let target = Trusted::new(target_window);
         let mut load_data = self.window.load_data_for_document(url, target_window);
-        load_data.referrer = self.window.as_global_scope().get_referrer();
+        load_data.referrer = referrer;
+        load_data.referrer_policy = referrer_policy;
         let task = task!(open_link_in_new_webview: move |cx| {
             navigate(cx, &target.root(), NavigationHistoryBehavior::Replace, false, load_data);
         });
