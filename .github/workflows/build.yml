@@ -89,6 +89,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --features test-updates --test updates
 
+      - name: Save logins and fill them in
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: xvfb-run -a -s -noreset cargo test --locked --test logins -- --ignored
+
       - name: Show what the macOS sandbox refused
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: sudo log show --last 15m --style compact --predicate 'eventMessage CONTAINS "Sandbox" AND eventMessage CONTAINS "rustybrowser"' | sort -u -k 6 | tail -n 150

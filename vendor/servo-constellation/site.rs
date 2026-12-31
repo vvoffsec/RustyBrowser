@@ -138,7 +138,7 @@ fn is_origin_of_a_page(origin: &ImmutableOrigin) -> bool {
         && ServoUrl::parse(&origin.ascii_serialization()).is_ok_and(|url| url.origin() == *origin)
 }
 
-fn site_of_origin(origin: &ImmutableOrigin) -> Option<Host> {
+pub(crate) fn site_of_origin(origin: &ImmutableOrigin) -> Option<Host> {
     match origin {
         // Nothing gets loaded from there, so it doesn't matter which others belong to its site.
         ImmutableOrigin::Tuple(_, name @ Host::Domain(domain), _) if is_name_too_long(domain) => {

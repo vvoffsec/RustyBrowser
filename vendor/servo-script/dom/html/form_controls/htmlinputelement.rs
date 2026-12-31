@@ -26,8 +26,9 @@ use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
 use script_bindings::traits::DomEventTrait;
-use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
+use servo_constellation_traits::{Login, ScriptToConstellationMessage};
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::str::split_commas;
 use stylo_atoms::Atom;
@@ -65,6 +66,7 @@ use crate::dom::html::form_controls::input_type::radio_input_type::perform_radio
 use crate::dom::html::form_controls::input_type::{
     InputActivationType, InputType, ValueChangeEvents,
 };
+use crate::dom::html::form_controls::login_fields::{self, Hint, Input, Kind, LoginFields};
 use crate::dom::html::form_controls::text_control::TextControlElement;
 use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput};
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
@@ -2297,7 +2299,10 @@ impl HTMLInputElement {
         let node = doc.upcast::<Node>();
         let owner = self.form_owner();
         let form = match owner {
-            None => return,
+            None => {
+                Self::send_login(&self.inputs_around(), Some(self));
+                return;
+            },
             Some(ref f) => f,
         };
 
@@ -2544,6 +2549,162 @@ impl HTMLInputElement {
         {
             self.input_type().as_specific().update_shadow_tree(cx, self);
         }
+    }
+}
+
+/// The longest user name or password in bytes. The browser refuses longer ones.
+const LONGEST_LOGIN: usize = 4096;
+
+/// The user name and the password.
+type LoginElements = (
+    Option<DomRoot<HTMLInputElement>>,
+    Option<DomRoot<HTMLInputElement>>,
+);
+
+/// Logins, which the browser can fill in and save. `login_fields.rs` knows which fields they are in.
+impl HTMLInputElement {
+    /// The inputs of the same form. Without a form, those in the same tree that have none either.
+    fn inputs_around(&self) -> Vec<DomRoot<HTMLInputElement>> {
+        if let Some(form) = self.form_owner() {
+            return form.inputs();
+        }
+        self.upcast::<Node>()
+            .GetRootNode(&GetRootNodeOptions::empty())
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<HTMLInputElement>)
+            .filter(|input| input.form_owner().is_none())
+            .collect()
+    }
+
+    fn login_among(
+        inputs: &[DomRoot<HTMLInputElement>],
+        is_usable: fn(&HTMLInputElement) -> bool,
+        find: fn(&[Input]) -> LoginFields,
+    ) -> LoginElements {
+        let described: Vec<_> = inputs
+            .iter()
+            .map(|input| Input {
+                kind: input.login_kind(),
+                hint: input
+                    .upcast::<Element>()
+                    .get_attribute_string_value(&local_name!("autocomplete"))
+                    .and_then(|list| Hint::in_list(&list)),
+                is_usable: is_usable(input),
+            })
+            .collect();
+        let LoginFields { username, password } = find(&described);
+        let element = |place: usize| inputs[place].clone();
+        (username.map(element), password.map(element))
+    }
+
+    fn login_kind(&self) -> Kind {
+        match *self.input_type() {
+            InputType::Password(_) => Kind::Password,
+            InputType::Text(_) | InputType::Email(_) | InputType::Tel(_) => Kind::Text,
+            _ => Kind::Other,
+        }
+    }
+
+    /// Where to fill in a login, if this is one of the fields for it.
+    fn login_to_fill_in(&self) -> Option<LoginElements> {
+        if self.login_kind() == Kind::Other ||
+            !self.is_mutable() ||
+            !self.upcast::<Node>().is_connected()
+        {
+            return None;
+        }
+        let fields = Self::login_among(
+            &self.inputs_around(),
+            Self::is_mutable,
+            login_fields::to_fill_in,
+        );
+        let is_this = |field: &Option<DomRoot<Self>>| field.as_deref() == Some(self);
+        (is_this(&fields.0) || is_this(&fields.1)).then_some(fields)
+    }
+
+    /// Tells the browser if this field is for a login, so that the person can fill in a saved one.
+    /// The page never hears of that offer.
+    fn offer_for_login(&self) {
+        let Some((_, password)) = self.login_to_fill_in() else {
+            return;
+        };
+        let had_password = password.is_some();
+        let this = Trusted::new(self);
+        let task_source = self
+            .owner_global()
+            .task_manager()
+            .user_interaction_task_source()
+            .to_sendable();
+        let fill = GenericCallback::new(move |login| {
+            let Ok(login) = login else {
+                return;
+            };
+            let this = this.clone();
+            task_source.queue(task!(fill_in_login: move |cx| {
+                this.root().fill_in_login(cx, &login, had_password);
+            }));
+        })
+        .expect("Could not create callback");
+        self.owner_window()
+            .send_to_constellation(ScriptToConstellationMessage::LoginField(fill));
+    }
+
+    /// The page may have changed since the person saw it, so this looks for the fields again.
+    fn fill_in_login(&self, cx: &mut JSContext, login: &Login, had_password: bool) {
+        let Some((username, password)) = self.login_to_fill_in() else {
+            return;
+        };
+        // Its type may have changed, so that everybody could read the password.
+        if had_password && password.is_none() {
+            return;
+        }
+        if let Some(username) = username {
+            username.fill_in(cx, &login.username);
+        }
+        // The page's own code has just run.
+        if let Some((_, Some(password))) = self.login_to_fill_in() {
+            password.fill_in(cx, &login.password);
+        }
+    }
+
+    /// Does what happens when the person writes this.
+    fn fill_in(&self, cx: &mut JSContext, value: &str) {
+        if value.is_empty() || !self.is_mutable() || !self.owner_document().is_fully_active() {
+            return;
+        }
+        // False, because `change` would come a second time when the field loses the focus.
+        let _ = self.set_value(cx, value.into(), false);
+        self.set_user_validity(cx.no_gc(), true);
+        self.fire_value_change_events(cx, ValueChangeEvents::Input | ValueChangeEvents::Change);
+    }
+
+    /// Tells the browser which login the person sends with these inputs, because they may want to
+    /// save it. If they pressed Enter in a field, only if that is one of the login. Returns whether
+    /// there's one.
+    pub(crate) fn send_login(
+        inputs: &[DomRoot<HTMLInputElement>],
+        pressed: Option<&Self>,
+    ) -> bool {
+        let has_value = |input: &Self| {
+            !input.internal_value.borrow().is_empty() && !input.is_form_element_disabled()
+        };
+        let (username, password) = Self::login_among(inputs, has_value, login_fields::to_read);
+        let Some(password) = password else {
+            return false;
+        };
+        if pressed.is_some_and(|field| *field != *password && username.as_deref() != Some(field)) {
+            return false;
+        }
+        let login = Login {
+            username: username.map_or_else(String::new, |username| username.Value().into()),
+            password: password.Value().into(),
+        };
+        if login.username.len() <= LONGEST_LOGIN && login.password.len() <= LONGEST_LOGIN {
+            password
+                .owner_window()
+                .send_to_constellation(ScriptToConstellationMessage::LoginSent(login));
+        }
+        true
     }
 }
 
@@ -2854,6 +3015,15 @@ impl VirtualMethods for HTMLInputElement {
         if let Some(event) = event.downcast::<FocusEvent>() {
             self.handle_focus_event(cx, event);
             self.maybe_update_shared_selection();
+        }
+
+        // A click in a field that has the focus already says it again, because the browser may have
+        // heard of another field since, or forgotten this one while the page was in the history.
+        if event.IsTrusted() &&
+            (*event.type_() == *"focus" ||
+                *event.type_() == *"mousedown" && self.upcast::<Element>().focus_state())
+        {
+            self.offer_for_login();
         }
 
         let value_change_events = self

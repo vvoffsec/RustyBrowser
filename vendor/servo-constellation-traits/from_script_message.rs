@@ -47,6 +47,7 @@ use storage_traits::webstorage_thread::WebStorageType;
 use strum::IntoStaticStr;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
+use zeroize::Zeroize;
 
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
@@ -910,6 +911,25 @@ pub enum ScriptToConstellationMessage {
     ReleaseWakeLock(WakeLockType),
     /// Add tuple to upgrade insecure navigations set to keep in sync with global scope.
     AddTupleToUpgradeInsecureNavigationsSet(UpgradeInsecureNavigations),
+    /// The focus is in a field for a login now. If the person chooses a saved login for it, the page
+    /// gets it with this. It may be called several times, each time instead of the last login.
+    LoginField(GenericCallback<Login>),
+    /// The person sends this login to the server. They may want to save it.
+    LoginSent(Login),
+}
+
+/// Wiped when it's dropped, but copies can stay behind in the channel.
+#[derive(Default, Deserialize, Serialize)]
+pub struct Login {
+    pub username: String,
+    pub password: String,
+}
+
+impl Drop for Login {
+    fn drop(&mut self) {
+        self.username.zeroize();
+        self.password.zeroize();
+    }
 }
 
 impl fmt::Debug for ScriptToConstellationMessage {

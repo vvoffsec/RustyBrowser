@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use egui::epaint::{ClippedPrimitive, Primitive};
-use egui::{Rangef, ViewportId};
+use egui::{Rangef, Rect, ViewportId};
 use servo::WindowRenderingContext;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
@@ -90,6 +90,11 @@ impl Bar {
 
     pub fn has_keyboard(&self) -> bool {
         self.view.has_keyboard()
+    }
+
+    /// Where the button for logins is, in points.
+    pub fn login_button(&self) -> Rect {
+        self.view.login_button
     }
 
     pub fn edit(&mut self, text: &str) {

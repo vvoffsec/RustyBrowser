@@ -11,6 +11,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use constellation::connections::{self, Connection};
+use constellation::logins::{Field as LoginField, field_in, fill};
 use constellation::questions::{self, Asker};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use servo::{
@@ -33,6 +34,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Order, Shown};
 use crate::blocking::BLOCKING;
+use crate::logins::{self, Logins};
 use crate::over::{Note, Over, Spot};
 use crate::pace::{Pace, Timer};
 use crate::shown_text::{self, Address};
@@ -207,6 +209,7 @@ struct Browser {
     servo: Servo,
     vault: &'static Vault,
     updates: Option<&'static Updates>,
+    logins: RefCell<Logins<LoginField>>,
     bar: RefCell<Bar>,
     tabs: RefCell<Tabs<WebView>>,
     /// What pages and servers want to know, the oldest first.
@@ -342,6 +345,11 @@ impl Browser {
             updates.begin(Box::new(waker.clone()));
         }
 
+        let logins = {
+            let waker = waker.clone();
+            Logins::new(vault, move || waker.wake())
+        };
+        logins.listen();
         let browser = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             window,
@@ -352,6 +360,7 @@ impl Browser {
             servo,
             vault,
             updates,
+            logins: RefCell::new(logins),
             bar: RefCell::new(bar),
             tabs: RefCell::new(Tabs::new()),
             asks: RefCell::default(),
@@ -531,6 +540,15 @@ impl Browser {
             (Order::CloseTab(number), _) => self.close(number),
             (Order::ShowVault, _) => self.vault.show_window(),
             (Order::Update, _) => self.update(),
+            (Order::FindLogins, Some(page)) => {
+                // The list that comes gets the keys.
+                self.bar.borrow_mut().leave();
+                if let Some(field) = field_in(page.id()) {
+                    let (tab, origins) = (page.id(), field.origins);
+                    (self.logins.borrow_mut()).find(logins::Page { tab, origins });
+                }
+            }
+            (Order::SaveLogin, Some(page)) => self.logins.borrow_mut().save(page.id()),
             (Order::Reload, Some(page)) => {
                 self.drop_asks(&page);
                 page.reload();
@@ -628,6 +646,16 @@ impl Browser {
         });
         // It stays hidden while a notice is there.
         end.or(next)
+    }
+
+    /// Takes the button away for logins that nobody saves. Returns when it has to do so next.
+    fn end_offers(&self) -> Option<Instant> {
+        let (has_ended, next) = self.logins.borrow_mut().end_offers(Instant::now());
+        if has_ended {
+            self.is_changed.set(true);
+            self.draw_soon();
+        }
+        next
     }
 
     /// A page has the whole screen, or gives it back.
@@ -855,6 +883,44 @@ impl Browser {
         self.ask(Ask::folder(self.next_ask(), page, picker, &name, &site).by(asker));
     }
 
+    /// Hears what has changed in the fields for logins, and does what comes of an answer of the vault.
+    fn look_at_logins(&self) {
+        let mut logins = self.logins.borrow_mut();
+        let tabs = self.tabs.borrow();
+        let pages = tabs.iter().filter_map(|tab| tab.page.as_ref());
+        if logins.look(pages.map(WebView::id)) {
+            self.is_changed.set(true);
+        }
+        drop(tabs);
+        if !logins.is_waiting() {
+            return;
+        }
+        let front = self.page();
+        let front = front.and_then(|page| Some((field_in(page.id())?, page)));
+        let asks = front.as_ref().map(|(field, page)| logins::Page {
+            tab: page.id(),
+            origins: field.origins.clone(),
+        });
+        let then = logins.answered(asks.as_ref());
+        drop(logins);
+        match (then, front) {
+            (Some(logins::Then::Tell(text)), _) => {
+                self.leave_full_screen();
+                self.tell(text.into(), LONG);
+            }
+            (Some(logins::Then::Show(offers, more)), Some((field, page))) => {
+                self.leave_full_screen();
+                let button = self.bar.borrow().login_button();
+                let number = self.next_ask();
+                self.ask(Ask::logins(number, page, field, &offers, more, button));
+            }
+            (Some(logins::Then::Fill(field, login)), Some((_, page))) => {
+                fill(page.id(), &field, login);
+            }
+            _ => {}
+        }
+    }
+
     /// Says to the system whether an input method can be used now, and where its list belongs.
     fn follow_field(&self) {
         let page = self.page();
@@ -974,6 +1040,11 @@ impl Browser {
                     }
                 }
                 Then::Do(order) => self.carry_out(order),
+                Then::FillLogin(field, id) => {
+                    let (tab, origins) = (page, field.origins.clone());
+                    let page = logins::Page { tab, origins };
+                    self.logins.borrow_mut().fill(page, field, id);
+                }
             }
             self.update_over();
         }
@@ -1050,6 +1121,7 @@ impl Browser {
         };
         if let Some(page) = page {
             self.drop_asks(&page);
+            self.logins.borrow_mut().forget(page.id());
         }
         let mut is_last = false;
         self.go_to(|tabs| is_last = !tabs.close(number));
@@ -1230,6 +1302,9 @@ impl Browser {
             can_go_forward: page.is_some_and(WebView::can_go_forward),
             has_vault: self.vault.is_there(),
             has_update: self.updates.is_some_and(Updates::is_ready),
+            can_fill: self.vault.is_there()
+                && page.is_some_and(|page| field_in(page.id()).is_some()),
+            can_save: page.is_some_and(|page| self.logins.borrow().can_save(page.id())),
         }
     }
 
@@ -1430,6 +1505,7 @@ impl Browser {
             self.leave_full_screen();
         }
         self.look_for_files();
+        self.look_at_logins();
         if self.pace.is_due() {
             if self.moves.take() {
                 self.is_changed.set(true);
@@ -1574,6 +1650,7 @@ impl WebViewDelegate for Browser {
     /// stays, empty.
     fn notify_closed(&self, page: WebView) {
         self.drop_asks(&page);
+        self.logins.borrow_mut().forget(page.id());
         let is_front = self.page().as_ref() == Some(&page);
         let mut tabs = self.tabs.borrow_mut();
         let Some(tab) = tabs.of(&page) else { return };
@@ -1808,7 +1885,8 @@ impl ApplicationHandler<Wake> for App {
             browser.gets_small.set(false);
             browser.window.set_fullscreen(None);
         }
-        let end = browser.end_notice();
+        let ends = [browser.end_notice(), browser.end_offers()];
+        let end = ends.into_iter().flatten().min();
         event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 

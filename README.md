@@ -69,7 +69,7 @@ The first build compiles the whole engine, so expect it to take a while and use 
 
 ## Staying signed in
 
-The vault is a second program that keeps your sign-ins while the browser is closed, and later your passwords too. **It isn't ready for real passwords or sign-ins yet**: people outside the project still have to review it. The browser starts it by itself if it's in the same folder, and works without it too. This builds it there:
+The vault is a second program that keeps your sign-ins and logins while the browser is closed. **It isn't ready for real passwords or sign-ins yet**: people outside the project still have to review it. The browser starts it by itself if it's in the same folder, and works without it too. This builds it there:
 
 ```
 cargo build --manifest-path vault/Cargo.toml --target-dir target
@@ -77,7 +77,7 @@ cargo build --manifest-path vault/Cargo.toml --target-dir target
 
 If you have set `CARGO_TARGET_DIR`, leave out `--target-dir target`, so that both programs land in the same folder.
 
-The key at the right end of the bar shows its window, where you make a vault first. [How the two work together](docs/sign-ins.md) and [what the vault protects against](vault/docs/vault.md) have more.
+The key at the right end of the bar shows its window, where you make a vault first. The bar also has a button to fill in a saved login, and one to save a new one. [How people stay signed in](docs/sign-ins.md), [how logins are filled in](docs/logins.md) and [what the vault protects against](vault/docs/vault.md) have more.
 
 ## License
 

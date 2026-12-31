@@ -1,5 +1,5 @@
 //! The browser's side of the vault, a separate program that keeps the sign-ins while the browser is
-//! closed. See `vault/docs/vault.md`.
+//! closed, and the logins. See `vault/docs/vault.md`.
 
 use std::mem::take;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
@@ -121,13 +121,19 @@ impl Vault {
     /// Waits until nobody else talks to the vault. Nothing if it's gone, or if it waits for the
     /// person.
     fn turn(&'static self) -> Option<Turn> {
+        self.turn_after(false)
+    }
+
+    /// The same, but with `question` also waits until the person has answered what the vault has
+    /// asked them.
+    fn turn_after(&'static self, question: bool) -> Option<Turn> {
         let mut state = self.state();
         loop {
             if let Some(line) = state.line.take() {
                 let line = Some(line);
                 return Some(Turn { vault: self, line });
             }
-            if state.is_gone || state.is_asking {
+            if state.is_gone || (state.is_asking && !question) {
                 return None;
             }
             let waited = self.changed.wait(state);
@@ -199,6 +205,13 @@ impl Vault {
             led.push((domain.into(), Instant::now()));
         }
         has_room
+    }
+
+    /// Asks for something about logins, because the person has clicked on it. The vault may ask them
+    /// too, and has to be done with its last question first. That can take minutes, so this needs a
+    /// thread of its own. Nothing comes back if the vault is gone or the browser closes.
+    pub fn ask(&'static self, request: &Request) -> Option<Answer> {
+        self.turn_after(true)?.ask_person(request, true)
     }
 
     /// Whether its program is there, or may still start.
@@ -282,8 +295,12 @@ impl Turn {
         answer
     }
 
-    /// Loads a sign-in. `asks` is whether the vault may ask the person for that.
     fn load(&mut self, site: String, asks: bool) -> Option<Answer> {
+        self.ask_person(&Request::LoadSignIn { site }, asks)
+    }
+
+    /// `asks` is whether the vault may ask the person because of this.
+    fn ask_person(&mut self, request: &Request, asks: bool) -> Option<Answer> {
         {
             let mut state = self.vault.state();
             if state.is_closing {
@@ -293,7 +310,7 @@ impl Turn {
             // Nobody else waits for the person.
             self.vault.changed.notify_all();
         }
-        let answer = self.ask(&Request::LoadSignIn { site });
+        let answer = self.ask(request);
         self.vault.state().is_asking = false;
         answer
     }
@@ -379,4 +396,4 @@ fn site(domain: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub mod tests;

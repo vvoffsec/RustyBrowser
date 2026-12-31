@@ -1,15 +1,16 @@
 //! What the bar shows and how it takes input, without the system's side of it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use constellation::connections::Connection;
 use egui::accesskit::Role;
 use egui::text_selection::CCursorRange;
 use egui::widgets::text_edit::TextEditState;
 use egui::{
-    Align2, Color32, CornerRadius, Event, FontId, Frame, FullOutput, Id, Key, Margin, Painter,
-    PointerButton, Pos2, RawInput, Rect, Response, Sense, Shape, Stroke, TextEdit, Ui, UiBuilder,
-    Vec2, WidgetInfo, pos2, vec2,
+    Align2, Color32, CornerRadius, Event, FontId, Frame, FullOutput, Galley, Id, Key, Margin,
+    Painter, PointerButton, Pos2, RawInput, Rect, Response, Sense, Shape, Stroke, StrokeKind,
+    TextEdit, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
 };
 use url::Url;
 
@@ -48,6 +49,8 @@ pub enum Order {
     Update,
     /// Turn blocking off for the site in front, or on again.
     SwitchBlocking,
+    FindLogins,
+    SaveLogin,
 }
 
 /// What there is to show.
@@ -68,6 +71,10 @@ pub struct Shown {
     pub has_vault: bool,
     /// A newer version is ready to start.
     pub has_update: bool,
+    /// The page has a field for a login.
+    pub can_fill: bool,
+    /// The person has sent a login that they can save.
+    pub can_save: bool,
 }
 
 pub struct Tab {
@@ -124,6 +131,8 @@ pub struct View {
     drawer_height: f32,
     /// How far down the bar can be seen, with the drawer.
     reach: f32,
+    /// Where the button for logins was the last time.
+    pub login_button: Rect,
 }
 
 impl View {
@@ -153,6 +162,7 @@ impl View {
             drawer: Tween::resting(0.0),
             drawer_height: 0.0,
             reach: HEIGHT,
+            login_button: Rect::ZERO,
         }
     }
 
@@ -337,9 +347,11 @@ impl View {
                 orders.push(Order::Update);
             }
         }
+        let mut end = pos2(right + 4.0, place.y);
+        self.show_offers(ui, left, &mut end, shown, orders);
         let field = Rect::from_min_max(
             pos2(left, all.top() + 5.0),
-            pos2(right.max(left), all.bottom() - 6.0),
+            pos2((end.x - 4.0).max(left), all.bottom() - 6.0),
         );
         if self.typed.is_none() {
             self.show_address(ui, field, shown);
@@ -347,6 +359,54 @@ impl View {
         // Also right after the click, so that no letter goes to the page.
         if self.typed.is_some() {
             self.show_field(ui, field, shown, orders);
+        }
+    }
+
+    /// Shows the buttons for logins, from `end` to the left, and moves `end` there. `start` is where the
+    /// address begins. In a narrow window they have pictures instead of words, or aren't there at all
+    /// if the site couldn't be read any more.
+    fn show_offers(
+        &mut self,
+        ui: &Ui,
+        start: f32,
+        end: &mut Pos2,
+        shown: &Shown,
+        orders: &mut Vec<Order>,
+    ) {
+        let offers: [(_, _, _, Sign); 2] = [
+            // Stays where it is when a page takes the other one away.
+            ("Save login", shown.can_save, Order::SaveLogin, tray),
+            ("Fill in login", shown.can_fill, Order::FindLogins, form),
+        ];
+        let offers = offers.into_iter().filter(|(_, is_there, ..)| *is_there);
+        let offers: Vec<_> = offers
+            .map(|(name, _, order, sign)| (WordButton::new(ui, name), order, sign))
+            .collect();
+        let room = end.x - start;
+        let words: f32 = offers.iter().map(|(button, ..)| button.size.x + 4.0).sum();
+        let has_words = room - words > 324.0;
+        // The warning needs more room than the lock.
+        let is_secure = (shown.address.as_ref()).is_none_or(|url| Address::of(url).is_secure);
+        let least = if is_secure { 160.0 } else { 220.0 };
+        for (button, order, sign) in offers {
+            let width = if has_words { button.size.x } else { BUTTON };
+            if end.x - width - start < least {
+                break;
+            }
+            let center = *end - vec2(width / 2.0, 0.0);
+            let is_fill = order == Order::FindLogins;
+            let response = if has_words {
+                button.show(ui, center)
+            } else {
+                sign_button(ui, center, button.name, true, sign)
+            };
+            if response.clicked() {
+                orders.push(order);
+            }
+            if is_fill {
+                self.login_button = response.rect;
+            }
+            end.x -= width + 4.0;
         }
     }
 
@@ -782,6 +842,39 @@ fn fade_out(painter: &Painter, text: Rect, ground: Color32) {
     painter.add(mesh);
 }
 
+/// A button that says in words what it does.
+struct WordButton {
+    name: &'static str,
+    text: Arc<Galley>,
+    size: Vec2,
+}
+
+impl WordButton {
+    fn new(ui: &Ui, name: &'static str) -> Self {
+        let (font, ink) = (look::strong(13.0), Look::of(ui).text);
+        let text = ui.painter().layout_no_wrap(name.into(), font, ink);
+        let size = vec2((text.size().x + 22.0).ceil(), 28.0);
+        Self { name, text, size }
+    }
+
+    fn show(self, ui: &Ui, center: Pos2) -> Response {
+        let look = Look::of(ui);
+        let rect = Rect::from_center_size(center, self.size);
+        let id = Id::unique(self.name);
+        let response = ui.interact(rect, id, Sense::click());
+        let hovered = f32::from(u8::from(response.hovered()));
+        let hovered = motion::follow(ui, id, hovered, motion::HOVER);
+        let ground = look.quiet.lerp_to_gamma(look.quiet_hovered, hovered);
+        let edge = Stroke::new(1.0, look.line);
+        let painter = ui.painter();
+        painter.rect(rect, 7, ground, edge, StrokeKind::Inside);
+        painter.galley(center - self.text.size() / 2.0, self.text, look.text);
+        look::focus_ring(ui, rect.shrink(2.0), &response, 5);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, self.name));
+        response
+    }
+}
+
 /// Draws a small picture around a place.
 type Sign = fn(&Painter, Pos2, Color32);
 
@@ -920,6 +1013,25 @@ fn draw_shield(painter: &Painter, center: Pos2, ink: Color32, is_on: bool) {
         &[(-6.5, 6.5), (6.5, -6.5)]
     };
     draw_lines(painter, center, ink, &[&edge, within]);
+}
+
+/// A field with a password in it.
+fn form(painter: &Painter, center: Pos2, ink: Color32) {
+    let field = Rect::from_center_size(center, vec2(17.0, 11.0));
+    painter.rect_stroke(field, 2, Stroke::new(1.5, ink), StrokeKind::Middle);
+    for x in [-4.0, 0.0, 4.0] {
+        painter.circle_filled(center + vec2(x, 0.0), 1.2, ink);
+    }
+}
+
+/// Something that is put away.
+fn tray(painter: &Painter, center: Pos2, ink: Color32) {
+    let lines: [&[_]; 3] = [
+        &[(0.0, -6.5), (0.0, 2.0)],
+        &[(-3.5, -1.5), (0.0, 2.0), (3.5, -1.5)],
+        &[(-6.5, 2.0), (-6.5, 6.0), (6.5, 6.0), (6.5, 2.0)],
+    ];
+    draw_lines(painter, center, ink, &lines);
 }
 
 /// For a page that anybody on the way can read. The shackle has come out on one side.

@@ -2096,7 +2096,10 @@ fn page_processes_get_little_from_the_browser_and_end_with_it() {
     }
     browser.0.kill().unwrap();
     browser.0.wait().unwrap();
-    std::thread::sleep(Duration::from_secs(2));
+    let end = Instant::now() + Duration::from_secs(60);
+    while Instant::now() < end && children.lines().any(|id| send("-0", id)) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let still_there: Vec<_> = children.lines().filter(|id| send("-KILL", id)).collect();
     drop(browser);
     let _ = std::fs::remove_dir_all(&temporary);

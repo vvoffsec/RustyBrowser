@@ -24,14 +24,14 @@ use net_traits::request::Referrer;
 use net_traits::{CoreResourceThread, NetworkError, ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
 use script_traits::{DiscardBrowsingContext, DocumentActivity, ScriptThreadMessage};
-use servo_base::generic_channel::{self, SendError};
+use servo_base::generic_channel::{self, GenericCallback, SendError};
 use servo_base::id::{
     BrowsingContextId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
     ScriptEventLoopId, WebViewId,
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, NavigationHistoryBehavior,
+    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, NavigationHistoryBehavior,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -47,12 +47,13 @@ use crate::event_loop::EventLoop;
 use crate::font_messages;
 use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
 use crate::given_loads::GivenLoads;
+use crate::logins::{self, Field, Sent};
 use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rules_ask_for};
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
 use crate::posted_data;
 use crate::questions::{self, Asker};
-use crate::site::{Site, is_blank_or_srcdoc};
+use crate::site::{Site, is_blank_or_srcdoc, site_of_origin};
 
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
@@ -793,7 +794,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::ReplaceHistoryState(..)
             | ScriptToConstellationMessage::NavigatedToFragment(..)
             | ScriptToConstellationMessage::FocusRemoteBrowsingContext(..)
-            | ScriptToConstellationMessage::ForwardKeyboardScroll(..) => Some(source),
+            | ScriptToConstellationMessage::ForwardKeyboardScroll(..)
+            | ScriptToConstellationMessage::LoginField(_)
+            | ScriptToConstellationMessage::LoginSent(_) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
             _ => None,
         };
@@ -977,6 +980,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     "the address is too long for the history",
                 )
             },
+            ScriptToConstellationMessage::LoginSent(login) => {
+                ensure(logins::can_be_saved(login), "nobody has such a login")
+            },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, _) => {
                 ensure(owns(*pipeline_id), OTHER_PAGE)
             },
@@ -1081,6 +1087,54 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             })
         };
         self.get_activity(page.id) == DocumentActivity::FullyActive || arrives()
+    }
+
+    /// The page only says that it has a field. Whose it is comes from here.
+    pub(super) fn handle_login_field(&mut self, page: PipelineId, fill: GenericCallback<Login>) {
+        if let Some((tab, origins)) = self.origins_for_login(page) {
+            logins::show(
+                tab,
+                Field {
+                    page,
+                    origins,
+                    fill,
+                },
+            );
+        }
+    }
+
+    pub(super) fn handle_login_sent(&mut self, page: PipelineId, login: Login) {
+        let Some(pipeline) = self.pipelines.get(&page) else {
+            return;
+        };
+        let process = pipeline.event_loop.id();
+        // Nobody sends a login without a click or the Enter key.
+        if self.person_input.has_chosen(process, Instant::now()) {
+            if let Some((tab, origins)) = self.origins_for_login(page) {
+                logins::sent(tab, Sent { origins, login });
+            }
+        }
+    }
+
+    /// The tab, and the origins of its main page, of all frames on the way down, and of the page
+    /// itself. None if they aren't all of one website. The person can't see where a frame is from,
+    /// and one of another website could take the place of the field that they mean.
+    fn origins_for_login(&self, page: PipelineId) -> Option<(WebViewId, Vec<String>)> {
+        let own = self.pipelines.get(&page)?;
+        let website = |origin: &ImmutableOrigin| {
+            Some((origin.scheme()?.to_owned(), site_of_origin(origin)?))
+        };
+        let own_website = website(&origin_of_page(own))?;
+        let mut origins = vec![];
+        for page in std::iter::once(own).chain(self.pages_around(page)) {
+            let origin = origin_of_page(page);
+            if website(&origin)? != own_website {
+                return None;
+            }
+            origins.push(origin.ascii_serialization().into_owned());
+        }
+        origins.reverse();
+        Some((own.webview_id, origins))
     }
 
     pub(super) fn handle_title_changed(&mut self, page: PipelineId, title: &str) {

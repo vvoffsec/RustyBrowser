@@ -568,3 +568,63 @@ fn only_the_line_is_drawn_again_while_a_page_loads() {
     assert_eq!(rows(changed, 1.5, 126), 123..126);
     assert!(rows(difference(&[], &[]), 1.0, 84).is_empty());
 }
+
+/// Clicks on everything beside the address, from the left. The address itself does nothing then.
+fn beside_the_address(stage: &mut Stage) -> Vec<Order> {
+    let mut orders = Vec::new();
+    for step in 0..60_u8 {
+        let x = stage.width - 200.0 + 3.0 * f32::from(step);
+        orders.extend(stage.click(pos2(x, 60.0), PointerButton::Primary));
+        stage.view.leave();
+    }
+    orders.dedup();
+    orders
+}
+
+#[test]
+fn logins_have_buttons_while_there_is_something_to_do() {
+    use Order::{FindLogins, SaveLogin};
+    let mut stage = Stage::new("https://example.com/");
+    for width in [400.0, 1000.0] {
+        stage.width = width;
+        for (can_fill, can_save, expected) in [
+            (false, false, &[][..]),
+            (true, false, &[FindLogins]),
+            (false, true, &[SaveLogin]),
+            (true, true, &[FindLogins, SaveLogin]),
+        ] {
+            (stage.shown.can_fill, stage.shown.can_save) = (can_fill, can_save);
+            let texts = stage.settle();
+            assert_eq!(beside_the_address(&mut stage), expected);
+            let has = |name| texts.iter().any(|text| text.text == name);
+            let has_words = width > 500.0;
+            assert_eq!(has("Fill in login"), can_fill && has_words);
+            assert_eq!(has("Save login"), can_save && has_words);
+            if can_fill {
+                let center = stage.view.login_button.center();
+                assert_eq!(stage.click(center, PointerButton::Primary), [FindLogins]);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_site_can_be_read_beside_the_buttons_for_logins() {
+    for address in [
+        "https://example.com/",
+        "http://example.com/",
+        "https://www.shop.example.com/a/long/path",
+    ] {
+        let mut stage = encrypted(address, Connection::Encrypted);
+        (stage.shown.can_fill, stage.shown.can_save) = (true, true);
+        for has_update in [false, true] {
+            stage.shown.has_update = has_update;
+            for width in (400..1000_u16).step_by(10) {
+                stage.width = f32::from(width);
+                let texts = stage.settle();
+                let site = find(&texts, "example.com");
+                assert!(site.clip.contains_rect(site.rect), "{address} at {width}");
+            }
+        }
+    }
+}

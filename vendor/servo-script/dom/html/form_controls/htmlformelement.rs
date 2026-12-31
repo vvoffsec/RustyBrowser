@@ -113,6 +113,8 @@ pub(crate) struct HTMLFormElement {
     current_name_generation: Cell<usize>,
 
     firing_submission_events: Cell<bool>,
+    /// Whether the browser knows the login already, and the page's own code may send the form next.
+    has_sent_login: Cell<bool>,
     rel_list: MutNullableDom<DOMTokenList>,
 
     /// <https://html.spec.whatwg.org/multipage/#planned-navigation>
@@ -143,6 +145,7 @@ impl HTMLFormElement {
             past_names_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             current_name_generation: Cell::new(0),
             firing_submission_events: Cell::new(false),
+            has_sent_login: Cell::new(false),
             rel_list: Default::default(),
             planned_navigation: Default::default(),
             relations: Cell::new(LinkRelations::empty()),
@@ -234,6 +237,16 @@ impl HTMLFormElement {
                         .is_some_and(HTMLButtonElement::is_submit_button)
             })
             .map(|control| control.as_rooted())
+    }
+
+    /// In tree order.
+    pub(super) fn inputs(&self) -> Vec<DomRoot<HTMLInputElement>> {
+        self.controls
+            .borrow()
+            .iter()
+            .filter_map(|control| control.downcast::<HTMLInputElement>())
+            .map(DomRoot::from_ref)
+            .collect()
     }
 
     pub(crate) fn invalidate_default_button(&self, no_gc: &NoGC) {
@@ -811,6 +824,10 @@ impl HTMLFormElement {
                 self.firing_submission_events.set(false);
                 return;
             }
+            // The page's own code often clears the fields, or sends them in its own way.
+            let has_login = HTMLInputElement::send_login(&self.inputs(), None);
+            self.has_sent_login.set(has_login);
+
             // Step 5.5
             // spec calls this "submitterButton" but it doesn't have to be a button,
             // just not be the form itself
@@ -844,10 +861,13 @@ impl HTMLFormElement {
             if event.DefaultPrevented() {
                 return;
             }
+            self.has_sent_login.set(false);
             // Step 5.9
             if self.upcast::<Element>().cannot_navigate() {
                 return;
             }
+        } else if !self.has_sent_login.replace(false) {
+            HTMLInputElement::send_login(&self.inputs(), None);
         }
 
         // Step 7

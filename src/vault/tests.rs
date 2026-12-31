@@ -1,23 +1,25 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 
+use rustybrowser_vault::protocol::Origins;
+
 use super::*;
 
 /// Longer than anything takes that these tests wait for, on any computer.
-const LONG: Duration = Duration::from_secs(120);
+pub const LONG: Duration = Duration::from_secs(120);
 
 /// Lets another thread get to where it waits. If it doesn't in time, the test may miss a mistake,
 /// but it never fails because of that.
 const MOMENT: Duration = Duration::from_millis(200);
 
 /// The other end of the line. The vault ends when this is dropped.
-struct MadeUpVault {
+pub struct MadeUpVault {
     requests: Receiver<Vec<u8>>,
     answers: Sender<Vec<u8>>,
 }
 
 impl MadeUpVault {
-    fn start() -> (&'static Vault, Self) {
+    pub fn start() -> (&'static Vault, Self) {
         let (vault, mut turn) = Vault::new();
         let (to_vault, requests) = channel();
         let (answers, from_vault) = channel();
@@ -30,7 +32,7 @@ impl MadeUpVault {
 
     /// Waits for this request, and doesn't answer it.
     #[track_caller]
-    fn gets(&self, expected: &Request) {
+    pub fn gets(&self, expected: &Request) {
         let request = self.requests.recv_timeout(LONG).expect("no request came");
         let found = decode::<Request>(&request).unwrap();
         // The bytes, because the text form leaves cookies out.
@@ -41,7 +43,7 @@ impl MadeUpVault {
         );
     }
 
-    fn says(&self, answer: &Answer) {
+    pub fn says(&self, answer: &Answer) {
         self.answers.send(encode(answer).unwrap().to_vec()).unwrap();
     }
 
@@ -54,7 +56,7 @@ impl MadeUpVault {
     }
 
     #[track_caller]
-    fn got_nothing_else(&self) {
+    pub fn got_nothing_else(&self) {
         assert!(self.requests.try_recv().is_err(), "there was a request");
     }
 }
@@ -581,4 +583,58 @@ fn the_browser_does_not_end_while_another_thread_saves() {
     other_end.says(&saved(&[]));
     assert!(first.join().unwrap().is_empty());
     second.join().unwrap();
+}
+
+fn find() -> Request {
+    let page = Origins {
+        from_the_tab: vec!["https://example.com".into()],
+    };
+    Request::FindLogins { page, ask: true }
+}
+
+/// A click on the button for logins.
+fn finding(vault: &'static Vault) -> JoinHandle<Option<Answer>> {
+    thread::spawn(move || vault.ask(&find()))
+}
+
+#[test]
+fn nobody_waits_for_the_question_about_a_login() {
+    let (vault, other_end) = MadeUpVault::start();
+    let asking = finding(vault);
+    other_end.gets(&find());
+    assert_eq!(text(&vault.load("example.com", true)), "locked");
+    vault.save(|| panic!("nobody can save them"), |_| ());
+    vault.close();
+    vault.finish();
+    other_end.got_nothing_else();
+    other_end.says(&Answer::Refused(Reason::Declined));
+    let answer = asking.join().unwrap();
+    assert!(matches!(answer, Some(Answer::Refused(Reason::Declined))));
+
+    // What waited is saved, but nobody is asked any more.
+    let saving = saving(vault, vec![change("example.com", Some(b"new"))]);
+    let request = save(&[("example.com", b"new")]);
+    other_end.plays(&[status(true, true), (request, saved(&[]))]);
+    assert!(saving.join().unwrap().is_empty());
+    assert!(vault.ask(&find()).is_none());
+    other_end.got_nothing_else();
+}
+
+/// Such as the one about the new sign-in, which comes at the same time as the offer to save its
+/// login.
+#[test]
+fn a_login_waits_for_the_question_before_it() {
+    let (vault, other_end) = MadeUpVault::start();
+    let page = loading(vault, "example.com");
+    other_end.plays(&[status(true, false), (might("example.com"), YES)]);
+    other_end.gets(&load("example.com"));
+    let asking = finding(vault);
+    thread::sleep(MOMENT);
+    other_end.got_nothing_else();
+    other_end.says(&Answer::SignIn(None));
+    assert_eq!(page.join().unwrap(), "nothing");
+    other_end.gets(&find());
+    drop(other_end);
+    assert!(asking.join().unwrap().is_none());
+    assert!(vault.ask(&find()).is_none());
 }

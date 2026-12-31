@@ -11,6 +11,7 @@ mod input;
 #[path = "../vault/src/window/less_motion.rs"]
 mod less_motion;
 mod lifetime;
+mod logins;
 mod over;
 mod pace;
 mod policy;

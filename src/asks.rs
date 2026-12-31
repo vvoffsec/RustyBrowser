@@ -1,7 +1,9 @@
 //! What pages and servers want from the person, and how the answer gets back to them.
 
+use constellation::logins::Field as LoginField;
 use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
+use rustybrowser_vault::protocol::{ItemId, Offer};
 use servo::{
     AuthenticationRequest, ColorPicker, ContextMenu, ContextMenuAction, ContextMenuItem,
     DeviceIntRect, EmbedderControlId, FilePicker, RgbColor, SelectElement,
@@ -10,6 +12,7 @@ use servo::{
 use url::Url;
 
 use crate::bar::Order;
+use crate::logins;
 use crate::over::{Answer, Color, Field, Line, List, Question, What};
 use crate::shown_text::{self, Address};
 
@@ -37,16 +40,18 @@ enum From {
     Dialog(SimpleDialog),
     SignIn(AuthenticationRequest),
     Folder(FilePicker),
+    /// The field to fill in, and the logins in the order of their keys.
+    Logins(LoginField, Vec<ItemId>),
 }
 
 /// What is left for the browser to do after an answer.
-#[derive(Debug, PartialEq)]
 pub enum Then {
     Nothing,
     /// The page may ask once more.
     MayAskAgain,
     OpenTab(Url),
     Do(Order),
+    FillLogin(LoginField, ItemId),
 }
 
 impl Ask {
@@ -225,6 +230,28 @@ impl Ask {
         }
     }
 
+    /// The logins for the page with this field, below the button for them. The page doesn't know that
+    /// there is a list.
+    pub fn logins(
+        number: u64,
+        page: WebView,
+        field: LoginField,
+        offers: &[Offer],
+        more: bool,
+        button: Rect,
+    ) -> Self {
+        let lines = logins::lines(&field.origins, offers, more);
+        let ids = offers.iter().map(|offer| offer.id).collect();
+        Self {
+            number,
+            page,
+            id: None,
+            asker: None,
+            what: What::List(List::new(lines, Vec::new(), false, button)),
+            from: From::Logins(field, ids),
+        }
+    }
+
     /// Whether the page waits for the answer, so that nothing else can be done in it.
     pub fn is_question(&self) -> bool {
         matches!(self.what, What::Question(_))
@@ -280,8 +307,15 @@ impl Ask {
                 request.authenticate(name, texts.next().unwrap_or_default());
             }
             (From::Folder(picker), _, Answer::Yes) => picker.submit(),
+            (From::Logins(field, ids), _, Answer::Picked(keys)) => {
+                let id = keys.first().and_then(|key| ids.get(*key));
+                return match id {
+                    Some(id) => Then::FillLogin(field, *id),
+                    None => Then::Do(Order::ShowVault),
+                };
+            }
             // Dropping these is a no.
-            (From::SignIn(_) | From::Dialog(_) | From::Folder(_), ..) => {}
+            (From::SignIn(_) | From::Dialog(_) | From::Folder(_) | From::Logins(..), ..) => {}
         }
         Then::Nothing
     }

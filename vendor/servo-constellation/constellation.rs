@@ -195,6 +195,7 @@ use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversal
 use crate::embedder_messages::PersonInput;
 use crate::event_loop::EventLoop;
 use crate::gate::GateMessage;
+use crate::logins;
 use crate::paint_messages::PaintRules;
 use crate::pipeline::Pipeline;
 use crate::page_loads::{
@@ -2259,6 +2260,12 @@ where
                     source_pipeline_id,
                     ScriptToConstellationMessage::GetWebGPUChan(response_sender),
                 ),
+            ScriptToConstellationMessage::LoginField(fill) => {
+                self.handle_login_field(source_pipeline_id, fill);
+            },
+            ScriptToConstellationMessage::LoginSent(login) => {
+                self.handle_login_sent(source_pipeline_id, login);
+            },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, title) => {
                 self.handle_title_changed(pipeline_id, &title);
             },
@@ -3381,6 +3388,7 @@ where
         // Hacked processes can say this about a page that wasn't closed.
         self.pages_changed = true;
 
+        logins::forget_page(pipeline_id);
         pipeline.event_loop.given_loads().forget(pipeline_id);
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
 
@@ -3991,6 +3999,7 @@ where
             .send(ConstellationToEmbedderMsg::WebViewClosed(webview_id));
         connections::show(webview_id, None);
         self.note_shown_page(webview_id);
+        logins::forget_tab(webview_id);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
@@ -6301,6 +6310,12 @@ where
     #[servo_tracing::instrument(skip_all)]
     fn notify_history_changed(&mut self, webview_id: WebViewId) {
         self.note_shown_page(webview_id);
+        // It may be in the history now, where it can still come back from.
+        if let Some(field) = logins::field_in(webview_id)
+            && self.get_activity(field.page) != DocumentActivity::FullyActive
+        {
+            logins::forget_page(field.page);
+        }
         // First, so that the window never has a new address with an old title.
         self.notify_title(webview_id);
 
@@ -7139,6 +7154,7 @@ where
         };
         pipeline.is_closing = true;
         self.pages_changed = true;
+        logins::forget_page(pipeline_id);
 
         // Inform script and paint that this pipeline has exited.
         if !pipeline.send_exit_message_to_script(dbc) {

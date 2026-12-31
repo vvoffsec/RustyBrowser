@@ -19,5 +19,6 @@ pub(crate) mod htmlprogresselement;
 pub(crate) mod htmlselectelement;
 pub(crate) mod htmltextareaelement;
 pub(crate) mod input_type;
+mod login_fields;
 pub(crate) mod text_control;
 pub(crate) mod text_input;
