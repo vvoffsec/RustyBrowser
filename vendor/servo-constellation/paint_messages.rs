@@ -1588,7 +1588,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::display_lists::tests::{build, common, info, plain, push_effect, rect};
 
-    struct NoWaker;
+    pub(crate) struct NoWaker;
 
     impl EventLoopWaker for NoWaker {
         fn clone_box(&self) -> Box<dyn EventLoopWaker> {

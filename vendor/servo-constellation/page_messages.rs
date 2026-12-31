@@ -268,6 +268,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     let _ = sender.send(id);
                 }));
             },
+            GateMessage::Done(done) => drop(done),
             GateMessage::Embedder(event_loop_id, message, later) => {
                 self.handle_embedder_message(event_loop_id, message, later);
             },

@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Select, Sender, bounded, never, unbounded};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, EventLoopWaker, ScriptToEmbedderChan,
+    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, ScriptToEmbedderChan,
 };
 use http::Method;
 use http::header::{
@@ -105,9 +105,15 @@ const FEW_WAITING: usize = 100;
 /// The most classes and ids that a page can ask about at once.
 const MOST_NAMES: usize = 10_000;
 
-/// How many messages of the page code can wait here. Each can keep a file of the browser open. Some
+/// How many frames or ports one message can be about.
+const MOST_LISTED: usize = 10_000;
+
+/// How many messages can wait here in each channel. Each can keep a file of the browser open. Some
 /// take a while, and a process could send them faster than that.
 const MOST_UNREAD: usize = 16;
+
+/// How many can wait in the constellation. It handles those of all processes.
+const MOST_AHEAD: usize = 64;
 
 type Routed<T> = Receiver<Result<T, SendError>>;
 type FromScript = (WebViewId, PipelineId, ScriptToConstellationMessage);
@@ -147,6 +153,8 @@ pub(crate) enum GateMessage {
         PipelineNamespaceRequest,
         Sender<SendAnswer>,
     ),
+    /// The process waits until this is handled or dropped.
+    Done(Sender<()>),
     /// A message for the window. The channel is for the answer if it's refused.
     Embedder(ScriptEventLoopId, EmbedderMsg, Sender<SendAnswer>),
     /// A page wants the person to pick files. This goes on once it's told whether it may.
@@ -166,6 +174,7 @@ impl fmt::Debug for GateMessage {
             Self::Redirect(id, redirect) => write!(formatter, "Redirect({id:?}, {redirect:?})"),
             Self::Moved(id, page, _) => write!(formatter, "Moved({id:?}, {page})"),
             Self::Namespace(id, ..) => write!(formatter, "Namespace({id:?})"),
+            Self::Done(_) => write!(formatter, "Done"),
             Self::Embedder(id, message, _) => {
                 let name: &'static str = message.into();
                 write!(formatter, "Embedder({id:?}, {name})")
@@ -233,17 +242,6 @@ pub(crate) struct RealChannels {
     pub(crate) canvases: Option<GenericSender<ScriptToConstellationMessage>>,
 }
 
-/// The thread of the checkpoint notices messages by itself.
-struct NoWaker;
-
-impl EventLoopWaker for NoWaker {
-    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
-        Box::new(NoWaker)
-    }
-
-    fn wake(&self) {}
-}
-
 /// Starts the checkpoint for a process that belongs to `site`.
 pub(crate) fn start(
     event_loop_id: ScriptEventLoopId,
@@ -251,23 +249,21 @@ pub(crate) fn start(
     given_loads: GivenLoads,
     real: RealChannels,
 ) -> Result<GatedChannels, SendError> {
-    let (script, script_messages) = generic_channel::channel().ok_or(SendError::Disconnected)?;
-    let from_script = read_in_turn(move || script_messages.recv())?;
-    let (namespaces, from_namespaces) = routed()?;
-    let (embedder, from_embedder) = unbounded();
+    let (script, from_script) = read()?;
+    let (namespaces, from_namespaces) = read()?;
+    let (embedder, embedder_messages) = GenericCallback::new_blocking()?;
+    let embedder = for_embedder(embedder)?;
+    let from_embedder = read_in_turn(move || embedder_messages.recv())?;
     let (later, from_constellation) = unbounded();
     let (copies, waiting_copies) = unbounded::<SendAnswer>();
-    let (network, from_network) = routed()?;
-    let (client_storage, from_client_storage) = routed()?;
-    let (indexed_db, from_indexed_db) = routed()?;
-    let (web_storage, from_web_storage) = routed()?;
-    let (cache_storage, from_cache_storage) = routed()?;
-    let (tokens, from_tokens) = routed()?;
+    let (network, from_network) = read()?;
+    let (client_storage, from_client_storage) = read()?;
+    let (indexed_db, from_indexed_db) = read()?;
+    let (web_storage, from_web_storage) = read()?;
+    let (cache_storage, from_cache_storage) = read()?;
+    let (tokens, from_tokens) = read()?;
     let (deliveries, to_page) = unbounded();
     let network_thread = real.resources.core_thread.clone();
-    // This panics if the browser has no files left, and would take all pages along.
-    let embedder = catch_unwind(|| ScriptToEmbedderChan::new(embedder, Box::new(NoWaker)))
-        .map_err(|_| SendError::Disconnected)?;
     let answers = Answers::new(
         site.clone(),
         given_loads.clone(),
@@ -295,6 +291,7 @@ pub(crate) fn start(
         sockets: Arc::default(),
         later,
         copies,
+        ahead: 0,
     };
     let inputs = Inputs {
         from_script,
@@ -326,12 +323,20 @@ pub(crate) fn start(
     })
 }
 
-fn routed<T>() -> Result<(GenericSender<T>, Routed<T>), SendError>
+fn read<T>() -> Result<(GenericSender<T>, Routed<T>), SendError>
 where
     T: for<'de> Deserialize<'de> + Serialize + Send + 'static,
 {
     let (sender, receiver) = generic_channel::channel().ok_or(SendError::Disconnected)?;
-    Ok((sender, receiver.route_preserving_errors()))
+    Ok((sender, read_in_turn(move || receiver.recv())?))
+}
+
+/// Servo only makes this type with a route, which reads without end. Both are written the same way.
+fn for_embedder(callback: GenericCallback<EmbedderMsg>) -> Result<ScriptToEmbedderChan, SendError> {
+    let (sender, receiver) = ipc_channel::ipc::channel()?;
+    sender.send(callback)?;
+    let receiver = receiver.to_opaque().to::<ScriptToEmbedderChan>();
+    receiver.recv().map_err(|_| SendError::Disconnected)
 }
 
 /// Stops reading while too much waits, so that only the process itself has to wait then.
@@ -365,7 +370,7 @@ fn read_in_turn<T: Send + 'static>(
 struct Inputs {
     from_script: Routed<FromScript>,
     from_namespaces: Routed<PipelineNamespaceRequest>,
-    from_embedder: Receiver<EmbedderMsg>,
+    from_embedder: Routed<EmbedderMsg>,
     from_network: Routed<CoreResourceMsg>,
     from_client_storage: Routed<ClientStorageThreadMessage>,
     from_indexed_db: Routed<IndexedDBThreadMsg>,
@@ -409,6 +414,8 @@ struct Gate {
     later: Sender<SendAnswer>,
     /// Leads to a thread that copies messages for several pages.
     copies: Sender<SendAnswer>,
+    /// How many messages went to the constellation since it last said that it's done.
+    ahead: usize,
 }
 
 /// Only the thread of the checkpoint uses this, but some of its work comes from other threads.
@@ -503,16 +510,7 @@ impl Gate {
                 4 => handle!(from_web_storage, web_storage),
                 5 => handle!(from_cache_storage, cache_storage),
                 6 => handle!(from_namespaces, namespace),
-                7 => {
-                    match operation.recv(&inputs.from_embedder) {
-                        Ok(message) => self.embedder(message),
-                        Err(_) => {
-                            inputs.from_embedder = never();
-                            open_channels -= 1;
-                        }
-                    }
-                    Ok(())
-                }
+                7 => handle!(from_embedder, embedder),
                 8 => {
                     if let Ok(send_answer) = operation.recv(&inputs.from_constellation) {
                         send_answer();
@@ -585,6 +583,23 @@ impl Gate {
             let _ = canvases.send(message);
             return Ok(());
         }
+        let listed = match &message {
+            ScriptToConstellationMessage::IFrameSizes(sizes) => sizes.len(),
+            ScriptToConstellationMessage::CompleteMessagePortTransfer(_, ports) => ports.len(),
+            ScriptToConstellationMessage::MessagePortTransferResult(_, ports, failed) => {
+                ports.len() + failed.len()
+            }
+            _ => 0,
+        };
+        if listed > MOST_LISTED {
+            return Err("it lists too much at once");
+        }
+        if let ScriptToConstellationMessage::IFrameSizes(sizes) = &message {
+            let mut seen = HashSet::new();
+            if !sizes.iter().all(|it| seen.insert(it.browsing_context_id)) {
+                return Err("it gives a frame two sizes");
+            }
+        }
         // Only this process has to wait for the search.
         if let ScriptToConstellationMessage::GetHidingStyle(url, names, answer) = message {
             let style = self.hiding_style(tab, pipeline_id, &url, names.as_deref());
@@ -637,7 +652,7 @@ impl Gate {
         }
         // The constellation knows which pages are in which process, so it does the checks. It also
         // knows the tab of each page.
-        let _ = self.real.constellation.send(GateMessage::Script(
+        self.tell_constellation(GateMessage::Script(
             self.event_loop_id,
             pipeline_id,
             message,
@@ -664,7 +679,7 @@ impl Gate {
     }
 
     fn namespace(&mut self, request: PipelineNamespaceRequest) -> Result<(), Refused> {
-        let _ = self.real.constellation.send(GateMessage::Namespace(
+        self.tell_constellation(GateMessage::Namespace(
             self.event_loop_id,
             request,
             self.later.clone(),
@@ -672,13 +687,27 @@ impl Gate {
         Ok(())
     }
 
-    fn embedder(&mut self, message: EmbedderMsg) {
+    fn embedder(&mut self, message: EmbedderMsg) -> Result<(), Refused> {
         // The constellation knows which pages are in which tab, so it does these checks too.
-        let _ = self.real.constellation.send(GateMessage::Embedder(
+        self.tell_constellation(GateMessage::Embedder(
             self.event_loop_id,
             message,
             self.later.clone(),
         ));
+        Ok(())
+    }
+
+    /// Waits now and then until the constellation has handled everything from here, so that the
+    /// messages of one process don't pile up there.
+    fn tell_constellation(&mut self, message: GateMessage) {
+        let _ = self.real.constellation.send(message);
+        self.ahead += 1;
+        if self.ahead == MOST_AHEAD {
+            self.ahead = 0;
+            let (done, is_done) = bounded(1);
+            let _ = self.real.constellation.send(GateMessage::Done(done));
+            let _ = is_done.recv();
+        }
     }
 
     fn check_origin(&self, origin: &ImmutableOrigin) -> Result<(), Refused> {
@@ -925,7 +954,7 @@ impl Gate {
                     }
                 };
                 let ask = GateMessage::PickFiles(process, id, Box::new(go_on));
-                let _ = self.real.constellation.send(ask);
+                self.tell_constellation(ask);
                 return Ok(());
             }
             FileManagerThreadMsg::GetTokenForFile(file, page) => {
@@ -1244,7 +1273,7 @@ impl Gate {
                     request_id,
                     page,
                 };
-                let _ = self.real.constellation.send(GateMessage::Redirect(
+                self.tell_constellation(GateMessage::Redirect(
                     self.event_loop_id,
                     Box::new(redirect),
                 ));
@@ -1270,7 +1299,7 @@ impl Gate {
             return refuse(reason);
         }
         let channel = self.expect_answer(&request, page)?;
-        let _ = self.real.constellation.send(GateMessage::Moved(
+        self.tell_constellation(GateMessage::Moved(
             self.event_loop_id,
             pipeline_id,
             load_data,
@@ -1830,7 +1859,7 @@ mod tests {
         TEST_WEBVIEW_ID,
     };
     use servo_config::prefs::{self, Preferences};
-    use servo_constellation_traits::LoadOrigin;
+    use servo_constellation_traits::{IFrameSizeMsg, LoadOrigin, WindowSizeType};
     use servo_constellation_traits::{NavigationHistoryBehavior, TargetSnapshotParams};
     use servo_url::{Host, MutableOrigin};
     use storage_traits::client_storage::StorageType;
@@ -2783,6 +2812,64 @@ mod tests {
     }
 
     #[test]
+    fn a_process_waits_for_the_constellation() {
+        let between = between();
+        let script = between.page.script.clone();
+        for _ in 0..3 * MOST_AHEAD {
+            let message = ScriptToConstellationMessage::ActivateDocument;
+            script
+                .send((TEST_WEBVIEW_ID, TEST_PIPELINE_ID, message))
+                .unwrap();
+        }
+        let mut read = 0;
+        while read < 3 * MOST_AHEAD {
+            match between.constellation.recv().unwrap() {
+                GateMessage::Done(done) => {
+                    assert_eq!(read % MOST_AHEAD, 0);
+                    thread::sleep(Duration::from_millis(100));
+                    assert!(between.constellation.is_empty());
+                    drop(done);
+                }
+                _ => read += 1,
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_cannot_list_too_much() {
+        let between = between();
+        let mut frames = (1..).map(|index| BrowsingContextId {
+            namespace_id: OWN_NAMESPACE,
+            index: Index::new(index).unwrap(),
+        });
+        let size = |browsing_context_id| IFrameSizeMsg {
+            browsing_context_id,
+            size: Default::default(),
+            type_: WindowSizeType::Resize,
+        };
+        let is_passed_on = |sizes: Vec<_>| {
+            for message in [
+                ScriptToConstellationMessage::IFrameSizes(sizes),
+                ScriptToConstellationMessage::ActivateDocument,
+            ] {
+                let message = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID, message);
+                between.page.script.send(message).unwrap();
+            }
+            let mut is_passed_on = false;
+            while let GateMessage::Script(_, _, ScriptToConstellationMessage::IFrameSizes(_), _) =
+                between.constellation.recv().unwrap()
+            {
+                is_passed_on = true;
+            }
+            is_passed_on
+        };
+        let sizes: Vec<_> = frames.by_ref().take(MOST_LISTED + 1).map(size).collect();
+        assert!(is_passed_on(sizes[1..].to_vec()));
+        assert!(!is_passed_on(sizes.clone()));
+        assert!(!is_passed_on(vec![sizes[0], sizes[0]]));
+    }
+
+    #[test]
     fn the_last_broadcasts_of_a_process_are_still_sent() {
         let between = between();
         let message = ScriptToConstellationMessage::ActivateDocument;
@@ -3711,7 +3798,7 @@ mod tests {
         RUNTIME.call_once(|| std::mem::forget(net::async_runtime::init_async_runtime()));
         let embedder = GenericEmbedderProxy {
             sender: unbounded().0,
-            event_loop_waker: Box::new(NoWaker),
+            event_loop_waker: Box::new(paint_messages::tests::NoWaker),
         };
         FileManager::new(embedder, BlobTokenCommunicator::stub_for_testing())
     }
