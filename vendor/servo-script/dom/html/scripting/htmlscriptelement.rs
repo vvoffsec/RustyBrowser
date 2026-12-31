@@ -15,7 +15,7 @@ use dom_struct::dom_struct;
 use encoding_rs::Encoding;
 use html5ever::{LocalName, Prefix, local_name};
 use js::context::JSContext;
-use js::offthread::compile_to_stencil_offthread;
+use js::offthread::{compile_to_stencil_offthread, has_room_to_compile};
 use js::rust::HandleObject;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::request::{
@@ -27,7 +27,6 @@ use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::{DOMString, TracedDOMString};
 use script_bindings::trace::RootedTraceableBox;
 use servo_base::id::WebViewId;
-use servo_config::pref;
 use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::str::{HTML_SPACE_CHARACTERS, StaticStringVec};
@@ -63,6 +62,7 @@ use crate::dom::performance::performanceresourcetiming::InitiatorType;
 use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::trustedtypes::trustedscripturl::TrustedScriptURL;
 use crate::dom::window::Window;
+use crate::engine::handle::current_js_engine_handle;
 use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
@@ -239,6 +239,9 @@ impl HTMLScriptElement {
         LoadBlocker::terminate(cx, &self.delaying_the_load_event);
     }
 }
+
+/// From this length on, in bytes, a script is compiled beside the page's thread.
+const COMPILE_BESIDE_FROM: usize = 8 * 1024;
 
 /// Supported script types as defined by
 /// <https://html.spec.whatwg.org/multipage/#javascript-mime-type>.
@@ -422,7 +425,11 @@ impl FetchResponseListener for ClassicContext {
 
         let fetch_options = self.fetch_options.clone();
 
-        if pref!(dom_script_asynch) {
+        // A short script is compiled sooner than another thread starts.
+        if source_text.len() >= COMPILE_BESIDE_FROM &&
+            global.unminified_js_dir().is_none() &&
+            has_room_to_compile()
+        {
             let options = fill_compile_options(
                 cx,
                 final_url.as_str(),
@@ -431,15 +438,18 @@ impl FetchResponseListener for ClassicContext {
                 1,
             );
 
-            let src = Arc::new(source_text.to_string());
+            let src = Arc::new(source_text.into_owned());
 
+            // Leaving the page cancels these tasks together with the scripts that wait for them.
             let task_source = global
                 .task_manager()
-                .dom_manipulation_task_source()
+                .networking_task_source()
                 .to_sendable();
 
             let trusted = self.elem.clone();
 
+            // Keeps the engine until the other thread is done with it.
+            let engine = current_js_engine_handle();
             let _offthread_token = compile_to_stencil_offthread(options.ptr, src, move |result| {
                 task_source.queue(task!(instantiate_stencil: move |cx| {
                     let script_element = trusted.root();
@@ -456,6 +466,7 @@ impl FetchResponseListener for ClassicContext {
                     *script_element.result.borrow_mut() = Some(Ok(load.into()));
                     script_element.finish_fetching_a_script(cx, self.kind);
                 }));
+                drop(engine);
 
                 None
             });

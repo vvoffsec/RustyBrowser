@@ -14,6 +14,7 @@ use crate::rust::{transform_str_to_source_text, OwningCompileOptionsWrapper, Ste
 
 use std::mem::MaybeUninit;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
@@ -26,6 +27,31 @@ use std::thread::{self, JoinHandle};
 ///
 /// <https://searchfox.org/mozilla-central/rev/cb5faf5dd5176494302068c553da97b4d08aa339/xpcom/threads/TaskController.cpp#43>
 const STACK_SIZE: usize = 2048 * 1024 - 2 * 4096;
+
+/// A page can have any number of scripts.
+const MOST_COMPILING: usize = 16;
+
+static COMPILING: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether a script can have a thread of its own. Otherwise the page has to compile it itself.
+pub fn has_room_to_compile() -> bool {
+    COMPILING.load(Ordering::Relaxed) < MOST_COMPILING
+}
+
+struct Compiling;
+
+impl Compiling {
+    fn new() -> Self {
+        COMPILING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Compiling {
+    fn drop(&mut self) {
+        COMPILING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct FrontendContext(*mut RawFrontendContext);
 
@@ -103,6 +129,7 @@ pub fn compile_to_stencil_offthread<F>(
 where
     F: FnOnce(CompilationResult) -> Option<CompilationResult> + Send + 'static,
 {
+    let compiling = Compiling::new();
     let fc = FrontendContext::new(None);
     let options = OwningCompileOptionsWrapper::new_for_fc(&fc, options);
     OffThreadToken(
@@ -110,6 +137,7 @@ where
             .name("OffThread Compile".to_string())
             .stack_size(STACK_SIZE)
             .spawn(move || {
+                let _compiling = compiling;
                 fc.set_stack_quota(STACK_SIZE);
 
                 let mut source = transform_str_to_source_text(&source);

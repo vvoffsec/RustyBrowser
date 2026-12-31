@@ -13392,6 +13392,116 @@ fn files_can_be_dropped_on_pages() {
     });
 }
 
+/// Pages are left while their long scripts are being compiled.
+#[test]
+#[ignore = "opens a browser window"]
+fn long_scripts_of_a_page_that_is_left_never_come() {
+    let large = format!(
+        "parent.postMessage('ran', '*'); if (self.never) {{ {} }}",
+        "x = x * 3 + 1; ".repeat(100_000)
+    );
+    let html = "Content-Type: text/html";
+    let pages = Box::leak(Box::new([
+        (
+            "/",
+            html,
+            r#"<!DOCTYPE html><body><script>SAY
+                let ran = 0;
+                onmessage = () => ran++;
+                const visit = kind => new Promise(done => {
+                    const frame = document.createElement("iframe");
+                    frame.src = "/" + kind;
+                    frame.onload = () => { frame.remove(); done(); };
+                    document.body.append(frame);
+                });
+                onload = async () => {
+                    for (const kind of ["now", "async", "defer"]) {
+                        await visit(kind);
+                        const before = ran;
+                        // Somewhere in between, the script has come and isn't compiled yet.
+                        for (let time = 0; time < 200; time += 10) {
+                            const frame = document.createElement("iframe");
+                            frame.src = "/" + kind;
+                            document.body.append(frame);
+                            setTimeout(() => {
+                                if (time % 20) frame.contentWindow.stop();
+                                else frame.contentWindow.location = "about:blank";
+                            }, time);
+                        }
+                        await wait(1500);
+                        document.querySelectorAll("iframe").forEach(frame => frame.remove());
+                        await say(`${kind}-${before > 0}`);
+                    }
+                    say("end");
+                };</script>"#,
+        ),
+        ("/now", html, "<script src=/large></script>"),
+        ("/async", html, "<script src=/large async></script>"),
+        ("/defer", html, "<script src=/large defer></script>"),
+        (
+            "/large",
+            "Content-Type: text/javascript",
+            Box::leak(large.into_boxed_str()),
+        ),
+    ]));
+    assert_eq!(
+        say_in_order("left-scripts", pages),
+        ["now-true", "async-true", "defer-true"]
+    );
+}
+
+/// Long scripts are compiled beside the page, and still run in their order. This is also right
+/// when the page compiles them itself.
+#[test]
+#[ignore = "opens a browser window"]
+fn long_scripts_run_in_their_order() {
+    let long = |script: &str| -> &'static str {
+        Box::leak(format!("{script}\n/*{}*/", " long ".repeat(20_000)).into_boxed_str())
+    };
+    let script = "Content-Type: text/javascript";
+    let pages = Box::leak(Box::new([
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<!DOCTYPE html><script>SAY
+                onerror = (text, url, line) => say(`${text.includes("expected expression") ? "syntax" : text}-line-${line}`);
+                onload = () => { say("load"); say("end"); };</script>
+                <script src="/deferred" defer></script>
+                <script src="/first"></script>
+                <script>say(`inline-after-${first}`);</script>
+                <script src="/wrong"></script>
+                <script src="FAR/wrong"></script>
+                <script src="/last"></script><p>"#,
+        ),
+        (
+            "/deferred",
+            script,
+            long("say(`deferred-after-${last}-${!!document.querySelector('p')}`);"),
+        ),
+        (
+            "/first",
+            script,
+            long("let first = 1; say(`first-${document.currentScript.src.slice(-5)}`);"),
+        ),
+        ("/wrong", script, long("say('never');\nlet = ;")),
+        (
+            "/last",
+            script,
+            long("let last = 2; say(`last-${document.querySelector('p')}`);"),
+        ),
+    ]));
+    let expected = [
+        "first-first",
+        "inline-after-1",
+        "syntax-line-2",
+        "Script%20error.-line-0",
+        "last-null",
+        "deferred-after-2-true",
+        "load",
+    ];
+    assert_eq!(say_in_order("long-scripts", pages), expected);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {
