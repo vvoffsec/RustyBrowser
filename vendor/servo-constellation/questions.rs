@@ -2,27 +2,139 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Where the person has answered a dialog of a page. The answer itself goes from the window straight
-//! to the page.
+//! Which pages ask the person something, and where the person has answered. Questions and new
+//! addresses reach the window on different ways, so a question can arrive when the next page is
+//! there already. The window has to look here first, so that it never asks in the name of another
+//! page.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use servo_base::id::WebViewId;
+use embedder_traits::EmbedderControlId;
+use servo_base::id::{PipelineId, WebViewId};
+use servo_url::ServoUrl;
 
-static ANSWERED: Mutex<BTreeSet<WebViewId>> = Mutex::new(BTreeSet::new());
+#[derive(Clone, Debug)]
+pub struct Asker {
+    /// The main page of the tab. The asker is this page, or one of its frames.
+    pub(crate) main_page: PipelineId,
+    /// Where the asker comes from. None for a frame without an origin of its own.
+    pub address: Option<ServoUrl>,
+}
 
-fn tabs() -> MutexGuard<'static, BTreeSet<WebViewId>> {
-    ANSWERED.lock().unwrap_or_else(PoisonError::into_inner)
+struct Questions {
+    /// The page in this tab may ask once more.
+    answered: BTreeSet<WebViewId>,
+    shown: BTreeMap<WebViewId, PipelineId>,
+    /// What is on its way to the window.
+    asked: Vec<(EmbedderControlId, Asker)>,
+    /// The tabs whose page wants the whole screen.
+    filling: BTreeSet<WebViewId>,
+}
+
+static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
+    answered: BTreeSet::new(),
+    shown: BTreeMap::new(),
+    asked: Vec::new(),
+    filling: BTreeSet::new(),
+});
+
+fn questions() -> MutexGuard<'static, Questions> {
+    QUESTIONS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The page in this tab may ask once more, because a person has answered its last question. Say so
 /// before the page gets the answer. Without it, the page has to wait until the person does something
 /// in it.
 pub fn answered(tab: WebViewId) {
-    tabs().insert(tab);
+    questions().answered.insert(tab);
 }
 
 pub(crate) fn take_answer(tab: WebViewId) -> bool {
-    tabs().remove(&tab)
+    questions().answered.remove(&tab)
+}
+
+/// Who wants to show this. None if that page was left, so nothing may be shown. Each one can only be
+/// looked up once.
+pub fn take_asker(id: EmbedderControlId) -> Option<Asker> {
+    let asked = &mut questions().asked;
+    let place = asked.iter().position(|(asked, _)| *asked == id)?;
+    Some(asked.swap_remove(place).1)
+}
+
+/// Whether the tab still shows the page that asked.
+pub fn is_shown(tab: WebViewId, asker: &Asker) -> bool {
+    questions().shown.get(&tab) == Some(&asker.main_page)
+}
+
+/// Whether the page that is shown in this tab has asked for the whole screen.
+pub fn take_filling(tab: WebViewId) -> bool {
+    questions().filling.remove(&tab)
+}
+
+pub(crate) fn ask(id: EmbedderControlId, asker: Asker) {
+    questions().asked.push((id, asker));
+}
+
+pub(crate) fn fill(tab: WebViewId) {
+    questions().filling.insert(tab);
+}
+
+/// The tab shows this page now, or none any more. Returns the page before it if that's another one,
+/// whose questions are forgotten.
+pub(crate) fn show(tab: WebViewId, main_page: Option<PipelineId>) -> Option<PipelineId> {
+    let questions = &mut *questions();
+    let last = match main_page {
+        Some(page) => questions.shown.insert(tab, page),
+        None => questions.shown.remove(&tab),
+    };
+    let last = last.filter(|last| Some(*last) != main_page)?;
+    questions.answered.remove(&tab);
+    questions.asked.retain(|(id, _)| id.webview_id != tab);
+    questions.filling.remove(&tab);
+    Some(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::Epoch;
+    use servo_base::id::{Index, TEST_NAMESPACE, TEST_PIPELINE_ID};
+
+    use super::*;
+
+    #[test]
+    fn a_page_that_was_left_asks_nothing() {
+        // Other tests use the usual one at the same time.
+        let tab = WebViewId::mock_for_testing(servo_base::id::BrowsingContextId {
+            namespace_id: TEST_NAMESPACE,
+            index: Index::new(77).unwrap(),
+        });
+        let next_page = PipelineId {
+            namespace_id: TEST_NAMESPACE,
+            index: Index::new(78).unwrap(),
+        };
+        let id = |number| EmbedderControlId {
+            webview_id: tab,
+            pipeline_id: TEST_PIPELINE_ID,
+            index: Epoch(number),
+        };
+        let asker = Asker {
+            main_page: TEST_PIPELINE_ID,
+            address: None,
+        };
+        assert_eq!(show(tab, Some(TEST_PIPELINE_ID)), None);
+        for number in 0..2 {
+            ask(id(number), asker.clone());
+        }
+        fill(tab);
+        let taken = take_asker(id(0)).unwrap();
+        assert!(is_shown(tab, &taken));
+        assert!(take_asker(id(0)).is_none());
+        assert_eq!(show(tab, Some(TEST_PIPELINE_ID)), None);
+        assert_eq!(show(tab, Some(next_page)), Some(TEST_PIPELINE_ID));
+        assert!(!is_shown(tab, &taken));
+        assert!(take_asker(id(1)).is_none());
+        assert!(!take_filling(tab));
+        assert_eq!(show(tab, None), Some(next_page));
+    }
 }

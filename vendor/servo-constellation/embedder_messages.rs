@@ -22,6 +22,7 @@ use crate::questions;
 type Refused = &'static str;
 
 const OTHER_TAB: Refused = "it's about a tab without a page of the process";
+const NOT_SHOWN: Refused = "the page isn't shown";
 const NOT_MAIN_PAGE: Refused = "only the main page of the tab may send it";
 const OTHER_PAGE: Refused = "it's about a page in another process";
 const NOT_ASKED: Refused = "the person didn't press the keys for it";
@@ -33,9 +34,15 @@ const CLIPBOARD_TIME: Duration = Duration::from_secs(5);
 pub(crate) trait Pages {
     /// The tab that a page of the process is in. None for pages of other processes.
     fn tab_of(&self, page: PipelineId) -> Option<WebViewId>;
+    /// Also counts pages that were left, or are still loading.
     fn has_page_in(&self, tab: WebViewId) -> bool;
+    /// Whether the tab shows a page of the process now, also in a frame.
+    fn shows_page_in(&self, tab: WebViewId) -> bool;
     /// The page of the process that fills the tab, instead of being in a frame.
     fn main_page(&self, tab: WebViewId) -> Option<MainPage>;
+    /// The main page around a page of the process, or that page itself. None if it was left, and for
+    /// frames that still load.
+    fn main_page_of(&self, page: PipelineId) -> Option<MainPage>;
 }
 
 pub(crate) enum MainPage {
@@ -137,6 +144,13 @@ impl PersonInput {
         let has_chosen = self.has_chosen(process, now);
         self.choices.remove(&process);
         has_chosen
+    }
+
+    /// The person left a page of this process, and means the next one from now on.
+    pub(crate) fn left(&mut self, process: ScriptEventLoopId) {
+        self.presses.remove(&process);
+        self.menu_presses.remove(&process);
+        self.may_ask.remove(&process);
     }
 
     /// Each press is good for opening one thing over the page or beside it: a list, a window for
@@ -296,23 +310,27 @@ pub(crate) fn check(
     input: &mut PersonInput,
     now: Instant,
 ) -> Result<Decision, Refused> {
-    let has_page_in = |tab| pages.has_page_in(tab).then_some(()).ok_or(OTHER_TAB);
+    let shows_page_in = |tab| pages.shows_page_in(tab).then_some(()).ok_or(NOT_SHOWN);
     let main_page = |tab| match pages.main_page(tab) {
         Some(MainPage::Shown(_)) => Ok(Decision::Pass),
         Some(MainPage::Loading(page)) => Ok(Decision::WaitFor(page)),
         None => Err(NOT_MAIN_PAGE),
     };
 
+    let main_page_of = |id: &EmbedderControlId| pages.main_page_of(id.pipeline_id).ok_or(NOT_SHOWN);
+
     match message {
         EmbedderMsg::Status(tab, _)
         | EmbedderMsg::SetCursor(tab, _)
-        | EmbedderMsg::NotifyFullscreenStateChanged(tab, false)
-        | EmbedderMsg::ShowConsoleApiMessage(Some(tab), ..) => has_page_in(*tab)?,
+        | EmbedderMsg::NotifyFullscreenStateChanged(tab, false) => shows_page_in(*tab)?,
         EmbedderMsg::NotifyFullscreenStateChanged(tab, true) => {
-            has_page_in(*tab)?;
+            shows_page_in(*tab)?;
             if !input.take_press(from, now) {
                 return Err(NOT_ASKED);
             }
+        }
+        EmbedderMsg::ShowConsoleApiMessage(Some(tab), ..) => {
+            pages.has_page_in(*tab).then_some(()).ok_or(OTHER_TAB)?
         }
         // Some kinds of workers don't know their tab.
         EmbedderMsg::ShowConsoleApiMessage(None, ..) => {}
@@ -322,13 +340,13 @@ pub(crate) fn check(
         }
 
         EmbedderMsg::GetClipboardText(tab, _) => {
-            has_page_in(*tab)?;
+            shows_page_in(*tab)?;
             if !input.take_paste(from, now) {
                 return Err(NOT_ASKED);
             }
         }
         EmbedderMsg::SetClipboardText(tab, _) | EmbedderMsg::ClearClipboard(tab) => {
-            has_page_in(*tab)?;
+            shows_page_in(*tab)?;
             if !input.may_copy(from, now) {
                 return Err(NOT_ASKED);
             }
@@ -342,6 +360,9 @@ pub(crate) fn check(
             is_own_control(id, pages)?;
             if place.pipeline_id != id.pipeline_id {
                 return Err(OTHER_PAGE);
+            }
+            if let MainPage::Loading(page) = main_page_of(id)? {
+                return Ok(Decision::WaitFor(page));
             }
             let is_wanted = match control {
                 EmbedderControlRequest::SelectElement(_)
@@ -366,9 +387,12 @@ pub(crate) fn check(
             if id.webview_id != *tab {
                 return Err(OTHER_TAB);
             }
-            match pages.main_page(*tab).ok_or(NOT_MAIN_PAGE)? {
+            match main_page_of(id)? {
                 MainPage::Loading(page) => return Ok(Decision::WaitFor(page)),
                 MainPage::Shown(page) => {
+                    if !matches!(pages.main_page(*tab), Some(MainPage::Shown(_))) {
+                        return Err(NOT_MAIN_PAGE);
+                    }
                     if !input.take_question(from, *tab, page) {
                         return Err(NOT_ASKED);
                     }
@@ -417,6 +441,9 @@ pub(crate) fn may_pick_files(
     now: Instant,
 ) -> Result<(), Refused> {
     is_own_control(id, pages)?;
+    if !matches!(pages.main_page_of(id.pipeline_id), Some(MainPage::Shown(_))) {
+        return Err(NOT_SHOWN);
+    }
     let is_wanted = input.take_press(from, now);
     is_wanted.then_some(()).ok_or(NOT_ASKED)
 }
@@ -466,15 +493,26 @@ mod tests {
     /// A process with one page, in the tab [`TEST_WEBVIEW_ID`].
     struct OnePage {
         main_page: Option<fn() -> MainPage>,
+        is_left: bool,
     }
 
     const MAIN: OnePage = OnePage {
         main_page: Some(|| MainPage::Shown(TEST_PIPELINE_ID)),
+        is_left: false,
     };
     const LOADING: OnePage = OnePage {
         main_page: Some(|| MainPage::Loading(TEST_PIPELINE_ID)),
+        is_left: false,
     };
-    const FRAME: OnePage = OnePage { main_page: None };
+    const FRAME: OnePage = OnePage {
+        main_page: None,
+        is_left: false,
+    };
+    /// The page is only in the history. The tab shows another one of the same process.
+    const LEFT: OnePage = OnePage {
+        main_page: Some(|| MainPage::Shown(other_page())),
+        is_left: true,
+    };
 
     impl Pages for OnePage {
         fn tab_of(&self, page: PipelineId) -> Option<WebViewId> {
@@ -483,6 +521,19 @@ mod tests {
 
         fn has_page_in(&self, tab: WebViewId) -> bool {
             tab == TEST_WEBVIEW_ID
+        }
+
+        fn shows_page_in(&self, tab: WebViewId) -> bool {
+            tab == TEST_WEBVIEW_ID && !self.is_left
+        }
+
+        fn main_page_of(&self, page: PipelineId) -> Option<MainPage> {
+            let is_there = self.tab_of(page).is_some() && !self.is_left;
+            // The page of another process is around a frame.
+            is_there.then(|| {
+                let main_page = self.main_page.map(|page| page());
+                main_page.unwrap_or(MainPage::Shown(other_page()))
+            })
         }
 
         fn main_page(&self, tab: WebViewId) -> Option<MainPage> {
@@ -580,8 +631,8 @@ mod tests {
         ];
         for message in messages {
             assert_eq!(decide(&FRAME, message(TEST_WEBVIEW_ID)), Ok(Decision::Pass));
-            assert_eq!(decide(&FRAME, message(other_tab())), Err(OTHER_TAB));
-            assert_eq!(decide(&MAIN, message(other_tab())), Err(OTHER_TAB));
+            assert_eq!(decide(&FRAME, message(other_tab())), Err(NOT_SHOWN));
+            assert_eq!(decide(&MAIN, message(other_tab())), Err(NOT_SHOWN));
         }
     }
 
@@ -705,6 +756,42 @@ mod tests {
         input.sent(process, tab, &mouse_down(MouseButton::Secondary), start);
         assert!(try_to(&mut input, right_menu(), start));
         assert!(!try_to(&mut input, right_menu(), start));
+    }
+
+    #[test]
+    fn a_page_that_was_left_asks_for_nothing() {
+        let process = ScriptEventLoopId::new();
+        let now = Instant::now();
+        let tab = TEST_WEBVIEW_ID;
+        let text = "text".to_owned();
+        let tooltip = || EmbedderControlRequest::Tooltip(TooltipRequest { text: text.clone() });
+        let messages: [&dyn Fn() -> EmbedderMsg; 6] = [
+            &|| alert(tab, TEST_PIPELINE_ID),
+            &|| show(TEST_PIPELINE_ID, color()),
+            &|| show(TEST_PIPELINE_ID, tooltip()),
+            &|| EmbedderMsg::NotifyFullscreenStateChanged(tab, true),
+            &|| EmbedderMsg::NotifyFullscreenStateChanged(tab, false),
+            &|| EmbedderMsg::Status(tab, None),
+        ];
+        let pressed = || {
+            let mut input = PersonInput::default();
+            input.sent(process, tab, &mouse_down(MouseButton::Primary), now);
+            input
+        };
+        for message in messages {
+            let decide =
+                |pages, input: &mut PersonInput| check(process, &mut message(), pages, input, now);
+            assert_eq!(decide(&MAIN, &mut pressed()), Ok(Decision::Pass));
+            assert!(decide(&LEFT, &mut pressed()).is_err());
+        }
+        let id = control(tab, TEST_PIPELINE_ID);
+        assert!(may_pick_files(process, &id, &MAIN, &mut pressed(), now).is_ok());
+        assert!(may_pick_files(process, &id, &LEFT, &mut pressed(), now).is_err());
+
+        // What was pressed in it doesn't count for the next page.
+        let mut input = pressed();
+        input.left(process);
+        assert!(may_pick_files(process, &id, &MAIN, &mut input, now).is_err());
     }
 
     #[test]

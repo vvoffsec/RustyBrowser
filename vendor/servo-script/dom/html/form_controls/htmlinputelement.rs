@@ -2422,7 +2422,7 @@ impl HTMLInputElement {
         // Step 1. If element's relevant global object does not have transient activation,
         // then return.
         let window = self.owner_window();
-        if !window.has_transient_activation() {
+        if !window.has_transient_activation() || !self.owner_document().is_fully_active() {
             return;
         }
 

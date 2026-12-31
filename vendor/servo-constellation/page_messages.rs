@@ -13,8 +13,8 @@ use std::time::Instant;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::{
-    EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, JavaScriptEvaluationError,
-    NewWebViewDetails, Theme,
+    EmbedderControlId, EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg,
+    JavaScriptEvaluationError, NewWebViewDetails, SimpleDialogRequest, Theme,
 };
 use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
@@ -35,7 +35,7 @@ use servo_constellation_traits::{
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
-use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot};
+use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 
 use super::{Constellation, NeedsToReload, SessionHistoryChange, is_page_sandboxed};
 use crate::blob_tokens;
@@ -51,6 +51,7 @@ use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rule
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
 use crate::posted_data;
+use crate::questions::{self, Asker};
 use crate::site::{Site, is_blank_or_srcdoc};
 
 /// The same limit as for redirects within a site.
@@ -131,6 +132,26 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Pages for Pages
         self.constellation.pipelines.values().any(|pipeline| {
             pipeline.webview_id == tab && pipeline.event_loop.id() == self.process
         })
+    }
+
+    fn shows_page_in(&self, tab: WebViewId) -> bool {
+        self.constellation
+            .fully_active_browsing_contexts_iter(tab)
+            .any(|context| self.tab_of(context.pipeline_id).is_some())
+    }
+
+    fn main_page_of(&self, page: PipelineId) -> Option<MainPage> {
+        let tab = self.tab_of(page)?;
+        let constellation = self.constellation;
+        let (main_page, is_shown) = constellation.main_page_around(page)?;
+        if is_shown {
+            return Some(MainPage::Shown(main_page));
+        }
+        let changes = &constellation.webviews.get(&tab)?.pending_changes;
+        changes
+            .iter()
+            .any(|change| change.new_pipeline_id == main_page)
+            .then_some(MainPage::Loading(main_page))
     }
 
     fn main_page(&self, tab: WebViewId) -> Option<MainPage> {
@@ -253,6 +274,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 let may = self.check_input(event_loop_id, |pages, input, now| {
                     embedder_messages::may_pick_files(event_loop_id, &id, pages, input, now)
                 });
+                if may.is_ok() {
+                    self.note_asker(id);
+                }
                 if let Err(reason) = may {
                     warn!("A page process may not let the person pick files: {reason}");
                 }
@@ -321,6 +345,50 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         result
     }
 
+    /// The main page around a page, or that page itself, and whether the tab shows it. None if a
+    /// frame on the way there shows something else by now.
+    fn main_page_around(&self, mut page: PipelineId) -> Option<(PipelineId, bool)> {
+        loop {
+            let frame = self.pipelines.get(&page)?.browsing_context_id;
+            // The first page of a new tab is in none yet.
+            let context = self.browsing_contexts.get(&frame);
+            let is_shown = context.is_some_and(|context| context.pipeline_id == page);
+            match context.and_then(|context| context.parent_pipeline_id) {
+                Some(parent) if is_shown => page = parent,
+                Some(_) => return None,
+                None => return Some((page, is_shown)),
+            }
+        }
+    }
+
+    /// Tells the window who asks, before the question arrives there.
+    fn note_asker(&self, id: EmbedderControlId) {
+        let Some((main_page, _)) = self.main_page_around(id.pipeline_id) else {
+            return;
+        };
+        let Some(page) = self.pipelines.get(&id.pipeline_id) else {
+            return;
+        };
+        let address = if id.pipeline_id == main_page {
+            // As in the address bar.
+            Some(page.url.clone())
+        } else {
+            let origin = origin_of_page(page);
+            let address = origin.is_tuple().then(|| origin.ascii_serialization());
+            address.and_then(|address| ServoUrl::parse(&address).ok())
+        };
+        questions::ask(id, Asker { main_page, address });
+    }
+
+    /// Has to be called before the window hears of a new page in the tab.
+    pub(super) fn note_shown_page(&mut self, tab: WebViewId) {
+        let shown = self.browsing_contexts.get(&BrowsingContextId::from(tab));
+        let last = questions::show(tab, shown.map(|context| context.pipeline_id));
+        if let Some(last) = last.and_then(|last| self.pipelines.get(&last)) {
+            self.person_input.left(last.event_loop.id());
+        }
+    }
+
     fn handle_embedder_message(
         &mut self,
         process: ScriptEventLoopId,
@@ -332,7 +400,20 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         });
 
         let reason = match decision {
-            Ok(Decision::Pass) => return self.embedder_proxy.send(message),
+            Ok(Decision::Pass) => {
+                match &message {
+                    EmbedderMsg::ShowEmbedderControl(id, ..)
+                    | EmbedderMsg::ShowSimpleDialog(
+                        _,
+                        SimpleDialogRequest::Alert { id, .. }
+                        | SimpleDialogRequest::Confirm { id, .. }
+                        | SimpleDialogRequest::Prompt { id, .. },
+                    ) => self.note_asker(*id),
+                    EmbedderMsg::NotifyFullscreenStateChanged(tab, true) => questions::fill(*tab),
+                    _ => {}
+                }
+                return self.embedder_proxy.send(message);
+            }
             Ok(Decision::WaitFor(page)) => {
                 let waiting = self.early_messages.iter().filter(|early| early.page == page);
                 if waiting.count() < MOST_EARLY_MESSAGES {
@@ -446,8 +527,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             load_data,
             opener_webview_id,
             opener_pipeline_id,
+            noopener,
             response_sender,
         } = request;
+        let sandbox = load_data.creation_sandboxing_flag_set;
         let refuse = |reason| {
             warn!("No new tab for a page: {reason}");
             let _ = response_sender.send(None);
@@ -456,9 +539,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             return refuse("it has closed");
         };
         let (event_loop, opener_frame) = (opener.event_loop.clone(), opener.browsing_context_id);
-        let Some(group) = self.browsing_context_group_for_webview_id(&opener_webview_id) else {
+        let Some(mut group) = self.browsing_context_group_for_webview_id(&opener_webview_id) else {
             return refuse("its tab has closed");
         };
+        if noopener {
+            // The tabs know nothing of each other, so the next page gets a process of its own.
+            group = Default::default();
+        }
         let Some(frame) = self.browsing_contexts.get(&opener_frame) else {
             return refuse("its frame has closed");
         };
@@ -494,14 +581,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             pipeline_id,
             browsing_context_id,
             webview_id,
-            Some(opener_frame),
+            (!noopener).then_some(opener_frame),
             event_loop,
             self.paint_proxy.clone(),
             false,
             load_data,
         );
-        self.claims
-            .tab_opened(event_loop_id, opener_webview_id, webview_id);
+        if !noopener {
+            self.claims
+                .tab_opened(event_loop_id, opener_webview_id, webview_id);
+        }
         self.pipelines.insert(pipeline_id, pipeline);
         let mut webview = ConstellationWebView::new(
             webview_id,
@@ -509,6 +598,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             browsing_context_id,
             user_content_manager_id,
         );
+        webview.sandbox = sandbox;
         // The page has taken it over too.
         let theme = self.webviews.get(&opener_webview_id);
         webview.set_theme(theme.map_or(Theme::Light, |opener| opener.theme()));
@@ -524,6 +614,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             upgrades,
         );
         self.set_frame_tree_for_webview(webview_id);
+        self.note_shown_page(webview_id);
         let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
             new_webview_id: webview_id,
             new_pipeline_id: pipeline_id,
@@ -635,10 +726,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 self.sandboxing_flags(parent.id)
             },
             Some(parent) => self.sandboxing_flags(parent.id) | self.sandboxing_flags(page),
-            // A tab doesn't keep the flags of its last page.
-            None if pipeline.browsing_context_id == pipeline.webview_id => {
-                SandboxingFlagSet::empty()
-            },
+            // A tab doesn't keep the flags of its last page, only those that it was opened with.
+            None if pipeline.browsing_context_id == pipeline.webview_id => self
+                .webviews
+                .get(&pipeline.webview_id)
+                .map_or(SandboxingFlagSet::empty(), |webview| webview.sandbox),
             None => self.sandboxing_flags(page),
         }
     }
@@ -767,7 +859,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     self.get_activity(opener) == DocumentActivity::FullyActive,
                     "its page isn't shown any more",
                 )?;
-                // Nothing here would remember later that the pages in the new tab need the flags too.
+                // This is about frames. The rules of a page itself come with the load, for the tab.
                 let kept_in = SandboxingFlagSet::SANDBOXED_AUXILIARY_NAVIGATION_BROWSING_CONTEXT_FLAG
                     | SandboxingFlagSet::SANDBOX_PROPOGATES_TO_AUXILIARY_BROWSING_CONTEXTS_FLAG;
                 ensure(

@@ -360,10 +360,12 @@ impl WindowProxy {
             sandboxing_flag_set,
         );
         load_data.is_initial_about_blank = true;
+        load_data.policy_container = Some(window.as_global_scope().policy_container());
         let load_info = AuxiliaryWebViewCreationRequest {
             load_data: load_data.clone(),
             opener_webview_id: window.webview_id(),
             opener_pipeline_id: self.currently_active.get().unwrap(),
+            noopener,
             response_sender,
         };
         let constellation_msg = ScriptToConstellationMessage::CreateAuxiliaryWebView(load_info);
@@ -606,10 +608,6 @@ impl WindowProxy {
             //
             // This happened in the constellation as part of creating the auxiliary browsing context.
             if !url_record.matches_about_blank() {
-                // Propagate CSP list and about-base-url from opener to new document
-                let csp_list = source_document.get_csp_list().clone();
-                target_document.set_csp_list(csp_list);
-
                 // Step 15.5 Otherwise, navigate targetNavigable to urlRecord using sourceDocument,
                 // with referrerPolicy set to referrerPolicy and exceptionsEnabled set to true.
                 // FIXME: exceptionsEnabled not used.

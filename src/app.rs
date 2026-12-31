@@ -11,6 +11,7 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use constellation::connections::{self, Connection};
+use constellation::questions::{self, Asker};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use servo::{
     AuthenticationRequest, CompositionEvent, CompositionState, CreateNewWebViewRequest, Cursor,
@@ -29,7 +30,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::asks::{self, Ask, Asker, Then};
+use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Order, Shown};
 use crate::over::{Note, Over, Spot};
 use crate::pace::{Pace, Timer};
@@ -163,6 +164,7 @@ type Picked = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
 /// The system's window for choosing files is open.
 struct Picking {
     page: WebView,
+    asker: Asker,
     /// Nothing once the page that asked is gone.
     picker: Option<FilePicker>,
     picked: Picked,
@@ -713,23 +715,26 @@ impl Browser {
         }
     }
 
-    /// The site that the address bar shows for a page.
-    fn site(&self, page: &WebView) -> Option<Address> {
-        let mut tabs = self.tabs.borrow_mut();
-        let url = address(tabs.of(page)?)?;
-        Some(Address::of(&url))
+    /// Drops what the pages before asked.
+    fn drop_old_asks(&self, page: &WebView) {
+        let is_shown = |asker: &Asker| questions::is_shown(page.id(), asker);
+        self.take_asks(|ask| ask.page == *page && !ask.asker.as_ref().is_some_and(is_shown));
+        if let Some(picking) = &mut *self.picking.borrow_mut()
+            && picking.page == *page
+            && !is_shown(&picking.asker)
+        {
+            picking.picker = None;
+        }
     }
 
     /// Opens the system's window for choosing files.
-    fn pick_files(&self, page: WebView, picker: FilePicker) {
+    fn pick_files(&self, page: WebView, picker: FilePicker, asker: Asker) {
         // One at a time, and only for what the person looks at.
         if self.picking.borrow().is_some() || self.page().as_ref() != Some(&page) {
             return;
         }
         self.leave_full_screen();
-        let site = self
-            .site(&page)
-            .map_or(String::new(), |address| address.site);
+        let site = address_of(&asker).site;
         let is_folder = picker.select_directory();
         let what = if is_folder {
             "Upload a folder"
@@ -764,6 +769,7 @@ impl Browser {
         };
         self.picking.replace(Some(Picking {
             page,
+            asker,
             picker: Some(picker),
             picked,
         }));
@@ -781,7 +787,13 @@ impl Browser {
         };
         let done = picking.take();
         drop(picking);
-        let Some((page, mut picker)) = done.and_then(|done| Some((done.page, done.picker?))) else {
+        let Some(Picking {
+            page,
+            asker,
+            picker: Some(mut picker),
+            ..
+        }) = done
+        else {
             return;
         };
         let Some(paths) = paths else { return };
@@ -789,11 +801,10 @@ impl Browser {
         if !picker.select_directory() {
             return picker.submit();
         }
-        let site = self.site(&page);
-        let site = site.map_or("This page".into(), |address| address.site);
+        let site = address_of(&asker).site;
         let name = paths.first().and_then(|path| path.file_name());
         let name = name.unwrap_or_default().to_string_lossy();
-        self.ask(Ask::folder(self.next_ask(), page, picker, &name, &site));
+        self.ask(Ask::folder(self.next_ask(), page, picker, &name, &site).by(asker));
     }
 
     /// Says to the system whether an input method can be used now, and where its list belongs.
@@ -1418,6 +1429,19 @@ fn address(tab: &Tab<WebView>) -> Option<Url> {
     page.url().or_else(|| tab.opened.clone())
 }
 
+/// Who a question comes from.
+fn address_of(asker: &Asker) -> Address {
+    match &asker.address {
+        Some(url) => Address::of(url.as_url()),
+        None => Address {
+            before: String::new(),
+            site: "A part of this page".into(),
+            after: String::new(),
+            is_secure: false,
+        },
+    }
+}
+
 /// How the page in a tab was encrypted. The engine can already know of the next page, so this has to
 /// be about the site that the address says.
 fn connection(tab: &Tab<WebView>) -> Option<Connection> {
@@ -1455,8 +1479,7 @@ impl WebViewDelegate for Browser {
 
     /// This also comes if an address had nothing to show, such as a file to download.
     fn notify_url_changed(&self, page: WebView, _: Url) {
-        // They were of the page before.
-        self.drop_asks(&page);
+        self.drop_old_asks(&page);
         if let Some(tab) = self.tabs.borrow_mut().of(&page) {
             tab.is_waiting = false;
         }
@@ -1541,30 +1564,24 @@ impl WebViewDelegate for Browser {
 
     fn show_embedder_control(&self, page: WebView, control: EmbedderControl) {
         let id = control.id();
+        // It can arrive when the tab shows the next page already.
+        let Some(asker) = questions::take_asker(id) else {
+            return;
+        };
         let bar = self.bar_height();
         let scale = self.window.scale_factor() as f32;
         let place = |place| asks::in_window(place, bar, scale);
         let number = self.next_ask();
         let pointer = self.pointer.get();
         let pointer = egui::pos2(pointer.x, pointer.y) / scale;
-        match control {
-            EmbedderControl::SelectElement(list) => {
-                self.ask(Ask::list(number, page, list, place));
-            }
-            EmbedderControl::ContextMenu(menu) => {
-                self.ask(Ask::menu(number, page, menu, pointer));
-            }
-            EmbedderControl::ColorPicker(picker) => {
-                self.ask(Ask::color(number, page, picker, place));
-            }
+        let ask = match control {
+            EmbedderControl::SelectElement(list) => Ask::list(number, page, list, place),
+            EmbedderControl::ContextMenu(menu) => Ask::menu(number, page, menu, pointer),
+            EmbedderControl::ColorPicker(picker) => Ask::color(number, page, picker, place),
             EmbedderControl::SimpleDialog(dialog) => {
-                let address = self.site(&page);
-                let asker = Asker {
-                    is_secure: address.as_ref().is_some_and(|address| address.is_secure),
-                    site: address.map_or("This page".into(), |address| address.site),
-                    asks_again: self.answered.get() == Some(page.id()),
-                };
-                self.ask(Ask::dialog(number, page, id, dialog, asker));
+                let asks_again = self.answered.get() == Some(page.id());
+                let address = address_of(&asker);
+                Ask::dialog(number, page, id, dialog, &address, asks_again)
             }
             EmbedderControl::Tooltip(tooltip) => {
                 let text = shown_text::clean(&tooltip.text, 300);
@@ -1578,13 +1595,15 @@ impl WebViewDelegate for Browser {
                     };
                     self.tooltip.replace(Some(tooltip));
                 }
+                return;
             }
-            EmbedderControl::FilePicker(picker) => self.pick_files(page, picker),
+            EmbedderControl::FilePicker(picker) => return self.pick_files(page, picker, asker),
             EmbedderControl::InputMethod(field) => {
                 self.field.replace(Some((page, id, field.position())));
-                self.follow_field();
+                return self.follow_field();
             }
-        }
+        };
+        self.ask(ask.by(asker));
     }
 
     fn hide_embedder_control(&self, page: WebView, id: EmbedderControlId) {
@@ -1617,7 +1636,8 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_fullscreen_state_changed(&self, page: WebView, is_full: bool) {
-        if self.page().as_ref() != Some(&page) || self.shown_question() {
+        let is_asked = !is_full || questions::take_filling(page.id());
+        if self.page().as_ref() != Some(&page) || self.shown_question() || !is_asked {
             if is_full {
                 page.exit_fullscreen();
             }

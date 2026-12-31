@@ -183,7 +183,8 @@ impl HttpState {
         self.embedder_proxy
             .send(NetToEmbedderMsg::RequestAuthentication(
                 webview_id,
-                request.url(),
+                // The password goes there, and not to the server that sent the request on.
+                request.current_url(),
                 for_proxy,
                 sender,
             ));

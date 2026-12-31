@@ -1075,6 +1075,11 @@ impl Window {
             return true;
         }
 
+        // A page that was left has no active browsing context any more.
+        if !self.Document().is_fully_active() {
+            return true;
+        }
+
         // Step 2: If window's relevant settings object's origin and window's relevant settings
         // object's top-level origin are not same origin-domain, then return true.
         // A top-level document in another process is from another site.
@@ -1613,6 +1618,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         if value.is_null() {
             if let Some(proxy) = self.window_proxy.get() {
                 proxy.disown();
+                if self.is_top_level() {
+                    self.send_to_constellation(ScriptToConstellationMessage::DisownOpener);
+                }
             }
             return Ok(());
         }

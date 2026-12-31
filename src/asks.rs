@@ -1,5 +1,6 @@
 //! What pages and servers want from the person, and how the answer gets back to them.
 
+use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
 use servo::{
     AuthenticationRequest, ColorPicker, ContextMenu, ContextMenuAction, ContextMenuItem,
@@ -10,7 +11,7 @@ use url::Url;
 
 use crate::bar::Order;
 use crate::over::{Answer, Color, Field, Line, List, Question, What};
-use crate::shown_text;
+use crate::shown_text::{self, Address};
 
 /// A page can put any number of letters into a question, and they'd take long to lay out.
 const LONGEST_TEXT: usize = 3000;
@@ -23,6 +24,8 @@ pub struct Ask {
     pub page: WebView,
     /// What the page calls it. A server's question has none.
     pub id: Option<EmbedderControlId>,
+    /// The page or frame that asks. A server isn't one.
+    pub asker: Option<Asker>,
     pub what: What,
     from: From,
 }
@@ -44,14 +47,6 @@ pub enum Then {
     MayAskAgain,
     OpenTab(Url),
     Do(Order),
-}
-
-/// Whose page asks.
-pub struct Asker {
-    pub site: String,
-    pub is_secure: bool,
-    /// The page has asked before, and the person hasn't done anything in it since.
-    pub asks_again: bool,
 }
 
 impl Ask {
@@ -85,6 +80,7 @@ impl Ask {
             number,
             page,
             id: Some(list.id()),
+            asker: None,
             what,
             from: From::List(list),
         }
@@ -98,6 +94,7 @@ impl Ask {
             number,
             page,
             id: Some(menu.id()),
+            asker: None,
             what: What::List(List::new(lines, Vec::new(), false, beside)),
             from: From::Menu(menu),
         }
@@ -116,6 +113,7 @@ impl Ask {
             number,
             page,
             id: Some(picker.id()),
+            asker: None,
             what: What::Color(Color::new(color, place(picker.position()))),
             from: From::Color(picker),
         }
@@ -126,9 +124,14 @@ impl Ask {
         page: WebView,
         id: EmbedderControlId,
         dialog: SimpleDialog,
-        asker: Asker,
+        address: &Address,
+        asks_again: bool,
     ) -> Self {
-        let warning = if asker.is_secure { "" } else { " (not secure)" };
+        let warning = if address.is_secure {
+            ""
+        } else {
+            " (not secure)"
+        };
         let (no, fields) = match &dialog {
             SimpleDialog::Alert(_) => (None, vec![]),
             SimpleDialog::Confirm(_) => (Some("Cancel"), vec![]),
@@ -138,18 +141,19 @@ impl Ask {
             }
         };
         let question = Question {
-            title: format!("{}{warning} says", asker.site),
+            title: format!("{}{warning} says", address.site),
             text: page_text(dialog.message()),
             fields,
             yes: "OK",
             no,
-            is_last: asker.asks_again.then_some(false),
+            is_last: asks_again.then_some(false),
             ..Question::default()
         };
         Self {
             number,
             page,
             id: Some(id),
+            asker: None,
             what: What::Question(question),
             from: From::Dialog(dialog),
         }
@@ -158,10 +162,12 @@ impl Ask {
     /// A server asks for a name and a password. The page has nothing to do with it.
     pub fn sign_in(number: u64, page: WebView, request: AuthenticationRequest) -> Self {
         let host = request.url().host_str().unwrap_or_default();
+        let port = request.url().port();
+        let port = port.map_or(String::new(), |port| format!(":{port}"));
         let is_secure = request.url().scheme() == "https";
         let warning = "The connection isn't encrypted, so others on the way can read the password.";
         let question = Question {
-            title: format!("Sign in to {}", shown_text::clean(host, 254)),
+            title: format!("Sign in to {}{port}", shown_text::clean(host, 254)),
             text: "This server asks for a user name and a password.".into(),
             warning: (!is_secure).then(|| warning.into()),
             fields: vec![
@@ -180,6 +186,7 @@ impl Ask {
             number,
             page,
             id: None,
+            asker: None,
             what: What::Question(question),
             from: From::SignIn(request),
         }
@@ -200,8 +207,16 @@ impl Ask {
             number,
             page,
             id: Some(picker.id()),
+            asker: None,
             what: What::Question(question),
             from: From::Folder(picker),
+        }
+    }
+
+    pub fn by(self, asker: Asker) -> Self {
+        Self {
+            asker: Some(asker),
+            ..self
         }
     }
 

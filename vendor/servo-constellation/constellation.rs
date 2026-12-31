@@ -1531,6 +1531,9 @@ where
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
                 load_data.has_transient_activation = true;
+                if let Some(webview) = self.webviews.get_mut(&webview_id) {
+                    webview.sandbox = Default::default();
+                }
 
                 if !url_request.headers.is_empty() {
                     load_data.headers.extend(url_request.headers);
@@ -1957,6 +1960,14 @@ where
             },
             ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
                 self.open_tab_for_page(request);
+            },
+            ScriptToConstellationMessage::DisownOpener => {
+                // Pages that come later, or again, mustn't find it either.
+                for page in self.pipelines.values_mut() {
+                    if page.webview_id == webview_id && page.browsing_context_id == webview_id {
+                        page.opener = None;
+                    }
+                }
             },
             ScriptToConstellationMessage::ChangeRunningAnimationsState(animation_state) => {
                 self.handle_change_running_animations_state(source_pipeline_id, animation_state)
@@ -3976,6 +3987,7 @@ where
         self.constellation_to_embedder_proxy
             .send(ConstellationToEmbedderMsg::WebViewClosed(webview_id));
         connections::show(webview_id, None);
+        self.note_shown_page(webview_id);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
@@ -6284,6 +6296,7 @@ where
 
     #[servo_tracing::instrument(skip_all)]
     fn notify_history_changed(&mut self, webview_id: WebViewId) {
+        self.note_shown_page(webview_id);
         // First, so that the window never has a new address with an old title.
         self.notify_title(webview_id);
 

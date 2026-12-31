@@ -3348,6 +3348,8 @@ fn say_and_look<T>(
             });
             let status = if headers.contains("Location:") {
                 "302 Found"
+            } else if headers.contains("WWW-Authenticate:") {
+                "401 Unauthorized"
             } else if path.is_some_and(|path| path.starts_with("/nothing")) {
                 "204 No Content"
             } else {
@@ -6764,6 +6766,120 @@ fn a_page_opens_one_tab_for_each_click() {
         let new = next("new: ").expect("no other tab");
         assert!(new.contains("new: true,false yes"), "{new}");
     });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_new_tab_only_gets_what_its_link_allows() {
+    macro_rules! after_click {
+        ($name:literal, $rules:literal, $deed:literal) => {{
+            let pages = &[
+                (
+                    "/",
+                    concat!("Content-Type: text/html\r\n", $rules),
+                    concat!(
+                        r#"<body style="margin: 0"><a id="link" href="FAR/next"
+                            style="display: block; height: 100vh">a</a><script nonce="a">SAY
+                        onload = () => say("end");
+                        link.onclick = event => {"#,
+                        $deed,
+                        "};</script>"
+                    ),
+                ),
+                (
+                    "/next",
+                    "Content-Type: text/html",
+                    "<script>document.title = `result: ${!!opener} ${origin == 'null'}`</script>",
+                ),
+                (
+                    "/late",
+                    "Content-Type: text/html",
+                    "<script>setInterval(async () => {
+                        const heard = await (await fetch('/heard')).text();
+                        if (heard.includes('late')) document.title = `result: ${heard}`;
+                    }, 100)</script>",
+                ),
+            ];
+            let (_, seen) = say_and_look($name, pages, |browser| {
+                let titles = Titles::new(browser);
+                std::thread::sleep(Duration::from_secs(1));
+                click(browser, 300, 300);
+                titles.wait_for(|seen| seen.contains("result: ")).pop()
+            });
+            let seen = seen.unwrap_or_default();
+            let result = seen
+                .split_once("result: ")
+                .map_or(&*seen, |(_, result)| result);
+            result.trim_end_matches(" - RustyBrowser").to_owned()
+        }};
+    }
+    // The rules for scripts also count in an empty tab.
+    assert_eq!(
+        after_click!(
+            "tab-rules",
+            "Content-Security-Policy: script-src 'nonce-a'",
+            r#"event.preventDefault();
+            const tab = open("");
+            tab.document.body.innerHTML = "<img src=x: onerror='opener.ran = true'>";
+            setTimeout(() => tab.document.title = `result: ${!!window.ran}`, 1000);"#
+        ),
+        "false"
+    );
+    // The two tabs know nothing of each other, also after the first empty page.
+    assert_eq!(
+        after_click!("tab-link", "X-A: a", "link.target = '_blank';"),
+        "false false"
+    );
+    assert_eq!(
+        after_click!(
+            "tab-opener",
+            "X-A: a",
+            "link.target = '_blank'; link.rel = 'opener';"
+        ),
+        "true false"
+    );
+    assert_eq!(
+        after_click!(
+            "tab-sandbox",
+            "Content-Security-Policy: sandbox allow-scripts allow-popups",
+            "event.preventDefault(); open('/next');"
+        ),
+        "true true"
+    );
+    // The page in the new tab was left when it asks.
+    assert_eq!(
+        after_click!(
+            "tab-left",
+            "X-A: a",
+            r#"event.preventDefault();
+            const tab = open("/empty");
+            setTimeout(() => {
+                const ask = tab.eval("(ask => () => ask('a'))(prompt)");
+                tab.location = "NEAR/late";
+                setTimeout(() => say(`late-${ask()}`), 2000);
+            }, 1000);"#
+        ),
+        "endlate-null"
+    );
+}
+
+/// The person sees the name of one server, so another one can't get the password.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_redirect_asks_for_no_password() {
+    let said = say_in_order(
+        "locked",
+        &[
+            ("/", "Location: NEAR/locked", ""),
+            (
+                "/locked",
+                "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"a\"",
+                "<script>SAY say('refused'); say('end');</script>",
+            ),
+        ],
+    );
+    assert_eq!(said, ["refused"]);
 }
 
 /// The tab stays behind, and hears where the link was unless the link says that it shouldn't.
