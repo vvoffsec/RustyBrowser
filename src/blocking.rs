@@ -1,6 +1,6 @@
 //! Blocks ads and trackers, with the rules of the filter lists in `lists`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use adblock::Engine;
@@ -15,6 +15,10 @@ use url::{Host, Position, Url};
 /// waiting, because the engine looks at one address at a time. Hardly any rule is about what comes
 /// this late.
 const LONGEST: usize = 1024;
+
+/// How often the engine sees the same word after the name of the server. For each word, also for one
+/// that it has already seen, it tries all rules with that word, and some words have hundreds.
+const MOST_REPEATED: usize = 3;
 
 /// YouTube's player reads from these fields which ads to show, and when. The ads come from the same
 /// servers as the videos, so the filter lists can't tell them apart.
@@ -148,10 +152,26 @@ impl Blocker for Blocking {
     }
 }
 
-/// What the rules look at.
+/// What the rules look at. It ends where a word comes too often.
 fn start_of(url: &Url) -> &str {
+    let mut end = url[..Position::BeforePath].len();
     let url = &url[..Position::AfterQuery];
-    url.get(..LONGEST).unwrap_or(url)
+    let url = url.get(..LONGEST).unwrap_or(url);
+    let Some(rest) = url.get(end..) else {
+        return url;
+    };
+    let rest = rest.to_ascii_lowercase();
+    let mut counts = HashMap::new();
+    // The words of the engine.
+    for word in rest.split(|sign: char| !sign.is_ascii_alphanumeric() && sign != '%') {
+        let count = counts.entry(word).or_insert(0);
+        *count += 1;
+        if word.len() > 1 && *count > MOST_REPEATED {
+            return &url[..end];
+        }
+        end += word.len() + 1;
+    }
+    url
 }
 
 /// As the checkpoint knows it from the address of the main page.
@@ -278,6 +298,20 @@ mod tests {
         }
         let page = Url::parse(&format!("{start}?a#b")).unwrap();
         assert_eq!(start_of(&page), "https://example.com/?a");
+    }
+
+    #[test]
+    fn an_address_ends_where_a_word_comes_too_often() {
+        for (url, start) in [
+            ("/Gif/gif/a.GIF?b=gif/loggly.js", "/Gif/gif/a.GIF?b="),
+            ("/a/a/a/a/a/gif//////gifs", "/a/a/a/a/a/gif//////gifs"),
+            ("/gif-gif_gif.gif", "/gif-gif_gif."),
+        ] {
+            // The name of the server always stays whole.
+            let server = "https://gif.gif.gif.gif.example";
+            let url = Url::parse(&format!("{server}{url}")).unwrap();
+            assert_eq!(start_of(&url), format!("{server}{start}"));
+        }
     }
 
     /// The rules become a style sheet, and must not be able to do more than hide.
