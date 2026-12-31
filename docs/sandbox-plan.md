@@ -181,7 +181,7 @@ Known limits:
 - When a form has led to another site, the rules of its page about forms don't count for further redirects from there.
 - When someone goes back to a frame that has to load again, the referrer rules of its `iframe` element aren't applied again. The normal rules are.
 - A request from a style sheet of another site doesn't say where it comes from (`Referer`).
-- Only the first 8,192 bytes of an address count when the browser decides whether it's for an ad. A website can also show ads from its own server in ways that no list knows, and it can find out that they are hidden.
+- Only the first 1,024 bytes of an address count when the browser decides whether it's for an ad. A website can also show ads from its own server in ways that no list knows, and it can find out that they are hidden.
 - What a page preloads is loaded a second time when the page uses it.
 - While a page waits for a script, the scripts and style sheets after it already load, but not what comes after a drawing or after a rule in the page itself, such as a `meta` element with a policy. Each page can have 100 of these early loads. Servers that don't allow storing an answer are asked twice.
 - A site keeps at most 1000 states for the back and forward buttons. After that the oldest ones are lost. There's no limit for all sites together.

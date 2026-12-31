@@ -7601,6 +7601,18 @@ fn pages_that_listen() -> Vec<(&'static str, &'static str, &'static str)> {
     vec![("/", html, page("first")), ("/other", html, page("second"))]
 }
 
+#[cfg(target_os = "linux")]
+fn wait_for_processes(browser: &Browser, expected: &[String]) {
+    let start = Instant::now();
+    while page_processes(browser) != expected {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "the closed page goes on"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// The address of the other page, which the first one has in its title.
 #[cfg(target_os = "linux")]
 fn other_address(titles: &Titles) -> String {
@@ -7608,6 +7620,42 @@ fn other_address(titles: &Titles) -> String {
     let title = seen.last().expect("no page");
     let start = title.find("http").unwrap();
     title[start..].split(' ').next().unwrap().to_owned()
+}
+
+/// The browser remembers the field, but that must not keep the page.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_closed_page_ends_while_its_field_has_the_keyboard() {
+    let mut pages = pages_that_listen();
+    // A field in this one would take the place of the other.
+    pages[0].2 = r#"<script>SAY
+        document.title = "NEAR/other first got ()";
+        setTimeout(() => say("end"), 500);
+        </script>"#;
+    pages[1].2 = r#"<input oninput="document.title = `wrote (${this.value})`"><script>
+        setTimeout(() => {
+            document.querySelector("input").focus();
+            document.title = "a field";
+        }, 500);
+        </script>"#;
+    say_and_look("closed-field", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let address = other_address(&titles);
+        let before = page_processes(browser);
+        write(browser, CONTROL, "t");
+        write(browser, &[], &format!("{address}\n"));
+        titles.wait_for(|title| title.contains("a field"));
+        write(browser, &[], "1");
+        let seen = titles.wait_for(|title| title.contains("wrote (1)"));
+        assert!(
+            seen.last().is_some_and(|title| title.contains("wrote (1)")),
+            "the field has no keyboard: {seen:?}"
+        );
+        assert_eq!(page_processes(browser).len(), before.len() + 1);
+        write(browser, CONTROL, "w");
+        wait_for_processes(browser, &before);
+    });
 }
 
 #[test]
@@ -7645,14 +7693,7 @@ fn only_the_page_in_front_gets_keys() {
         write(browser, CONTROL, "w");
         write(browser, &[], "5");
         expect("first got (135)");
-        let start = Instant::now();
-        while page_processes(browser) != before {
-            assert!(
-                start.elapsed() < Duration::from_secs(20),
-                "the closed page goes on"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_for_processes(browser, &before);
     });
 }
 

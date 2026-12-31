@@ -164,7 +164,7 @@ type Picked = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
 
 /// The system's window for choosing files is open.
 struct Picking {
-    page: WebView,
+    page: WebViewId,
     asker: Asker,
     /// Nothing once the page that asked is gone.
     picker: Option<FilePicker>,
@@ -182,7 +182,7 @@ enum Writes {
 
 struct Tooltip {
     id: EmbedderControlId,
-    page: WebView,
+    page: WebViewId,
     text: String,
     /// Not before this, because the mouse passes many things on its way.
     from: Instant,
@@ -213,8 +213,9 @@ struct Browser {
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
     picking: RefCell<Option<Picking>>,
-    /// The field in a page that the person writes in.
-    field: RefCell<Option<(WebView, EmbedderControlId, DeviceIntRect)>>,
+    /// The field in a page that the person writes in. A closed page ends only if nothing here keeps
+    /// it, so this is only its id.
+    field: RefCell<Option<(WebViewId, EmbedderControlId, DeviceIntRect)>>,
     writes: Cell<Writes>,
     /// An input method has begun a word in the page.
     is_composing: Cell<bool>,
@@ -528,8 +529,7 @@ impl Browser {
             (Order::SwitchBlocking, Some(page)) => {
                 if let Some(url) = page.url() {
                     BLOCKING.switch(&url);
-                    self.drop_asks(&page);
-                    page.reload();
+                    return self.carry_out(Order::Reload);
                 }
             }
             (Order::Back, Some(page)) if page.can_go_back() => {
@@ -717,7 +717,7 @@ impl Browser {
     fn drop_asks(&self, page: &WebView) {
         self.take_asks(|ask| ask.page == *page);
         if let Some(picking) = &mut *self.picking.borrow_mut()
-            && picking.page == *page
+            && picking.page == page.id()
         {
             picking.picker = None;
         }
@@ -728,7 +728,7 @@ impl Browser {
         let is_shown = |asker: &Asker| questions::is_shown(page.id(), asker);
         self.take_asks(|ask| ask.page == *page && !ask.asker.as_ref().is_some_and(is_shown));
         if let Some(picking) = &mut *self.picking.borrow_mut()
-            && picking.page == *page
+            && picking.page == page.id()
             && !is_shown(&picking.asker)
         {
             picking.picker = None;
@@ -776,7 +776,7 @@ impl Browser {
             Box::pin(async { Some(vec![file.await?.path().into()]) })
         };
         self.picking.replace(Some(Picking {
-            page,
+            page: page.id(),
             asker,
             picker: Some(picker),
             picked,
@@ -812,6 +812,12 @@ impl Browser {
         let site = address_of(&asker).site;
         let name = paths.first().and_then(|path| path.file_name());
         let name = name.unwrap_or_default().to_string_lossy();
+        let page = {
+            let tabs = self.tabs.borrow();
+            let mut pages = tabs.iter().filter_map(|tab| tab.page.as_ref());
+            pages.find(|other| other.id() == page).cloned()
+        };
+        let Some(page) = page else { return };
         self.ask(Ask::folder(self.next_ask(), page, picker, &name, &site).by(asker));
     }
 
@@ -828,7 +834,9 @@ impl Browser {
             }
         } else {
             match &*self.field.borrow() {
-                Some((owner, _, place)) if Some(owner) == page.as_ref() => Writes::Page(*place),
+                Some((owner, _, place)) if page.is_some_and(|page| page.id() == *owner) => {
+                    Writes::Page(*place)
+                }
                 _ => Writes::Nobody,
             }
         };
@@ -956,7 +964,7 @@ impl Browser {
             return None;
         }
         if let Some(tooltip) = &*self.tooltip.borrow()
-            && tooltip.page == page
+            && tooltip.page == page.id()
             && Instant::now() >= tooltip.from
         {
             let pointer = self.pointer.get();
@@ -1603,7 +1611,7 @@ impl WebViewDelegate for Browser {
                     let from = Instant::now() + HOVER;
                     let tooltip = Tooltip {
                         id,
-                        page,
+                        page: page.id(),
                         text,
                         from,
                     };
@@ -1613,7 +1621,7 @@ impl WebViewDelegate for Browser {
             }
             EmbedderControl::FilePicker(picker) => return self.pick_files(page, picker, asker),
             EmbedderControl::InputMethod(field) => {
-                self.field.replace(Some((page, id, field.position())));
+                self.field.replace(Some((page.id(), id, field.position())));
                 return self.follow_field();
             }
         };
@@ -1622,11 +1630,11 @@ impl WebViewDelegate for Browser {
 
     fn hide_embedder_control(&self, page: WebView, id: EmbedderControlId) {
         self.take_asks(|ask| ask.page == page && ask.id == Some(id));
-        let is_it = |tooltip: &mut Tooltip| tooltip.page == page && tooltip.id == id;
+        let is_it = |tooltip: &mut Tooltip| tooltip.page == page.id() && tooltip.id == id;
         if self.tooltip.borrow_mut().take_if(is_it).is_some() {
             self.draw_soon();
         }
-        let is_it = |field: &mut (WebView, _, _)| field.0 == page && field.1 == id;
+        let is_it = |field: &mut (WebViewId, _, _)| field.0 == page.id() && field.1 == id;
         if self.field.borrow_mut().take_if(is_it).is_some() {
             self.follow_field();
         }
@@ -1737,9 +1745,9 @@ impl ApplicationHandler<Wake> for App {
             updates.works();
         }
         if let Some(browser) = self.browser.take() {
-            // The pages and the browser refer to each other, so release the pages first. Otherwise
-            // Servo never gets to shut down.
-            drop(browser.tabs.replace(Tabs::new()));
+            // The pages and the browser refer to each other, so release the pages first, also those
+            // that ask something. Otherwise Servo never gets to shut down.
+            drop((browser.tabs.replace(Tabs::new()), browser.asks.take()));
         }
         // Servo has shut down now, so no more cookies come.
         finish();
