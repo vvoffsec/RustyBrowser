@@ -22,14 +22,12 @@ pub fn show(ui: &mut Ui, desk: &mut Desk, overview: &Overview) -> Option<Next> {
             let text = "Your saved sign-ins are of another vault. If all your logins are here, this is \
                         yours, and you can start again without the old sign-ins. Then you have to sign \
                         in to your websites again. If not, restore your newest backup.";
-            repair(ui, desk, text, "Start without them", || {
-                Command::ForgetSignIns
-            });
+            repair(ui, desk, text, "Start without them", Command::ForgetSignIns);
         }
         if overview.device_does_not_fit {
             let text = "A part of your key on this computer was changed or is damaged. Without a repair, \
                         only your recovery code opens your vault after you close the browser.";
-            repair(ui, desk, text, "Repair it", || Command::RepairDevice);
+            repair(ui, desk, text, "Repair it", Command::RepairDevice);
         }
         let backups = backups(overview);
         for (name, entries) in [
@@ -161,11 +159,11 @@ fn weaker_protection(protection: Option<Protection>) -> Option<&'static str> {
     }
 }
 
-fn repair(ui: &mut Ui, desk: &mut Desk, text: &str, action: &str, command: fn() -> Command) {
+fn repair(ui: &mut Ui, desk: &mut Desk, text: &str, action: &str, command: Command) {
     look::note_with(ui, Tone::Warning, |ui, color| {
         look::colored(ui, color, text);
         if button(ui, Kind::Quiet, action).clicked() {
-            desk.start(command(), For::Repairing, "One moment…");
+            desk.start(command, For::Repairing, "One moment…");
         }
     });
     ui.add_space(look::NEAR);

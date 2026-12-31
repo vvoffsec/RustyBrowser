@@ -205,9 +205,9 @@ pub trait Surroundings {
     fn agrees(&mut self, question: &Question, limit: &Limit) -> bool;
     /// Lets the person pick one of several passkeys. The newest comes first.
     fn choose(&mut self, page: &Shown, choices: &[Choice], limit: &Limit) -> Option<usize>;
-    /// What the check at an unlock, or a backup after a change, has found. An error means that
-    /// there is no new backup. The browser isn't trusted to pass this on, so the window has to show
-    /// it, without waiting for an answer.
+    /// What the check at an unlock, or a backup after a change, has found, and what is wrong with the
+    /// saved sign-ins or the device secret. An error means that there is no new backup. The browser
+    /// isn't trusted to pass this on, so the window has to show it, without waiting for an answer.
     fn hears_about_backups(&mut self, found: crate::Result<Notices>);
     /// The vault has just been locked, so nothing in it may stay readable. Doesn't wait for anything.
     fn hears_about_lock(&mut self) {}
@@ -441,7 +441,8 @@ pub struct Session<S> {
     /// The website that the person was asked about for the current request.
     asked: Option<Cause>,
     /// Once the person didn't type the password for the sign-ins, or it failed, these don't ask
-    /// again until the next unlock. Otherwise every tab would ask when the browser starts.
+    /// again until the next unlock. Otherwise every tab would ask when the browser starts. With
+    /// `unfit_sign_ins`, an unlock of the same vault doesn't end this.
     sign_ins_wait: bool,
     /// When the person last proved who they are.
     checked: Option<Time>,

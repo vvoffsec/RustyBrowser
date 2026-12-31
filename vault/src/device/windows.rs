@@ -69,12 +69,10 @@ pub fn unseal(protection: Protection, sealed: &[u8]) -> Result<Key> {
 }
 
 /// Removes the chip's key that sealed this with [`seal_with_chip`]. Then nothing opens it any more.
-pub fn forget(protection: Protection, sealed: &[u8]) {
-    if protection == Protection::Chip {
-        // A key that stays does no harm.
-        let _ = dpapi(Direction::Unprotect, sealed)
-            .and_then(|once| delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once));
-    }
+pub fn forget(sealed: &[u8]) {
+    // A key that stays does no harm.
+    let _ = dpapi(Direction::Unprotect, sealed)
+        .and_then(|once| delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once));
 }
 
 /// Since the last start of Windows. Shutting down with its fast startup doesn't end this time, so
@@ -434,7 +432,7 @@ mod tests {
         let sealed = dpapi(Direction::Protect, key.bytes()).unwrap();
         std::fs::write(&path, encode(Protection::Account, &sealed)).unwrap();
         match seal_with_chip(&key) {
-            Ok((protection, sealed)) => forget(protection, &sealed),
+            Ok((_, sealed)) => forget(&sealed),
             Err(error) => {
                 eprintln!("SKIPPED, no chip: {error}");
                 assert!(upgrade(folder.path()).is_err());
@@ -447,7 +445,7 @@ mod tests {
         let data = std::fs::read(&path).unwrap();
         let (protection, sealed) = decode(&data).unwrap();
         // First, so that no key stays if something is wrong.
-        forget(protection, sealed);
+        forget(sealed);
         let with_chip = with_chip.unwrap();
         assert!(with_chip.key == key);
         assert_eq!(with_chip.protection, Protection::Chip);

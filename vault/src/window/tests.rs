@@ -4515,5 +4515,22 @@ fn what_does_not_fit_can_be_repaired_in_the_settings() {
         stage.pass(ABOVE_TIME_TO_READ);
         stage.activate(action);
         assert!(is_right(&stage.reply(Reply::Done)));
+        assert!(stage.shows("Done."));
+    }
+}
+
+/// It may have been repaired in between.
+#[test]
+fn damage_to_the_device_secret_is_said_each_time() {
+    let mut stage = Stage::new(overview(None));
+    for _ in 0..2 {
+        stage.hear(Message::Backups(Ok(crate::setup::Notices {
+            device_does_not_fit: true,
+            ..Default::default()
+        })));
+        stage.pass(ABOVE_TIME_TO_READ);
+        assert!(stage.shows("only your recovery code would open it."));
+        stage.activate("Close this message");
+        assert_eq!(stage.view.size(), None);
     }
 }

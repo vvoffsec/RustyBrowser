@@ -531,7 +531,10 @@ impl App {
                     .toast("Done. Older vaults and backups are cleaned up from now on.");
                 self.start_again();
             }
-            (_, For::Repairing, Reply::Done) => desk.toast("Done."),
+            // It stays, because a new one about the same may have just come.
+            (_, For::Repairing, Reply::Done) => {
+                desk.toast("Done. If there is a message about it, you can close it.");
+            }
             (_, For::Saving, Reply::Done) => {
                 self.draft = None;
                 desk.toast("Saved.");
@@ -951,13 +954,14 @@ impl News {
         if found.sign_ins_are_unreadable {
             self.add(
                 "The file with your saved sign-ins can't be read, so websites don't know you for now, \
-                 and new sign-ins aren't saved. If this doesn't go away \
-                 when you start the browser again, something may be wrong with the vault's folder."
+                 and new sign-ins aren't saved. If this doesn't go away when you start the browser again, \
+                 something may be wrong with the vault's folder."
                     .into(),
             );
         }
         if found.device_does_not_fit {
-            self.add(
+            // It may have been repaired since they closed this.
+            self.add_again(
                 "A part of your key on this computer was changed or is damaged. Your vault is open now, \
                  but after you close the browser, only your recovery code would open it. You can repair \
                  this in the settings."
@@ -988,7 +992,10 @@ impl News {
 
     /// The person has just tried this, so they hear about it each time.
     pub fn failed(&mut self, what: &str, why: &str) {
-        let line = format!("{what} {why}");
+        self.add_again(format!("{what} {why}"));
+    }
+
+    fn add_again(&mut self, line: String) {
         self.closed.retain(|closed| *closed != line);
         self.add(line);
     }

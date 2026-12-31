@@ -235,7 +235,7 @@ pub fn upgrade(folder: &Path) -> Result<()> {
 /// `forget` gets a new file that didn't open. The chip keeps the key of an old file, because the person
 /// may have a copy of the folder from before.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(Protection, &[u8])) -> Result<()> {
+fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(&[u8])) -> Result<()> {
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let kept = folder.join(KEPT);
     let is_from_earlier_start = match fs::symlink_metadata(&kept) {
@@ -255,8 +255,8 @@ fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(Protection, &[u8]
     let before = kept_for(folder, &data).map_err(|_| Error::WrongKey)?;
     open(&before)?;
     files::replace(&path, &before)?;
-    let (protection, sealed) = decode(&data)?;
-    forget(protection, sealed);
+    let (_, sealed) = decode(&data)?;
+    forget(sealed);
     Ok(())
 }
 
@@ -281,7 +281,7 @@ fn seal_again(
     folder: &Path,
     from: &[Protection],
     seal: impl FnOnce(&Key) -> Result<(Protection, Zeroizing<Vec<u8>>)>,
-    forget: impl FnOnce(Protection, &[u8]),
+    forget: impl FnOnce(&[u8]),
 ) -> Result<()> {
     let path = folder.join(FILE_NAME);
     let before = files::read(&path, LARGEST_FILE)?;
@@ -304,7 +304,7 @@ fn seal_again(
         files::replace(&path, &new)
     });
     if result.is_err() {
-        forget(protection, &sealed);
+        forget(&sealed);
     }
     result
 }
@@ -460,8 +460,8 @@ mod tests {
     struct Forgotten(RefCell<Vec<Vec<u8>>>);
 
     impl Forgotten {
-        fn add(&self) -> impl FnOnce(Protection, &[u8]) {
-            |_, sealed| self.0.borrow_mut().push(sealed.to_vec())
+        fn add(&self) -> impl FnOnce(&[u8]) {
+            |sealed| self.0.borrow_mut().push(sealed.to_vec())
         }
     }
 
@@ -515,7 +515,7 @@ mod tests {
         let folder = folder.path();
         let first = create(folder).unwrap();
         let before = sealed_in(&folder.join(FILE_NAME));
-        seal_again(folder, &[first.protection], seal_in_vain, |_, _| {}).unwrap();
+        seal_again(folder, &[first.protection], seal_in_vain, |_| {}).unwrap();
         fs::remove_file(folder.join(FILE_NAME)).unwrap();
         let mut loaded = load_or_create(folder, true).unwrap();
         assert_eq!(loaded.key, first.key);
@@ -632,7 +632,7 @@ mod tests {
         ];
         for (number, change) in changes.iter().enumerate() {
             let first = create(folder).unwrap();
-            seal_again(folder, &[first.protection], seal_in_vain, |_, _| {}).unwrap();
+            seal_again(folder, &[first.protection], seal_in_vain, |_| {}).unwrap();
             assert_eq!(load(folder).unwrap().key, first.key);
             change();
             if number < 2 {
@@ -642,7 +642,7 @@ mod tests {
                 fs::write(&path, encode(Protection::Chip, b"broken")).unwrap();
             }
             assert!(load(folder).is_err());
-            let _ = settle(folder, HOUR, |_, _| {});
+            let _ = settle(folder, HOUR, |_| {});
             assert!(load(folder).is_err());
             remove_old(folder).unwrap();
             assert!(!files::has_old(&folder.join(KEPT)).unwrap());
@@ -655,7 +655,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
         let first = create(folder).unwrap();
-        seal_again(folder, &[first.protection], system::seal, |_, _| {}).unwrap();
+        seal_again(folder, &[first.protection], system::seal, |_| {}).unwrap();
         assert_eq!(load(folder).unwrap().key, first.key);
 
         // While the chip is busy, the person restores a backup.
@@ -669,7 +669,7 @@ mod tests {
                 put_in_place(&new, folder)?;
                 system::seal(key)
             },
-            |_, _| {},
+            |_| {},
         );
         assert!(matches!(result, Err(Error::Refused(_))));
         assert_eq!(load(folder).unwrap().key, second.unwrap());

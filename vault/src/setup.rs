@@ -145,7 +145,7 @@ pub fn create(
     )
 }
 
-/// What the person should hear about the backups and old vaults.
+/// What the person should hear about the backups, old vaults, saved sign-ins and the device secret.
 #[derive(Debug, Default)]
 #[must_use]
 pub struct Notices {

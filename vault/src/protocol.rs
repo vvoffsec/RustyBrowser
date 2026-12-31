@@ -192,7 +192,8 @@ pub enum Reason {
     /// The person said no, or didn't prove who they are.
     Declined,
     /// The person said no several times, or it failed, so they aren't asked again for a while. If
-    /// they want to go on, they can unlock the vault in its own window, which ends all pauses.
+    /// they want to go on, they can unlock the vault in its own window, which ends all pauses. Only
+    /// sign-ins of another vault wait until the person has decided about them there.
     Paused,
     /// The page may not have this.
     NotAllowed,
