@@ -142,6 +142,7 @@ mozjs = { path = "vendor/mozjs" }
 servo-constellation = { path = "vendor/servo-constellation" }
 servo-constellation-traits = { path = "vendor/servo-constellation-traits" }
 servo-default-resources = { path = "vendor/servo-default-resources" }
+servo-fonts = { path = "vendor/servo-fonts" }
 servo-layout = { path = "vendor/servo-layout" }
 servo-media-audio = { path = "vendor/servo-media-audio" }
 servo-net = { path = "vendor/servo-net" }
