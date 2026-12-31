@@ -5540,6 +5540,40 @@ fn files_with_the_right_hash_arrive() {
     assert_eq!(said, [once, ran, "rgb(0,255,0)", "text", "refused"]);
 }
 
+/// Pages hide texts for screen readers like that.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_polygon_clips_an_element() {
+    let said = say_in_order(
+        "polygon",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+                body { margin: 0 }
+                #back, p { position: absolute; margin: 0; width: 100px; height: 100px }
+            </style>
+            <div id="back"></div><p></p><script>SAY
+            onload = () => {
+                const text = document.querySelector("p");
+                const seen = (polygon) => {
+                    text.style.clipPath = `polygon(${polygon})`;
+                    const places = [[1, 1], [25, 50], [75, 50]];
+                    return places.map(([x, y]) => document.elementFromPoint(x, y) == text).join();
+                };
+                say(seen("0 0, 0 0, 0 0, 0 0"));
+                say(seen("0 0, 50% 0, 50px 100%, 0 100%"));
+                say(seen("0 0, 100% 0, 100% 100%, 0 100%"));
+                say("end");
+            };</script>"#,
+        )],
+    );
+    assert_eq!(
+        said,
+        ["false,false,false", "true,true,false", "true,true,true"]
+    );
+}
+
 /// Some pages of Apple log an element that contains itself, and then try a selector that isn't valid.
 #[test]
 #[ignore = "opens a browser window"]

@@ -13,7 +13,9 @@ use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::basic_shape::{GenericShapeRadius, ShapeBox, ShapeGeometryBox};
 use style::values::generics::position::GenericPositionOrAuto;
 use webrender_api::BorderRadius;
-use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize};
+use webrender_api::units::{
+    LayoutPoint, LayoutRect, LayoutSideOffsets, LayoutSize, LayoutVector2D,
+};
 
 use super::{BuilderForBoxFragment, compute_margin_box_radius};
 use crate::fragment_tree::BoxFragmentWithStyle;
@@ -100,14 +102,16 @@ impl StackingContextTreeClipStore {
         };
         if let ClipPath::Shape(shape, _) = clip_path {
             match **shape {
-                BasicShape::Circle(_) | BasicShape::Ellipse(_) | BasicShape::Rect(_) => self
-                    .add_for_basic_shape(
-                        shape,
-                        layout_rect,
-                        parent_scroll_node_id,
-                        parent_clip_chain_id,
-                    ),
-                BasicShape::Polygon(_) | BasicShape::PathOrShape(_) => None,
+                BasicShape::Circle(_) |
+                BasicShape::Ellipse(_) |
+                BasicShape::Rect(_) |
+                BasicShape::Polygon(_) => self.add_for_basic_shape(
+                    shape,
+                    layout_rect,
+                    parent_scroll_node_id,
+                    parent_clip_chain_id,
+                ),
+                BasicShape::PathOrShape(_) => None,
             }
         } else {
             Some(self.add(
@@ -230,7 +234,23 @@ impl StackingContextTreeClipStore {
                 let rect = LayoutRect::from_origin_and_size(start, radius * 2.);
                 Some(self.add(radii, rect, parent_scroll_node_id, parent_clip_chain_id))
             },
-            _ => None,
+            BasicShape::Polygon(polygon) => {
+                // shortcut: this is the box around the polygon, use an image mask when a page
+                // needs one that isn't an upright rectangle.
+                let size = layout_box.size();
+                let rect = LayoutRect::from_points(polygon.coordinates.iter().map(|corner| {
+                    let x = corner.0.resolve(Length::new(size.width)).px();
+                    let y = corner.1.resolve(Length::new(size.height)).px();
+                    layout_box.min + LayoutVector2D::new(x, y)
+                }));
+                Some(self.add(
+                    BorderRadius::zero(),
+                    rect,
+                    parent_scroll_node_id,
+                    parent_clip_chain_id,
+                ))
+            },
+            BasicShape::PathOrShape(_) => None,
         }
     }
 }
