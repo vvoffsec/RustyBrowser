@@ -17,11 +17,15 @@ pub fn open(path: &Path) -> Result<File> {
     let mut options = File::options();
     options.read(true);
     never_wait(&mut options);
-    let file = options.open(path)?;
+    const NO_FILE: Error = Error::Damaged("something else is in place of a file");
+    let file = options.open(path).map_err(|error| {
+        // Windows doesn't open a folder, and only says that this isn't allowed.
+        if path.is_dir() { NO_FILE } else { error.into() }
+    })?;
     if file.metadata()?.is_file() {
         Ok(file)
     } else {
-        Err(Error::Damaged("something else is in place of a file"))
+        Err(NO_FILE)
     }
 }
 
@@ -479,6 +483,15 @@ mod tests {
         // Nobody knows whose folders these are, so they are still there.
         assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 3);
         assert!(!in_the_way.exists() && !has_old(&path).unwrap());
+    }
+
+    /// Windows doesn't even open one.
+    #[test]
+    fn a_folder_in_place_of_a_file_is_damage() {
+        let folder = tempfile::tempdir().unwrap();
+        assert!(matches!(open(folder.path()), Err(Error::Damaged(_))));
+        let nothing = folder.path().join("nothing");
+        assert!(matches!(open(&nothing), Err(Error::NotFound)));
     }
 
     #[cfg(unix)]
