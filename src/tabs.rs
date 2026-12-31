@@ -28,6 +28,8 @@ pub struct Tab<Page> {
     /// The number of the tab whose page opened this one.
     pub opener: Option<u64>,
     pub files: Files,
+    /// It stays small, before all others.
+    pub is_pinned: bool,
 }
 
 /// What came of files from a tab since the person last did something in it. One click may save one
@@ -61,7 +63,10 @@ impl Files {
 impl<Page> Tab<Page> {
     /// Nothing is left but its place.
     pub fn empty(&mut self) {
-        *self = Self::new(self.number);
+        *self = Self {
+            is_pinned: self.is_pinned,
+            ..Self::new(self.number)
+        };
     }
 
     /// The person does something here.
@@ -99,6 +104,7 @@ impl<Page> Tab<Page> {
             cause: Cause::Page,
             opener: None,
             files: Files::default(),
+            is_pinned: false,
         }
     }
 }
@@ -139,8 +145,75 @@ impl<Page> Tabs<Page> {
     /// Opens an empty tab next to the one in front, and shows it.
     pub fn open(&mut self) {
         self.last_number += 1;
-        self.front += 1;
+        self.front = (self.front + 1).max(self.pinned());
         self.all.insert(self.front, Tab::new(self.last_number));
+    }
+
+    /// How many are pinned.
+    fn pinned(&self) -> usize {
+        self.all.iter().take_while(|tab| tab.is_pinned).count()
+    }
+
+    /// Pins a tab after the other pinned ones, or puts it before all that aren't.
+    pub fn pin(&mut self, number: u64, is_pinned: bool) {
+        if let Some(place) = self.place(number) {
+            self.all[place].is_pinned = is_pinned;
+            self.arrange(|_, tab| !tab.is_pinned);
+        }
+    }
+
+    /// Puts a tab in another place. Those that are pinned stay before the others.
+    pub fn move_to(&mut self, number: u64, to: usize) {
+        let Some(from) = self.place(number) else {
+            return;
+        };
+        let pinned = self.pinned();
+        let last = if self.all[from].is_pinned {
+            pinned - 1
+        } else {
+            self.all.len() - 1
+        };
+        let to = to.clamp(if from < pinned { 0 } else { pinned }, last);
+        let moves = |place: usize| match place {
+            _ if place == from => to,
+            _ if from < place && place <= to => place - 1,
+            _ if to <= place && place < from => place + 1,
+            _ => place,
+        };
+        self.arrange(|place, _| moves(place));
+    }
+
+    /// Moves the one in front by so many places.
+    pub fn shift(&mut self, by: isize) {
+        let to = self.front.saturating_add_signed(by);
+        self.move_to(self.front().number, to);
+    }
+
+    /// Sorts them, and the same one stays in front.
+    fn arrange<K: Ord>(&mut self, key: impl Fn(usize, &Tab<Page>) -> K) {
+        let front = self.front().number;
+        let mut all: Vec<_> = std::mem::take(&mut self.all)
+            .into_iter()
+            .enumerate()
+            .map(|(place, tab)| (key(place, &tab), tab))
+            .collect();
+        all.sort_by(|one, other| one.0.cmp(&other.0));
+        self.all = all.into_iter().map(|(_, tab)| tab).collect();
+        self.show(front);
+    }
+
+    /// Those that the menu of a tab can close with it: all others, or those after it. Pinned ones
+    /// stay.
+    pub fn others(&self, number: u64, only_after: bool) -> Vec<u64> {
+        let after = self.all.iter().skip_while(|tab| tab.number != number);
+        let all = if only_after {
+            after.skip(1).collect::<Vec<_>>()
+        } else {
+            self.all.iter().collect()
+        };
+        let all = all.into_iter().filter(|tab| !tab.is_pinned);
+        let all = all.map(|tab| tab.number);
+        all.filter(|other| *other != number).collect()
     }
 
     /// Puts a tab for a page that another one has opened next to that one. Returns its number.
@@ -150,7 +223,7 @@ impl<Page> Tabs<Page> {
         // After those that the same page has opened before.
         let others = self.all[place + 1..].iter();
         let others = others.take_while(|tab| tab.opener == Some(opener)).count();
-        let place = place + 1 + others;
+        let place = (place + 1 + others).max(self.pinned());
         let mut tab = Tab::new(self.last_number);
         tab.page = Some(page);
         tab.opener = Some(opener);
@@ -162,14 +235,20 @@ impl<Page> Tabs<Page> {
     }
 
     /// Adds tabs that only load their address once the person looks at them. `front` is the place
-    /// among them of the one to show.
-    pub fn restore(&mut self, addresses: impl Iterator<Item = Url>, front: Option<usize>) {
+    /// among them of the one to show, and the first `pinned` ones were pinned.
+    pub fn restore(
+        &mut self,
+        addresses: impl Iterator<Item = Url>,
+        front: Option<usize>,
+        pinned: usize,
+    ) {
         let is_empty = |tab: &Tab<Page>| tab.page.is_none() && tab.opened.is_none();
         let mut before = self.all.len();
-        for address in addresses {
+        for (place, address) in addresses.enumerate() {
             self.last_number += 1;
             let mut tab = Tab::new(self.last_number);
             tab.opened = Some(address);
+            tab.is_pinned = place < pinned;
             self.all.push(tab);
         }
         if self.all.len() == before {
@@ -182,6 +261,7 @@ impl<Page> Tabs<Page> {
             }
             self.front = (before + front).min(self.all.len() - 1);
         }
+        self.arrange(|_, tab| !tab.is_pinned);
     }
 
     pub fn show(&mut self, number: u64) {
@@ -268,16 +348,55 @@ mod tests {
     fn tabs_from_before_come_back_in_order() {
         let addresses = || (1..=3).map(|it| Url::parse(&format!("https://{it}.test/")).unwrap());
         let mut tabs = Tabs::<()>::new();
-        tabs.restore(std::iter::empty(), Some(0));
+        tabs.restore(std::iter::empty(), Some(0), 0);
         assert_eq!(numbers(&tabs), (vec![1], 1));
         // The empty tab makes room for them.
-        tabs.restore(addresses(), Some(1));
+        tabs.restore(addresses(), Some(1), 0);
         assert_eq!(numbers(&tabs), (vec![2, 3, 4], 3));
         assert_eq!(tabs.front().opened, addresses().nth(1));
-        tabs.restore(addresses().take(1), Some(7));
+        tabs.restore(addresses().take(1), Some(7), 0);
         assert_eq!(numbers(&tabs), (vec![2, 3, 4, 5], 5));
-        tabs.restore(addresses().take(1), None);
+        tabs.restore(addresses().take(1), None, 0);
         assert_eq!(numbers(&tabs), (vec![2, 3, 4, 5, 6], 5));
+        // Pinned ones come before those that the person has opened in the meantime.
+        tabs.restore(addresses(), None, 2);
+        assert_eq!(numbers(&tabs), (vec![7, 8, 2, 3, 4, 5, 6, 9], 5));
+    }
+
+    #[test]
+    fn pinned_tabs_stay_before_the_others() {
+        let mut tabs = Tabs::new();
+        (0..4).for_each(|_| tabs.open());
+        tabs.pin(4, true);
+        tabs.pin(2, true);
+        assert_eq!(numbers(&tabs), (vec![4, 2, 1, 3, 5], 5));
+        for (number, to, expected) in [
+            (5, 0, vec![4, 2, 5, 1, 3]),
+            (4, 9, vec![2, 4, 5, 1, 3]),
+            (5, 3, vec![2, 4, 1, 5, 3]),
+            (1, 9, vec![2, 4, 5, 3, 1]),
+            (2, 0, vec![2, 4, 5, 3, 1]),
+            (8, 0, vec![2, 4, 5, 3, 1]),
+        ] {
+            tabs.move_to(number, to);
+            assert_eq!(numbers(&tabs), (expected, 5), "{number} to {to}");
+        }
+        assert_eq!(tabs.others(5, true), [3, 1]);
+        assert_eq!(tabs.others(3, false), [5, 1]);
+        assert_eq!(tabs.others(2, true), [5, 3, 1]);
+        // New ones never open between them.
+        tabs.show(2);
+        tabs.open();
+        assert_eq!(numbers(&tabs), (vec![2, 4, 6, 5, 3, 1], 6));
+        assert_eq!(tabs.open_for(2, ()), 7);
+        assert_eq!(numbers(&tabs), (vec![2, 4, 7, 6, 5, 3, 1], 6));
+        tabs.pin(2, false);
+        assert_eq!(numbers(&tabs), (vec![4, 2, 7, 6, 5, 3, 1], 6));
+        tabs.front_mut().empty();
+        tabs.pin(6, true);
+        tabs.front_mut().empty();
+        assert_eq!(numbers(&tabs), (vec![4, 6, 2, 7, 5, 3, 1], 6));
+        assert!(tabs.front().is_pinned);
     }
 
     #[test]

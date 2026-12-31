@@ -55,7 +55,9 @@ enum From {
     Files,
     Places,
     Settings,
-    Browser,
+    /// What each line does.
+    Browser(Vec<Option<Order>>),
+    Tab(Vec<Option<Order>>),
     Print,
     /// Dropping it is the answer to the page.
     Passkey {
@@ -385,11 +387,39 @@ impl Ask {
             }
         });
         let what = What::List(List::new(lines.collect(), Vec::new(), false, beside));
-        Self::own(number, page, what, From::Browser)
+        let orders = BROWSER.iter().map(|(_, order)| order.clone()).collect();
+        Self::own(number, page, what, From::Browser(orders))
+    }
+
+    /// The menu of a tab. Each line has a text, what it does, and whether it can be done now.
+    pub fn tab(
+        number: u64,
+        page: Option<WebView>,
+        lines: Vec<Option<(&str, Order, bool)>>,
+        beside: Rect,
+    ) -> Self {
+        let mut orders = Vec::new();
+        let mut shown = Vec::new();
+        for (key, line) in lines.into_iter().enumerate() {
+            let Some((text, order, is_enabled)) = line else {
+                shown.push(Line::Gap);
+                orders.push(None);
+                continue;
+            };
+            shown.push(Line::Choice {
+                key,
+                text: text.into(),
+                is_enabled,
+                is_inset: false,
+            });
+            orders.push(Some(order));
+        }
+        let what = What::List(List::new(shown, Vec::new(), false, beside));
+        Self::own(number, page, what, From::Tab(orders))
     }
 
     pub fn is_browser_menu(&self) -> bool {
-        matches!(self.from, From::Browser)
+        matches!(self.from, From::Browser(_))
     }
 
     /// The person closes the browser while files arrive, or starts it again for an update.
@@ -514,10 +544,10 @@ impl Ask {
                 }
             }
             (From::Menu(menu), ..) => menu.dismiss(),
-            (From::Browser, _, Answer::Picked(keys)) => {
-                let line = keys.first().and_then(|key| BROWSER.get(*key));
-                if let Some((_, Some(order))) = line {
-                    return Then::Do(order.clone());
+            (From::Browser(orders) | From::Tab(orders), _, Answer::Picked(keys)) => {
+                let order = keys.first().and_then(|key| orders.into_iter().nth(*key));
+                if let Some(order) = order.flatten() {
+                    return Then::Do(order);
                 }
             }
             (From::Color(mut picker), What::Color(color), Answer::Yes) => {

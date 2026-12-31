@@ -92,6 +92,11 @@ impl Bar {
         self.view.has_keyboard()
     }
 
+    /// The name of the pinned tab under the mouse, and its place.
+    pub fn hint(&self) -> Option<(String, Rect)> {
+        self.view.hint.clone()
+    }
+
     /// Where the button for logins is, in points.
     pub fn login_button(&self) -> Rect {
         self.view.login_button

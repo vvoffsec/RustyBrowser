@@ -33,6 +33,10 @@ const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
 /// How wide and high the icon of a website is.
 const ICON: f32 = 16.0;
+/// How wide a pinned tab is.
+const PINNED_TAB: f32 = 40.0;
+/// How near to the edge a dragged tab has to be so that hidden ones come.
+const REACH: f32 = 30.0;
 const BUTTON: f32 = 32.0;
 const HIGHEST_DRAWER: f32 = 240.0;
 /// How high a suggested page is in the list below the address.
@@ -54,6 +58,16 @@ pub enum Order {
     NewTab,
     ShowTab(u64),
     CloseTab(u64),
+    /// Puts a tab in another place.
+    MoveTab(u64, usize),
+    /// Shows the menu of a tab, so far from the left.
+    ShowTabMenu(u64, i32),
+    PinTab(u64, bool),
+    ReloadTab(u64),
+    /// Opens its address once more, beside it.
+    CopyTab(u64),
+    /// Closes all others that aren't pinned, or only those after it.
+    CloseOthers(u64, bool),
     Back,
     Forward,
     Reload,
@@ -142,6 +156,14 @@ pub struct Tab {
     pub name: String,
     pub is_loading: bool,
     pub icon: Option<Arc<SiteIcon>>,
+    pub is_pinned: bool,
+}
+
+/// The person moves a tab with the mouse.
+struct Drag {
+    tab: u64,
+    /// How far from its left end they hold it.
+    grip: f32,
 }
 
 /// What the person asked about by clicking a sign beside the address.
@@ -184,6 +206,11 @@ pub struct View {
     /// Where each tab begins and how wide it is.
     places: HashMap<u64, Glide>,
     icons: HashMap<u64, Drawn>,
+    drag: Option<Drag>,
+    /// The name of the pinned tab under the mouse, and its place.
+    pub hint: Option<(String, Rect)>,
+    /// How much of the tabs that aren't pinned is hidden on the left.
+    scroll: f32,
     /// The same for the plate behind the tab in front.
     plate: Option<Glide>,
     caret: Option<Glide>,
@@ -238,6 +265,9 @@ impl View {
             width: 0.0,
             places: HashMap::new(),
             icons: HashMap::new(),
+            drag: None,
+            hint: None,
+            scroll: 0.0,
             plate: None,
             caret: None,
             line: Tween::resting(1.0),
@@ -380,13 +410,35 @@ impl View {
         let look = Look::of(ui);
         let bottom = all.bottom();
         let room = all.width() - 16.0 - BUTTON - 4.0;
-        let count = shown.tabs.len().max(1) as f32;
-        let width = (room / count).clamp(NARROWEST_TAB, WIDEST_TAB);
-        // If not all of them fit, those around the one in front can be seen.
+        let pinned = shown.tabs.iter().take_while(|tab| tab.is_pinned).count();
+        let others = shown.tabs.len() - pinned;
+        // Even many pinned ones leave some room.
+        let small = (room / 2.0 / pinned.max(1) as f32).min(PINNED_TAB);
+        let start = 8.0 + pinned as f32 * small;
+        let rest = 8.0 + room - start;
+        let width = (rest / others.max(1) as f32).clamp(NARROWEST_TAB, WIDEST_TAB);
+        let hidden = (others as f32 * width - rest).max(0.0);
         let front = shown.tabs.iter().position(|tab| tab.number == shown.front);
-        let front = front.unwrap_or(0) as f32;
-        let hidden = (count * width - room).max(0.0);
-        let left = ((front + 0.5) * width - room / 2.0).clamp(0.0, hidden);
+        let front = front.unwrap_or(0);
+        self.follow_drag(ui, shown);
+        let pointer = ui.input(|input| input.pointer.latest_pos().map_or(0.0, |at| at.x));
+        if let Some(drag) = &self.drag {
+            // Those that are hidden come when the person drags a tab to the edge.
+            let past =
+                (pointer - (8.0 + room - REACH)).max(0.0) - (start + REACH - pointer).max(0.0);
+            let is_pinned = shown.tabs[..pinned]
+                .iter()
+                .any(|tab| tab.number == drag.tab);
+            if past != 0.0 && hidden > 0.0 && !is_pinned {
+                let passed = ui.input(|input| input.stable_dt.min(0.05));
+                self.scroll += (past / REACH).clamp(-1.0, 1.0) * passed * 900.0;
+                motion::go_on(ui);
+            }
+        } else if front >= pinned {
+            // If not all of them fit, those around the one in front can be seen.
+            self.scroll = ((front - pinned) as f32 + 0.5) * width - rest / 2.0;
+        }
+        self.scroll = self.scroll.clamp(0.0, hidden);
 
         // Everything moves along at once with the edge of the window.
         if self.width != all.width() {
@@ -399,44 +451,97 @@ impl View {
         let rect = |place: Vec2| {
             Rect::from_min_max(pos2(place.x, 6.0), pos2(place.x + place.y.max(0.0), bottom))
         };
-        let places: Vec<_> = (0_u16..)
-            .zip(&shown.tabs)
-            .map(|(place, tab)| {
-                let to = vec2(8.0 - left + f32::from(place) * width, width);
-                let from = if is_first { to } else { vec2(to.x, 0.0) };
-                let glide = self.places.entry(tab.number);
-                let now = glide.or_insert(Glide::resting(from, PULL)).follow(ui, to);
-                if tab.number == shown.front {
-                    let plate = self.plate.get_or_insert(Glide::resting(to, PULL));
-                    let plate = rect(plate.follow(ui, to));
-                    let painter = ui.painter_at(all.with_max_x(8.0 + room).with_min_x(8.0));
-                    let round = CornerRadius {
-                        nw: 9,
-                        ne: 9,
-                        ..Default::default()
-                    };
-                    painter.rect_filled(plate, round, look.page);
+        let mut plate = Rect::NOTHING;
+        let mut places = Vec::with_capacity(shown.tabs.len());
+        for (place, tab) in shown.tabs.iter().enumerate() {
+            let (left, width, first, count) = if place < pinned {
+                (8.0, small, 0, pinned)
+            } else {
+                (start - self.scroll, width, pinned, others)
+            };
+            let mut to = vec2(left + (place - first) as f32 * width, width);
+            let is_held = self.drag.as_ref().filter(|drag| drag.tab == tab.number);
+            if let Some(drag) = is_held {
+                let last = left + (count - 1) as f32 * width;
+                let end = last.min(8.0 + room - width);
+                to.x = (pointer - drag.grip)
+                    .min(end)
+                    .max(if place < pinned { 8.0 } else { start });
+                let middle = (to.x + width / 2.0 - left).max(0.0);
+                let wanted = first + ((middle / width) as usize).min(count - 1);
+                if wanted != place {
+                    orders.push(Order::MoveTab(tab.number, wanted));
                 }
-                rect(now)
-            })
-            .collect();
+            }
+            let from = if is_first { to } else { vec2(to.x, 0.0) };
+            let glide = self.places.entry(tab.number);
+            let glide = glide.or_insert(Glide::resting(from, PULL));
+            let ground = self.plate.get_or_insert(Glide::resting(to, PULL));
+            if is_held.is_some() {
+                // It stays at the mouse.
+                *glide = Glide::resting(to, PULL);
+                if place == front {
+                    *ground = *glide;
+                }
+            }
+            places.push(rect(glide.follow(ui, to)));
+            if place == front {
+                plate = rect(ground.follow(ui, to));
+            }
+        }
 
         let mut inner = ui.new_child(UiBuilder::new().max_rect(all));
-        inner.set_clip_rect(all.with_max_x(8.0 + room).with_min_x(8.0));
+        let shown_part = all.with_max_x(8.0 + room).with_min_x(8.0);
+        let painter = ui.painter_at(shown_part);
+        let paint_plate = || {
+            let round = CornerRadius {
+                nw: 9,
+                ne: 9,
+                ..Default::default()
+            };
+            painter.rect_filled(plate, round, look.page);
+        };
+        // The one that the person moves lies on top of the others.
+        let held = self.drag.as_ref().map(|drag| drag.tab);
+        let held = shown.tabs.iter().position(|tab| Some(tab.number) == held);
+        let all_places = (0..shown.tabs.len()).filter(|place| Some(*place) != held);
+        if held.is_none() {
+            paint_plate();
+        }
         let icons = std::mem::take(&mut self.icons);
-        for (tab, rect) in shown.tabs.iter().zip(places) {
+        self.hint = None;
+        for place in all_places.chain(held) {
+            if Some(place) == held {
+                paint_plate();
+            }
+            let tab = &shown.tabs[place];
+            let covered = if place >= pinned && self.scroll > 0.0 {
+                start
+            } else {
+                8.0
+            };
+            inner.set_clip_rect(shown_part.with_min_x(covered));
             let icon = tab.icon.as_ref().map(|icon| {
                 let last = icons.get(&tab.number).cloned();
                 last.filter(|last| last.fits(ui, icon))
                     .unwrap_or_else(|| Drawn::new(ui, icon))
             });
-            let is_front = tab.number == shown.front;
-            show_tab(&mut inner, rect, tab, is_front, icon.as_ref(), orders);
+            show_tab(
+                &mut inner,
+                places[place],
+                tab,
+                place == front,
+                icon.as_ref(),
+                orders,
+            );
+            if tab.is_pinned && held.is_none() && inner.rect_contains_pointer(places[place]) {
+                self.hint = Some((tab.name.clone(), places[place]));
+            }
             if let Some(icon) = icon {
                 self.icons.insert(tab.number, icon);
             }
         }
-        let end = 8.0 + (count * width).min(room);
+        let end = start + (others as f32 * width).min(rest);
         let place = pos2(end + 4.0 + BUTTON / 2.0, all.center().y + 2.0);
         let plus = sign_button(ui, place, "New tab", true, |painter, center, ink| {
             look::icon(painter, Icon::Plus, center, 14.0, ink);
@@ -444,6 +549,24 @@ impl View {
         if plus.clicked() {
             orders.push(Order::NewTab);
         }
+    }
+
+    /// Finds out which tab the person moves now.
+    fn follow_drag(&mut self, ui: &Ui, shown: &Shown) {
+        let held = shown.tabs.iter().find_map(|tab| {
+            let response = ui.ctx().read_response(tab_id(tab.number))?;
+            let is_held = response.dragged_by(PointerButton::Primary);
+            is_held.then_some((tab.number, response.rect.left()))
+        });
+        let last = self.drag.take();
+        self.drag = held.and_then(|(tab, left)| {
+            let last = last.filter(|last| last.tab == tab);
+            last.or_else(|| {
+                let start = ui.input(|input| input.pointer.press_origin())?;
+                let grip = start.x - left;
+                Some(Drag { tab, grip })
+            })
+        });
     }
 
     fn show_row(&mut self, ui: &mut Ui, all: Rect, shown: &Shown, orders: &mut Vec<Order>) {
@@ -1264,6 +1387,10 @@ impl Drawn {
     }
 }
 
+fn tab_id(number: u64) -> Id {
+    Id::unique(("tab", number))
+}
+
 fn show_tab(
     ui: &mut Ui,
     rect: Rect,
@@ -1273,8 +1400,8 @@ fn show_tab(
     orders: &mut Vec<Order>,
 ) {
     let look = Look::of(ui);
-    let id = Id::unique(("tab", tab.number));
-    let response = ui.interact(rect, id, Sense::click());
+    let id = tab_id(tab.number);
+    let response = ui.interact(rect, id, Sense::click_and_drag());
     let is_hovered = response.contains_pointer();
     if !is_front {
         let hovered = f32::from(u8::from(is_hovered));
@@ -1292,25 +1419,36 @@ fn show_tab(
     let left = match icon {
         // It fades while the next page is on its way.
         Some(icon) => {
-            icon.show(&painter, pos2(rect.left() + 18.0, middle), 1.0 - 0.6 * up);
+            let place = if tab.is_pinned {
+                rect.width() / 2.0
+            } else {
+                18.0
+            };
+            icon.show(&painter, pos2(rect.left() + place, middle), 1.0 - 0.6 * up);
             32.0
         }
         None => {
             let ink = if is_front { look.accent } else { look.iron };
-            let place = pos2(rect.left() + 15.0, middle + 1.0);
+            let place = if tab.is_pinned {
+                rect.width() / 2.0
+            } else {
+                15.0
+            };
+            let place = pos2(rect.left() + place, middle + 1.0);
             look::pin(&painter, place, 0.55 * up, ink);
             25.0
         }
     };
 
-    let has_cross = is_front || is_hovered || rect.width() > 110.0;
+    let has_cross = !tab.is_pinned && (is_front || is_hovered || rect.width() > 110.0);
     let right = if has_cross { 30.0 } else { 8.0 };
     let text = Rect::from_min_max(
         pos2(rect.left() + left, rect.top()),
         pos2(rect.right() - right, rect.bottom()),
     );
     let color = if is_front { look.text } else { look.muted };
-    let name = look::readable(ui, &tab.name).into_owned();
+    let name = if tab.is_pinned { "" } else { &tab.name };
+    let name = look::readable(ui, name).into_owned();
     let galley = painter.layout_no_wrap(name, FontId::proportional(13.5), color);
     let is_cut = galley.size().x > text.width();
     let at = pos2(text.left(), middle - galley.size().y / 2.0);
@@ -1328,12 +1466,19 @@ fn show_tab(
     if (is_pressed || response.clicked()) && !is_front {
         orders.push(Order::ShowTab(tab.number));
     }
+    let has_key = response.has_focus()
+        && ui.input(|input| input.modifiers.shift && input.key_pressed(Key::F10));
+    let mut wants_menu = response.secondary_clicked() || has_key;
     let mut closes = response.middle_clicked();
     if has_cross && rect.width() > 40.0 {
         let place = pos2(rect.right() - 17.0, middle);
         let name = format!("Close tab: {}", tab.name);
-        closes |=
-            small_sign_button(ui, id.with("cross"), place, 20.0, &name, true, cross).clicked();
+        let cross = small_sign_button(ui, id.with("cross"), place, 20.0, &name, true, cross);
+        closes |= cross.clicked();
+        wants_menu |= cross.secondary_clicked();
+    }
+    if wants_menu {
+        orders.push(Order::ShowTabMenu(tab.number, rect.left() as i32));
     }
     if closes {
         orders.push(Order::CloseTab(tab.number));

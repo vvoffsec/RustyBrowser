@@ -765,6 +765,38 @@ impl Browser {
             }
             (Order::ShowTab(number), _) => self.go_to(|tabs| tabs.show(number)),
             (Order::CloseTab(number), _) => self.close(number),
+            (Order::MoveTab(number, place), _) => {
+                self.arrange(|tabs| tabs.move_to(number, place));
+            }
+            (Order::PinTab(number, is_pinned), _) => {
+                self.arrange(|tabs| tabs.pin(number, is_pinned));
+            }
+            (Order::ShowTabMenu(number, left), page) => self.show_tab_menu(page, number, left),
+            (Order::ReloadTab(number), _) => {
+                let page = self.page_in(number);
+                if let Some(page) = page {
+                    self.drop_asks(&page);
+                    page.reload();
+                }
+            }
+            (Order::CopyTab(number), _) => {
+                let address = (self.tabs.borrow().iter())
+                    .find(|tab| tab.number == number)
+                    .and_then(address);
+                if let Some(address) = address {
+                    self.go_to(|tabs| {
+                        tabs.show(number);
+                        tabs.open();
+                    });
+                    self.load(address);
+                }
+            }
+            (Order::CloseOthers(number, only_after), _) => {
+                let others = self.tabs.borrow().others(number, only_after);
+                for other in others {
+                    self.close(other);
+                }
+            }
             (Order::ShowVault, _) => {
                 self.leave_full_screen();
                 self.vault.show_window();
@@ -1392,6 +1424,58 @@ impl Browser {
         }
     }
 
+    fn page_in(&self, number: u64) -> Option<WebView> {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.iter().find(|tab| tab.number == number)?;
+        tab.page.clone()
+    }
+
+    /// Changes the order of the tabs.
+    fn arrange(&self, change: impl FnOnce(&mut Tabs<WebView>)) {
+        change(&mut self.tabs.borrow_mut());
+        self.has_moved.set(true);
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    /// Shows what can be done with a tab, `left` points from the left end of the window.
+    fn show_tab_menu(&self, page: Option<WebView>, number: u64, left: i32) {
+        let tabs = self.tabs.borrow();
+        let Some(tab) = tabs.iter().find(|tab| tab.number == number) else {
+            return;
+        };
+        let (is_pinned, has_address) = (tab.is_pinned, address(tab).is_some());
+        let can_close = |only_after| !tabs.others(number, only_after).is_empty();
+        let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
+        let lines = vec![
+            Some(("Reload tab", Order::ReloadTab(number), tab.page.is_some())),
+            Some(("Duplicate tab", Order::CopyTab(number), has_address)),
+            Some((pin, Order::PinTab(number, !is_pinned), true)),
+            None,
+            Some(("Close tab", Order::CloseTab(number), true)),
+            Some((
+                "Close other tabs",
+                Order::CloseOthers(number, false),
+                can_close(false),
+            )),
+            Some((
+                "Close tabs to the right",
+                Order::CloseOthers(number, true),
+                can_close(true),
+            )),
+            None,
+            Some((
+                "Reopen closed tab",
+                Order::Reopen,
+                self.memory.borrow().can_reopen(),
+            )),
+        ];
+        drop(tabs);
+        let corner = egui::pos2(left.max(8) as f32, self.room().top() + 4.0);
+        let beside = egui::Rect::from_min_max(corner, corner);
+        self.ask(Ask::tab(self.next_ask(), page, lines, beside));
+    }
+
     fn show_places(&self, page: Option<WebView>, are_marked: bool) {
         let list = if are_marked {
             Listed::Bookmarks
@@ -1539,7 +1623,7 @@ impl Browser {
         // The person can already have begun something else.
         let is_free = is_wanted || self.page().is_none() && self.search.borrow().is_none();
         let front = is_free.then_some(last.front);
-        self.tabs.borrow_mut().restore(addresses, front);
+        (self.tabs.borrow_mut()).restore(addresses, front, last.pinned);
         self.has_moved.set(true);
         self.is_changed.set(true);
         if is_free {
@@ -1578,6 +1662,7 @@ impl Browser {
                     if tab.number == front {
                         session.front = session.addresses.len();
                     }
+                    session.pinned += usize::from(tab.is_pinned);
                     session.addresses.push(address);
                 }
             }
@@ -2114,6 +2199,13 @@ impl Browser {
         if let Some((text, _)) = &*self.notice.borrow() {
             return Some((text.clone(), Spot::Top));
         }
+        if self.part.get() == Part::Bar
+            && !self.is_asked()
+            && let Some((name, tab)) = self.bar.borrow().hint()
+        {
+            let below = egui::pos2(tab.left(), self.room().top() - 12.0);
+            return Some((name, Spot::At(below)));
+        }
         let page = self.page()?;
         if self.is_asked() || self.part.get() != Part::Page {
             return None;
@@ -2234,6 +2326,14 @@ impl Browser {
             Key::Named(NamedKey::Tab) if control && !alt => {
                 let by = if modifiers.shift_key() { -1 } else { 1 };
                 self.go_to(|tabs| tabs.step(by));
+            }
+            Key::Named(key @ (NamedKey::PageUp | NamedKey::PageDown)) if control && !alt => {
+                let by = if *key == NamedKey::PageUp { -1 } else { 1 };
+                if modifiers.shift_key() {
+                    self.arrange(|tabs| tabs.shift(by));
+                } else {
+                    self.go_to(|tabs| tabs.step(by));
+                }
             }
             Key::Character(text) if command => match &*text.to_lowercase() {
                 "r" if modifiers.shift_key() => self.reload_all(),
@@ -2821,6 +2921,7 @@ fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
     bar::Tab {
         number: tab.number,
         name,
+        is_pinned: tab.is_pinned,
         icon: (tab.page.as_ref()).and_then(|page| icons::icon_in(page.id())),
         is_loading: tab.is_waiting || tab.page.as_ref().is_some_and(|page| !is_done(page)),
     }

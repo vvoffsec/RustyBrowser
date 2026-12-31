@@ -24,6 +24,8 @@ pub struct Session {
     pub front: usize,
     /// The browser only starts again, so they come back without being asked for.
     pub goes_on: bool,
+    /// How many of the first ones are pinned.
+    pub pinned: usize,
 }
 
 /// Whether anything outlives this run of the browser.

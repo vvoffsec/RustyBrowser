@@ -34,6 +34,7 @@ fn tab(number: u64, name: &str) -> Tab {
         name: name.into(),
         is_loading: false,
         icon: None,
+        is_pinned: false,
     }
 }
 
@@ -71,8 +72,15 @@ impl Stage {
         let (output, orders) = self.pass(events);
         output.drop_without_applying_deltas();
         for order in &orders {
-            if let Order::ShowTab(number) = order {
-                self.shown.front = *number;
+            match order {
+                Order::ShowTab(number) => self.shown.front = *number,
+                Order::MoveTab(number, to) => {
+                    let tabs = &mut self.shown.tabs;
+                    let from = tabs.iter().position(|tab| tab.number == *number);
+                    let tab = tabs.remove(from.unwrap());
+                    tabs.insert(*to, tab);
+                }
+                _ => {}
             }
         }
         orders
@@ -782,4 +790,120 @@ fn a_page_can_be_marked_with_the_star() {
     assert_eq!(stage.click(place, PointerButton::Primary), [Order::Mark]);
     let menu = pos2(976.0, 60.0);
     assert_eq!(stage.click(menu, PointerButton::Primary), [Order::ShowMenu]);
+}
+
+fn numbers(stage: &Stage) -> Vec<u64> {
+    stage.shown.tabs.iter().map(|tab| tab.number).collect()
+}
+
+/// Takes the tab at `from` to `to`, in small steps. The button stays down.
+fn drag(stage: &mut Stage, from: f32, to: f32) {
+    let at = |x| pos2(x, 22.0);
+    let press = Event::PointerButton {
+        pos: at(from),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    };
+    stage.input(vec![Event::PointerMoved(at(from)), press]);
+    for step in 1..=20 {
+        let x = from + (to - from) * step as f32 / 20.0;
+        stage.input(vec![Event::PointerMoved(at(x))]);
+    }
+}
+
+fn let_go(stage: &mut Stage, x: f32) {
+    stage.input(vec![Event::PointerButton {
+        pos: pos2(x, 22.0),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+}
+
+#[test]
+fn a_tab_can_be_moved_with_the_mouse() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs = vec![
+        tab(1, "One"),
+        tab(2, "Two"),
+        tab(3, "Three"),
+        tab(4, "Four"),
+    ];
+    let left = |stage: &mut Stage, name: &str| find(&stage.settle(), name).rect.left();
+    let places = ["One", "Two", "Three", "Four"].map(|name| left(&mut stage, name));
+    let width = places[1] - places[0];
+
+    // It's in front as soon as it's held, and stays at the mouse.
+    drag(&mut stage, places[1], places[1] + width * 1.2);
+    assert_eq!((numbers(&stage), stage.shown.front), (vec![1, 3, 2, 4], 2));
+    let held = left(&mut stage, "Two");
+    assert!((held - places[1] - width * 1.2).abs() < 1.0, "{held}");
+    // The others make room.
+    assert!((left(&mut stage, "Three") - places[1]).abs() < 1.0);
+    let_go(&mut stage, places[1] + width * 1.2);
+    assert!((left(&mut stage, "Two") - places[2]).abs() < 1.0);
+
+    // Not further than the last place, and back to the first.
+    drag(&mut stage, places[0], 5000.0);
+    let_go(&mut stage, 5000.0);
+    assert_eq!(numbers(&stage), [3, 2, 4, 1]);
+    drag(&mut stage, places[3], -5000.0);
+    let_go(&mut stage, -5000.0);
+    assert_eq!(numbers(&stage), [1, 3, 2, 4]);
+
+    // A click that shakes a little moves nothing.
+    drag(&mut stage, places[0], places[0] + 3.0);
+    let_go(&mut stage, places[0] + 3.0);
+    assert_eq!(numbers(&stage), [1, 3, 2, 4]);
+}
+
+#[test]
+fn pinned_tabs_are_small_and_always_there() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs = (1..=40)
+        .map(|number| tab(number, &number.to_string()))
+        .collect();
+    for tab in &mut stage.shown.tabs[..2] {
+        tab.is_pinned = true;
+    }
+    stage.shown.front = 40;
+    let texts = stage.settle();
+    let is_there = |name: &str| {
+        texts
+            .iter()
+            .any(|text| text.text == name && text.clip.is_positive())
+    };
+    assert!(!is_there("1") && is_there("40"));
+    // Both can be pressed, although most of the others are hidden on this side.
+    let place = |number: u64| pos2(8.0 + (number as f32 - 0.5) * 40.0, 22.0);
+    for number in [1, 2] {
+        stage.click(place(number), PointerButton::Primary);
+        assert_eq!(stage.shown.front, number);
+        stage.settle();
+    }
+    // They have no cross, so nobody closes them by accident.
+    let menu = stage.click(place(2), PointerButton::Secondary);
+    assert_eq!(menu, [Order::ShowTabMenu(2, 48)]);
+    // One that isn't pinned stays behind them.
+    stage.settle();
+    drag(&mut stage, 200.0, 10.0);
+    let_go(&mut stage, 10.0);
+    assert_eq!(numbers(&stage)[..2], [1, 2]);
+}
+
+#[test]
+fn a_tab_can_be_dragged_to_where_the_others_are_hidden() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs = (1..=40)
+        .map(|number| tab(number, &number.to_string()))
+        .collect();
+    stage.settle();
+    drag(&mut stage, 60.0, 940.0);
+    for _ in 0..600 {
+        stage.input(Vec::new());
+    }
+    let_go(&mut stage, 940.0);
+    assert_eq!(numbers(&stage)[39], 1);
+    stage.settle();
 }

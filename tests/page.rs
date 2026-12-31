@@ -9742,14 +9742,16 @@ fn the_next_page_does_not_wait_for_old_pictures() {
 /// Presses the keys for this text on an English keyboard, while others are held down.
 #[cfg(target_os = "linux")]
 fn write(browser: &Browser, held: &[u8], text: &str) {
-    const ROWS: [(u8, &str); 7] = [
+    const ROWS: [(u8, &str); 9] = [
         (9, "\x1b1234567890-"),
         (23, "\tqwertyuiop"),
         (36, "\n"),
         (38, "asdfghjkl;'"),
         (52, "zxcvbnm,./"),
         (65, " "),
+        (112, "⇞"),
         (113, "←"),
+        (117, "⇟"),
     ];
     let (display, root) = browser.1.connect();
     let window = window_of(&display, root, browser.0.id()).unwrap();
@@ -10840,6 +10842,48 @@ fn the_loading_line_ends_when_a_load_is_given_up() {
         wait_for_line(browser, true);
         write(browser, &[64], "←");
         wait_for_line(browser, false);
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn tabs_can_be_moved_and_pinned() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>one</title><a href="/two" target="_blank" style="position: fixed; inset: 0"></a>
+        <script>SAY
+        onload = () => setTimeout(() => say("end"), 100);</script>"#;
+    let pages = vec![("/", html, first), ("/two", html, "<title>two</title>")];
+    say_and_look("move-tabs", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let next = |end: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(end));
+            let is_there = seen.last().is_some_and(|last| last.contains(end));
+            assert!(is_there, "{end} isn't in {seen:?}");
+        };
+        next("] one");
+        click(browser, 300, 300);
+        next("] two");
+        // To the first place. The first one now is the second, and the last.
+        write(browser, &[37, 50], "⇞");
+        write(browser, CONTROL, "2");
+        next("] one");
+        write(browser, CONTROL, "⇟");
+        next("] two");
+
+        // The third line of the second tab's menu pins it, so it's the first.
+        click_with(browser, 3, 400, 20);
+        std::thread::sleep(Duration::from_millis(500));
+        click(browser, 300, BAR + 84);
+        std::thread::sleep(Duration::from_millis(500));
+        write(browser, CONTROL, "1");
+        next("] one");
+        // Nothing gets before it.
+        write(browser, CONTROL, "2");
+        next("] two");
+        write(browser, &[37, 50], "⇞");
+        write(browser, CONTROL, "1");
+        next("] one");
     });
 }
 
