@@ -1077,10 +1077,13 @@ impl Window {
 
         // Step 2: If window's relevant settings object's origin and window's relevant settings
         // object's top-level origin are not same origin-domain, then return true.
-        //
-        // TODO: This check doesn't work currently because it seems that comparing two
-        // opaque domains doesn't work between GlobalScope::top_level_creation_url and
-        // Document::origin().
+        // A top-level document in another process is from another site.
+        let is_same = self
+            .top_level_document_if_local()
+            .is_some_and(|top| self.Document().origin().same_origin_domain(&top.origin()));
+        if !is_same {
+            return true;
+        }
 
         // Step 3: If window's relevant agent's event loop's termination nesting level is nonzero,
         // then optionally return true.

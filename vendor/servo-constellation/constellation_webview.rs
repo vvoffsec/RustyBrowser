@@ -148,11 +148,11 @@ impl ConstellationWebView {
         self.browsing_context_group.clone()
     }
 
-    /// Set the [`Theme`] on this [`ConstellationWebView`] returning true if the theme changed.
     pub(crate) fn theme(&self) -> Theme {
         self.theme
     }
 
+    /// Set the [`Theme`] on this [`ConstellationWebView`] returning true if the theme changed.
     pub(crate) fn set_theme(&mut self, new_theme: Theme) -> bool {
         let old_theme = std::mem::replace(&mut self.theme, new_theme);
         old_theme != self.theme

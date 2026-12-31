@@ -31,7 +31,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Asker, Then};
 use crate::bar::{self, Bar, Order, Shown};
-use crate::over::{Note, Over, Spot, What};
+use crate::over::{Note, Over, Spot};
 use crate::pace::{Pace, Timer};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Tab, Tabs};
@@ -219,8 +219,8 @@ struct Browser {
     answered: Cell<Option<WebViewId>>,
     /// A page has the whole screen.
     is_page_full: Cell<bool>,
-    /// The person has given the window the whole screen.
-    is_window_full: Cell<bool>,
+    /// The window had the whole screen before the page took it.
+    was_full: Cell<bool>,
     /// How far the wheel was turned for the next step of the zoom.
     turned: Cell<f64>,
     /// Until when no input goes to pages.
@@ -354,7 +354,7 @@ impl Browser {
             is_composing: Cell::new(false),
             answered: Cell::new(None),
             is_page_full: Cell::new(false),
-            is_window_full: Cell::new(false),
+            was_full: Cell::new(false),
             turned: Cell::new(0.0),
             calm_until: Cell::new(None),
             last_button: Cell::new(None),
@@ -604,7 +604,10 @@ impl Browser {
         if self.is_page_full.replace(is_full) == is_full {
             return;
         }
-        if !self.is_window_full.get() {
+        if is_full {
+            self.was_full.set(self.window.fullscreen().is_some());
+        }
+        if !self.was_full.get() {
             self.window
                 .set_fullscreen(is_full.then_some(Fullscreen::Borderless(None)));
         }
@@ -639,10 +642,9 @@ impl Browser {
         if self.is_page_full.get() {
             return self.leave_full_screen();
         }
-        let is_full = !self.is_window_full.get();
-        self.is_window_full.set(is_full);
+        let is_small = self.window.fullscreen().is_none();
         self.window
-            .set_fullscreen(is_full.then_some(Fullscreen::Borderless(None)));
+            .set_fullscreen(is_small.then_some(Fullscreen::Borderless(None)));
     }
 
     fn next_ask(&self) -> u64 {
@@ -676,10 +678,16 @@ impl Browser {
         (asks.iter()).any(|ask| ask.is_question() && Some(&ask.page) == front.as_ref())
     }
 
-    fn is_asked(&self) -> bool {
+    /// Looks at what is over the page now, if there is something.
+    fn look_at_ask<T>(&self, look: impl FnOnce(&Ask) -> T) -> Option<T> {
         let front = self.page();
         let asks = self.asks.borrow();
-        asks.iter().any(|ask| Some(&ask.page) == front.as_ref())
+        let ask = asks.iter().find(|ask| Some(&ask.page) == front.as_ref());
+        ask.map(look)
+    }
+
+    fn is_asked(&self) -> bool {
+        self.look_at_ask(|_| ()).is_some()
     }
 
     /// Takes the ones away that this is true for. Whoever asked hears that there is no answer.
@@ -794,7 +802,7 @@ impl Browser {
         let writes = if self.bar.borrow().has_keyboard() {
             Writes::Browser
         } else if self.is_asked() {
-            if self.has_fields() {
+            if self.look_at_ask(|ask| ask.what.has_fields()) == Some(true) {
                 Writes::Browser
             } else {
                 Writes::Nobody
@@ -820,15 +828,6 @@ impl Browser {
             self.window
                 .set_ime_cursor_area(PhysicalPosition::new(place.min.x, top), size);
         }
-    }
-
-    fn has_fields(&self) -> bool {
-        let front = self.page();
-        let asks = self.asks.borrow();
-        let ask = asks.iter().find(|ask| Some(&ask.page) == front.as_ref());
-        ask.is_some_and(
-            |ask| matches!(&ask.what, What::Question(question) if !question.fields.is_empty()),
-        )
     }
 
     fn hear_input_method(self: &Rc<Self>, whole: &WindowEvent, event: &Ime) {
@@ -1338,11 +1337,8 @@ impl Browser {
             self.bar.borrow_mut().draw(size, is_empty);
         }
         let mut moves = self.note.borrow_mut().draw(size);
-        let front = self.page();
-        let asks = self.asks.borrow();
-        if let Some(ask) = asks.iter().find(|ask| Some(&ask.page) == front.as_ref()) {
-            moves |= self.over.borrow_mut().draw(size, &ask.what);
-        }
+        let over = self.look_at_ask(|ask| self.over.borrow_mut().draw(size, &ask.what));
+        moves |= over.unwrap_or(false);
         window.present();
         if moves {
             self.go_on();
@@ -1722,10 +1718,15 @@ impl ApplicationHandler<Wake> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let end = self
-            .browser
-            .as_ref()
-            .and_then(|browser| browser.end_notice());
+        let Some(browser) = &self.browser else { return };
+        // The person can also end it with the button of the system.
+        if cfg!(target_os = "macos")
+            && browser.is_page_full.get()
+            && browser.window.fullscreen().is_none()
+        {
+            browser.leave_full_screen();
+        }
+        let end = browser.end_notice();
         event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
@@ -1843,6 +1844,34 @@ mod tests {
     use winit::dpi::PhysicalSize;
 
     use super::*;
+
+    #[test]
+    fn zooming_goes_through_the_steps_and_ends_at_the_last() {
+        assert_eq!((next_zoom(1.0, true), next_zoom(1.0, false)), (1.1, 0.9));
+        // A page's zoom comes back a little different from what was set.
+        assert_eq!(next_zoom(1.100_001, true), 1.25);
+        let last = ZOOMS[ZOOMS.len() - 1];
+        assert_eq!(
+            (next_zoom(ZOOMS[0], false), next_zoom(last, true)),
+            (ZOOMS[0], last)
+        );
+    }
+
+    #[test]
+    fn kinds_of_files_are_plain_endings() {
+        assert!(is_file_kind("txt") && is_file_kind("7z"));
+        for kind in [
+            "",
+            "*",
+            "a;*.exe",
+            "tar.gz",
+            "a/b",
+            "a b",
+            "abcdefghijklmnopqrstu",
+        ] {
+            assert!(!is_file_kind(kind), "{kind}");
+        }
+    }
 
     #[test]
     fn a_covered_window_stays_hidden_when_its_size_changes() {

@@ -6637,60 +6637,179 @@ fn a_frame_cannot_tell_whether_the_page_around_it_moves() {
     assert_eq!(said, ["same-clock", "same-time"]);
 }
 
-/// The window has no dialogs, menus or pickers yet, and never opens another one. A page hears that at
-/// once, and goes on.
+/// The person would take a dialog of a frame for one of the site in the address bar. The frame hears
+/// that there is none at once, and goes on. The same goes for tabs that nobody asked for.
 #[test]
 #[ignore = "opens a browser window"]
-fn dialogs_and_new_windows_end_at_once() {
+fn frames_of_other_origins_show_no_dialogs() {
     let said = say_in_order(
         "dialogs",
-        &[(
-            "/",
-            "Content-Type: text/html",
-            r#"<script>SAY
-            onload = () => {
-                alert("a");
-                say(`${confirm("a")}-${prompt("a")}-${open("/next")}`);
-                say("end");
-            };
-            </script>"#,
-        )],
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="NEAR/frame">"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                onload = () => {
+                    alert("a");
+                    say(`${confirm("a")}-${prompt("a")}-${open("/next")}`);
+                    say("end");
+                };
+                </script>"#,
+            ),
+        ],
     );
     assert_eq!(said, ["false-null-null"]);
 }
 
-/// The browser has no menus yet, so one closes at once, and can be opened again.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
-fn a_menu_closes_at_once() {
+fn a_dialog_waits_for_the_person() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<script>SAY
+        onload = async () => {
+            await say("end");
+            document.title = "asks";
+            document.title = `answers: ${confirm("a")} ${prompt("a", "b")}`;
+        };</script>"#,
+    )];
+    say_and_look("questions", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|seen| seen.contains("asks"));
+        for _ in 0..2 {
+            std::thread::sleep(Duration::from_millis(1500));
+            // Enter.
+            type_keys(browser, &[36]);
+        }
+        let seen = titles.wait_for(|seen| seen.contains("answers: "));
+        let is_right = (seen.last()).is_some_and(|seen| seen.contains("answers: true b"));
+        assert!(is_right, "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_list_closes_after_a_click_elsewhere_or_a_choice() {
     let pages = &[(
         "/",
         "Content-Type: text/html",
         r#"<body style="margin: 0"><select style="width: 100vw; height: 100vh"><option>a
         <option selected>b</select><script>SAY
-        const menu = document.querySelector("select");
-        let clicks = 0;
-        onmouseup = async () => {
-            await wait(300);
-            document.title = `click ${++clicks}: ${menu.matches(":open")} ${menu.value}`;
-        };
-        // Servo forgets a menu that gets the focus with the click, and it then stays `:open`.
-        onload = () => {
-            menu.focus();
-            say("end");
-        };</script>"#,
+        const list = document.querySelector("select");
+        setInterval(() => {
+            document.title = `list: ${list.matches(":open")} ${list.value}`;
+        }, 20);
+        onload = () => say("end");</script>"#,
     )];
-    say_and_look("menu", pages, |browser| {
+    say_and_look("list", pages, |browser| {
         let titles = Titles::new(browser);
-        for i in 1..=2 {
-            click(browser, 300, 300);
-            let seen = titles.wait_for(|seen| seen.contains(&format!("click {i}")));
-            let is_closed = seen
-                .last()
-                .is_some_and(|seen| seen.contains(&format!("click {i}: false b")));
-            assert!(is_closed, "{seen:?}");
-        }
+        let wait_for = |state: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(state));
+            let is_there = seen.last().is_some_and(|seen| seen.contains(state));
+            assert!(is_there, "{state} never came: {seen:?}");
+        };
+        wait_for("list: false b");
+        click(browser, 300, 300);
+        wait_for("list: true b");
+        click(browser, 300, 300);
+        wait_for("list: false b");
+        click(browser, 300, 300);
+        wait_for("list: true b");
+        // Up and Enter.
+        std::thread::sleep(Duration::from_millis(500));
+        type_keys(browser, &[111, 36]);
+        wait_for("list: false a");
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_opens_one_tab_for_each_click() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<body style="margin: 0; height: 100vh"><script>SAY
+            sessionStorage.setItem("kept", "yes");
+            const tries = () => [open("/new"), open("/new")].map(tab => !!tab);
+            onclick = () => { opened = tries(); };
+            onload = () => {
+                document.title = `unasked: ${tries()}`;
+                say("end");
+            };</script>"#,
+        ),
+        (
+            "/new",
+            "Content-Type: text/html",
+            r#"<script>onload = () => setTimeout(() => {
+                document.title = `new: ${opener.opened} ${sessionStorage.getItem("kept")}`;
+            }, 500);</script>"#,
+        ),
+    ];
+    say_and_look("tabs", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |start| titles.wait_for(|seen| seen.contains(start)).pop();
+        let first = next("unasked: ").expect("no title");
+        assert!(first.contains("unasked: false,false"), "{first}");
+        click(browser, 300, 300);
+        let new = next("new: ").expect("no other tab");
+        assert!(new.contains("new: true,false yes"), "{new}");
+    });
+}
+
+/// The page around a frame doesn't want to tell where it is, and a window that the frame opens could
+/// use its own size to find out.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_window_does_not_measure_the_frame_that_opened_it() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } iframe { border: 0; width: 100vw; height: 90vh }</style>
+            <iframe src="NEAR/frame"></iframe><script>SAY
+            onload = () => { document.title = "ready"; say("end"); };</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<body style="margin: 0; height: 80vh"><script>
+            onclick = () => open("/new");</script>"#,
+        ),
+        (
+            "/new",
+            "Content-Type: text/html",
+            r#"<body><script>
+            const measure = target => new Promise(done => new IntersectionObserver(([entry]) =>
+                done(`${entry.isIntersecting} ${entry.intersectionRect.width > 0}`)
+            ).observe(target));
+            onload = async () => {
+                const own = document.body.appendChild(document.createElement("p"));
+                own.textContent = "text";
+                const all = [await measure(own), await measure(opener.document.body)];
+                document.title = `measured: ${all}`;
+            };</script>"#,
+        ),
+    ];
+    say_and_look("measure", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|seen| seen.contains("ready"));
+        std::thread::sleep(Duration::from_millis(500));
+        click(browser, 300, 300);
+        let seen = titles.wait_for(|seen| seen.contains("measured: "));
+        let is_right =
+            (seen.last()).is_some_and(|seen| seen.contains("measured: true true,false false"));
+        assert!(is_right, "{seen:?}");
     });
 }
 

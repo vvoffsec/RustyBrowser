@@ -97,6 +97,11 @@ pub enum Answer {
 }
 
 impl What {
+    /// Whether the person can write in it.
+    pub fn has_fields(&self) -> bool {
+        matches!(self, Self::Question(question) if !question.fields.is_empty())
+    }
+
     /// The answer if the person goes elsewhere.
     pub fn leave(&mut self) -> Answer {
         match self {

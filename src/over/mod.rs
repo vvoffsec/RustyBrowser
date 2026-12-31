@@ -191,7 +191,7 @@ impl Over {
             What::Question(_) => TIME_TO_READ,
             What::List(_) | What::Color(_) => TIME_TO_SEE,
         };
-        self.has_fields = matches!(what, What::Question(question) if !question.fields.is_empty());
+        self.has_fields = what.has_fields();
         let seen = self.seen.map_or(Duration::ZERO, |seen| seen.elapsed());
         let ready = (seen.as_secs_f32() / time.as_secs_f32()).min(1.0);
         let input = self.input.take_egui_input(&self.sheet.window);

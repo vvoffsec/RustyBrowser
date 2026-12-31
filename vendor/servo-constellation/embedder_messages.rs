@@ -356,7 +356,7 @@ pub(crate) fn check(
             }
         }
 
-        // Only the main page of the tab may ask, because the person takes it for a question from
+        // Only the process of the main page may ask, because the person takes it for a question from
         // the site in the address bar. The page waits, but for a person, and never in a loop.
         EmbedderMsg::ShowSimpleDialog(tab, dialog) => {
             let (SimpleDialogRequest::Alert { id, .. }

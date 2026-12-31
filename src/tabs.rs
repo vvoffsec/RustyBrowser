@@ -151,6 +151,17 @@ mod tests {
     }
 
     #[test]
+    fn tabs_that_a_page_opens_stay_beside_it_in_order() {
+        let mut tabs = Tabs::new();
+        tabs.open();
+        assert_eq!((tabs.open_for(1, ()), tabs.open_for(1, ())), (3, 4));
+        assert_eq!(numbers(&tabs), (vec![1, 3, 4, 2], 2));
+        tabs.show(1);
+        assert_eq!(tabs.open_for(3, ()), 5);
+        assert_eq!(numbers(&tabs), (vec![1, 3, 5, 4, 2], 1));
+    }
+
+    #[test]
     fn another_tab_comes_to_the_front_when_one_closes() {
         let mut tabs = Tabs::new();
         (0..4).for_each(|_| tabs.open());

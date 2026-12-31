@@ -8,6 +8,8 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 
 - Tabs, and pages with mouse, scrolling and keyboard input
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
+- Drop-down lists, messages from pages, colour choosers, file uploads and server sign-ins
+- A menu on the right mouse button, links that open in new tabs, full screen, and zoom for each tab
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
 - [Automatic updates](docs/updates.md) for releases. There is no release yet.
 - When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
@@ -19,6 +21,11 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+1 to Ctrl+8, Ctrl+9 | Go to that tab, or to the last one |
 | Ctrl+L or F6 | Type an address |
 | Ctrl+R or F5 | Reload |
+| Ctrl+Shift+R or Ctrl+F5 | Reload everything, without what's kept from before |
+| Escape | Stop loading, close a list or leave a page's full screen |
+| Ctrl+Plus, Ctrl+Minus, Ctrl+0, or Ctrl and the mouse wheel | Zoom |
+| F11 | Full screen |
+| Ctrl+click or middle click on a link | Open it in a new tab |
 | Alt+Left, Alt+Right | Back and forward |
 | Ctrl+Shift+L | Show the vault's window |
 
@@ -31,7 +38,9 @@ There are no downloads or settings yet.
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
 - Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
-- Pop-up windows don't open.
+- A page can only open a tab, a list or the window for files after you click or press a key in it, and one thing each time.
+- A page can't upload a folder before you have said yes to the folder's name.
+- Messages, sign-ins and full screen always show which site they are from, and a page that keeps showing messages can be told to stop.
 - Connections use post-quantum encryption (ML-KEM together with an older method) with every website that supports it, so that nobody can record them now and read them with a quantum computer later. Websites still prove who they are with older signatures.
 - Only the browser itself draws the tabs and the address, and what you type there never reaches a page.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk. Only the vault keeps sign-ins longer, encrypted.
