@@ -49,6 +49,8 @@ struct GivenLoad {
     /// Whether a server of another origin than the page that started it has sent it on.
     /// <https://fetch.spec.whatwg.org/#concept-request-tainted-origin>
     is_tainted: bool,
+    /// A frame of another site than the page around it started this.
+    is_foreign: bool,
     step: Step,
 }
 
@@ -63,7 +65,7 @@ enum Step {
 pub(crate) struct ArrivedFile {
     /// Whether the person has just chosen it.
     pub(crate) was_chosen: bool,
-    /// Whether the sandbox of the page that asked for it lets it save files.
+    /// Whether the page that asked for it may save files.
     pub(crate) is_allowed: bool,
     /// What the page calls it, if the page wants to have it saved. That can be empty.
     pub(crate) name: Option<String>,
@@ -96,9 +98,18 @@ impl GivenLoads {
             load_data: load_data.clone(),
             addresses: vec![load_data.url.clone()],
             is_tainted: false,
+            is_foreign: false,
             step: Step::New,
         };
         self.loads().running.insert(page, load);
+    }
+
+    /// A frame of another site than the page around it started this load. The question whether to save
+    /// a file belongs to that page, so without a click there is none.
+    pub(crate) fn mark_as_foreign(&self, page: PipelineId) {
+        if let Some(load) = self.loads().running.get_mut(&page) {
+            load.is_foreign = true;
+        }
     }
 
     pub(crate) fn forget(&self, page: PipelineId) {
@@ -157,13 +168,19 @@ impl GivenLoads {
             .map(|answer| answer.metadata())
             .filter(|answer| matches!(&answer.location_url, Some(Ok(url)) if is_web(url)));
         let Some(redirect) = redirect else {
-            let load_data = loads.running.remove(&page)?.load_data;
+            let GivenLoad {
+                load_data,
+                is_foreign,
+                ..
+            } = loads.running.remove(&page)?;
             if load_data.download.is_some() || shown.is_ok_and(is_file) {
                 let flag = SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG;
+                let was_chosen = load_data.has_transient_activation
+                    || matches!(load_data.load_origin, LoadOrigin::Constellation);
                 return Some(ArrivedFile {
-                    was_chosen: load_data.has_transient_activation
-                        || matches!(load_data.load_origin, LoadOrigin::Constellation),
-                    is_allowed: !load_data.creation_sandboxing_flag_set.contains(flag),
+                    was_chosen,
+                    is_allowed: !load_data.creation_sandboxing_flag_set.contains(flag)
+                        && (was_chosen || !is_foreign),
                     name: load_data.download,
                     url: load_data.url,
                 });
@@ -489,6 +506,29 @@ mod tests {
         let flag = SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG;
         let refused = Some(("name".into(), false));
         assert_eq!(names(&by_page, &[], flag), refused);
+    }
+
+    #[test]
+    fn frames_of_other_sites_save_no_files_without_a_click() {
+        let is_allowed = |was_chosen, is_foreign| {
+            let loads = GivenLoads::default();
+            let address = ServoUrl::parse("https://a.example").unwrap();
+            let mut load_data = LoadData::new_for_new_unrelated_webview(address.clone());
+            let origin = MutableOrigin::new(address.origin());
+            load_data.load_origin = LoadOrigin::Script(origin.snapshot());
+            load_data.has_transient_activation = was_chosen;
+            loads.give(TEST_PIPELINE_ID, &load_data);
+            if is_foreign {
+                loads.mark_as_foreign(TEST_PIPELINE_ID);
+            }
+            let answer = Ok(answer(&[(CONTENT_TYPE, "application/zip")]));
+            let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
+            let file = loads.answered(TEST_PIPELINE_ID, &answer).unwrap();
+            assert_eq!(file.was_chosen, was_chosen);
+            file.is_allowed
+        };
+        assert!(is_allowed(false, false) && is_allowed(true, true));
+        assert!(!is_allowed(false, true));
     }
 
     #[test]

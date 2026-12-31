@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,9 @@ const LONGEST_NAME_BYTES: usize = 220;
 const PAUSE: Duration = Duration::from_millis(100);
 /// Added to the name of a file that isn't whole yet, so that no program opens it.
 const UNFINISHED: &str = "part";
+/// How much of a file that nobody has clicked on may come before the person answers, in bytes. A page
+/// could fill the disk otherwise.
+const MOST_UNASKED: u64 = 1_000_000_000;
 
 /// The files of this window, the newest last. Nobody remembers them after it closes.
 pub struct Downloads {
@@ -56,6 +59,8 @@ pub enum State {
     Arriving,
     Saved(PathBuf),
     Stopped,
+    /// The person didn't want it.
+    Refused,
     Failed(&'static str),
 }
 
@@ -113,6 +118,7 @@ impl Downloads {
             name: name.clone(),
             arrived: arrived.clone(),
             wanted,
+            was_chosen: file.was_chosen,
             wake: self.wake.clone(),
         };
         let wake = self.wake.clone();
@@ -136,7 +142,7 @@ impl Downloads {
         keep
     }
 
-    /// Looks for files that have ended since the last time.
+    /// Looks for files that have ended since the last time. Those that nobody wanted leave the list.
     pub fn take_ended(&mut self) -> Vec<&Download> {
         let mut ended = Vec::new();
         for file in &mut self.all {
@@ -147,10 +153,12 @@ impl Downloads {
                 }
                 file.state = state;
                 file.stop = None;
-                ended.push(&*file);
+                ended.push(file.number);
             }
         }
-        ended
+        self.all.retain(|file| file.state != State::Refused);
+        let has_ended = |file: &&Download| ended.contains(&file.number);
+        self.all.iter().filter(has_ended).collect()
     }
 
     pub fn get(&self, number: u64) -> Option<&Download> {
@@ -204,7 +212,7 @@ impl Download {
                 format!("{arrived} of {} from {from}", size_text(size))
             }
             (State::Arriving | State::Saved(_), _) => format!("{arrived} from {from}"),
-            (State::Stopped, _) => "Stopped".into(),
+            (State::Stopped | State::Refused, _) => "Stopped".into(),
             (State::Failed(reason), _) => (*reason).into(),
         }
     }
@@ -381,6 +389,7 @@ struct Job {
     arrived: Arc<AtomicU64>,
     /// If the person has to say yes first.
     wanted: Option<Receiver<()>>,
+    was_chosen: bool,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -405,14 +414,23 @@ impl Job {
     fn write(&self, mut file: File, folder: &Path, path: &Path) -> State {
         mark_as_from_web(path);
         let mut told = Instant::now();
+        let mut wanted = self.wanted.as_ref();
         loop {
+            match wanted.map(Receiver::try_recv) {
+                Some(Ok(())) => wanted = None,
+                Some(Err(TryRecvError::Disconnected)) => return State::Refused,
+                Some(Err(TryRecvError::Empty)) | None => {}
+            }
             match self.parts.next() {
                 Part::Bytes(bytes) => {
                     if let Err(error) = file.write_all(&bytes) {
                         return State::Failed(reason(&error));
                     }
-                    self.arrived
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    let size = bytes.len() as u64;
+                    let arrived = self.arrived.fetch_add(size, Ordering::Relaxed) + size;
+                    if wanted.is_some() && !self.was_chosen && arrived > MOST_UNASKED {
+                        return State::Failed("It was too large to wait for an answer");
+                    }
                     if told.elapsed() >= PAUSE {
                         told = Instant::now();
                         (self.wake)();
@@ -429,15 +447,23 @@ impl Job {
             }
         }
         drop(file);
-        if self.wanted.as_ref().is_some_and(|it| it.recv().is_err()) || self.parts.is_stopped() {
+        if wanted.is_some_and(|it| it.recv().is_err()) {
+            return State::Refused;
+        }
+        if self.parts.is_stopped() {
             return State::Stopped;
         }
         // The new file keeps the name free until the other one takes its place.
-        let named = create_new(folder, &self.name)
-            .and_then(|(name, _)| fs::rename(path, &name).map(|()| name));
-        match named {
-            Ok(name) => State::Saved(name),
-            Err(error) => State::Failed(reason(&error)),
+        let name = match create_new(folder, &self.name) {
+            Ok((name, _)) => name,
+            Err(error) => return State::Failed(reason(&error)),
+        };
+        match fs::rename(path, &name) {
+            Ok(()) => State::Saved(name),
+            Err(error) => {
+                let _ = fs::remove_file(&name);
+                State::Failed(reason(&error))
+            }
         }
     }
 }
@@ -763,11 +789,23 @@ mod tests {
             keep
         };
         drop(start(&mut downloads));
-        assert_eq!(end(&mut downloads), State::Stopped);
+        let writer = downloads.all[0].writer.take().unwrap();
+        writer.join().unwrap();
+        assert!(downloads.take_ended().is_empty());
+        assert_eq!(downloads.iter().count(), 0);
         assert!(files(folder.path()).is_empty());
 
+        // The rest isn't waited for.
+        let (feed, file) = new_file(Some("a.exe"), "https://a.example", None);
+        drop(downloads.save(file, true));
+        feed.send(Part::Bytes("code".into()));
+        let writer = downloads.all[0].writer.take().unwrap();
+        writer.join().unwrap();
+        assert!(downloads.take_ended().is_empty());
+        assert!(!feed.send(Part::Bytes("more".into())));
+
         let keep = start(&mut downloads);
-        while downloads.all[1].arrived() < 4 {
+        while downloads.all[0].arrived() < 4 {
             thread::yield_now();
         }
         assert_eq!(files(folder.path())[0].0, "a.exe.part");

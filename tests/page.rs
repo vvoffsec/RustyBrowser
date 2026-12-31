@@ -6894,9 +6894,10 @@ fn files_are_saved_after_a_click() {
         let wait_for = |expected: &[&str]| wait_for_files(&folder, expected);
         let calm = || std::thread::sleep(Duration::from_secs(2));
         calm();
-        wait_for(&[]);
+        // It only gets its name after a yes.
+        wait_for(&["unasked.zip.part"]);
         type_keys(browser, &[9]);
-        calm();
+        wait_for(&[]);
         click(browser, 300, 150);
         wait_for(&["one.html"]);
         assert_eq!(
@@ -6914,6 +6915,55 @@ fn files_are_saved_after_a_click() {
         calm();
         click(browser, 300, 150);
         wait_for(&["one (1).html", "one.html", "two.zip"]);
+    });
+}
+
+/// A program that is there but waits for a yes doesn't hold up the end, and nothing is left of it.
+/// Before that, an editor saves its file each time somebody presses the keys for it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn an_editor_saves_and_the_end_leaves_no_parts() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } a { display: block; height: 30vh }</style>
+            <a href="/program">1</a><a id="file" href="data:text/plain,a" download="a.txt"></a>
+            <script>SAY
+            onkeydown = event => {
+                if (event.key != "s" || !event.ctrlKey) return;
+                event.preventDefault();
+                file.click();
+            };
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/program",
+            "Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=code.exe",
+            "code",
+        ),
+    ];
+    say_and_look("saved-by-an-editor", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        type_keys(browser, &[]);
+        let names = ["a (1).txt", "a (2).txt", "a.txt"];
+        for count in [&names[2..], &["a (1).txt", "a.txt"], &names[..]] {
+            press_with_control(browser, KEY_S);
+            wait_for_files(&folder, count);
+        }
+        click(browser, 300, 150);
+        let with_part = ["a (1).txt", "a (2).txt", "a.txt", "code.exe.part"];
+        wait_for_files(&folder, &with_part);
+        std::thread::sleep(Duration::from_secs(1));
+        close_window(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        wait_for_files(&folder, &with_part);
+        // The question about closing is in front of the one about the program.
+        write(browser, &[], "\n");
+        // The browser ends by force after two seconds, and couldn't tidy up then.
+        wait_for_files(&folder, &names);
     });
 }
 
@@ -7101,6 +7151,8 @@ fn pages_are_printed_with_their_styles_for_paper() {
         let folder = browser.2.join("downloads");
         let titles = Titles::new(browser);
         std::thread::sleep(Duration::from_secs(1));
+        // Otherwise the browser asks first.
+        type_keys(browser, &[]);
         click(browser, 300, 200);
         wait_for_files(&folder, &["sheets.pdf"]);
         let pdf = std::fs::read(folder.join("sheets.pdf")).unwrap();

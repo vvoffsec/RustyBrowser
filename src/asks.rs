@@ -1,6 +1,5 @@
 //! What pages and servers want from the person, and how the answer gets back to them.
 
-use constellation::downloads::NewFile;
 use constellation::logins::Field as LoginField;
 use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
@@ -46,12 +45,12 @@ enum From {
     Folder(FilePicker),
     /// The field to fill in, and the logins in the order of their keys.
     Logins(LoginField, Vec<ItemId>),
-    /// Nothing of it is saved yet.
-    File(NewFile),
-    Program(Keep),
+    File(Keep),
     Files,
     Print,
-    Close,
+    Close {
+        updates: bool,
+    },
 }
 
 /// What is left for the browser to do after an answer.
@@ -64,9 +63,10 @@ pub enum Then {
     Fetch(Url),
     Do(Order),
     FillLogin(LoginField, ItemId),
-    Save(NewFile),
     Print,
-    Close,
+    Close {
+        updates: bool,
+    },
 }
 
 impl Ask {
@@ -238,46 +238,39 @@ impl Ask {
         }
     }
 
-    /// A page wants to save a file, and nobody has clicked on anything for that.
-    pub fn file(number: u64, page: WebView, file: NewFile) -> Self {
-        let name = downloads::name_of(&file);
-        let site = downloads::site_of(file.url.as_url());
-        let is_secure = file.url.scheme() != "http";
-        let is_risky = downloads::is_program(&name);
-        let question = Question {
-            title: format!("Save “{name}”?"),
-            text: format!("{site} wants to put this file into your Downloads folder."),
-            warning: is_risky.then(|| program_warning(&site, is_secure)),
-            is_risky,
-            yes: "Save",
-            no: Some("Cancel"),
-            ..Question::default()
-        };
-        Self {
-            number,
-            page: Some(page),
-            id: None,
-            asker: None,
-            what: What::Question(question),
-            from: From::File(file),
-        }
-    }
-
-    /// The person has chosen a file that can do harm. It already arrives, but under another name.
-    pub fn program(
+    /// A file arrives under another name, and only gets its own if the person wants that: because it
+    /// can do harm, or because nobody has clicked on anything for it.
+    pub fn file(
         number: u64,
         page: Option<WebView>,
         file: &Download,
+        was_chosen: bool,
         is_secure: bool,
         keep: Keep,
     ) -> Self {
-        let question = Question {
-            title: format!("Keep “{}”?", file.name),
-            text: program_warning(&file.site, is_secure),
-            yes: "Keep",
-            no: Some("Delete"),
-            is_risky: true,
-            ..Question::default()
+        let warning = (file.is_program).then(|| program_warning(&file.site, is_secure));
+        let question = if was_chosen {
+            Question {
+                title: format!("Keep “{}”?", file.name),
+                text: warning.unwrap_or_default(),
+                yes: "Keep",
+                no: Some("Delete"),
+                is_risky: true,
+                ..Question::default()
+            }
+        } else {
+            Question {
+                title: format!("Save “{}”?", file.name),
+                text: format!(
+                    "{} wants to put this file into your Downloads folder.",
+                    file.site
+                ),
+                warning,
+                is_risky: file.is_program,
+                yes: "Save",
+                no: Some("Cancel"),
+                ..Question::default()
+            }
         };
         Self {
             number,
@@ -285,7 +278,7 @@ impl Ask {
             id: None,
             asker: None,
             what: What::Question(question),
-            from: From::Program(keep),
+            from: From::File(keep),
         }
     }
 
@@ -320,12 +313,17 @@ impl Ask {
         }
     }
 
-    /// The person closes the browser while files arrive.
-    pub fn close(number: u64) -> Self {
+    /// The person closes the browser while files arrive, or starts it again for an update.
+    pub fn close(number: u64, updates: bool) -> Self {
+        let (title, yes) = if updates {
+            ("Update RustyBrowser now?", "Update")
+        } else {
+            ("Close RustyBrowser?", "Close")
+        };
         let question = Question {
-            title: "Close RustyBrowser?".into(),
+            title: title.into(),
             text: "Some files haven't arrived yet, and closing ends their download.".into(),
-            yes: "Close",
+            yes,
             no: Some("Go back"),
             ..Question::default()
         };
@@ -335,16 +333,16 @@ impl Ask {
             id: None,
             asker: None,
             what: What::Question(question),
-            from: From::Close,
+            from: From::Close { updates },
         }
     }
 
     pub fn is_about_file(&self) -> bool {
-        matches!(self.from, From::File(_) | From::Program(_))
+        matches!(self.from, From::File(_))
     }
 
     pub fn is_about_closing(&self) -> bool {
-        matches!(self.from, From::Close)
+        matches!(self.from, From::Close { .. })
     }
 
     /// Whether it can be seen while this page is in front.
@@ -445,15 +443,14 @@ impl Ask {
                     None => Then::Do(Order::ShowVault),
                 };
             }
-            (From::File(file), _, Answer::Yes) => return Then::Save(file),
-            (From::Program(keep), _, Answer::Yes) => keep.yes(),
+            (From::File(keep), _, Answer::Yes) => keep.yes(),
             (From::Print, _, Answer::Yes) => return Then::Print,
             (From::Print, ..) => {
                 if let Some(page) = &self.page {
                     page.evaluate_javascript(printing::DONE, |_| {});
                 }
             }
-            (From::Close, _, Answer::Yes) => return Then::Close,
+            (From::Close { updates }, _, Answer::Yes) => return Then::Close { updates },
             // Dropping these is a no.
             _ => {}
         }
@@ -628,6 +625,16 @@ pub fn in_window(place: DeviceIntRect, bar: u32, scale: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_for_an_update_is_asked_like_any_other() {
+        for updates in [true, false] {
+            let ask = |answer| Ask::close(1, updates).answer(answer);
+            assert!(Ask::close(1, updates).is_about_closing());
+            assert!(matches!(ask(Answer::Yes), Then::Close { updates: it } if it == updates));
+            assert!(matches!(ask(Answer::No), Then::Nothing));
+        }
+    }
 
     fn texts(offered: &[ContextMenuAction], can_go_back: bool) -> Vec<String> {
         use ContextMenuAction::*;

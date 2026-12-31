@@ -29,6 +29,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Shift+R or Ctrl+F5 | Reload everything, without what's kept from before |
 | Escape | Stop loading, close a list, leave a page's full screen or stop printing |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0, or Ctrl and the mouse wheel | Zoom |
+| Ctrl+J | List of downloads |
 | Ctrl+S | Save the page or the PDF |
 | Ctrl+P | Print the page or the PDF |
 | F11 | Full screen |

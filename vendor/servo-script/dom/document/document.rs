@@ -1295,14 +1295,14 @@ impl Document {
         false
     }
 
-    /// Part of <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
-    /// TODO: Remove this when we create documents after processing headers
     /// Makes this the page around a PDF, see `servoGetPdfFile`.
     pub(crate) fn show_pdf(&self, pdf: Vec<u8>) {
         self.pdf.replace(Some(pdf));
         self.shows_pdf.set(true);
     }
 
+    /// Part of <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
+    /// TODO: Remove this when we create documents after processing headers
     pub(crate) fn mark_as_internal(&self) {
         *self.origin.borrow_mut() = MutableOrigin::new(ImmutableOrigin::new_opaque());
         self.window().update_jsprincipals_from_document(self);

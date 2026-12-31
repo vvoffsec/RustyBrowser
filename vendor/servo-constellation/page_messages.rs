@@ -53,7 +53,7 @@ use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
 use crate::posted_data;
 use crate::questions::{self, Asker, Print};
-use crate::site::{Site, is_blank_or_srcdoc, site_of_origin};
+use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name, site_of_origin};
 
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
@@ -363,6 +363,18 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 None => return Some((page, is_shown)),
             }
         }
+    }
+
+    /// Whether a page inside `parent` or that page itself starts this load, and belongs to another site
+    /// than the main page around them.
+    pub(crate) fn is_foreign(&self, parent: Option<PipelineId>, load_data: &LoadData) -> bool {
+        let (Some(parent), LoadOrigin::Script(origin)) = (parent, &load_data.load_origin) else {
+            return false;
+        };
+        let main_page = self.main_page_around(parent);
+        let main_page = main_page.and_then(|(page, _)| self.pipelines.get(&page));
+        let site = site_of_origin(origin.immutable());
+        main_page.is_none_or(|page| registered_domain_name(&page.url) != site)
     }
 
     /// Tells the window who asks, before the question arrives there.

@@ -246,6 +246,8 @@ struct Browser {
     unwanted: RefCell<Option<PathBuf>>,
     /// The page that is being printed.
     printing: RefCell<Option<Job>>,
+    /// What to print, once the window has the keyboard.
+    document: RefCell<Option<Document>>,
     /// What to print, once its sheets are ready, and what other threads say about it.
     printed: (Sender<Printed>, Receiver<Printed>),
     downloads: RefCell<Downloads>,
@@ -428,6 +430,7 @@ impl Browser {
             drag: RefCell::default(),
             unwanted: RefCell::default(),
             printing: RefCell::default(),
+            document: RefCell::default(),
             printed: channel(),
             downloads: RefCell::new(downloads),
             new_files,
@@ -649,9 +652,8 @@ impl Browser {
     }
 
     fn update(&self) {
-        if let Some(updates) = self.updates {
-            updates.start_again();
-            self.is_over.set(true);
+        if self.updates.is_some() {
+            self.finish(true);
         }
     }
 
@@ -669,7 +671,12 @@ impl Browser {
     /// Prints the page in front, once it has drawn all of its sheets.
     fn print(&self) {
         let Some(page) = self.page() else { return };
-        if self.printing.borrow().is_some() || self.shown_question() {
+        if self.printing.borrow().is_some() {
+            return;
+        }
+        if self.shown_question() {
+            // The page may wait for the end of it.
+            page.evaluate_javascript(printing::DONE, |_| {});
             return;
         }
         self.leave_full_screen();
@@ -703,14 +710,20 @@ impl Browser {
         while let Ok(printed) = self.printed.1.try_recv() {
             match printed {
                 Printed::Ready(document) => {
-                    let (sender, waker) = (self.printed.0.clone(), self.waker.clone());
-                    printing::print(&self.window, document, move |text| {
-                        let _ = sender.send(Printed::Says(text));
-                        waker.wake();
-                    });
+                    self.document.replace(Some(document));
                 }
                 Printed::Says(text) => self.tell(text, LONG),
             }
+        }
+        // The system's window could come up while the person types somewhere else.
+        if self.has_keyboard()
+            && let Some(document) = self.document.take()
+        {
+            let (sender, waker) = (self.printed.0.clone(), self.waker.clone());
+            printing::print(&self.window, document, move |text| {
+                let _ = sender.send(Printed::Says(text));
+                waker.wake();
+            });
         }
         for (tab, (print, asker)) in questions::take_prints() {
             let page = self.tabs.borrow().iter().find_map(|it| {
@@ -722,7 +735,11 @@ impl Browser {
             };
             let is_front = self.page().as_ref() == Some(&page);
             match print {
-                Print::Now if is_front && self.printing.borrow().is_none() => self.print(),
+                Print::Now
+                    if is_front && self.has_keyboard() && self.printing.borrow().is_none() =>
+                {
+                    self.print();
+                }
                 Print::Now | Print::Ask => {
                     // A page that another one wrote into has no address.
                     let site = match &asker.address {
@@ -763,7 +780,7 @@ impl Browser {
         }
     }
 
-    /// Gets the file at this address, as if it were a link of the page.
+    /// Gets the file at this address for the person. Its server doesn't hear which page it was on.
     fn fetch(&self, page: &WebView, url: Url) {
         if !downloads::can_fetch(&url) {
             return;
@@ -805,7 +822,10 @@ impl Browser {
 
     /// Says something for a while.
     fn tell(&self, text: String, time: Duration) {
-        self.notice.replace(Some((text, Instant::now() + time)));
+        // How to leave the full screen matters more.
+        if !self.is_page_full.get() || self.notice.borrow().is_none() {
+            self.notice.replace(Some((text, Instant::now() + time)));
+        }
         self.draw_soon();
     }
 
@@ -930,7 +950,14 @@ impl Browser {
             }
         }
         self.tooltip.replace(None);
-        self.asks.borrow_mut().push(ask);
+        let mut asks = self.asks.borrow_mut();
+        if ask.is_about_closing() {
+            // Otherwise nobody would see that closing did something.
+            asks.insert(0, ask);
+        } else {
+            asks.push(ask);
+        }
+        drop(asks);
         self.is_changed.set(true);
         self.draw_soon();
     }
@@ -1003,9 +1030,9 @@ impl Browser {
             let text = match &file.state {
                 FileState::Saved(_) => format!("“{}” is in your Downloads folder.", file.name),
                 FileState::Failed(reason) => format!("“{}”: {reason}.", file.name),
-                FileState::Arriving | FileState::Stopped => continue,
+                _ => continue,
             };
-            self.notice.replace(Some((text, Instant::now() + LONG)));
+            self.tell(text, LONG);
         }
         self.is_changed.set(true);
     }
@@ -1030,10 +1057,10 @@ impl Browser {
         match verdict {
             Verdict::Save if is_over => {
                 self.end_tab(&page);
-                self.save_file(file, None, false);
+                self.save_file(file, None, true);
             }
-            Verdict::Save => self.save_file(file, Some(page), false),
-            Verdict::Ask => self.ask(Ask::file(self.next_ask(), page, file)),
+            Verdict::Save => self.save_file(file, Some(page), true),
+            Verdict::Ask => self.save_file(file, Some(page), false),
             Verdict::Refuse => {
                 let site = downloads::site_of(file.url.as_url());
                 self.tell(format!("{site} wanted to save more files."), LONG);
@@ -1062,14 +1089,16 @@ impl Browser {
         self.is_changed.set(true);
     }
 
-    fn save_file(&self, file: NewFile, page: Option<WebView>, is_confirmed: bool) {
+    /// Begins to save a file. The person has to answer first if they didn't choose it, or if it can do
+    /// harm.
+    fn save_file(&self, file: NewFile, page: Option<WebView>, was_chosen: bool) {
         let is_secure = file.url.scheme() != "http";
         let is_program = downloads::is_program(&downloads::name_of(&file));
         let mut downloads = self.downloads.borrow_mut();
-        let keep = downloads.save(file, is_program && !is_confirmed);
-        let ask = keep
-            .zip(downloads.iter().next_back())
-            .map(|(keep, file)| Ask::program(self.next_ask(), page, file, is_secure, keep));
+        let keep = downloads.save(file, is_program || !was_chosen);
+        let ask = keep.zip(downloads.iter().next_back()).map(|(keep, file)| {
+            Ask::file(self.next_ask(), page, file, was_chosen, is_secure, keep)
+        });
         drop(downloads);
         if let Some(ask) = ask {
             self.ask(ask);
@@ -1115,14 +1144,21 @@ impl Browser {
         }
     }
 
-    /// The person wants to close the window.
-    fn finish(&self) {
+    /// The person wants to close the window, or to start the browser again for an update.
+    fn finish(&self, updates: bool) {
         let was_asked = self.asks.borrow().iter().any(Ask::is_about_closing);
         if was_asked || !self.downloads.borrow().are_arriving() {
-            self.is_over.set(true);
+            self.end(updates);
         } else {
-            self.ask(Ask::close(self.next_ask()));
+            self.ask(Ask::close(self.next_ask(), updates));
         }
+    }
+
+    fn end(&self, updates: bool) {
+        if let Some(it) = self.updates.filter(|_| updates) {
+            it.start_again();
+        }
+        self.is_over.set(true);
     }
 
     /// Drops what the pages before asked.
@@ -1283,8 +1319,10 @@ impl Browser {
                 .set(DevicePoint::new(place.x as f32, place.y as f32));
         }
         let part = self.part_under_pointer();
-        let is_free =
-            !self.is_asked() && !self.vault.is_asking() && self.printing.borrow().is_none();
+        let is_free = !self.is_asked()
+            && !self.is_calm()
+            && !self.vault.is_asking()
+            && self.printing.borrow().is_none();
         let page = self.page().filter(|_| part == Part::Page && is_free);
         if drag.page != page {
             if let Some(last) = &drag.page {
@@ -1492,10 +1530,8 @@ impl Browser {
                         self.logins.borrow_mut().fill(page, field, id);
                     }
                 }
-                // The question said already what the file can do.
-                Then::Save(file) => self.save_file(file, page, true),
                 Then::Print => self.print(),
-                Then::Close => self.is_over.set(true),
+                Then::Close { updates } => self.end(updates),
             }
             self.update_over();
         }
@@ -1585,7 +1621,7 @@ impl Browser {
         let mut is_last = false;
         self.go_to(|tabs| is_last = !tabs.close(number));
         if is_last {
-            self.finish();
+            self.finish(false);
         }
     }
 
@@ -1738,9 +1774,6 @@ impl Browser {
             event.logical_key,
             Key::Named(NamedKey::Enter | NamedKey::Space)
         );
-        if is_choice && event.state == ElementState::Pressed && !marked.repeat {
-            self.tabs.borrow_mut().front_mut().files = Files::default();
-        }
         let order = match &event.logical_key {
             Key::Character(text) => match &*text.to_lowercase() {
                 "s" => Some(Order::Save),
@@ -1749,7 +1782,12 @@ impl Browser {
             },
             _ => None,
         };
-        let is_order = event.state == ElementState::Pressed && !marked.repeat && self.is_command();
+        let is_new = event.state == ElementState::Pressed && !marked.repeat;
+        let is_order = is_new && self.is_command();
+        // An editor may save a file with the key for that.
+        if is_new && is_choice || is_order && matches!(order, Some(Order::Save)) {
+            self.tabs.borrow_mut().front_mut().files = Files::default();
+        }
         let event = input::keyboard_event(&marked, self.modifiers.get());
         let sent = self.page_input(InputEvent::Keyboard(event));
         if let Some(order) = order.filter(|_| is_order) {
@@ -2391,15 +2429,17 @@ impl ApplicationHandler<Wake> for App {
         };
         lifetime::exit_within(Duration::from_secs(2), finish);
         if let Some(browser) = &self.browser {
+            // A file can wait for an answer, which won't come any more.
+            drop(browser.asks.take());
             browser.downloads.borrow_mut().end();
         }
         if let Some(updates) = updates {
             updates.works();
         }
         if let Some(browser) = self.browser.take() {
-            // The pages and the browser refer to each other, so release the pages first, also those
-            // that ask something. Otherwise Servo never gets to shut down.
-            drop((browser.tabs.replace(Tabs::new()), browser.asks.take()));
+            // The pages and the browser refer to each other, so release the pages first. Otherwise
+            // Servo never gets to shut down.
+            drop(browser.tabs.replace(Tabs::new()));
         }
         // Servo has shut down now, so no more cookies come.
         finish();
@@ -2443,7 +2483,7 @@ impl ApplicationHandler<Wake> for App {
             browser.draw_soon();
         }
         match &event {
-            WindowEvent::CloseRequested => browser.finish(),
+            WindowEvent::CloseRequested => browser.finish(false),
             WindowEvent::RedrawRequested => browser.draw(),
             WindowEvent::Resized(_) => browser.resize(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
@@ -2522,6 +2562,9 @@ impl ApplicationHandler<Wake> for App {
                 browser.hear_bar(&event);
             }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
+                if browser.document.borrow().is_some() {
+                    browser.waker.wake();
+                }
                 if matches!(event, WindowEvent::CursorLeft { .. })
                     && browser.part.get() == Part::Page
                     && browser.buttons_down.get() == 0
