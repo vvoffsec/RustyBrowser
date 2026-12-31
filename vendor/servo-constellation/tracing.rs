@@ -203,6 +203,7 @@ mod from_script {
                 Self::LoginField(..) => target!("LoginField"),
                 Self::LoginSent(..) => target!("LoginSent"),
                 Self::AskForPasskey(..) => target!("AskForPasskey"),
+                Self::AskForDate(..) => target!("AskForDate"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),
                 Self::ReportMemory(..) => target!("ReportMemory"),
                 Self::FinishJavaScriptEvaluation(..) => target!("FinishJavaScriptEvaluation"),

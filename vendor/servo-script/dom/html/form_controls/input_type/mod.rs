@@ -65,6 +65,7 @@ pub(crate) mod button_input_type;
 pub(crate) mod checkbox_input_type;
 pub(crate) mod color_input_type;
 pub(crate) mod date_input_type;
+pub(crate) mod date_picker;
 pub(crate) mod datetime_local_input_type;
 pub(crate) mod email_input_type;
 pub(crate) mod file_input_type;

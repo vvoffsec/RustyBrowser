@@ -5763,6 +5763,7 @@ dependencies = [
  "http",
  "http-body-util",
  "ipc-channel",
+ "jiff 1.1.1",
  "keyboard-types",
  "landlock",
  "libc",

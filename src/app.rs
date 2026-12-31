@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use constellation::FAILED;
 use constellation::connections::{self, Connection};
+use constellation::dates;
 use constellation::downloads::NewFile;
 use constellation::logins::{Field as LoginField, field_in, fill};
 use constellation::questions::{self, Asker, Print};
@@ -424,6 +425,8 @@ impl Browser {
         logins.listen();
         let wake = waker.clone();
         let passkeys = Passkeys::new(vault, move || wake.wake());
+        let wake = waker.clone();
+        dates::ASKED.listen(move || wake.wake());
         let wake = waker.clone();
         vault.listen_for_questions(move || wake.wake());
         let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
@@ -1739,6 +1742,33 @@ impl Browser {
         }
     }
 
+    /// Shows the calendar for a field that the person has clicked on.
+    fn look_at_dates(&self) {
+        let Some(asked) = dates::ASKED.take() else {
+            return;
+        };
+        let is_seen =
+            |page: &WebView| page.id() == asked.tab && questions::is_shown(asked.tab, &asked.asker);
+        let Some(page) = self.page().filter(is_seen) else {
+            return;
+        };
+        let scale = self.window.scale_factor() as f32;
+        let field = self.field.borrow();
+        let field = field
+            .as_ref()
+            .filter(|field| questions::is_shown(asked.tab, &field.asker));
+        let beside = match field {
+            Some(field) => asks::in_window(field.place, self.bar_height(), scale),
+            None => {
+                let pointer = self.pointer.get();
+                let pointer = egui::pos2(pointer.x, pointer.y) / scale;
+                egui::Rect::from_min_max(pointer, pointer)
+            }
+        };
+        let id = field.map(|field| field.id);
+        self.ask(Ask::date(self.next_ask(), page, id, asked, beside));
+    }
+
     /// Tells the page about the files that the person drags over it, and gives it those that they let
     /// go of there. Returns when it has to do so next.
     fn follow_files(&self) -> Option<Instant> {
@@ -2573,6 +2603,7 @@ impl Browser {
         self.look_for_files();
         self.look_at_logins();
         self.look_at_passkeys();
+        self.look_at_dates();
         self.look_at_files();
         let found = self.memory.borrow_mut().load();
         if let Some(last) = found {

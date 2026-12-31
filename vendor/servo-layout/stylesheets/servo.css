@@ -80,7 +80,8 @@ textarea::placeholder {
   overflow-wrap: normal;
 }
 
-input:not(:placeholder-shown)::placeholder,
+/* Fields for dates have a hint of the browser there. As in other browsers, that isn't a placeholder. */
+input:not(:placeholder-shown, [type=date i], [type=datetime-local i], [type=month i], [type=time i], [type=week i])::placeholder,
 textarea:not(:placeholder-shown)::placeholder {
   display: none !important;
 }
@@ -93,6 +94,12 @@ textarea:placeholder-shown::-servo-text-control-inner-editor {
 input::placeholder,
 textarea::placeholder {
   color: grey;
+}
+
+/* The empty text with the caret is still there, so the hint lies over it. */
+input:is([type=date i], [type=datetime-local i], [type=month i], [type=time i], [type=week i])::placeholder {
+  position: absolute !important;
+  inset-inline: 0 !important;
 }
 
 input::-servo-text-control-inner-editor {

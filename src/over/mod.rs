@@ -17,11 +17,13 @@ use crate::bar::motion;
 use crate::bar::picture::Picture;
 use crate::bar::raster::{Canvas, Textures};
 use crate::less_motion::wants_less_motion;
+pub use calendar::Calendar;
 pub use view::{
     Answer, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row, Spot,
     What, Wish,
 };
 
+mod calendar;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -194,6 +196,7 @@ impl Over {
             What::Question(_) => TIME_TO_READ,
             What::List(_)
             | What::Color(_)
+            | What::Date(_)
             | What::Files(_)
             | What::Places(_)
             | What::Settings(_) => TIME_TO_SEE,
@@ -222,7 +225,11 @@ impl Over {
         let seen = *self.seen.get_or_insert_with(Instant::now);
         // A question is there at once, or somebody could click where its button is about to be.
         let open = match what {
-            What::List(_) | What::Files(_) | What::Places(_) | What::Settings(_)
+            What::List(_)
+            | What::Date(_)
+            | What::Files(_)
+            | What::Places(_)
+            | What::Settings(_)
                 if !self.is_still =>
             {
                 progress(seen)

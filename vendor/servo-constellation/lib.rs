@@ -25,6 +25,7 @@ mod embedder;
 mod embedder_messages;
 mod event_loop;
 mod font_messages;
+pub mod dates;
 mod gate;
 mod given_loads;
 mod logging;
@@ -49,6 +50,7 @@ mod screenshot_readiness_request;
 mod serviceworker;
 mod session_history;
 mod site;
+pub mod slot;
 
 /// When the window runs this in a tab, the page that is on its way there stops too.
 pub const STOP: &str = "window.stop()";

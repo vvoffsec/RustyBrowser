@@ -5,14 +5,13 @@
 //! The pages that want to make or use a passkey. The window takes them from here and asks the vault.
 //! Which website it is comes from the constellation, never from the page.
 
-use std::sync::{Mutex, OnceLock, PoisonError};
-
 use log::warn;
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::WebViewId;
 use servo_constellation_traits::{PasskeyAnswer, PasskeyRequest};
 
 use crate::questions::Asker;
+use crate::slot::Slot;
 
 pub struct Asked {
     pub tab: WebViewId,
@@ -52,28 +51,4 @@ impl Drop for Reply {
     }
 }
 
-/// Only the last one that nobody has taken yet.
-static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
-
-static LISTENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
-
-/// Calls this from any thread when a page has asked. Call it once, before the first tab.
-pub fn listen(listener: impl Fn() + Send + Sync + 'static) {
-    let _ = LISTENER.set(Box::new(listener));
-}
-
-pub fn take() -> Option<Asked> {
-    ASKED.lock().unwrap_or_else(PoisonError::into_inner).take()
-}
-
-pub(crate) fn ask(asked: Asked) {
-    let Some(listener) = LISTENER.get() else {
-        return;
-    };
-    let before = ASKED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .replace(asked);
-    drop(before);
-    listener();
-}
+pub static ASKED: Slot<Asked> = Slot::new();

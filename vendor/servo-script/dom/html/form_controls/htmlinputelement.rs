@@ -29,7 +29,7 @@ use script_bindings::traits::DomEventTrait;
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 use servo_constellation_traits::{
-    Login, LoginPlaces, LoginToFill, ScriptToConstellationMessage,
+    DateKind, DateRequest, Login, LoginPlaces, LoginToFill, ScriptToConstellationMessage,
 };
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::str::split_commas;
@@ -66,7 +66,7 @@ use crate::dom::filelist::FileList;
 use crate::dom::filesystementry::FileSystemEntry;
 use crate::dom::html::form_controls::input_type::radio_input_type::perform_radio_group_validation;
 use crate::dom::html::form_controls::input_type::{
-    InputActivationType, InputType, ValueChangeEvents,
+    InputActivationType, InputType, ValueChangeEvents, date_picker,
 };
 use crate::dom::html::form_controls::login_fields::{self, Hint, Input, Kind};
 use crate::dom::html::form_controls::text_control::TextControlElement;
@@ -2259,7 +2259,9 @@ impl HTMLInputElement {
             self.upcast::<Element>()
                 .set_placeholder_shown_state(no_gc, false);
         } else {
-            let has_placeholder = !self.placeholder.borrow().is_empty();
+            // Pages don't know about the hint for a date.
+            let has_placeholder = !self.placeholder.borrow().is_empty() &&
+                date_picker::kind(&self.input_type()).is_none();
             let has_value = !self.text_input.borrow().is_empty();
             self.upcast::<Element>()
                 .set_placeholder_shown_state(no_gc, has_placeholder && !has_value);
@@ -2407,6 +2409,12 @@ impl HTMLInputElement {
             .set(changed_by_user && self.upcast::<Element>().focus_state());
         self.maybe_update_shared_selection();
         self.update_related_validity_states(cx);
+        if date_picker::kind(&self.input_type()).is_some() {
+            self.update_placeholder(cx.no_gc());
+            self.input_type()
+                .as_specific()
+                .update_placeholder_contents(cx, self);
+        }
         if self.upcast::<Node>().is_connected() {
             self.input_type().as_specific().update_shadow_tree(cx, self);
         }
@@ -2466,9 +2474,72 @@ impl HTMLInputElement {
         // Step 6. Otherwise, the user agent should show the relevant
         // user interface for selecting a value for element,
         // in the way it normally would when the user interacts with the control.
+        if let Some(kind) = date_picker::kind(&self.input_type()) {
+            return self.ask_for_date(kind);
+        }
         self.input_type()
             .as_specific()
             .show_the_picker_if_applicable(cx, self);
+    }
+
+    fn ask_for_date(&self, kind: DateKind) {
+        let limit = |name| {
+            let limit = self.upcast::<Element>().get_attribute_string_value(name);
+            let limit = limit.filter(|limit| self.convert_string_to_number(limit).is_some());
+            date_picker::short(limit.unwrap_or_default())
+        };
+        let request = DateRequest {
+            kind,
+            now: date_picker::short(self.Value().into()),
+            least: limit(&local_name!("min")),
+            most: limit(&local_name!("max")),
+        };
+        let this = Trusted::new(self);
+        let tasks = (self.owner_global().task_manager())
+            .user_interaction_task_source()
+            .to_sendable();
+        let answer = GenericCallback::new(move |date: Result<String, _>| {
+            let Ok(date) = date else {
+                return;
+            };
+            let this = this.clone();
+            tasks.queue(task!(take_date: move |cx| {
+                this.root().take_date(cx, kind, date);
+            }));
+        });
+        if let Ok(answer) = answer {
+            self.owner_window()
+                .send_to_constellation(ScriptToConstellationMessage::AskForDate(request, answer));
+        }
+    }
+
+    /// The person has chosen it in the calendar. The page can have changed the field meanwhile.
+    fn take_date(&self, cx: &mut JSContext, kind: DateKind, date: String) {
+        if date_picker::kind(&self.input_type()) != Some(kind) ||
+            !self.is_mutable() ||
+            *self.Value().str() == *date
+        {
+            return;
+        }
+        let _ = self.set_value(cx, date.into(), true);
+        // Or the page would hear of it once more when the field loses the focus.
+        self.changed_by_user_while_focused.set(false);
+        self.fire_value_change_events(cx, ValueChangeEvents::Input | ValueChangeEvents::Change);
+    }
+
+    /// What an empty field shows. Those for dates have a hint of their own.
+    fn update_placeholder(&self, no_gc: &NoGC) {
+        let text = match date_picker::kind(&self.input_type()) {
+            // The style sheet shows it whenever there is one.
+            Some(kind) if self.text_input.borrow().is_empty() => date_picker::hint(kind).to_owned(),
+            Some(_) => String::new(),
+            None => (self.upcast::<Element>())
+                .get_attribute_string_value(&local_name!("placeholder"))
+                .unwrap_or_default()
+                .replace(['\n', '\r'], ""),
+        };
+        *self.placeholder.safe_borrow_mut(no_gc) = DOMString::from(text).traced();
+        self.update_placeholder_shown_state(no_gc);
     }
 
     pub(crate) fn handle_color_picker_response(
@@ -2896,7 +2967,7 @@ impl VirtualMethods for HTMLInputElement {
                     },
                 }
 
-                self.update_placeholder_shown_state(cx.no_gc());
+                self.update_placeholder(cx.no_gc());
                 self.input_type()
                     .as_specific()
                     .update_placeholder_contents(cx, self);
@@ -2947,15 +3018,7 @@ impl VirtualMethods for HTMLInputElement {
                 _ => panic!("Expected an AttrValue::Int"),
             },
             local_name!("placeholder") => {
-                {
-                    let mut placeholder = self.placeholder.safe_borrow_mut(cx.no_gc());
-                    placeholder.clear();
-                    if let AttributeMutation::Set(_) = mutation {
-                        placeholder
-                            .extend(attr.value().chars().filter(|&c| c != '\n' && c != '\r'));
-                    }
-                }
-                self.update_placeholder_shown_state(cx.no_gc());
+                self.update_placeholder(cx.no_gc());
                 self.input_type()
                     .as_specific()
                     .update_placeholder_contents(cx, self);
@@ -3071,6 +3134,10 @@ impl VirtualMethods for HTMLInputElement {
                 *event.type_() == *"mousedown" && self.upcast::<Element>().focus_state())
         {
             self.offer_for_login();
+        }
+
+        if date_picker::kind(&self.input_type()).is_some() && date_picker::is_click(event) {
+            self.show_the_picker_if_applicable(cx);
         }
 
         let value_change_events = self

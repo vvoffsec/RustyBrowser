@@ -1,5 +1,6 @@
 //! What pages and servers want from the person, and how the answer gets back to them.
 
+use constellation::dates;
 use constellation::logins::Field as LoginField;
 use constellation::passkeys::Reply;
 use constellation::questions::Asker;
@@ -15,7 +16,9 @@ use url::Url;
 use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
 use crate::logins;
-use crate::over::{Answer, Choices, Color, Field, Files, Line, List, Places, Question, Row, What};
+use crate::over::{
+    Answer, Calendar, Choices, Color, Field, Files, Line, List, Places, Question, Row, What,
+};
 use crate::passkeys::Refusal;
 use crate::printing;
 use crate::shown_text::{self, Address};
@@ -42,6 +45,7 @@ enum From {
     List(SelectElement),
     Menu(ContextMenu),
     Color(ColorPicker),
+    Date(dates::Reply),
     Dialog(SimpleDialog),
     SignIn(AuthenticationRequest),
     Folder(FilePicker),
@@ -146,6 +150,21 @@ impl Ask {
             asker: None,
             what: What::Color(Color::new(color, place(picker.position()))),
             from: From::Color(picker),
+        }
+    }
+
+    /// `id` is what the page calls the field, so that this goes when the field loses the focus.
+    pub fn date(
+        number: u64,
+        page: WebView,
+        id: Option<EmbedderControlId>,
+        asked: dates::Asked,
+        beside: Rect,
+    ) -> Self {
+        let what = What::Date(Calendar::new(&asked.request, beside));
+        Self {
+            id,
+            ..Self::own(number, Some(page), what, From::Date(asked.answer)).by(asked.asker)
         }
     }
 
@@ -471,6 +490,11 @@ impl Ask {
                 picker.submit();
             }
             (From::Color(picker), ..) => picker.submit(),
+            (From::Date(reply), What::Date(calendar), Answer::Yes) => {
+                if let Some(date) = calendar.chosen() {
+                    reply.send(date);
+                }
+            }
             (From::Dialog(dialog), What::Question(question), answer) => {
                 let is_yes = answer == Answer::Yes;
                 let then = if question.is_last == Some(true) {

@@ -934,6 +934,39 @@ pub enum ScriptToConstellationMessage {
     /// The page wants to make or use a passkey, and gets the answer with this. The browser process
     /// knows itself which page it is.
     AskForPasskey(PasskeyRequest, GenericCallback<PasskeyAnswer>),
+    /// The person has clicked on a field for a date or a time. What they choose comes back with this,
+    /// as HTML writes it.
+    AskForDate(DateRequest, GenericCallback<String>),
+}
+
+/// The texts are as HTML writes them, and empty if there is none.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct DateRequest {
+    pub kind: DateKind,
+    pub now: String,
+    pub least: String,
+    pub most: String,
+}
+
+/// The type of a field.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum DateKind {
+    Date,
+    DatetimeLocal,
+    Month,
+    Time,
+    Week,
+}
+
+impl DateRequest {
+    /// Longer than any date before the year 10000, with seconds and their parts.
+    pub const LONGEST: usize = 32;
+
+    pub fn fits(&self) -> bool {
+        [&self.now, &self.least, &self.most]
+            .iter()
+            .all(|date| date.len() <= Self::LONGEST)
+    }
 }
 
 /// What <https://www.w3.org/TR/webauthn-3/> calls a ceremony.

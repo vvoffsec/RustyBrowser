@@ -8170,6 +8170,59 @@ fn a_list_closes_after_a_click_elsewhere_or_a_choice() {
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
+fn a_calendar_fills_in_a_date() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>* { margin: 0 } input { display: block; width: 300px; height: 50px; border: 0 }</style>
+        <input type="date" value="2026-12-30" min="2026-12-01"><input type="time">
+        <input type="date" onclick="event.preventDefault()"><script>SAY
+        const fields = [...document.querySelectorAll("input")];
+        let heard = "";
+        oninput = onchange = event => { heard += event.type[0] + (event.isTrusted ? "" : "?"); };
+        const catches = act => { try { act(); return "nothing" } catch (error) { return error.name } };
+        const unasked = catches(() => fields[0].showPicker());
+        const hint = fields[1].matches(":placeholder-shown");
+        const focus = () => fields.indexOf(document.activeElement);
+        setInterval(() => {
+            document.title = `${fields.map(it => it.value)}|${heard}|${focus()}|${unasked}|${hint}`;
+        }, 20);
+        onload = () => say("end");</script>"#,
+    )];
+    say_and_look("dates", pages, |browser| {
+        let titles = Titles::new(browser);
+        let wait_for = |state: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(state));
+            let is_there = seen.last().is_some_and(|seen| seen.contains(state));
+            assert!(is_there, "{state} never came: {seen:?}");
+        };
+        let choose = |keys: &[u8]| {
+            std::thread::sleep(Duration::from_millis(700));
+            type_keys(browser, keys);
+        };
+        wait_for("2026-12-30,,||-1|NotAllowedError|false");
+        click(browser, 100, 84 + 25);
+        wait_for("2026-12-30,,||0|");
+        // Right and Enter.
+        choose(&[114, 36]);
+        wait_for("2026-12-31,,|ic|0|");
+        // Escape changes nothing.
+        click(browser, 100, 84 + 25);
+        choose(&[114, 9]);
+        click(browser, 100, 84 + 75);
+        wait_for("2026-12-31,,|ic|1|");
+        choose(&[9]);
+        // The page keeps its own click, so the person types in the field itself.
+        click(browser, 100, 84 + 125);
+        wait_for("|ic|2|");
+        write(browser, &[], "2027-01-02");
+        wait_for("2026-12-31,,2027-01-02|");
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
 fn a_page_opens_one_tab_for_each_click() {
     let pages = &[
         (
@@ -9690,7 +9743,7 @@ fn the_next_page_does_not_wait_for_old_pictures() {
 #[cfg(target_os = "linux")]
 fn write(browser: &Browser, held: &[u8], text: &str) {
     const ROWS: [(u8, &str); 7] = [
-        (9, "\x1b1234567890"),
+        (9, "\x1b1234567890-"),
         (23, "\tqwertyuiop"),
         (36, "\n"),
         (38, "asdfghjkl;"),

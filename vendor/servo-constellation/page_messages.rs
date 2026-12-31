@@ -33,7 +33,8 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior, PasskeyAnswer, PasskeyRequest,
+    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
+    DateRequest, PasskeyAnswer, PasskeyRequest,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -50,9 +51,10 @@ use crate::embedder_messages::{self, Decision, MainPage, Pages, PersonInput};
 use crate::event_loop::EventLoop;
 use crate::font_messages;
 use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
+use crate::dates;
 use crate::given_loads::GivenLoads;
 use crate::logins::{self, Field, Sent};
-use crate::passkeys::{self, Asked};
+use crate::passkeys;
 use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rules_ask_for};
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
@@ -867,7 +869,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::ForwardKeyboardScroll(..)
             | ScriptToConstellationMessage::LoginField(..)
             | ScriptToConstellationMessage::LoginSent(_)
-            | ScriptToConstellationMessage::AskForPasskey(..) => Some(source),
+            | ScriptToConstellationMessage::AskForPasskey(..)
+            | ScriptToConstellationMessage::AskForDate(..) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
             _ => None,
         };
@@ -1066,6 +1069,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::AskForPasskey(request, _) => {
                 ensure(request.fits(), "no website asks for such a passkey")
             },
+            ScriptToConstellationMessage::AskForDate(request, _) => {
+                ensure(request.fits(), "no field has such a date")
+            },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, _) => {
                 ensure(owns(*pipeline_id), OTHER_PAGE)
             },
@@ -1227,12 +1233,36 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         }
         let asker = questions::shown_page(tab);
         if let Some(asker) = asker {
-            passkeys::ask(Asked {
+            passkeys::ASKED.put(passkeys::Asked {
                 tab,
                 asker,
                 origins,
                 request,
                 answer,
+            });
+        }
+    }
+
+    /// A frame of any website may ask, as for the other lists that belong to a field.
+    pub(super) fn handle_ask_for_date(
+        &mut self,
+        page: PipelineId,
+        request: DateRequest,
+        answer: GenericCallback<String>,
+    ) {
+        let Some(pipeline) = self.pipelines.get(&page) else {
+            return;
+        };
+        let (tab, process) = (pipeline.webview_id, pipeline.event_loop.id());
+        if !self.person_input.take_press(process, Instant::now()) {
+            return;
+        }
+        if let Some(asker) = questions::shown_page(tab) {
+            dates::ASKED.put(dates::Asked {
+                tab,
+                asker,
+                request,
+                answer: dates::Reply(answer),
             });
         }
     }

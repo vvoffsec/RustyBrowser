@@ -2339,6 +2339,9 @@ where
             ScriptToConstellationMessage::AskForPasskey(request, answer) => {
                 self.handle_ask_for_passkey(source_pipeline_id, request, answer);
             },
+            ScriptToConstellationMessage::AskForDate(request, answer) => {
+                self.handle_ask_for_date(source_pipeline_id, request, answer);
+            },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, title) => {
                 self.handle_title_changed(pipeline_id, &title);
             },

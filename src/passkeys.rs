@@ -57,7 +57,7 @@ impl Passkeys {
     pub fn new(vault: &'static Vault, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let waker = wake.clone();
-        passkeys::listen(move || waker());
+        passkeys::ASKED.listen(move || waker());
         Self {
             vault,
             wake,
@@ -67,7 +67,7 @@ impl Passkeys {
 
     /// Asks the vault for what a page wants, if the person sees that page, and passes on the answer.
     pub fn look(&mut self, is_seen: impl Fn(WebViewId, &Asker) -> bool) -> Option<Refusal> {
-        if let Some(asked) = passkeys::take()
+        if let Some(asked) = passkeys::ASKED.take()
             && self.waiting.is_none()
             && is_seen(asked.tab, &asked.asker)
         {

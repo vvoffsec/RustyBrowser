@@ -7,6 +7,7 @@ use egui::{
     ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
+use super::calendar::Calendar;
 use crate::bar::Order;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
@@ -31,6 +32,7 @@ pub enum What {
     List(List),
     Question(Question),
     Color(Color),
+    Date(Calendar),
     Files(Files),
     Places(Places),
     Settings(Choices),
@@ -1068,6 +1070,10 @@ pub fn show(
             What::Color(color) => {
                 let place = beside(color.beside, COLORS, room);
                 boxed(ui, place.min, place.width(), |ui| color.show(ui, ready))
+            }
+            What::Date(calendar) => {
+                let place = beside(calendar.beside, calendar.size(), room);
+                boxed(ui, place.min, place.width(), |ui| calendar.show(ui, ready))
             }
             What::Files(files) => {
                 let width = (room.width() - 16.0).clamp(200.0, 380.0);

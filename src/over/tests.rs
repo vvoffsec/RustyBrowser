@@ -3,10 +3,14 @@
 use egui::epaint::Shape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
+use super::calendar::Calendar;
 use super::view::{
     self, Answer, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row,
     Spot, What, Wish,
 };
+
+use jiff::civil::date;
+use servo_constellation_traits::{DateKind, DateRequest};
 
 use crate::bar::Order;
 use crate::settings::{Colors, Settings};
@@ -230,6 +234,167 @@ fn a_color_can_be_chosen_or_written() {
     stage.write("F0");
     assert_eq!(chosen(&stage), egui::Color32::from_rgb(0x12, 0xab, 0xf0));
     assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
+}
+
+/// It is the last day of 2026, at 13:37.
+fn calendar(kind: DateKind, now: &str, least: &str, most: &str) -> Stage {
+    let request = DateRequest {
+        kind,
+        now: now.into(),
+        least: least.into(),
+        most: most.into(),
+    };
+    let beside = Rect::from_min_size(pos2(100.0, 200.0), vec2(150.0, 20.0));
+    let now = date(2026, 12, 31).at(13, 37, 42, 0);
+    let stage = Stage::new(What::Date(Calendar::at(&request, beside, now)));
+    let What::Date(calendar) = &stage.what else {
+        unreachable!()
+    };
+    // The place beside the field is worked out with this.
+    let height = calendar.size().y;
+    assert!(
+        (stage.place.height() - height).abs() < 2.0,
+        "{:?}",
+        stage.place
+    );
+    assert!(ROOM.contains_rect(stage.place), "{:?}", stage.place);
+    stage
+}
+
+fn chosen(stage: &Stage) -> Option<String> {
+    match &stage.what {
+        What::Date(calendar) => calendar.chosen(),
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn a_day_can_be_chosen() {
+    let mut stage = calendar(DateKind::Date, "", "", "");
+    stage.find("December 2026");
+    assert_eq!(stage.click("15"), Some(Answer::Yes));
+    assert_eq!(chosen(&stage).unwrap(), "2026-12-15");
+
+    // Back to a year of birth.
+    let mut stage = calendar(DateKind::Date, "2024-02-29", "", "");
+    assert_eq!(stage.click("February 2024"), None);
+    assert_eq!(stage.click("2024"), None);
+    let before = pos2(stage.place.left() + 36.0, stage.place.top() + 32.0);
+    for _ in 0..3 {
+        assert_eq!(stage.click_at(before), None);
+    }
+    for (step, answer) in [("1987", None), ("Jul", None), ("31", Some(Answer::Yes))] {
+        assert_eq!(stage.click(step), answer, "{step}");
+    }
+    assert_eq!(chosen(&stage).unwrap(), "1987-07-31");
+
+    let mut stage = calendar(DateKind::Date, "2026-12-15", "", "");
+    assert_eq!(stage.click("Clear"), Some(Answer::Yes));
+    assert_eq!(chosen(&stage).unwrap(), "");
+}
+
+#[test]
+fn only_days_within_the_limits_can_be_chosen() {
+    let mut stage = calendar(DateKind::Date, "", "2027-01-10", "2027-01-20");
+    stage.find("January 2027");
+    for day in ["9", "21"] {
+        assert_eq!(stage.click(day), None);
+    }
+    assert_eq!(stage.click("20"), Some(Answer::Yes));
+    assert_eq!(stage.key(Key::ArrowRight), None);
+    assert_eq!(chosen(&stage).unwrap(), "2027-01-20");
+}
+
+#[test]
+fn a_date_can_be_written() {
+    let mut stage = calendar(DateKind::Date, "", "", "");
+    let field = stage.find("2026-12-31");
+    stage.click_at(field);
+    stage.write("2025-02-30");
+    // There is no such day, so it stays open.
+    assert_eq!(stage.key(Key::Enter), None);
+    stage.select_all();
+    stage.write("2025-02-28");
+    assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
+    assert_eq!(chosen(&stage).unwrap(), "2025-02-28");
+    assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn the_arrow_keys_go_through_days_and_times() {
+    let mut stage = calendar(DateKind::Date, "2026-12-31", "", "");
+    stage.key(Key::ArrowRight);
+    stage.key(Key::ArrowDown);
+    assert_eq!(chosen(&stage).unwrap(), "2027-01-08");
+    stage.find("January 2027");
+    let mut stage = calendar(DateKind::Time, "23:59", "", "");
+    stage.key(Key::ArrowRight);
+    assert_eq!(chosen(&stage).unwrap(), "00:00");
+    stage.key(Key::ArrowUp);
+    assert_eq!(chosen(&stage).unwrap(), "23:00");
+}
+
+#[test]
+fn months_weeks_and_times_can_be_chosen() {
+    let mut stage = calendar(DateKind::Month, "", "", "");
+    assert_eq!(stage.click("Mar"), Some(Answer::Yes));
+    assert_eq!(chosen(&stage).unwrap(), "2026-03");
+
+    // The last week of 2026 ends in the next year.
+    let mut stage = calendar(DateKind::Week, "", "", "");
+    assert_eq!(stage.click("31"), Some(Answer::Yes));
+    assert_eq!(chosen(&stage).unwrap(), "2026-W53");
+    let stage = calendar(DateKind::Week, "2026-W53", "", "");
+    assert_eq!(chosen(&stage).unwrap(), "2026-W53");
+
+    let mut stage = calendar(DateKind::Time, "", "", "");
+    assert_eq!(stage.click("07"), None);
+    assert_eq!(chosen(&stage).unwrap(), "07:00");
+    assert_eq!(stage.click("55"), None);
+    assert_eq!(chosen(&stage).unwrap(), "07:55");
+    assert_eq!(stage.click("Use"), Some(Answer::Yes));
+
+    // Both belong to it, so a day isn't enough.
+    let mut stage = calendar(DateKind::DatetimeLocal, "2026-12-01T10:20:30", "", "");
+    assert_eq!(stage.click("24"), None);
+    assert_eq!(chosen(&stage).unwrap(), "2026-12-24T10:20:30");
+}
+
+#[test]
+fn odd_dates_from_a_page_do_no_harm() {
+    let kinds = [
+        DateKind::Date,
+        DateKind::DatetimeLocal,
+        DateKind::Month,
+        DateKind::Time,
+        DateKind::Week,
+    ];
+    for kind in kinds {
+        for text in [
+            "x",
+            "0001-01-01",
+            "9999-12-31",
+            "9999-12",
+            "9999-W52",
+            "-0001-01-01",
+            "€",
+        ] {
+            let mut stage = calendar(kind, text, text, text);
+            for key in [
+                Key::ArrowUp,
+                Key::ArrowDown,
+                Key::ArrowDown,
+                Key::ArrowRight,
+            ] {
+                stage.key(key);
+            }
+            let corner = stage.place.right_top();
+            for _ in 0..3 {
+                stage.click_at(corner + vec2(-36.0, 32.0));
+                stage.click_at(corner + vec2(-150.0, 32.0));
+            }
+        }
+    }
 }
 
 #[test]
