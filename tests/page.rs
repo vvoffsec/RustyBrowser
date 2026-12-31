@@ -6379,21 +6379,38 @@ fn each_version_of_a_script_is_confirmed() {
 fn many_scripts_before_a_drawing_do_not_read_all_that_follows() {
     const SCRIPT: &str = "Content-Type: text/javascript\r\nCache-Control: max-age=60";
     let scripts = r#"<script src="/quick"></script>"#.repeat(300);
+    let page = |then: &str, text: &str| -> &'static str {
+        let page = format!(
+            r#"<script>SAY</script><script src="/slower"></script><script>
+            const start = Date.now();</script>{scripts}<script>
+            say(Date.now() - start).then(() => {then});</script><svg></svg><template>{text}</template>"#
+        );
+        page.leak()
+    };
     let text = "<b>text</b>".repeat(300_000);
-    let page = format!(
-        r#"<script>SAY</script><script src="/slower"></script><script>const start = Date.now();
-        </script>{scripts}<script>say(Date.now() - start); say("end");</script><svg></svg>
-        <template>{text}</template>"#
-    );
     let pages = [
-        ("/", "Content-Type: text/html", &*page.leak()),
-        ("/slower", SCRIPT, ""),
+        (
+            "/",
+            "Content-Type: text/html",
+            page("{ location = '/long'; }", ""),
+        ),
+        (
+            "/long",
+            "Content-Type: text/html",
+            page("say('end')", &text),
+        ),
+        // It isn't kept, so that both pages have arrived before their scripts run.
+        ("/slower", "Content-Type: text/javascript", ""),
         ("/quick", SCRIPT, ""),
     ];
     let said = say_in_order("many-scripts", pages.to_vec().leak());
-    let time: u32 = said[0].parse().unwrap();
-    println!("300 scripts took {time} ms");
-    assert!(time < 3000, "{time} ms");
+    let times: Vec<u32> = said.iter().filter_map(|time| time.parse().ok()).collect();
+    println!("300 scripts took {times:?} ms");
+    let [short, long] = times[..] else {
+        panic!("{said:?}")
+    };
+    // Other tests run beside this one, and reading all of it takes far longer.
+    assert!(long < 5 * short + 3000, "{times:?} ms");
 }
 
 /// The server has to confirm the second script on each page, which is long after the page needs it.
