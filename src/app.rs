@@ -1157,8 +1157,8 @@ impl Browser {
             Verdict::Save => self.save_file(file, Some(page), true),
             Verdict::Ask => self.save_file(file, Some(page), false),
             Verdict::Refuse => {
-                let site = downloads::site_of(file.url.as_url());
-                self.tell(format!("{site} wanted to save more files."), LONG);
+                let (site, _) = downloads::source_of(&file);
+                self.tell(format!("More files from {site} weren't saved."), LONG);
             }
         }
     }
@@ -1187,13 +1187,12 @@ impl Browser {
     /// Begins to save a file. The person has to answer first if they didn't choose it, or if it can do
     /// harm.
     fn save_file(&self, file: NewFile, page: Option<WebView>, was_chosen: bool) {
-        let is_secure = file.url.scheme() != "http";
         let is_program = downloads::is_program(&downloads::name_of(&file));
         let mut downloads = self.downloads.borrow_mut();
         let keep = downloads.save(file, is_program || !was_chosen);
-        let ask = keep.zip(downloads.iter().next_back()).map(|(keep, file)| {
-            Ask::file(self.next_ask(), page, file, was_chosen, is_secure, keep)
-        });
+        let ask = keep
+            .zip(downloads.iter().next_back())
+            .map(|(keep, file)| Ask::file(self.next_ask(), page, file, was_chosen, keep));
         drop(downloads);
         if let Some(ask) = ask {
             self.ask(ask);

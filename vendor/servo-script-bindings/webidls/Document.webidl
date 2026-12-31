@@ -242,9 +242,9 @@ partial interface Document {
 };
 
 // The window calls this before and after it prints the page. A page that does so itself only changes
-// its own look.
+// its own look. It says whether this is the page for PDFs, which draws its sheets itself.
 partial interface Document {
-  undefined servoSetPrinting(boolean isPrinting);
+  boolean servoSetPrinting(boolean isPrinting);
 };
 
 // The window calls this while the person holds files over the page, and when they let go of them. A

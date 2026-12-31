@@ -57,6 +57,8 @@ input {
 </div>
 <script type="module" nonce="NONCE">
 const $ = (id) => document.getElementById(id);
+// Another site can have the PDF in a frame, and could tell by the focus that it's there.
+const take_focus = (id) => { if (self === top) $(id).focus(); };
 const say = (text) => { $("text").textContent = text; $("note").hidden = !text; };
 const file = (name) => {
   const bytes = document.servoGetPdfFile(name);
@@ -112,7 +114,7 @@ const show = async () => {
     say(isWrong ? "That password isn't right." : "This PDF needs a password.");
     $("ask").hidden = false;
     $("password").value = "";
-    $("password").focus();
+    take_focus("password");
     $("ask").onsubmit = (event) => {
       event.preventDefault();
       answer($("password").value);
@@ -131,7 +133,7 @@ const show = async () => {
   eventBus.on("pagesinit", () => {
     viewer.currentScaleValue = "auto";
     linkService.setHash(location.hash.slice(1));
-    $("view").focus();
+    take_focus("view");
   });
   eventBus.on("scalechanging", show_scale);
   eventBus.on("pagechanging", ({ pageNumber }) => { $("page").value = pageNumber; });

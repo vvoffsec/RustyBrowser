@@ -13,7 +13,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, select, unbound
 use http::header::{CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH};
 use net_traits::{FetchResponseMsg, Metadata};
 use servo_base::id::WebViewId;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::given_loads::ArrivedFile;
 
@@ -23,6 +23,8 @@ const MOST_WAITING: usize = 256 * 1024 * 1024;
 /// A file that has begun to arrive.
 pub struct NewFile {
     pub url: ServoUrl,
+    /// The page or frame that wanted it. Nothing if that was the person, without any page.
+    pub starter: Option<ImmutableOrigin>,
     /// What the server or the page calls it. It can be anything, also a path or nothing.
     pub name: Option<String>,
     /// How many bytes there will be, if the server says so.
@@ -171,6 +173,7 @@ impl Saving {
         };
         let file = NewFile {
             url: answer.final_url.clone(),
+            starter: file.starter,
             name,
             size,
             kind: kind.and_then(|kind| Some(kind.0.to_string().split(';').next()?.to_owned())),
@@ -337,6 +340,7 @@ mod tests {
             was_chosen: true,
             is_allowed: true,
             name: None,
+            starter: None,
             url: answer.final_url.clone(),
         };
         Saving::new(&answer, Some(TEST_WEBVIEW_ID), file)

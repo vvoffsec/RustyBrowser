@@ -184,6 +184,9 @@ pub struct LoadData {
     /// Those that a page has opened this tab with, which later pages in it get as well. Only the
     /// constellation sets this.
     pub sandbox_of_tab: SandboxingFlagSet,
+    /// The page that started this is in a sandbox that keeps it from saving files. Only the
+    /// constellation sets this.
+    pub starter_saves_no_files: bool,
     /// If this is a load operation for an `<iframe>` whose origin is same-origin with its
     /// container documents origin then this is the encoding of the container document.
     pub container_document_encoding: Option<&'static Encoding>,
@@ -239,6 +242,7 @@ impl LoadData {
             destination: Destination::Document,
             creation_sandboxing_flag_set,
             sandbox_of_tab: SandboxingFlagSet::empty(),
+            starter_saves_no_files: false,
             container_document_encoding: None,
             is_initial_about_blank: false,
             has_transient_activation: false,

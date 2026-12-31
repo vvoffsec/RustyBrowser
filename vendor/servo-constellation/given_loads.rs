@@ -5,7 +5,7 @@
 //! The page loads that the browser gave to a process. A process can only ask the network for
 //! these pages, in the way that the browser knows, and only follow redirects that a server sent.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use content_security_policy::sandboxing_directive::{
@@ -35,9 +35,9 @@ pub(crate) struct GivenLoads(Arc<Mutex<Loads>>);
 #[derive(Default)]
 struct Loads {
     running: HashMap<PipelineId, GivenLoad>,
-    /// The pages that don't have the origin of their address, because their server put them into a
-    /// sandbox, or because the browser shows a page of its own instead of them.
-    sandboxed: HashSet<PipelineId>,
+    /// The sandboxes that servers put their pages into. If the browser shows a page of its own instead
+    /// of one, that has another origin than its address too.
+    sandboxes: HashMap<PipelineId, SandboxingFlagSet>,
     /// The pages that came encrypted.
     encrypted: HashMap<PipelineId, Answered>,
 }
@@ -67,6 +67,8 @@ pub(crate) struct ArrivedFile {
     pub(crate) is_allowed: bool,
     /// What the page calls it, if the page wants to have it saved. That can be empty.
     pub(crate) name: Option<String>,
+    /// The page that asked for it, or nothing if that was the person.
+    pub(crate) starter: Option<ImmutableOrigin>,
     pub(crate) url: ServoUrl,
 }
 
@@ -104,13 +106,19 @@ impl GivenLoads {
     pub(crate) fn forget(&self, page: PipelineId) {
         let mut loads = self.loads();
         loads.running.remove(&page);
-        loads.sandboxed.remove(&page);
+        loads.sandboxes.remove(&page);
         loads.encrypted.remove(&page);
     }
 
     /// Whether this page has an origin of its own because of the server's answer.
     pub(crate) fn is_sandboxed(&self, page: PipelineId) -> bool {
-        self.loads().sandboxed.contains(&page)
+        let flag = SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+        self.sandbox_from_server(page).contains(flag)
+    }
+
+    pub(crate) fn sandbox_from_server(&self, page: PipelineId) -> SandboxingFlagSet {
+        let sandbox = self.loads().sandboxes.get(&page).copied();
+        sandbox.unwrap_or_default()
     }
 
     /// How this page came here, if it was encrypted.
@@ -146,7 +154,10 @@ impl GivenLoads {
         let shown = answer.as_ref().map(|answer| answer.metadata());
         // The browser shows a page of its own instead.
         let is_replaced = shown.is_ok_and(|answer| cannot_be_shown(answer) && !is_file(answer));
-        let is_sandboxed = is_replaced || answer.as_ref().is_ok_and(is_put_into_sandbox);
+        let mut sandbox = answer.as_ref().map(sandbox_in).unwrap_or_default();
+        if is_replaced {
+            sandbox |= SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG;
+        }
         let mut loads = self.loads();
         let load = loads.running.get_mut(&page)?;
         let is_web = |url: &ServoUrl| matches!(url.scheme(), "http" | "https");
@@ -168,13 +179,18 @@ impl GivenLoads {
                 return Some(ArrivedFile {
                     was_chosen,
                     is_allowed: !load_data.creation_sandboxing_flag_set.contains(flag)
+                        && !load_data.starter_saves_no_files
                         && (was_chosen || !is_foreign),
                     name: load_data.download,
+                    starter: match load_data.load_origin {
+                        LoadOrigin::Script(origin) => Some(origin.immutable().clone()),
+                        _ => None,
+                    },
                     url: load_data.url,
                 });
             }
-            if is_sandboxed {
-                loads.sandboxed.insert(page);
+            if !sandbox.is_empty() {
+                loads.sandboxes.insert(page, sandbox);
             }
             if let Ok(answer) = answer
                 && (!is_replaced || is_pdf(answer.metadata()))
@@ -257,20 +273,20 @@ impl GivenLoads {
     }
 }
 
-/// Whether this answer opens a page that has an origin of its own, and not that of its address:
+/// The sandbox that the server puts its page into:
 /// <https://html.spec.whatwg.org/multipage/#csp-derived-sandboxing-flags>.
-fn is_put_into_sandbox(answer: &FetchMetadata) -> bool {
+fn sandbox_in(answer: &FetchMetadata) -> SandboxingFlagSet {
     let Some(headers) = &answer.metadata().headers else {
-        return false;
+        return SandboxingFlagSet::empty();
     };
     // Finds the same as the code of the page: the first of these directives in each policy counts,
     // and those that aren't ASCII don't. But `CspList` takes seconds for a long header, and here
     // every site would have to wait.
-    let mut policies = headers
+    let policies = headers
         .get_all(CONTENT_SECURITY_POLICY)
         .iter()
         .flat_map(|policies| policies.as_bytes().split(|byte| *byte == b','));
-    policies.any(|policy| {
+    let sandboxes = policies.filter_map(|policy| {
         policy
             .split(|byte| *byte == b';')
             .filter(|directive| directive.is_ascii())
@@ -280,11 +296,9 @@ fn is_put_into_sandbox(answer: &FetchMetadata) -> bool {
                 let is_sandbox = words.next()?.eq_ignore_ascii_case("sandbox");
                 is_sandbox.then(|| words.map(str::to_owned).collect::<Vec<_>>())
             })
-            .is_some_and(|words| {
-                parse_a_sandboxing_directive(&words)
-                    .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
-            })
-    })
+            .map(|words| parse_a_sandboxing_directive(&words))
+    });
+    sandboxes.fold(SandboxingFlagSet::empty(), |all, one| all | one)
 }
 
 impl GivenLoad {
@@ -383,7 +397,8 @@ mod tests {
     }
 
     fn is_put(headers: &[(HeaderName, &str)]) -> bool {
-        is_put_into_sandbox(&answer(headers))
+        sandbox_in(&answer(headers))
+            .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG)
     }
 
     #[test]
@@ -511,6 +526,7 @@ mod tests {
             let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
             let file = loads.answered(TEST_PIPELINE_ID, &answer).unwrap();
             assert_eq!(file.was_chosen, was_chosen);
+            assert_eq!(file.starter, Some(address.origin()));
             file.is_allowed
         };
         assert!(is_allowed(false, false) && is_allowed(true, true));

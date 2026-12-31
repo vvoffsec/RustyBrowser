@@ -6605,14 +6605,7 @@ fn what_was_left_out_comes_back() {
         onload = () => say("end");</script>"#;
     let pages = &[("/", "Content-Type: text/html", PAGE)];
     let (_, before) = say_and_look("left-out", pages, |browser| {
-        let (display, root) = browser.1.connect();
-        let window = window_of(&display, root, browser.0.id()).unwrap();
-        let size = ConfigureWindowAux::new().height(900);
-        display
-            .configure_window(window, &size)
-            .unwrap()
-            .check()
-            .unwrap();
+        make_taller(browser);
         std::thread::sleep(Duration::from_secs(2));
         let before = color(browser);
         click(browser, 300, 300);
@@ -6961,6 +6954,56 @@ fn only_the_main_page_asks_to_save_files_without_a_click() {
     });
 }
 
+/// Neither in a tab without that sandbox, nor if the sandbox came from the server.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_sandbox_can_keep_pages_from_saving_files() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } iframe { display: block; border: 0; width: 100vw; height: 30vh }</style>
+            <iframe src="/opens" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"></iframe>
+            <iframe src="/moves"></iframe><iframe src="/free"></iframe>
+            <script>SAY
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/opens",
+            "Content-Type: text/html",
+            r#"<script>onclick = () => open("/opened.zip");</script>"#,
+        ),
+        (
+            "/moves",
+            "Content-Type: text/html\r\n\
+             Content-Security-Policy: sandbox allow-scripts allow-same-origin",
+            r#"<script>onclick = () => { location = "/moved.zip"; };</script>"#,
+        ),
+        (
+            "/free",
+            "Content-Type: text/html",
+            r#"<script>onclick = () => { location = "/free.zip"; };</script>"#,
+        ),
+        ("/opened.zip", "Content-Type: application/zip", "opened"),
+        ("/moved.zip", "Content-Type: application/zip", "moved"),
+        ("/free.zip", "Content-Type: application/zip", "free"),
+    ];
+    say_and_look("no_downloads", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        std::thread::sleep(Duration::from_secs(1));
+        type_keys(browser, &[]);
+        click(browser, 300, 320);
+        std::thread::sleep(Duration::from_secs(2));
+        click(browser, 300, 480);
+        wait_for_files(&folder, &["free.zip"]);
+        // This comes last, because it can leave an empty tab in front.
+        click(browser, 300, 150);
+        std::thread::sleep(Duration::from_secs(3));
+        wait_for_files(&folder, &["free.zip"]);
+    });
+}
+
 /// A program that is there but waits for a yes doesn't hold up the end, and nothing is left of it.
 /// Before that, an editor saves its file each time somebody presses the keys for it.
 #[test]
@@ -7103,6 +7146,15 @@ fn links_can_name_the_files_that_they_save() {
 }
 
 #[cfg(target_os = "linux")]
+fn make_taller(browser: &Browser) {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let size = ConfigureWindowAux::new().height(900);
+    let change = display.configure_window(window, &size).unwrap();
+    change.check().unwrap();
+}
+
+#[cfg(target_os = "linux")]
 const KEY_S: u8 = 39;
 
 #[cfg(target_os = "linux")]
@@ -7139,11 +7191,15 @@ fn pdfs_open_in_a_page_of_their_own() {
         (
             "/",
             "Content-Type: text/html",
-            r#"<style>body { margin: 0 }</style><iframe src="/a.pdf"></iframe>
+            r#"<style>body { margin: 0 }</style><input><iframe src="/a.pdf"></iframe>
             <script>SAY
-            onload = () => {
+            onload = async () => {
                 say(`frame-${!document.querySelector('iframe').contentDocument}`);
                 say(`file-${document.servoGetPdfFile("")}-${document.servoGetPdfFile("pdf.min.mjs")}`);
+                // The focus would tell another site that there is a PDF.
+                document.querySelector("input").focus();
+                await wait(4000);
+                say(`focus-${document.activeElement.tagName}`);
                 say("end");
             };
             onclick = () => { location = "/a.pdf"; };</script>"#,
@@ -7161,7 +7217,7 @@ fn pdfs_open_in_a_page_of_their_own() {
         wait_for_files(&folder, &["a.pdf"]);
         assert_eq!(std::fs::read_to_string(folder.join("a.pdf")).unwrap(), PDF);
     });
-    assert_eq!(said, ["frame-true", "file-null-null"]);
+    assert_eq!(said, ["frame-true", "file-null-null", "focus-INPUT"]);
 }
 
 /// Without a window for printing, the sheets become a PDF. Escape ends a job that takes long.
@@ -7179,6 +7235,8 @@ fn pages_are_printed_with_their_styles_for_paper() {
             @media print { body { background: blue } div { height: 150vh } }
         </style><div></div><script>SAY
         document.title = "sheets";
+        // Only the browser's own page for PDFs may draw the sheets itself.
+        self.pdfForPrint = { count: 3, show() {} };
         onload = () => say("end");
         let seen = "";
         onbeforeprint = () => { seen += "before "; };
@@ -7233,6 +7291,65 @@ fn pages_are_printed_with_their_styles_for_paper() {
         last.contains("seen: before after-false before after-false"),
         "{seen:?}"
     );
+}
+
+/// The page behind the one that is printed keeps its size, and doesn't hear of anything.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn other_tabs_do_not_notice_that_a_page_is_printed() {
+    const KEY_W: u8 = 25;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0; height: 100vh }</style><script>SAY
+            let sizes = [];
+            const note = () => sizes.push(innerHeight);
+            onresize = note;
+            let clicks = 0;
+            onclick = () => {
+                clicks += 1;
+                note();
+                if (clicks != 2) return open("/sheets");
+                document.title = `sizes: ${sizes.length} ${sizes[0] == sizes[1]}`;
+                // Now the window grows while this page is behind.
+                onresize = () => { document.title = `grown: ${innerHeight > sizes[0]}`; };
+            };
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/sheets",
+            "Content-Type: text/html",
+            r#"<title>sheets</title><body style="height: 100vh"><script>
+            onclick = () => print();</script>"#,
+        ),
+    ];
+    say_and_look("print_behind", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        type_keys(browser, &[]);
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("sheets"));
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        wait_for_files(&folder, &["sheets.pdf"]);
+        std::thread::sleep(Duration::from_secs(1));
+        press_with_control(browser, KEY_W);
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        let seen = titles.wait_for(|title| title.contains("sizes: "));
+        assert!(seen.last().unwrap().contains("sizes: 2 true"), "{seen:?}");
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("sheets"));
+        std::thread::sleep(Duration::from_secs(1));
+        make_taller(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        press_with_control(browser, KEY_W);
+        let seen = titles.wait_for(|title| title.contains("grown: "));
+        assert!(seen.last().unwrap().contains("grown: true"), "{seen:?}");
+    });
 }
 
 /// Editors save in their own way with the same keys.

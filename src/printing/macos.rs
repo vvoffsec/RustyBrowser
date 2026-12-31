@@ -23,13 +23,13 @@ pub fn default_paper() -> Paper {
 }
 
 /// Shows the sheet for printing. Calls `tell` with what the person should know, if there is something.
-pub fn print(window: &Window, document: Document, tell: impl FnOnce(String) + Send + 'static) {
-    if show(window, &document).is_none() {
+pub fn print(window: &Window, mut document: Document, tell: impl FnOnce(String) + Send + 'static) {
+    if show(window, &mut document).is_none() {
         tell("The page couldn't be printed.".into());
     }
 }
 
-fn show(window: &Window, document: &Document) -> Option<()> {
+fn show(window: &Window, document: &mut Document) -> Option<()> {
     let main_thread = MainThreadMarker::new()?;
     let RawWindowHandle::AppKit(handle) = window.window_handle().ok()?.as_raw() else {
         return None;

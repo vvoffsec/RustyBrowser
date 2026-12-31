@@ -39,7 +39,7 @@ fn paper_for(locale: &str) -> Paper {
 
 /// Shows the window for printing. Calls `tell` with what the person should know, if there is
 /// something.
-pub fn print(window: &Window, document: Document, tell: impl FnOnce(String) + Send + 'static) {
+pub fn print(window: &Window, mut document: Document, tell: impl FnOnce(String) + Send + 'static) {
     let handle = window.window_handle().map(|handle| handle.as_raw());
     let parent = match handle {
         Ok(RawWindowHandle::Xlib(handle)) => format!("x11:{:x}", handle.window),

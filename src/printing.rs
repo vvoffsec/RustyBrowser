@@ -6,6 +6,8 @@ use std::cell::RefCell;
 use std::io::Read;
 use std::io::Write;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,8 @@ const MARGIN: f32 = 28.35;
 /// How long a page can take to get ready for one sheet.
 const PATIENCE: Duration = Duration::from_secs(20);
 const MOST_SHEETS: usize = 300;
+/// How much memory the sheets may need, in bytes. Noise can't be packed, and has 26 MB on each.
+const MOST_BYTES: usize = 1_000_000_000;
 /// How far a page is made smaller if it's too wide for the paper.
 const SMALLEST: f64 = 0.5;
 /// So many rows that are all alike lie between two lines of text.
@@ -44,9 +48,9 @@ const GAP: usize = 4;
 pub const DONE: &str = "document.servoSetPrinting(false)";
 /// The viewer for PDFs says how many sheets it has, and draws them itself.
 const BEGIN: &str = "(() => {
-    const at = [scrollX, scrollY, self.pdfForPrint?.count ?? 0];
-    document.servoSetPrinting(true);
-    return at;
+    const at = [scrollX, scrollY];
+    const isPdf = document.servoSetPrinting(true);
+    return [...at, isPdf ? self.pdfForPrint?.count ?? 0 : 0];
 })()";
 
 /// The size of a sheet, in points.
@@ -146,6 +150,8 @@ pub struct Job {
     at: f64,
     height: Option<f64>,
     sheets: Vec<JoinHandle<Sheet>>,
+    /// How many bytes they have, with those that aren't packed yet.
+    bytes: Arc<AtomicUsize>,
 }
 
 impl Job {
@@ -169,6 +175,7 @@ impl Job {
             at: 0.0,
             height: None,
             sheets: Vec::new(),
+            bytes: Arc::default(),
         };
         job.ask(BEGIN);
         job
@@ -321,11 +328,26 @@ impl Job {
             self.top += end as f64 / self.scale;
             is_last
         };
-        self.sheets.push(thread::spawn(move || pack(width, &bytes)));
+        let (all, own) = (self.bytes.clone(), bytes.len());
+        let sum = all.fetch_add(own, Ordering::Relaxed) + own;
+        self.sheets.push(thread::spawn(move || {
+            let sheet = pack(width, &bytes);
+            drop(bytes);
+            all.fetch_add(sheet.packed.len(), Ordering::Relaxed);
+            all.fetch_sub(own, Ordering::Relaxed);
+            sheet
+        }));
         if is_last {
             return State::Done;
         }
-        if self.sheets.len() == MOST_SHEETS {
+        if sum > MOST_BYTES {
+            // Drawing can be faster than packing.
+            while self.sheets.iter().any(|sheet| !sheet.is_finished()) {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let is_full = self.bytes.load(Ordering::Relaxed) > MOST_BYTES;
+        if self.sheets.len() == MOST_SHEETS || is_full {
             return State::Failed("This page is too long to be printed.");
         }
         self.end = Instant::now() + PATIENCE;
@@ -419,19 +441,25 @@ fn pack(width: usize, bytes: &[u8]) -> Sheet {
     let mut packed = ZlibEncoder::new(Vec::new(), Compression::fast());
     // Writing into memory can't fail.
     let _ = packed.write_all(&dots);
+    let mut packed = packed.finish().unwrap_or_default();
+    packed.shrink_to_fit();
     Sheet {
         width,
         height: bytes.len() / 4 / width.max(1),
-        packed: packed.finish().unwrap_or_default(),
+        packed,
         is_empty: dots.iter().all(|part| *part == 255),
     }
 }
 
 impl Document {
-    /// A PDF with one picture on each page.
+    /// A PDF with one picture on each page. It takes the sheets, so that they aren't there twice.
     #[cfg(any(not(windows), test))]
-    pub fn pdf(&self) -> Vec<u8> {
-        let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    pub fn pdf(&mut self) -> Vec<u8> {
+        let sheets = std::mem::take(&mut self.sheets);
+        let bytes: usize = sheets.iter().map(|sheet| sheet.packed.len()).sum();
+        // Growing would copy all of it.
+        let mut pdf = Vec::with_capacity(bytes + 1000 * (sheets.len() + 1));
+        pdf.extend(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n");
         let mut places = Vec::new();
         let mut add = |head: String, data: Option<&[u8]>| {
             places.push(pdf.len());
@@ -443,7 +471,7 @@ impl Document {
             }
             pdf.extend(b"endobj\n");
         };
-        let count = self.sheets.len();
+        let count = sheets.len();
         let title: String = (self.title.encode_utf16())
             .map(|unit| format!("{unit:04X}"))
             .collect();
@@ -457,7 +485,7 @@ impl Document {
         );
         add(format!("<< /Title <FEFF{title}> >>"), None);
         let Paper { width, height } = self.paper;
-        for (number, sheet) in self.sheets.iter().enumerate() {
+        for (number, sheet) in sheets.into_iter().enumerate() {
             let (content, picture) = (5 + 3 * number, 6 + 3 * number);
             add(
                 format!(
@@ -549,7 +577,7 @@ mod tests {
     fn a_pdf_says_where_its_parts_are() {
         let sheets = vec![pack(2, &picture("t.")), pack(2, &picture("t"))];
         let title = "A (title) ü".into();
-        let document = Document {
+        let mut document = Document {
             title,
             paper: Paper::A4,
             margin: MARGIN,

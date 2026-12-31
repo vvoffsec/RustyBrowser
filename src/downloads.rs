@@ -43,7 +43,10 @@ pub struct Downloads {
 pub struct Download {
     pub number: u64,
     pub name: String,
+    /// Who it's from.
     pub site: String,
+    /// It came encrypted.
+    pub is_secure: bool,
     pub size: Option<u64>,
     /// Another program would run it.
     pub is_program: bool,
@@ -128,6 +131,7 @@ impl Downloads {
     /// Begins to save a file. With `asks_first`, it only gets its real name after a yes.
     pub fn save(&mut self, file: NewFile, asks_first: bool) -> Option<Keep> {
         let name = name_of(&file);
+        let (site, is_secure) = source_of(&file);
         let stop = StopOnce(Arc::new(Mutex::new(Some(file.stop))));
         let (keep, wanted) = asks_first
             .then(|| {
@@ -158,7 +162,8 @@ impl Downloads {
             number: self.last_number,
             is_program: is_program(&name),
             name,
-            site: site_of(file.url.as_url()),
+            site,
+            is_secure,
             size: file.size,
             state: State::Arriving,
             arrived,
@@ -253,13 +258,22 @@ fn part_of(arrived: u64, size: u64) -> f32 {
     }
 }
 
-/// The site that a file came from, as the address bar would show it.
-pub fn site_of(url: &Url) -> String {
-    if url.scheme() == "data" || url.scheme() == "blob" && !url.origin().is_tuple() {
-        // The page has all of it in the link, or it's in a sandbox, where it has no name.
-        return "this page".into();
-    }
-    Address::of(url).site
+/// Who a file is from, as the address bar would show it, and whether it came encrypted. The question
+/// about it can be over the page of another site by then.
+pub fn source_of(file: &NewFile) -> (String, bool) {
+    let url = file.url.as_url();
+    let is_from_page = url.scheme() == "data" || url.scheme() == "blob" && !url.origin().is_tuple();
+    let named = match &file.starter {
+        _ if !is_from_page => Some(url.clone()),
+        Some(origin) => Url::parse(&origin.ascii_serialization()).ok(),
+        None => return ("an address without a site".into(), true),
+    };
+    // A page in a sandbox has no name.
+    let Some(url) = named else {
+        return ("a page without a name".into(), true);
+    };
+    let origin = url.origin().ascii_serialization();
+    (Address::of(&url).site, !origin.starts_with("http:"))
 }
 
 fn size_text(bytes: u64) -> String {
@@ -394,14 +408,16 @@ fn is_reserved(stem: &str, ending: &str) -> bool {
 }
 
 /// Endings of files that can do anything that the person can, once they are opened.
-const PROGRAMS: &str = " action app appimage application appref-ms appx appxbundle apk bash bat bin \
-    cab chm class cmd com command cpl csh deb desktop diagcab dll dmg docm dotm drv exe fileloc \
-    flatpak flatpakref gadget hlp hta img inetloc inf ins iqy iso isp jar jnlp job js jse ksh \
-    library-ms lnk local mad mam mobileconfig mpkg msc msh msi msix msixbundle msp mst ocx one osax \
-    out pif pkg pl potm ppam ppsm pptm prefpane prg ps1 ps1xml ps2 psc1 psd1 psm1 py pyc pyw pyz rb \
-    reg rpm run scf scpt scptd scr sct search-ms service settingcontent-ms sh shb shs slk sldm \
-    snap so sys terminal theme themepack tool udl url vb vbe vbs vhd vhdx vxd webloc website wim \
-    workflow ws wsc wsf wsh xbap xlam xll xlsm xltm xnk xpi xrm-ms zsh ";
+const PROGRAMS: &str = " accde action ade adp apk app appimage appinstaller applescript \
+    application appref-ms appx appxbundle bash bat bin cab chm class cmd com command cpl csh deb \
+    deskthemepack desktop diagcab diagpkg dll dmg docm dotm drv exe fileloc flatpak flatpakref \
+    flatpakrepo gadget hlp hta img inetloc inf ins iqy iso isp jar jnlp job js jse ksh library-ms \
+    lnk local mad mam mde mobileconfig mpkg msc msh msi msix msixbundle msp mst msu ocx one osax \
+    out pif pkg pl potm ppam ppsm pptm prefpane prg ps1 ps1xml ps2 psc1 psd1 psm1 py pyc pyw pyz \
+    rb rdp reg rpm run scf scpt scptd scr sct search-ms searchconnector-ms service \
+    settingcontent-ms sh shb shs sldm slk snap so sys terminal theme themepack tool udl url vb \
+    vbe vbs vhd vhdx vncloc vsto vxd webloc website wim workflow ws wsb wsc wsf wsh xbap xlam xll \
+    xlsm xltm xnk xpi xrm-ms zsh ";
 
 pub fn is_program(name: &str) -> bool {
     let ending = ending(name);
@@ -651,6 +667,7 @@ mod tests {
         let (feed, parts, stop) = channel();
         let file = NewFile {
             url: servo_url::ServoUrl::parse(url).unwrap(),
+            starter: None,
             name: named.map(Into::into),
             size: Some(4),
             kind: kind.map(Into::into),
@@ -660,6 +677,34 @@ mod tests {
             stop,
         };
         (feed, file)
+    }
+
+    #[test]
+    fn a_file_names_the_site_that_it_is_really_from() {
+        let source = |url: &str, starter: Option<&str>| {
+            let mut file = new_file(None, url, None).1;
+            file.starter = starter.map(|url| servo_url::ServoUrl::parse(url).unwrap().origin());
+            source_of(&file)
+        };
+        let evil = Some("https://www.evil.example/x");
+        let from = |site: &str, is_secure| (site.to_owned(), is_secure);
+        assert_eq!(source("https://a.example/b", evil), from("a.example", true));
+        assert_eq!(source("http://a.example/b", evil), from("a.example", false));
+        for url in ["data:,x", "blob:null/1"] {
+            assert_eq!(source(url, evil), from("evil.example", true));
+            let plain = Some("http://evil.example/");
+            assert_eq!(source(url, plain), from("evil.example", false));
+            assert_eq!(
+                source(url, Some("data:,")),
+                from("a page without a name", true)
+            );
+        }
+        let blob = "blob:http://a.example/1";
+        assert_eq!(source(blob, evil), from("a.example", false));
+        assert_eq!(
+            source("data:,x", None),
+            from("an address without a site", true)
+        );
     }
 
     #[test]

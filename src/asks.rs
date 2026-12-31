@@ -247,10 +247,9 @@ impl Ask {
         page: Option<WebView>,
         file: &Download,
         was_chosen: bool,
-        is_secure: bool,
         keep: Keep,
     ) -> Self {
-        let warning = (file.is_program).then(|| program_warning(&file.site, is_secure));
+        let warning = (file.is_program).then(|| program_warning(&file.site, file.is_secure));
         let question = if was_chosen {
             Question {
                 title: format!("Keep “{}”?", file.name),
@@ -264,7 +263,7 @@ impl Ask {
             Question {
                 title: format!("Save “{}”?", file.name),
                 text: format!(
-                    "{} wants to put this file into your Downloads folder.",
+                    "Do you want this file from {} in your Downloads folder?",
                     file.site
                 ),
                 warning,

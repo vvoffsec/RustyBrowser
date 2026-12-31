@@ -7620,8 +7620,9 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         create_buffer_source(cx, bytes, array.handle_mut()).ok()
     }
 
-    fn ServoSetPrinting(&self, cx: &mut JSContext, is_printing: bool) {
+    fn ServoSetPrinting(&self, cx: &mut JSContext, is_printing: bool) -> bool {
         self.window.set_printing(cx, is_printing);
+        self.shows_pdf.get()
     }
 
     fn ServoDragFiles(

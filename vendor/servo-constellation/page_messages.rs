@@ -712,6 +712,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             .unwrap_or_default()
     }
 
+    /// Whether this page is in a sandbox that keeps it from saving files.
+    fn saves_no_files(&self, page: PipelineId) -> bool {
+        self.pipelines.get(&page).is_some_and(|page| {
+            let from_server = page.event_loop.given_loads().sandbox_from_server(page.id);
+            (page.load_data.creation_sandboxing_flag_set | from_server)
+                .contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG)
+        })
+    }
+
     /// Corrects a load that a page starts with what the browser knows, before it's checked.
     fn complete_load(
         &mut self,
@@ -719,7 +728,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         source: PipelineId,
         message: &mut ScriptToConstellationMessage,
     ) {
-        let (load_data, flags, is_frame) = match message {
+        let (load_data, flags, around, is_frame) = match message {
             // The source is the page that is replaced.
             ScriptToConstellationMessage::LoadUrl(load_data, _, params) => {
                 params.sandboxing_flags |= self.flags_for_next_page(source);
@@ -737,7 +746,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     load_data.policy_container = page.load_data.policy_container.clone();
                     load_data.blob_policy = page.load_data.blob_policy.clone();
                 }
-                (load_data, params.sandboxing_flags, is_frame)
+                (load_data, params.sandboxing_flags, None, is_frame)
             },
             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load) |
             ScriptToConstellationMessage::ScriptNewIFrame(load) => {
@@ -746,12 +755,16 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     return;
                 }
                 let flags = &mut load.info.target_snapshot_params.sandboxing_flags;
-                *flags |= self.sandboxing_flags(load.info.parent_pipeline_id);
-                (&mut load.load_data, *flags, true)
+                let around = load.info.parent_pipeline_id;
+                *flags |= self.sandboxing_flags(around);
+                (&mut load.load_data, *flags, Some(around), true)
             },
             _ => return,
         };
         load_data.creation_sandboxing_flag_set = flags;
+        // The page around a frame doesn't say that it's the one.
+        let starter = load_data.creator_pipeline_id.or(around);
+        load_data.starter_saves_no_files = starter.is_some_and(|page| self.saves_no_files(page));
 
         let event_loop = self.event_loop(process);
         let no_site = Site::default();

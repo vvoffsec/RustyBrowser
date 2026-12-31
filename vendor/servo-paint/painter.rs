@@ -1431,11 +1431,16 @@ impl Painter {
         hidden: bool,
     ) -> Result<(), UnknownWebView> {
         debug!("Setting WebView visiblity for {webview_id:?} to hidden={hidden}");
+        let rect = Rect::from(self.rendering_context.size2d().to_f32()).to_box2d();
         let Some(webview_renderer) = self.webview_renderer_mut(webview_id) else {
             return Err(UnknownWebView(webview_id));
         };
         if !webview_renderer.set_hidden(hidden) {
             return Ok(());
+        }
+        // The size can have changed since it was hidden.
+        if !hidden && webview_renderer.set_rect(rect) {
+            webview_renderer.webview.notify_viewport_updated();
         }
         self.waiting.shows_other_page = true;
         self.send_root_pipeline_display_list();
@@ -1482,7 +1487,9 @@ impl Painter {
 
         let new_size = Size2D::new(new_size.width as f32, new_size.height as f32);
         let new_viewport_rect = Rect::from(new_size).to_box2d();
-        for webview_renderer in self.webview_renderers.values_mut() {
+        // The others hear of it once they are shown. They mustn't notice that another page is printed.
+        let shown = self.webview_renderers.values_mut();
+        for webview_renderer in shown.filter(|webview_renderer| !webview_renderer.hidden()) {
             webview_renderer.set_rect(new_viewport_rect);
             webview_renderer.webview.notify_viewport_updated();
         }
