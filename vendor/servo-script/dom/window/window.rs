@@ -2985,9 +2985,12 @@ impl Window {
 
             let stylesheets_changed = document.flush_stylesheets_for_reflow();
             let pending_restyles = document.drain_pending_restyles(cx.no_gc());
+            // The rules can apply anywhere. This also marks the way to elements that are dirty already.
+            if stylesheets_changed && let Some(root) = document.GetDocumentElement() {
+                document.note_dirty_element(cx.no_gc(), &root);
+            }
             let dirty_root = document
                 .take_dirty_root()
-                .filter(|_| !stylesheets_changed)
                 .or_else(|| document.GetDocumentElement())
                 .map(|root| root.upcast::<Node>().to_trusted_node_address());
 

@@ -3623,11 +3623,12 @@ fn say_and_look<T>(
     let mut said = Vec::new();
     // Some pages never stop.
     let end = Instant::now() + Duration::from_secs(180);
-    while let Ok(text) = reports.recv_timeout(end.saturating_duration_since(Instant::now())) {
-        if text == "end" {
-            break;
+    loop {
+        match reports.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            Ok(text) if text == "end" => break,
+            Ok(text) => said.push(text),
+            Err(_) => panic!("the page didn't get to its end, only to {said:?}"),
         }
-        said.push(text);
     }
     let seen = look(&browser);
     drop(browser);
@@ -6411,8 +6412,6 @@ const show = address => new Promise(done => {
     );
 }
 
-/// A new style sheet only restyles what it may apply to. The result has to be the same as if the whole
-/// page was restyled, which a change inside of a sheet still does.
 #[test]
 #[ignore = "opens a browser window"]
 fn ended_animations_leave_no_values() {
@@ -6438,6 +6437,34 @@ onload = async () => {
     );
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+fn changes_beside_a_new_style_sheet_show() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style>.new { color: #010101 }</style><style id="other"></style><main><section><p>1</p><p>2</p></section></main>
+<script>SAY
+onload = () => {
+    const texts = [...document.querySelectorAll("p")];
+    const color = element => getComputedStyle(element).color.replace(/[^\w]/g, "");
+    const seen = texts.map(text => {
+        color(text);
+        text.className = "new";
+        // Nothing around it changes, because the head isn't shown.
+        other.textContent = ".none { color: red }";
+        return color(text);
+    });
+    say(seen.join("_"));
+    say("end");
+};
+</script>"#,
+    )];
+    assert_eq!(say_in_order("beside-sheets", pages), ["rgb111_rgb111"]);
+}
+
+/// A new style sheet only restyles what it may apply to. The result has to be the same as if the whole
+/// page was restyled, which a change inside of a sheet still does.
 #[test]
 #[ignore = "opens a browser window"]
 fn new_style_sheets_restyle_all_that_they_apply_to() {
