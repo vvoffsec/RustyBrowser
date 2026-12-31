@@ -3,7 +3,10 @@
 use egui::epaint::Shape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
-use super::view::{self, Answer, Color, Deed, Field, Files, Line, List, Question, Row, Spot, What};
+use super::view::{
+    self, Answer, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row, Spot, What,
+    Wish,
+};
 
 const ROOM: Rect = Rect::from_min_max(pos2(0.0, 90.0), pos2(1000.0, 700.0));
 
@@ -344,4 +347,54 @@ fn the_enter_key_alone_is_no_risky_yes() {
         assert_eq!(stage.key(Key::Enter), answer);
         assert_eq!(stage.click("Keep"), Some(Answer::Yes));
     }
+}
+
+#[test]
+fn pages_can_be_looked_for_opened_and_forgotten() {
+    let page = |address: &str, title: &str| Page {
+        address: format!("https://{address}"),
+        link: address.into(),
+        title: title.into(),
+        about: "2 hours ago".into(),
+    };
+    let corner = pos2(990.0, 94.0);
+    let mut stage = Stage::new(What::Places(Places {
+        are_marked: false,
+        warning: Some("This is gone soon.".into()),
+        words: String::new(),
+        state: None,
+        rows: vec![page("news.test", "News"), page("net.test", "")],
+        count: 5,
+        is_sure: false,
+        beside: Rect::from_min_max(corner, corner),
+    }));
+    assert!(ROOM.contains_rect(stage.place));
+    let answer = |wish| Some(Answer::Page(wish));
+    let address = |name: &str| format!("https://{name}");
+    let open = answer(Wish::Open(address("news.test")));
+    assert_eq!(stage.click("News"), open);
+    // The cross at the end of the second one.
+    let below = stage.find("net.test");
+    let cross = pos2(stage.place.right() - 32.0, below.y);
+    let remove = answer(Wish::Remove(address("net.test")));
+    assert_eq!(stage.click_at(cross), remove);
+    assert_eq!(
+        stage.click("Forget the last hour"),
+        answer(Wish::ForgetHour)
+    );
+    assert_eq!(stage.click("Forget everything"), None);
+    let sure = "Click again to forget everything";
+    assert_eq!(stage.click(sure), answer(Wish::ForgetAll));
+
+    // The field has the keyboard from the start.
+    stage.pass(vec![Event::Text("ne".into())]);
+    // Nobody can know which one was meant.
+    assert_eq!(stage.key(Key::Enter), None);
+    let What::Places(places) = &mut stage.what else {
+        unreachable!()
+    };
+    assert_eq!(places.words, "ne");
+    places.rows.pop();
+    assert_eq!(stage.key(Key::Enter), open);
+    assert_eq!(stage.key(Key::Escape), Some(Answer::No));
 }

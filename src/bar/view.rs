@@ -444,12 +444,15 @@ impl View {
         if menu.clicked() {
             orders.push(Order::ShowMenu);
         }
-        place.x -= BUTTON + 2.0;
-        let vault = sign_button(ui, place, "Vault", shown.has_vault, |painter, at, ink| {
-            look::icon(painter, Icon::Key, at, 16.0, ink);
-        });
-        if vault.clicked() {
-            orders.push(Order::ShowVault);
+        // The menu has it too, and the address needs the room.
+        if all.width() > 480.0 {
+            place.x -= BUTTON + 2.0;
+            let vault = sign_button(ui, place, "Vault", shown.has_vault, |painter, at, ink| {
+                look::icon(painter, Icon::Key, at, 16.0, ink);
+            });
+            if vault.clicked() {
+                orders.push(Order::ShowVault);
+            }
         }
         let id = Id::unique("room for downloads");
         let come = f32::from(u8::from(shown.has_files));
@@ -539,11 +542,10 @@ impl View {
         let response = ui
             .interact(rect, id, Sense::focusable_noninteractive())
             .on_hover_cursor(egui::CursorIcon::Text);
+        let star = self.show_star(ui, rect, shown, orders);
         // After the address, so that the Tab key leads from it to the button in the drawer.
         let shield = self.show_shield(ui, rect, shown);
         // Not a click, because its end would take the selection from the field that comes here.
-        let right = shield.map_or(rect.right() - 5.0, |shield| shield.left());
-        let star = self.show_star(ui, rect, right, shown, orders);
         let mut signs = [lock, shield, star].into_iter().flatten();
         let is_on_sign = signs.any(|sign| ui.rect_contains_pointer(sign));
         let is_pressed = response.contains_pointer()
@@ -811,12 +813,11 @@ impl View {
         ui.painter().hline(all.x_range(), self.reach - 0.5, edge);
     }
 
-    /// Returns where the star is, if the page can be marked. It's at this place from the right.
+    /// Returns where the star is, if the page can be marked.
     fn show_star(
         &self,
         ui: &Ui,
         field: Rect,
-        right: f32,
         shown: &Shown,
         orders: &mut Vec<Order>,
     ) -> Option<Rect> {
@@ -826,7 +827,9 @@ impl View {
         } else {
             "Add bookmark"
         };
-        let center = pos2(right - 13.0, field.center().y);
+        let has_shield = shown.address.as_ref().is_some_and(is_from_web);
+        let away = if has_shield { 44.0 } else { 18.0 };
+        let center = field.right_center() - vec2(away, 0.0);
         let accent = Look::of(ui).accent;
         let sign = |painter: &Painter, at, ink| {
             star(painter, at, if is_marked { accent } else { ink }, is_marked);
@@ -1332,7 +1335,7 @@ fn small_sign_button(
 fn update_button(ui: &Ui, right: Pos2, has_text: bool) -> Response {
     let look = Look::of(ui);
     // Pages don't come back after a restart, so nobody should be surprised by that.
-    let name = "Update (closes all tabs)";
+    let name = "Restart to update";
     let (font, ink) = (FontId::proportional(13.0), Color32::WHITE);
     let galley = ui.painter().layout_no_wrap(name.into(), font, ink);
     let width = if has_text {

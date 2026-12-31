@@ -8,7 +8,7 @@ use url::Url;
 // Brings the list of domains that are shared by several people.
 use servo as _;
 
-use super::view::{HEIGHT, Order, Shown, Tab, View};
+use super::view::{HEIGHT, Order, Shown, Suggestion, Tab, View};
 use super::{SOON, difference, rows};
 
 const FIELD: Pos2 = pos2(500.0, 60.0);
@@ -128,7 +128,8 @@ impl Stage {
     }
 
     fn write(&mut self, text: &str) {
-        assert_eq!(self.input(vec![Event::Text(text.into())]), []);
+        let orders = self.input(vec![Event::Text(text.into())]);
+        assert!(matches!(orders[..], [Order::Suggest(_)]), "{orders:?}");
     }
 }
 
@@ -172,7 +173,7 @@ fn the_site_can_always_be_read() {
 
 const LOCK: Pos2 = pos2(134.0, 60.0);
 /// In a window that is 1000 points wide.
-const SHIELD: Pos2 = pos2(936.0, 60.0);
+const SHIELD: Pos2 = pos2(902.0, 60.0);
 
 fn encrypted(address: &str, connection: Connection) -> Stage {
     let mut stage = Stage::new(address);
@@ -226,8 +227,8 @@ fn the_lock_says_how_the_page_was_encrypted() {
 #[test]
 fn the_lock_can_be_used_with_keys() {
     let mut stage = encrypted("https://example.com/", Connection::Encrypted);
-    // Both tabs with their crosses, the button for a new one, and the one to load it again.
-    for _ in 0..7 {
+    // Both tabs with their crosses, the button for a new one, the one to load it again, and the menu.
+    for _ in 0..8 {
         stage.press(Key::Tab);
         assert_eq!(answer(&mut stage), None);
     }
@@ -483,7 +484,7 @@ fn buttons_only_work_when_there_is_something_to_do() {
     let mut stage = Stage::new("https://example.com/");
     let all = |stage: &mut Stage| {
         let click = |x| stage.click(pos2(x, 60.0), PointerButton::Primary);
-        [24.0, 58.0, 92.0, 976.0].map(click).concat()
+        [24.0, 58.0, 92.0, 942.0].map(click).concat()
     };
     assert_eq!(all(&mut stage), [Order::Reload]);
     (stage.shown.can_go_back, stage.shown.can_go_forward) = (true, true);
@@ -509,11 +510,11 @@ fn buttons_only_work_when_there_is_something_to_do() {
 #[test]
 fn an_update_can_be_started_and_leaves_room_for_the_address() {
     let mut stage = Stage::new("https://example.com/");
-    let place = pos2(920.0, 60.0);
+    let place = pos2(890.0, 60.0);
     assert_eq!(stage.click(place, PointerButton::Primary), []);
     stage.view.leave();
     stage.shown.has_update = true;
-    let name = "Update (closes all tabs)";
+    let name = "Restart to update";
     let texts = stage.settle();
     let button = find(&texts, name).rect;
     assert!(button.contains(place));
@@ -633,7 +634,7 @@ fn the_site_can_be_read_beside_the_buttons_for_logins() {
 fn the_button_for_downloads_comes_with_the_first_one() {
     let mut stage = Stage::new("https://example.com/");
     // Beside the key at the right end.
-    let place = pos2(942.0, 60.0);
+    let place = pos2(908.0, 60.0);
     assert!(
         !stage
             .click(place, PointerButton::Primary)
@@ -683,4 +684,67 @@ fn words_in_the_page_can_be_looked_for() {
     stage.shown.front = 2;
     assert_eq!(stage.input(Vec::new()), [find("", 0)]);
     assert_eq!(stage.view.height(), closed);
+}
+
+fn suggestion(address: &str, title: &str) -> Suggestion {
+    Suggestion {
+        address: Url::parse(address).unwrap(),
+        title: title.into(),
+        is_marked: false,
+    }
+}
+
+#[test]
+fn pages_from_before_can_be_chosen_below_the_address() {
+    let mut stage = Stage::new("https://example.com/");
+    let start = |stage: &mut Stage| {
+        stage.view.edit("");
+        stage.settle();
+        stage.write("ne");
+    };
+    start(&mut stage);
+    let pages = [("https://news.test/", "News"), ("https://net.test/", "")];
+    let pages = pages.map(|(address, title)| suggestion(address, title));
+    // These were for something else.
+    stage.shown.suggested = ("n".into(), pages.to_vec());
+    assert!(stage.settle().iter().all(|it| it.text != "News"));
+    stage.shown.suggested.0 = "ne".into();
+    let texts = stage.settle();
+    let news = find(&texts, "News").rect;
+    assert!(news.top() > HEIGHT && find(&texts, "news.test").rect.left() > news.right());
+    assert!(find(&texts, "net.test").rect.top() > news.bottom());
+
+    let open = |text: &str| [Order::Open(text.into())];
+    assert_eq!(stage.press(Key::Enter), open("ne"));
+    start(&mut stage);
+    stage.settle();
+    assert_eq!(stage.press(Key::ArrowDown), []);
+    assert_eq!(stage.press(Key::ArrowDown), []);
+    assert_eq!(stage.press(Key::Enter), open("https://net.test/"));
+    start(&mut stage);
+    stage.settle();
+    for key in [Key::ArrowUp, Key::ArrowUp, Key::ArrowUp] {
+        assert_eq!(stage.press(key), []);
+    }
+    assert_eq!(stage.press(Key::Enter), open("ne"));
+    start(&mut stage);
+    stage.settle();
+    let clicked = stage.click(news.center(), PointerButton::Primary);
+    assert_eq!(clicked, open("https://news.test/"));
+    // It's gone, and what is below belongs to the page again.
+    assert!(stage.settle().iter().all(|it| it.text != "News"));
+    assert_eq!(stage.view.heights(), [HEIGHT; 2]);
+}
+
+#[test]
+fn a_page_can_be_marked_with_the_star() {
+    let mut stage = Stage::new("https://example.com/");
+    let place = pos2(876.0, 60.0);
+    assert_eq!(stage.click(place, PointerButton::Primary), []);
+    stage.view.leave();
+    stage.shown.is_marked = Some(false);
+    stage.settle();
+    assert_eq!(stage.click(place, PointerButton::Primary), [Order::Mark]);
+    let menu = pos2(976.0, 60.0);
+    assert_eq!(stage.click(menu, PointerButton::Primary), [Order::ShowMenu]);
 }

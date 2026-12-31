@@ -9878,6 +9878,61 @@ fn words_can_be_found_in_a_page() {
     assert_eq!(said, ["true_1/4_2/4_3/4_4/4_1/4_4/4_1/1_1/1_1/1_0/0_0/0"]);
 }
 
+/// The person finds a page again in the history, among the bookmarks and below the address, and can
+/// open a tab again after closing it. The page counts how often it was opened.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn pages_can_be_found_again() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><script>SAY
+        const number = (Number(localStorage.count) || 0) + 1;
+        localStorage.count = number;
+        onload = () => setTimeout(() => {
+            document.title = `apple ${number}`;
+            if (number == 1) say("end");
+        }, 500);
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("found-pages", pages, |browser| {
+        const SHIFT: u8 = 50;
+        let titles = Titles::new(browser);
+        let next = |number: u8| {
+            let name = format!("apple {number}");
+            let seen = titles.wait_for(|title| title.contains(&name));
+            assert!(
+                seen.iter().any(|title| title.contains(&name)),
+                "{number}: {seen:?}"
+            );
+        };
+        let hold = |held: &[u8], keys: &str| {
+            write(browser, held, keys);
+            // Lists come out of their place first.
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        type_keys(browser, &[]);
+        hold(CONTROL, "d");
+        hold(CONTROL, "t");
+        hold(CONTROL, "h");
+        hold(&[], "apple");
+        hold(&[], "\n");
+        next(2);
+        hold(CONTROL, "w");
+        hold(&[CONTROL[0], SHIFT], "t");
+        next(3);
+        hold(CONTROL, "t");
+        hold(&[CONTROL[0], SHIFT], "o");
+        hold(&[], "apple");
+        hold(&[], "\n");
+        next(4);
+        hold(CONTROL, "t");
+        hold(&[], "apple");
+        const DOWN: u8 = 116;
+        type_keys(browser, &[DOWN]);
+        hold(&[], "\n");
+        next(5);
+    });
+}
+
 /// A page only gets files once the person lets go of them over a part that wants them. Others are
 /// opened.
 #[test]

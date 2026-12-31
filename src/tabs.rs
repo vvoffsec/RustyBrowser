@@ -234,6 +234,22 @@ mod tests {
     }
 
     #[test]
+    fn tabs_from_before_come_back_in_order() {
+        let addresses = || (1..=3).map(|it| Url::parse(&format!("https://{it}.test/")).unwrap());
+        let mut tabs = Tabs::<()>::new();
+        tabs.restore(std::iter::empty(), Some(0));
+        assert_eq!(numbers(&tabs), (vec![1], 1));
+        // The empty tab makes room for them.
+        tabs.restore(addresses(), Some(1));
+        assert_eq!(numbers(&tabs), (vec![2, 3, 4], 3));
+        assert_eq!(tabs.front().opened, addresses().nth(1));
+        tabs.restore(addresses().take(1), Some(7));
+        assert_eq!(numbers(&tabs), (vec![2, 3, 4, 5], 5));
+        tabs.restore(addresses().take(1), None);
+        assert_eq!(numbers(&tabs), (vec![2, 3, 4, 5, 6], 5));
+    }
+
+    #[test]
     fn another_tab_comes_to_the_front_when_one_closes() {
         let mut tabs = Tabs::new();
         (0..4).for_each(|_| tabs.open());
