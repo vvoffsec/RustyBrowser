@@ -5450,6 +5450,61 @@ fn drawings_in_a_page_become_valid_xml() {
     assert_eq!(said, expected);
 }
 
+/// A frame may know whether it can be seen, but not how large the page around it is or where in it the
+/// frame lies.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_frame_only_learns_whether_it_can_be_seen() {
+    let said = visit(
+        "observer",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<style>
+                div { height: 50px; overflow: scroll; } p { height: 60px; }
+                .below { position: absolute; top: 5000px; }
+                </style>
+                <div><p></p><iframe src="/frame?own-scrolled"></iframe></div>
+                <div><p></p><iframe src="NEAR/frame?near-scrolled"></iframe></div>
+                <iframe src="NEAR/frame?near-shown"></iframe>
+                <iframe class="below" src="/frame?own-below"></iframe>
+                <iframe class="below" src="NEAR/frame?near-below"></iframe>
+                <iframe class="below" src="FAR/frame?far-below"></iframe>
+                <script>SAY
+                let left = 6;
+                onmessage = () => --left || say("end");
+                </script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<body>text<script>SAY
+                let last;
+                const margins = { rootMargin: "9000px", scrollMargin: "9000px" };
+                new IntersectionObserver(entries => last = entries.at(-1), margins)
+                    .observe(document.body);
+                wait(3000).then(async () => {
+                    const { rootBounds, isIntersecting } = last;
+                    const name = location.search.slice(1);
+                    await say(`${name}-${rootBounds && "size"}-${isIntersecting}`);
+                    parent.postMessage("", "*");
+                });
+                </script>"#,
+            ),
+        ],
+    );
+    let expected = [
+        "far-below-null-false",
+        "near-below-null-false",
+        "near-scrolled-null-false",
+        "near-shown-null-true",
+        "own-below-size-true",
+        "own-scrolled-size-true",
+    ];
+    assert_eq!(said, expected);
+}
+
 /// <https://webidl.spec.whatwg.org/#interface-prototype-object>
 #[test]
 #[ignore = "opens a browser window"]

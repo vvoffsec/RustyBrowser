@@ -377,7 +377,7 @@ impl IntersectionObserver {
         cx: &mut JSContext,
         document: &Document,
         time: CrossProcessInstant,
-        root_bounds: Rect<Au, CSSPixel>,
+        root_bounds: Option<Rect<Au, CSSPixel>>,
         bounding_client_rect: Rect<Au, CSSPixel>,
         intersection_rect: Rect<Au, CSSPixel>,
         is_intersecting: bool,
@@ -397,7 +397,7 @@ impl IntersectionObserver {
             )
         };
 
-        let root_bounds = rect_to_domrectreadonly(root_bounds);
+        let root_bounds = root_bounds.map(&mut rect_to_domrectreadonly);
         let bounding_client_rect = rect_to_domrectreadonly(bounding_client_rect);
         let intersection_rect = rect_to_domrectreadonly(intersection_rect);
 
@@ -412,7 +412,7 @@ impl IntersectionObserver {
             self.owner_doc.window(),
             None,
             time,
-            Some(&root_bounds),
+            root_bounds.as_deref(),
             &bounding_client_rect,
             &intersection_rect,
             is_intersecting,
@@ -550,14 +550,28 @@ impl IntersectionObserver {
         // > indicating the amount the top, right, bottom, and left edges, respectively, are offset by,
         // > with positive lengths indicating an outward offset. Percentages are resolved relative to
         // > the width of the undilated rectangle.
-        // TODO(stevennovaryo): add check for same-origin-domain
         intersection_rectangle.map(|intersection_rectangle| {
+            if !self.may_measure_root() {
+                return intersection_rectangle;
+            }
             let margin = Self::resolve_percentages_with_basis(
                 &self.root_margin.borrow(),
                 intersection_rectangle,
             );
             intersection_rectangle.outer_rect(margin)
         })
+    }
+
+    /// The page of another origin around a frame must not tell its size, nor where the frame lies in
+    /// it, which a margin would show.
+    fn may_measure_root(&self) -> bool {
+        match self.concrete_root() {
+            Some(ElementOrDocument::Element(_)) => true,
+            Some(ElementOrDocument::Document(root)) => {
+                self.owner_doc.origin().same_origin_domain(&root.origin())
+            },
+            None => false,
+        }
     }
 
     /// Return root or try to get the top-level browsing context document in case if this is a implicit root.
@@ -762,13 +776,12 @@ impl IntersectionObserver {
                 intersection_output.is_intersecting != previous_is_intersecting ||
                 intersection_output.is_visible != previous_is_visible
             {
-                // TODO(stevennovaryo): Per IntersectionObserverEntry interface, the rootBounds
-                //                      should be null for cross-origin-domain target.
                 self.queue_an_intersectionobserverentry(
                     cx,
                     document,
                     time,
-                    intersection_output.root_bounds,
+                    self.may_measure_root()
+                        .then_some(intersection_output.root_bounds),
                     intersection_output.target_rect,
                     intersection_output.intersection_rect,
                     intersection_output.is_intersecting,
@@ -1069,7 +1082,12 @@ fn compute_the_intersection(
                 .padding_box_without_reflow()
         {
             let container_padding_box =
-                if containing_element.establishes_scroll_container_without_reflow() {
+                if containing_element.establishes_scroll_container_without_reflow() &&
+                    target
+                        .owner_document()
+                        .origin()
+                        .same_origin_domain(&containing_element.owner_document().origin())
+                {
                     let margin = IntersectionObserver::resolve_percentages_with_basis(
                         scroll_margin,
                         container_padding_box,

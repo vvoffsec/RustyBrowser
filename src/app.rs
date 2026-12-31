@@ -233,6 +233,7 @@ impl Browser {
                 // empty setting's cache behind as `cache.sqlite3` in the shared temporary folder.
                 // Any other value turns the cache file off, but only with temporary storage.
                 network_http_disk_cache: "off".into(),
+                dom_intersection_observer_enabled: true,
                 ..Preferences::default()
             })
             .event_loop_waker(Box::new(waker.clone()))
