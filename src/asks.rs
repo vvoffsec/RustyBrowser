@@ -1,6 +1,7 @@
 //! What pages and servers want from the person, and how the answer gets back to them.
 
 use constellation::logins::Field as LoginField;
+use constellation::passkeys::Reply;
 use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
 use rustybrowser_vault::protocol::{ItemId, Offer};
@@ -15,6 +16,7 @@ use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
 use crate::logins;
 use crate::over::{Answer, Choices, Color, Field, Files, Line, List, Places, Question, Row, What};
+use crate::passkeys::Refusal;
 use crate::printing;
 use crate::shown_text::{self, Address};
 
@@ -51,6 +53,10 @@ enum From {
     Settings,
     Browser,
     Print,
+    /// Dropping it is the answer to the page.
+    Passkey {
+        _reply: Reply,
+    },
     Close {
         updates: bool,
     },
@@ -288,6 +294,20 @@ impl Ask {
             ..Question::default()
         };
         Self::own(number, Some(page), What::Question(question), From::Print)
+    }
+
+    /// Tells the person why a page gets no passkey. It waits until they have read that.
+    pub fn no_passkey(number: u64, page: WebView, refusal: Refusal) -> Self {
+        let question = Question {
+            title: refusal.title,
+            text: refusal.text.into(),
+            yes: "OK",
+            ..Question::default()
+        };
+        let from = From::Passkey {
+            _reply: refusal.reply,
+        };
+        Self::own(number, Some(page), What::Question(question), from).by(refusal.asker)
     }
 
     /// The list of saved files, below its button.

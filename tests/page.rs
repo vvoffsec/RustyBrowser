@@ -1055,6 +1055,13 @@ impl Drop for Browser {
         // Content processes notice that the browser is gone, and end too.
         let _ = self.0.kill();
         let _ = self.0.wait();
+        // Why a page crashed, for example.
+        if std::thread::panicking()
+            && let Some(errors) = self.0.stderr.take()
+        {
+            let lines = BufReader::new(errors).lines().map_while(Result::ok);
+            lines.for_each(|line| eprintln!("{line}"));
+        }
     }
 }
 

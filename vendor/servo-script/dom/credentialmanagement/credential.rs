@@ -57,13 +57,18 @@ impl CredentialMethods<DomTypeHolder> for Credential {
         self.credential_type.clone().root()
     }
 
+    /// Saved ones can't be offered in a field yet.
     /// <https://www.w3.org/TR/credential-management-1/#dom-credential-isconditionalmediationavailable>
     fn IsConditionalMediationAvailable(cx: &mut CurrentRealm, _global: &Window) -> RootedPromise {
-        Promise::new_in_realm(cx)
+        let promise = Promise::new_in_realm(cx);
+        promise.resolve_native(cx, &false);
+        promise
     }
 
     /// <https://www.w3.org/TR/credential-management-1/#dom-credential-willrequestconditionalcreation>
     fn WillRequestConditionalCreation(cx: &mut CurrentRealm, _global: &Window) -> RootedPromise {
-        Promise::new_in_realm(cx)
+        let promise = Promise::new_in_realm(cx);
+        promise.resolve_native(cx, &());
+        promise
     }
 }

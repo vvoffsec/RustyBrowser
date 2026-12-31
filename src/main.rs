@@ -21,6 +21,7 @@ mod logins;
 mod memory;
 mod over;
 mod pace;
+mod passkeys;
 mod places;
 mod policy;
 mod printing;

@@ -2,7 +2,7 @@
 
 A separate program that keeps RustyBrowser's passwords, passkeys and saved sign-ins. The browser starts it and gets one item at a time, only after the person has unlocked the vault.
 
-It is **not ready for real passwords**, and still needs a review by people outside the project. The browser starts the vault, loads sign-ins when the person opens a website, and saves them when they change. It fills in, makes up and saves [logins](../../docs/logins.md) when the person clicks on that. Only the user name for a password that the vault has made up comes without another click. It doesn't use passkeys yet.
+It is **not ready for real passwords**, and still needs a review by people outside the project. The browser starts the vault, loads sign-ins when the person opens a website, and saves them when they change. It fills in, makes up and saves [logins](../../docs/logins.md) when the person clicks on that. Only the user name for a password that the vault has made up comes without another click. It makes and uses [passkeys](../../docs/passkeys.md) for websites that ask for them.
 
 ## What it protects against
 

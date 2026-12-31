@@ -33,7 +33,7 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
+    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior, PasskeyAnswer, PasskeyRequest,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -52,6 +52,7 @@ use crate::font_messages;
 use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
 use crate::given_loads::GivenLoads;
 use crate::logins::{self, Field, Sent};
+use crate::passkeys::{self, Asked};
 use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rules_ask_for};
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
@@ -865,7 +866,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::FocusRemoteBrowsingContext(..)
             | ScriptToConstellationMessage::ForwardKeyboardScroll(..)
             | ScriptToConstellationMessage::LoginField(..)
-            | ScriptToConstellationMessage::LoginSent(_) => Some(source),
+            | ScriptToConstellationMessage::LoginSent(_)
+            | ScriptToConstellationMessage::AskForPasskey(..) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
             _ => None,
         };
@@ -1061,6 +1063,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::LoginSent(login) => {
                 ensure(logins::can_be_saved(login), "nobody has such a login")
             },
+            ScriptToConstellationMessage::AskForPasskey(request, _) => {
+                ensure(request.fits(), "no website asks for such a passkey")
+            },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, _) => {
                 ensure(owns(*pipeline_id), OTHER_PAGE)
             },
@@ -1195,6 +1200,40 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             if let Some((tab, origins)) = self.origins_for_login(page) {
                 logins::sent(tab, Sent { origins, login });
             }
+        }
+    }
+
+    /// The person has to have pressed something in the page for each request. A frame only gets a
+    /// passkey if all around it is from the same server, because a page that shows another one in a
+    /// frame can lead the person to agree to something there.
+    pub(super) fn handle_ask_for_passkey(
+        &mut self,
+        page: PipelineId,
+        request: PasskeyRequest,
+        answer: GenericCallback<PasskeyAnswer>,
+    ) {
+        let answer = passkeys::Reply::new(answer);
+        let Some(pipeline) = self.pipelines.get(&page) else {
+            return;
+        };
+        let process = pipeline.event_loop.id();
+        let Some((tab, origins)) = self.origins_for_login(page) else {
+            return;
+        };
+        if origins.iter().any(|origin| *origin != origins[0])
+            || !self.person_input.take_press(process, Instant::now())
+        {
+            return;
+        }
+        let asker = questions::shown_page(tab);
+        if let Some(asker) = asker {
+            passkeys::ask(Asked {
+                tab,
+                asker,
+                origins,
+                request,
+                answer,
+            });
         }
     }
 

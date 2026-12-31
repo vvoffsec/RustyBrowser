@@ -31,6 +31,7 @@ use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::internalclosewatcher::InternalCloseWatcher;
+use crate::dom::promise::TracedPromise;
 use crate::dom::readablestream::PipeTo;
 use crate::dom::request::Request;
 use crate::fetch::fetch::DeferredFetchRecordId;
@@ -54,6 +55,8 @@ pub(crate) enum AbortAlgorithm {
     FetchLater(#[no_trace] DeferredFetchRecordId),
     /// <https://html.spec.whatwg.org/multipage/#dom-closewatcher>
     CloseWatcher(#[conditional_malloc_size_of] Rc<InternalCloseWatcher>),
+    /// <https://www.w3.org/TR/credential-management-1/#algorithm-request>
+    Credential(#[conditional_malloc_size_of] Rc<TracedPromise>),
 }
 
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -208,6 +211,13 @@ impl AbortSignal {
             },
             AbortAlgorithm::CloseWatcher(close_watcher) => {
                 close_watcher.destroy(cx.no_gc());
+            },
+            AbortAlgorithm::Credential(promise) => {
+                rooted!(&in(cx) let reason = self.abort_reason.get());
+                let promise = promise.root(cx);
+                if promise.is_pending() {
+                    promise.reject(cx, reason.handle());
+                }
             },
         }
     }

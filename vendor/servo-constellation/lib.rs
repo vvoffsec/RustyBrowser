@@ -29,6 +29,7 @@ mod gate;
 mod given_loads;
 mod logging;
 pub mod logins;
+pub mod passkeys;
 mod page_answers;
 mod page_loads;
 #[cfg(feature = "multiprocess")]

@@ -202,6 +202,7 @@ mod from_script {
                 Self::TitleChanged(..) => target!("TitleChanged"),
                 Self::LoginField(..) => target!("LoginField"),
                 Self::LoginSent(..) => target!("LoginSent"),
+                Self::AskForPasskey(..) => target!("AskForPasskey"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),
                 Self::ReportMemory(..) => target!("ReportMemory"),
                 Self::FinishJavaScriptEvaluation(..) => target!("FinishJavaScriptEvaluation"),

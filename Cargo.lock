@@ -5746,6 +5746,7 @@ version = "0.1.0"
 dependencies = [
  "adblock",
  "aws-lc-rs",
+ "base64 0.23.1",
  "bytes",
  "content-security-policy",
  "crossbeam-channel",

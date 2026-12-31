@@ -931,6 +931,111 @@ pub enum ScriptToConstellationMessage {
     LoginField(GenericCallback<LoginToFill>, LoginPlaces),
     /// The person sends this login to the server. They may want to save it.
     LoginSent(Login),
+    /// The page wants to make or use a passkey, and gets the answer with this. The browser process
+    /// knows itself which page it is.
+    AskForPasskey(PasskeyRequest, GenericCallback<PasskeyAnswer>),
+}
+
+/// What <https://www.w3.org/TR/webauthn-3/> calls a ceremony.
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PasskeyRequest {
+    /// What the server wants to have signed, so that nobody can use an answer twice.
+    pub challenge: Vec<u8>,
+    /// The website that the passkey is for: the page's host, or a domain that it belongs to.
+    pub site: String,
+    pub wish: PasskeyWish,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub enum PasskeyWish {
+    Create {
+        site_name: String,
+        user_handle: Vec<u8>,
+        user_name: String,
+        user_display_name: String,
+        /// The COSE numbers of the algorithms that the website accepts, the best one first.
+        algorithms: Vec<i32>,
+        /// The passkeys that the website knows already.
+        excluded: Vec<Vec<u8>>,
+        /// It has to be on a key that one can carry around.
+        on_security_key: bool,
+    },
+    Use {
+        /// The passkeys that the website accepts. Empty means any.
+        allowed: Vec<Vec<u8>>,
+    },
+}
+
+impl PasskeyRequest {
+    /// Whether it's small enough. The names are only for people, and `new_name` shortens them.
+    pub fn fits(&self) -> bool {
+        const MOST_IDS: usize = 256;
+        let has_few = |ids: &[Vec<u8>]| {
+            ids.len() <= MOST_IDS && ids.iter().all(|id| id.len() <= 1023)
+        };
+        let is_name = |name: &str| name.len() <= LONGEST_PASSKEY_NAME;
+        let fits = match &self.wish {
+            PasskeyWish::Create {
+                site_name,
+                user_handle,
+                user_name,
+                user_display_name,
+                algorithms,
+                excluded,
+                ..
+            } => {
+                [site_name, user_name, user_display_name]
+                    .into_iter()
+                    .all(|name| is_name(name))
+                    && user_handle.len() <= 64
+                    && algorithms.len() <= MOST_IDS
+                    && has_few(excluded)
+            },
+            PasskeyWish::Use { allowed } => has_few(allowed),
+        };
+        fits && self.challenge.len() <= 16 * 1024 && self.site.len() <= 253
+    }
+
+    /// Cuts a name that is too long.
+    pub fn new_name(name: &str) -> String {
+        name[..name.floor_char_boundary(LONGEST_PASSKEY_NAME)].to_owned()
+    }
+}
+
+const LONGEST_PASSKEY_NAME: usize = 256;
+
+/// With `client_data`, the text that says what was signed and where. The browser process writes it.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum PasskeyAnswer {
+    Created {
+        client_data: Vec<u8>,
+        passkey: NewPasskey,
+    },
+    Signed {
+        client_data: Vec<u8>,
+        signature: PasskeySignature,
+    },
+    /// The person has agreed, but the website knows a passkey from here already.
+    AlreadyThere,
+    /// It doesn't say why, because that could tell what the person has.
+    Refused,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct NewPasskey {
+    pub id: Vec<u8>,
+    pub attestation_object: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub algorithm: i32,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct PasskeySignature {
+    pub id: Vec<u8>,
+    pub authenticator_data: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub user_handle: Vec<u8>,
 }
 
 /// Wiped when it's dropped, but copies can stay behind in the channel.

@@ -47,6 +47,7 @@ use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
 use crate::over::{self, Answer, Choices, Deed, Note, Over, Places, Row, Spot, What, Wish};
 use crate::pace::{Pace, Timer};
+use crate::passkeys::Passkeys;
 use crate::places::{self, Cause, now};
 use crate::printing::{self, Document, Job};
 use crate::settings::{Search, Settings};
@@ -241,6 +242,7 @@ struct Browser {
     vault: &'static Vault,
     updates: Option<&'static Updates>,
     logins: RefCell<Logins<LoginField>>,
+    passkeys: RefCell<Passkeys>,
     bar: RefCell<Bar>,
     tabs: RefCell<Tabs<WebView>>,
     /// What pages and servers want to know, the oldest first.
@@ -405,6 +407,8 @@ impl Browser {
                 // Any other value turns the cache file off, but only with temporary storage.
                 network_http_disk_cache: "off".into(),
                 dom_intersection_observer_enabled: true,
+                // For passkeys.
+                dom_credential_management_enabled: true,
                 ..Preferences::default()
             })
             .event_loop_waker(Box::new(waker.clone()))
@@ -418,6 +422,8 @@ impl Browser {
             Logins::new(vault, move || waker.wake())
         };
         logins.listen();
+        let wake = waker.clone();
+        let passkeys = Passkeys::new(vault, move || wake.wake());
         let wake = waker.clone();
         vault.listen_for_questions(move || wake.wake());
         let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
@@ -451,6 +457,7 @@ impl Browser {
             vault,
             updates,
             logins: RefCell::new(logins),
+            passkeys: RefCell::new(passkeys),
             bar: RefCell::new(bar),
             tabs: RefCell::new(Tabs::new()),
             asks: RefCell::default(),
@@ -541,6 +548,14 @@ impl Browser {
         })
     }
 
+    /// The frame around the window is from the system, but follows what the person has chosen here.
+    fn color_frame(&self) {
+        let theme = self.memory.borrow().settings.colors.theme();
+        // Without a choice, winit makes the frame dark there, and the window is light.
+        let theme = theme.or(cfg!(target_os = "linux").then_some(Theme::Light));
+        self.window.set_theme(theme.map(window_theme));
+    }
+
     /// The system or the person has chosen between light and dark.
     fn change_theme(&self) {
         let theme = self.theme();
@@ -569,9 +584,7 @@ impl Browser {
     fn follow_settings(&self, before: &Settings) {
         let settings = self.memory.borrow().settings.clone();
         if settings.colors != before.colors {
-            // The frame around the window is from the system.
-            self.window
-                .set_theme(settings.colors.theme().map(window_theme));
+            self.color_frame();
             let is_dark = settings.colors.theme().map(|theme| theme == Theme::Dark);
             self.vault.set_theme(is_dark);
             self.change_theme();
@@ -1711,6 +1724,21 @@ impl Browser {
         }
     }
 
+    /// Asks the vault for the passkey that a page wants, and tells the person if there is none.
+    fn look_at_passkeys(&self) {
+        let front = self.page();
+        let is_seen = |tab, asker: &Asker| {
+            front.as_ref().is_some_and(|page| page.id() == tab) && questions::is_shown(tab, asker)
+        };
+        let refusal = self.passkeys.borrow_mut().look(is_seen);
+        // Dropping it is a no.
+        if let Some(refusal) = refusal.filter(|it| is_seen(it.tab, &it.asker))
+            && let Some(page) = &front
+        {
+            self.ask(Ask::no_passkey(self.next_ask(), page.clone(), refusal));
+        }
+    }
+
     /// Tells the page about the files that the person drags over it, and gives it those that they let
     /// go of there. Returns when it has to do so next.
     fn follow_files(&self) -> Option<Instant> {
@@ -2544,6 +2572,7 @@ impl Browser {
         }
         self.look_for_files();
         self.look_at_logins();
+        self.look_at_passkeys();
         self.look_at_files();
         let found = self.memory.borrow_mut().load();
         if let Some(last) = found {
@@ -3067,12 +3096,20 @@ impl ApplicationHandler<Wake> for App {
                 browser.over.borrow_mut().hear(&event);
                 browser.hear_bar(&event);
             }
-            WindowEvent::ThemeChanged(_) => browser.change_theme(),
+            WindowEvent::ThemeChanged(_) => {
+                browser.color_frame();
+                browser.change_theme();
+            }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
                 if matches!(event, WindowEvent::Focused(_)) {
                     // Not when the window loses the keyboard, because Windows only says after that
                     // which keys come up.
                     browser.keys_in_page.borrow_mut().clear();
+                    // After any change of its settings, Windows takes its own color for the frame, and
+                    // winit doesn't always say so.
+                    if cfg!(windows) {
+                        browser.color_frame();
+                    }
                 }
                 if matches!(event, WindowEvent::CursorLeft { .. })
                     && browser.part.get() == Part::Page

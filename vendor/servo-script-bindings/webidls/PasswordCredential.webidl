@@ -7,7 +7,8 @@
  */
 
 // https://www.w3.org/TR/credential-management-1/#passwordcredential-interface
-[Pref="dom_credential_management_enabled", Exposed=Window, SecureContext]
+// Pages can't get or store passwords, and look for this to find out. That setting is always off.
+[Pref="dom_testbinding_enabled", Exposed=Window, SecureContext]
 interface PasswordCredential : Credential {
   [Throws] constructor(HTMLFormElement form);
   [Throws] constructor(PasswordCredentialData data);

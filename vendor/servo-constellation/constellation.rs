@@ -2336,6 +2336,9 @@ where
             ScriptToConstellationMessage::LoginSent(login) => {
                 self.handle_login_sent(source_pipeline_id, login);
             },
+            ScriptToConstellationMessage::AskForPasskey(request, answer) => {
+                self.handle_ask_for_passkey(source_pipeline_id, request, answer);
+            },
             ScriptToConstellationMessage::TitleChanged(pipeline_id, title) => {
                 self.handle_title_changed(pipeline_id, &title);
             },

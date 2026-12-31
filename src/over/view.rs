@@ -617,9 +617,6 @@ impl Choices {
     fn show(&mut self, ui: &mut Ui, room: Rect, ready: f32) -> Option<Answer> {
         look::title(ui, "Settings");
         ui.add_space(4.0);
-        if let Some(warning) = &self.warning {
-            look::note(ui, look::Tone::Warning, warning);
-        }
         let before = self.now.clone();
         let mut order = None;
         let height = (room.height() - 90.0).clamp(80.0, 560.0);
@@ -629,6 +626,9 @@ impl Choices {
                 ui.add_space(8.0);
                 look::label(ui, name);
             };
+            if let Some(warning) = &self.warning {
+                look::note(ui, look::Tone::Warning, warning);
+            }
             look::label(ui, "Colors of the browser, and of websites that offer both");
             look::choice(ui, &mut now.colors, &Colors::ALL);
             part(ui, "Size of pages");
