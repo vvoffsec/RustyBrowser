@@ -8200,6 +8200,13 @@ fn a_new_tab_only_gets_what_its_link_allows() {
                     "<script>document.title = `result: ${!!opener} ${origin == 'null'}`</script>",
                 ),
                 (
+                    "/names",
+                    "Content-Type: text/html",
+                    "<script>let found;
+                    try { found = 'secret' in opener; } catch (error) { found = error.name; }
+                    document.title = `result: ${!!opener} ${'secret' in window} ${found}`</script>",
+                ),
+                (
                     "/late",
                     "Content-Type: text/html",
                     "<script>setInterval(async () => {
@@ -8253,6 +8260,27 @@ fn a_new_tab_only_gets_what_its_link_allows() {
             "event.preventDefault(); open('/next');"
         ),
         "true true"
+    );
+    // Frames of another tab are only found through that tab, and only by their own origin.
+    assert_eq!(
+        after_click!(
+            "tab-names-far",
+            "X-A: a",
+            r#"event.preventDefault();
+            document.body.insertAdjacentHTML("beforeend", "<iframe name=secret></iframe>");
+            open("FAR/names");"#
+        ),
+        "true false SecurityError"
+    );
+    assert_eq!(
+        after_click!(
+            "tab-names-near",
+            "X-A: a",
+            r#"event.preventDefault();
+            document.body.insertAdjacentHTML("beforeend", "<iframe name=secret></iframe>");
+            open("/names");"#
+        ),
+        "true false true"
     );
     // The page in the new tab was left when it asks.
     assert_eq!(
