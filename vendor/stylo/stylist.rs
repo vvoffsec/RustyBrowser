@@ -1737,6 +1737,8 @@ impl Stylist {
             return;
         }
         self.quirks_mode = quirks_mode;
+        // The invalidation of new style sheets asks the device.
+        self.device.media_data_mut().quirks_mode = quirks_mode;
         self.force_stylesheet_origins_dirty(OriginSet::all());
     }
 

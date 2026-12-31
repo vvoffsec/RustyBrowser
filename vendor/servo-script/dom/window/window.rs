@@ -2993,7 +2993,7 @@ impl Window {
             Some(ReflowRequestRestyle {
                 reason: restyle_reason,
                 dirty_root,
-                stylesheets_changed,
+                stylesheets_changed: document.take_style_rules_changed(),
                 pending_restyles,
             })
         } else {

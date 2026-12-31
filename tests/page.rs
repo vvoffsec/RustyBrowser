@@ -6378,6 +6378,155 @@ const show = address => new Promise(done => {
     );
 }
 
+/// A new style sheet only restyles what it may apply to. The result has to be the same as if the whole
+/// page was restyled, which a change inside of a sheet still does.
+#[test]
+#[ignore = "opens a browser window"]
+fn new_style_sheets_restyle_all_that_they_apply_to() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style id="last">.none { color: red }</style>
+<body><div id="one" class="a b"><p class="c">1</p><p title="t">2</p><section><b class="d">3</b></section></div>
+<div class="b"><p>4</p><i class="c d">5</i><ul><li>6<li class="a">7</ul></div>
+<div class="moves">8</div><input disabled><div id="host"></div><div class="later">9</div>
+<script>SAY
+host.attachShadow({ mode: "open" }).innerHTML = "<p part='inner' class='c'>10</p><slot></slot>";
+const parts = ["color", "width", "content", "display", "animationName", "marginTop", "zIndex"];
+const look = () => [...document.querySelectorAll("html, body, body *"), host.shadowRoot.firstChild].map(element =>
+    [undefined, "::before"].map(pseudo => {
+        const style = getComputedStyle(element, pseudo);
+        return parts.map(part => style[part]).join();
+    }).join()).join("|");
+const sheets = [
+    ".c { color: blue }", "div#one .d { color: green }", ".b > p { margin-top: 3px }",
+    ".a ~ .b i { color: teal }", "p + p { width: 40px }", "[title] { z-index: 4 }",
+    ":not(.a) { margin-top: 1px }", "li:nth-child(2) { color: pink }", ".c::before { content: 'x' }",
+    "@media (min-width: 1px) { .d { width: 9px } }", "@media (max-width: 1px) { .d { width: 8px } }",
+    ".moves { animation: go 9s paused }", "@keyframes go { from { color: gold } }",
+    "::part(inner) { color: lime }", "div#host { color: navy }", ":root { --x: 7px; color: brown }",
+    ".later { width: var(--x) }", "@layer low { .c { z-index: 1 } }", ".a, input:disabled { z-index: 2 }",
+    "@supports (color: red) { ul .a { color: olive } }", ".b { display: none }", ":is(.b, .z) { width: 3px }",
+    ".c { color: red !important }", "div { .c & { color: red } i { z-index: 5 } }",
+];
+const wrong = [];
+const check = what => {
+    const now = look();
+    last.sheet.insertRule(".none { }");
+    if (now !== look()) wrong.push(what);
+    return now;
+};
+(async () => {
+    const before = check("start");
+    let changes = 0, elements = [];
+    for (const [index, text] of sheets.entries()) {
+        const old = look();
+        let element = document.createElement(index % 2 ? "style" : "link");
+        if (index % 2) {
+            element.textContent = text;
+        } else {
+            element.rel = "stylesheet";
+            element.href = "data:text/css," + encodeURIComponent(text);
+        }
+        const loaded = new Promise(done => element.onload = done);
+        // Some come before others.
+        if (index % 3) document.head.append(element); else document.head.prepend(element);
+        await loaded;
+        changes += check("add " + text) !== old;
+        elements.push(element);
+    }
+    elements[4].disabled = true;
+    check("disable");
+    elements[4].disabled = false;
+    check("enable");
+    for (const [index, element] of elements.entries()) {
+        element.remove();
+        check("remove " + sheets[index]);
+    }
+    if (look() !== before) wrong.push("end");
+    say(encodeURIComponent(wrong.join(" / ")) + ";" + (changes > 18));
+    say("end");
+})();
+</script>"#,
+    )];
+    assert_eq!(say_in_order("new-sheets", pages), [";true"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn style_sheets_change_old_pages_and_resized_frames() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<iframe src="/frame" width="900"></iframe><p class="Big" id="One">1<script>SAY
+const color = element => getComputedStyle(element).color;
+const add = text => {
+    const style = document.createElement("style");
+    style.textContent = text;
+    document.head.append(style);
+    return color(One);
+};
+onload = async () => {
+    color(One);
+    const old = [add(".big { color: #010101 }"), add("p#ONE { color: #020202 }")];
+    const { document: inner, onceNarrow } = document.querySelector("iframe").contentWindow;
+    const wide = color(inner.body);
+    document.querySelector("iframe").width = 300;
+    await onceNarrow;
+    say([document.compatMode, ...old, wide, color(inner.body)].join("_").replace(/[^\w]/g, ""));
+    say("end");
+};
+</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<!DOCTYPE html><html style="color: #040404"><style>@media (min-width: 800px) { .wide { color: #030303 } }</style>
+<body class="wide"><script>
+var onceNarrow = new Promise(done => onresize = () => {
+    document.querySelector("style").remove();
+    done();
+});
+</script>"#,
+        ),
+    ];
+    assert_eq!(
+        say_in_order("old-pages", pages),
+        ["BackCompat_rgb111_rgb222_rgb333_rgb444"]
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn new_style_sheets_leave_the_rest_of_the_page_alone() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style id="last">.none { color: red }</style><body><script>SAY
+document.write("<div><p class=a>1<b>2</b></p><p class=b>3<i>4</i></p></div>".repeat(4000));
+const time = change => Math.min(...Array.from({ length: 12 }, (_, i) => {
+    const start = performance.now();
+    change(i);
+    document.body.offsetHeight;
+    return performance.now() - start;
+}));
+onload = () => {
+    document.body.offsetHeight;
+    const all = time(() => last.sheet.insertRule(".none { }"));
+    const few = time(i => {
+        const style = document.createElement("style");
+        style.textContent = `.not-here-${i} { color: red }`;
+        document.head.append(style);
+    });
+    say(few * 2 < all ? "quick" : `${few} and ${all} ms`);
+    say("end");
+};
+</script>"#,
+    )];
+    assert_eq!(say_in_order("few-restyles", pages), ["quick"]);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn only_html_pages_load_scripts_early() {

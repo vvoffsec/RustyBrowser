@@ -413,6 +413,11 @@ impl Layout for LayoutThread {
         let guard = stylesheet.shared_lock.read();
         let stylesheet = DocumentStyleSheet(stylesheet.clone());
         self.stylist.remove_stylesheet(stylesheet, &guard);
+        if self.device_has_changed {
+            // The page may still have styles from media rules that no longer match.
+            self.stylist
+                .force_stylesheet_origins_dirty(Origin::Author.into());
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -1336,6 +1341,9 @@ impl LayoutThread {
         guards: &StylesheetGuards,
         ua_stylesheets: &UserAgentStylesheets,
     ) -> StylistStylesheetUpdate {
+        // The stylist only knows of whole style sheets that were added or removed.
+        let stylesheets_changed =
+            reflow_request.stylesheets_changed() || self.stylist.stylesheets_have_changed();
         let need_user_agent_stylesheet_addition = !self.have_added_user_agent_stylesheets;
         if need_user_agent_stylesheet_addition {
             for stylesheet in &ua_stylesheets.user_agent_stylesheets {
@@ -1381,7 +1389,7 @@ impl LayoutThread {
         let invalidation_set = self.stylist.flush(guards);
 
         let changed_web_fonts =
-            if need_user_agent_stylesheet_addition || reflow_request.stylesheets_changed() {
+            if need_user_agent_stylesheet_addition || stylesheets_changed {
                 self.font_context.invalidate_font_feature_values_map();
                 // Load new @font-face rules and remove old ones if necessary.
                 // TODO: Can we make the invalidation set tell us whether any @font-face rules changed?
@@ -1397,6 +1405,7 @@ impl LayoutThread {
             };
 
         StylistStylesheetUpdate {
+            stylesheets_changed,
             invalidation_set,
             changed_web_fonts,
         }
@@ -1472,7 +1481,7 @@ impl LayoutThread {
                 &snapshot_map,
                 reflow_request.animation_timeline_value,
                 &reflow_request.animations,
-                match reflow_request.stylesheets_changed() {
+                match stylist_update.stylesheets_changed {
                     true => TraversalFlags::ForCSSRuleChanges,
                     false => TraversalFlags::empty(),
                 },
@@ -2348,6 +2357,8 @@ impl ReflowPhases {
 
 /// Summarizes changes after flushing stylesheets on the `Stylist`.
 struct StylistStylesheetUpdate {
+    /// Whether author style sheets were added, removed or changed.
+    stylesheets_changed: bool,
     /// Information about what kind of selectors changed.
     invalidation_set: StylesheetInvalidationSet,
     /// A list of changes to the set of web fonts.

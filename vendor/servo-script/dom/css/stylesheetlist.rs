@@ -83,6 +83,16 @@ impl StyleSheetListOwner {
         }
     }
 
+    /// For whole style sheets that were added or removed.
+    pub(crate) fn restyle_for_stylesheets(&self, no_gc: &NoGC) {
+        match *self {
+            StyleSheetListOwner::Document(ref doc) => doc.restyle_for_stylesheets(no_gc),
+            StyleSheetListOwner::ShadowRoot(ref shadow_root) => {
+                shadow_root.invalidate_stylesheets(no_gc)
+            },
+        }
+    }
+
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
         match *self {
             StyleSheetListOwner::Document(ref doc) => doc.invalidate_stylesheets(no_gc),

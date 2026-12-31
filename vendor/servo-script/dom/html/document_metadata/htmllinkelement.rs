@@ -171,7 +171,7 @@ impl HTMLLinkElement {
                 &stylesheet,
             );
             self.clean_stylesheet_ownership();
-            owner.invalidate_stylesheets(no_gc);
+            owner.restyle_for_stylesheets(no_gc);
         }
     }
 

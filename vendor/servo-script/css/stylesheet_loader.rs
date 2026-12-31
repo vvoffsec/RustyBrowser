@@ -305,8 +305,10 @@ impl StylesheetContext {
 
         if let Some(ref shadow_root) = self.shadow_root {
             shadow_root.root().invalidate_stylesheets(cx.no_gc());
-        } else {
+        } else if matches!(self.source, StylesheetContextSource::Import(_)) {
             document.invalidate_stylesheets(cx.no_gc());
+        } else {
+            document.restyle_for_stylesheets(cx.no_gc());
         }
 
         // Remaining steps are a combination of

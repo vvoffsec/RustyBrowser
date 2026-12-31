@@ -544,6 +544,8 @@ pub(crate) struct Document {
     running_animation_callbacks: Cell<bool>,
     /// What `Paint` knows of this document: whether it has animations, and animation callbacks.
     reported_animations: Cell<(bool, bool)>,
+    /// Whether rules inside of style sheets changed since the last reflow.
+    style_rules_changed: Cell<bool>,
     idle_callbacks: IdleCallbacks,
     /// Tracks all outstanding loads related to this document.
     loader: DomRefCell<DocumentLoader>,
@@ -1373,6 +1375,10 @@ impl Document {
         self.needs_restyle.set(RestyleReason::empty());
     }
 
+    pub(crate) fn take_style_rules_changed(&self) -> bool {
+        self.style_rules_changed.take()
+    }
+
     pub(crate) fn stylesheets_changed_since_last_reflow(&self) -> bool {
         self.stylesheets.borrow().has_changed()
     }
@@ -2071,9 +2077,17 @@ impl Document {
         // TODO
     }
 
+    /// For changes inside of style sheets. Layout doesn't know what they were, so it restyles the whole
+    /// page.
     pub(crate) fn invalidate_stylesheets(&self, no_gc: &NoGC) {
         self.stylesheets.borrow_mut().force_dirty(OriginSet::all());
+        self.style_rules_changed.set(true);
+        self.restyle_for_stylesheets(no_gc);
+    }
 
+    /// For whole style sheets that were added or removed. Layout already has them and only restyles
+    /// what they may apply to.
+    pub(crate) fn restyle_for_stylesheets(&self, no_gc: &NoGC) {
         // Mark the document element dirty so a reflow will be performed.
         //
         // FIXME(emilio): Use the DocumentStylesheetSet invalidation stuff.
@@ -4554,6 +4568,7 @@ impl Document {
             animation_frame_list: DomRefCell::new(VecDeque::new()),
             running_animation_callbacks: Cell::new(false),
             reported_animations: Cell::default(),
+            style_rules_changed: Cell::new(false),
             idle_callbacks: IdleCallbacks::new(),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),
@@ -5008,14 +5023,10 @@ impl Document {
         &self.shared_style_locks.author
     }
 
-    /// Flushes the stylesheet list, and returns whether any stylesheet changed.
+    /// Whether style sheets were added, removed or changed.
     pub(crate) fn flush_stylesheets_for_reflow(&self) -> bool {
         // NOTE(emilio): The invalidation machinery is used on the replicated
         // list in layout.
-        //
-        // FIXME(emilio): This really should differentiate between CSSOM changes
-        // and normal stylesheets additions / removals, because in the last case
-        // layout already has that information and we could avoid dirtying the whole thing.
         let mut stylesheets = self.stylesheets.borrow_mut();
         let have_changed = stylesheets.has_changed();
         stylesheets.flush_without_invalidation();
