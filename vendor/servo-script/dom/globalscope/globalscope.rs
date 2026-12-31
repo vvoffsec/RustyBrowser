@@ -84,9 +84,6 @@ use crate::dom::bindings::codegen::Bindings::EventSourceBinding::EventSource_Bin
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
 use crate::dom::bindings::codegen::Bindings::NotificationBinding::NotificationPermissionCallback;
-use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
-    PermissionName, PermissionState,
-};
 #[cfg(feature = "webgpu")]
 use crate::dom::bindings::codegen::Bindings::WebGPUBinding::GPUDeviceLostReason;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -261,9 +258,6 @@ pub(crate) struct GlobalScope {
     /// <https://html.spec.whatwg.org/multipage/#concept-environment-top-level-creation-url>
     #[no_trace]
     top_level_creation_url: DomRefCell<Option<ServoUrl>>,
-
-    /// A map for storing the previous permission state read results.
-    permission_state_invocation_results: DomRefCell<HashMap<PermissionName, PermissionState>>,
 
     /// Vector storing closing references of all workers
     list_auto_close_worker: DomRefCell<Vec<AutoCloseWorker>>,
@@ -485,7 +479,6 @@ impl GlobalScope {
             storage_threads,
             creation_url: DomRefCell::new(creation_url),
             top_level_creation_url: DomRefCell::new(top_level_creation_url),
-            permission_state_invocation_results: Default::default(),
             list_auto_close_worker: Default::default(),
             event_source_tracker: DOMTracker::new(),
             abort_signal_dependents: Default::default(),
@@ -1994,12 +1987,6 @@ impl GlobalScope {
                 Err(_) => return Err(()),
             }
         }
-    }
-
-    pub(crate) fn permission_state_invocation_results(
-        &self,
-    ) -> &DomRefCell<HashMap<PermissionName, PermissionState>> {
-        &self.permission_state_invocation_results
     }
 
     pub(crate) fn track_worker(

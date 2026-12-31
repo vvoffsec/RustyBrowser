@@ -374,7 +374,8 @@ impl Ask {
             ..Question::default()
         };
         let what = What::Question(question);
-        Self::own(number, Some(page), what, From::Permission(asked))
+        let asker = asked.asker.clone();
+        Self::own(number, Some(page), what, From::Permission(asked)).by(asker)
     }
 
     /// A page wants to be printed, and nobody has clicked on anything for that.

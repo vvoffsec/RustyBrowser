@@ -130,25 +130,31 @@ pub struct CacheKey {
 #[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 enum Purpose {
     PartOfPage,
-    Tab { from_other_site: bool },
-    Frame { from_other_site: bool },
+    Tab(Way),
+    Frame(Way),
+}
+
+/// How a page load got to its address.
+#[derive(Clone, Copy, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+enum Way {
+    /// Only by the website itself, or by the person.
+    Own,
+    /// Another website started it.
+    ByOther,
+    /// The same as [`Way::Own`], but another website has sent it on. It brings the same cookies.
+    OverOther,
 }
 
 impl Purpose {
-    const ALL: [Purpose; 5] = [
+    /// New ones belong at the end, because their place is on the disk.
+    const ALL: [Purpose; 7] = [
         Purpose::PartOfPage,
-        Purpose::Tab {
-            from_other_site: false,
-        },
-        Purpose::Tab {
-            from_other_site: true,
-        },
-        Purpose::Frame {
-            from_other_site: false,
-        },
-        Purpose::Frame {
-            from_other_site: true,
-        },
+        Purpose::Tab(Way::Own),
+        Purpose::Tab(Way::ByOther),
+        Purpose::Frame(Way::Own),
+        Purpose::Frame(Way::ByOther),
+        Purpose::Tab(Way::OverOther),
+        Purpose::Frame(Way::OverOther),
     ];
 
     fn new(request: &Request) -> Purpose {
@@ -160,11 +166,16 @@ impl Purpose {
         // The page that started the load, and the servers that have sent it on.
         let is_own = is_by_person(request) ||
             matches!(&request.origin, Origin::Origin(origin) if is_same_site(origin));
-        let from_other_site = !is_own ||
-            !request.url_list.iter().all(|url| is_same_site(&url.origin()));
+        let way = if !is_own {
+            Way::ByOther
+        } else if request.url_list.iter().all(|url| is_same_site(&url.origin())) {
+            Way::Own
+        } else {
+            Way::OverOther
+        };
         match request.destination {
-            Destination::Document => Purpose::Tab { from_other_site },
-            _ => Purpose::Frame { from_other_site },
+            Destination::Document => Purpose::Tab(way),
+            _ => Purpose::Frame(way),
         }
     }
 }

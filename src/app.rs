@@ -23,7 +23,7 @@ use constellation::permissions::{self, Asked};
 use constellation::questions::{self, Asker, Print};
 use constellation::sounds;
 use euclid::{Point2D, Rect, Scale, Size2D};
-use http::{HeaderMap, HeaderValue};
+use http::HeaderValue;
 use net::sign_ins;
 use net_traits::pub_domains::registered_domain_name;
 use servo::{
@@ -966,13 +966,11 @@ impl Browser {
                 self.page_context.clone(),
             ))
         });
-        let mut request = UrlRequest::new(url.clone());
-        if cause == Cause::Address {
-            let mut headers = HeaderMap::new();
-            headers.insert(constellation::TYPED, HeaderValue::from_static("1"));
-            request = request.headers(headers);
-        }
-        page.load_request(request);
+        page.load_request(if cause == Cause::Address {
+            by_person(url.clone())
+        } else {
+            UrlRequest::new(url.clone())
+        });
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.front_mut();
         if tab.is_muted {
@@ -1075,14 +1073,16 @@ impl Browser {
     }
 
     /// Opens an address from the page in front in another tab, which stays behind it.
-    fn load_behind(&self, url: Url) {
+    fn load_behind(&self, request: UrlRequest) {
+        let url = request.url.as_url().clone();
         if !policy::may_open(&url) {
             return;
         }
         let front = self.tabs.borrow().front().number;
         self.all.vault.person_opens(url.host_str());
         let page = WebViewBuilder::new(&self.all.servo, self.page_context.clone());
-        let page = self.build(page.url(url.clone()));
+        let page = self.build(page);
+        page.load_request(request);
         let mut tabs = self.tabs.borrow_mut();
         tabs.open_for(front, page.clone());
         if let Some(tab) = tabs.of(&page) {
@@ -1365,7 +1365,7 @@ impl Browser {
             }
             (Order::OpenBehind(address), _) => {
                 if let Ok(url) = Url::parse(&address) {
-                    self.load_behind(url);
+                    self.load_behind(by_person(url));
                 }
             }
             (Order::Reload, Some(page)) => {
@@ -1385,7 +1385,7 @@ impl Browser {
             }
             (Order::Save, Some(page)) => {
                 if let Some(url) = page.url() {
-                    self.fetch(&page, url);
+                    self.fetch(&page, by_person(url));
                 }
             }
             (Order::Print, _) => self.print(),
@@ -1464,9 +1464,10 @@ impl Browser {
         self.all.vault.person_opens(url.host_str());
         let source = WebViewBuilder::new(&self.all.servo, self.page_context.clone());
         let source = self.build(source);
-        let mut headers = HeaderMap::new();
-        headers.insert(constellation::SOURCE, HeaderValue::from_static("1"));
-        source.load_request(UrlRequest::new(url.clone()).headers(headers));
+        let mut request = by_person(url.clone());
+        let mark = HeaderValue::from_static("1");
+        request.headers.insert(constellation::SOURCE, mark);
+        source.load_request(request);
         self.go_to(|tabs| {
             let front = tabs.front().number;
             let new = tabs.open_for(front, source.clone());
@@ -1610,17 +1611,17 @@ impl Browser {
     }
 
     /// Gets the file at this address for the person. Its server doesn't hear which page it was on.
-    fn fetch(&self, page: &WebView, url: Url) {
-        if !downloads::can_fetch(&url) {
+    fn fetch(&self, page: &WebView, mut request: UrlRequest) {
+        if !downloads::can_fetch(request.url.as_url()) {
             return;
         }
-        self.all.vault.person_opens(url.host_str());
+        self.all.vault.person_opens(request.url.host_str());
         if let Some(tab) = self.tabs.borrow_mut().of(page) {
             tab.files = Files::default();
         }
-        let mut headers = HeaderMap::new();
-        headers.insert(constellation::SAVE, HeaderValue::from_static("1"));
-        page.load_request(UrlRequest::new(url).headers(headers));
+        let mark = HeaderValue::from_static("1");
+        request.headers.insert(constellation::SAVE, mark);
+        page.load_request(request);
     }
 
     /// Stops the page that loads, and the one that is on its way.
@@ -3348,7 +3349,7 @@ impl Browser {
                 Then::MayAskAgain => self.answered.set(page.map(|page| page.id())),
                 Then::OpenTab(url) => {
                     if policy::page_may_navigate_to(&url, None) {
-                        self.load_behind(url);
+                        self.load_behind(UrlRequest::new(url));
                     }
                 }
                 Then::OpenWindow(url) => {
@@ -3359,7 +3360,7 @@ impl Browser {
                 Then::OpenPrivate(url) => self.open_private(Some(url)),
                 Then::Fetch(url) => {
                     if let Some(page) = page {
-                        self.fetch(&page, url);
+                        self.fetch(&page, UrlRequest::new(url));
                     }
                 }
                 Then::Do(order) => self.carry_out(order),
@@ -4595,6 +4596,15 @@ impl WebViewDelegate for Browser {
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
         request.deny();
     }
+}
+
+/// The person asks for this address themselves, so the server gets all of its cookies. A restored or
+/// copied tab doesn't count, because a website may have opened it.
+fn by_person(address: Url) -> UrlRequest {
+    let mut request = UrlRequest::new(address);
+    let mark = HeaderValue::from_static("1");
+    request.headers.insert(constellation::TYPED, mark);
+    request
 }
 
 /// The website with this origin, as the person knows it.

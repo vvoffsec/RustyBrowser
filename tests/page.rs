@@ -47,7 +47,7 @@ const PAGE: &str = r#"<!DOCTYPE html>
 const width = id => document.getElementById(id).getBoundingClientRect().width;
 let sum = 0;
 for (let i = 0; i < 3e6; i++) sum = (sum + i * 7) % 1000003;
-document.cookie = "name=value";
+document.cookie = "name=value; SameSite=None; Secure";
 localStorage.setItem("name", "value");
 const image = new Image();
 const loaded = new Promise(done => image.onload = image.onerror = done);
@@ -406,7 +406,7 @@ const SANDBOXED: &str = r#"<!DOCTYPE html>
 
 const SAYS: &str = r#"<body><script>
 let cookies = "none";
-try { document.cookie = "a=b"; cookies = document.cookie.includes("a=b"); } catch {}
+try { document.cookie = "a=b; SameSite=None; Secure"; cookies = document.cookie.includes("a=b"); } catch {}
 parent.postMessage(location.search.slice(1) + "-" + cookies, "*");
 </script>"#;
 
@@ -8464,6 +8464,35 @@ fn websites_only_do_what_the_person_allows() {
     });
 }
 
+/// Or the person would answer it while they see another website.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_question_goes_away_with_the_website_that_asked() {
+    let html = "Content-Type: text/html";
+    let page = r#"<body style="background: red"><script>SAY
+        onclick = () => {
+            navigator.geolocation.getCurrentPosition(() => {});
+            setTimeout(() => { location = "FAR/other"; }, 2000);
+        };
+        onload = () => say("end");</script>"#;
+    let other = r#"<body style="background: blue">"#;
+    let pages = vec![("/", html, page), ("/other", html, other)];
+    say_and_look("question", pages.leak(), |browser| {
+        let is_covered = || color_at(browser, 400, 100) != color_at(browser, 10, 500);
+        wait_for_color(browser, RED);
+        click(browser, 100, 500);
+        let end = Instant::now() + Duration::from_secs(60);
+        while !is_covered() {
+            assert!(Instant::now() < end, "it never asked");
+        }
+        while color_at(browser, 10, 500) != [255, 0, 0] || is_covered() {
+            assert!(Instant::now() < end, "the question is still there");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
 /// The frame covers what looks like its own button with a field, and leaves the keyboard where it is.
 #[test]
 #[ignore = "opens a browser window"]
@@ -11762,7 +11791,7 @@ fn an_article_can_be_read_without_the_rest() {
     });
 }
 
-/// It's a text in a tab of its own, in which nothing runs, until the person loads the page there.
+/// It's a text in a tab of its own, in which nothing runs, also when it's loaded again.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
@@ -11792,8 +11821,13 @@ fn the_source_of_a_page_is_shown_as_text() {
         while !(8..200).any(|x| (90..110).any(|y| color_at(browser, x, y)[0] < 100)) {
             assert!(Instant::now() < end, "there is no text");
         }
+        // The same again, and not the page.
         write(browser, &[37], "r");
-        shows(RED);
+        let end = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < end {
+            assert_ne!(color_at(browser, 3, 500), RED);
+            std::thread::sleep(Duration::from_millis(20));
+        }
     });
 }
 

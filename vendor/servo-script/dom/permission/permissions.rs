@@ -142,13 +142,6 @@ impl Permissions {
                     },
 
                     Operation::Revoke => {
-                        // (Revoke) Step 3.
-                        let globalscope = self.global();
-                        globalscope
-                            .permission_state_invocation_results()
-                            .borrow_mut()
-                            .remove(&root_desc.name);
-
                         // (Revoke) Step 4.
                         Bluetooth::permission_revoke(cx, &bluetooth_desc, &result)
                     },
@@ -174,13 +167,6 @@ impl Permissions {
                     },
 
                     Operation::Revoke => {
-                        // (Revoke) Step 3.
-                        let globalscope = self.global();
-                        globalscope
-                            .permission_state_invocation_results()
-                            .borrow_mut()
-                            .remove(&root_desc.name);
-
                         // (Revoke) Step 4.
                         Permissions::permission_revoke(cx, &root_desc, &status);
                     },

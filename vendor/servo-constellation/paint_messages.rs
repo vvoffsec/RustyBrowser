@@ -1202,9 +1202,9 @@ impl PaintRules {
         })
     }
 
-    /// The site of the main page around `page`, and whether another site is in between. A page that isn't known yet, or that a request
-    /// doesn't name, counts as one of the process's pages in `tab` if they all have the same.
-    /// There's none for processes without a site of their own.
+    /// The site of the main page around `page`, and whether another site is in between. A page that
+    /// isn't known yet, or that a request doesn't name, counts as one of the process's pages in `tab`
+    /// if they all have the same. There's none for processes without a site of their own.
     pub(crate) fn top_site(
         &self,
         process: ScriptEventLoopId,

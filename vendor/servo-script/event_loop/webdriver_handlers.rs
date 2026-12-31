@@ -25,9 +25,6 @@ use js::rust::wrappers2::{
 use js::rust::{HandleObject, HandleValue, IdVector};
 use net_traits::CookieSource::{HTTP, NonHTTP};
 use net_traits::CoreResourceMsg::{DeleteCookie, DeleteCookies, GetCookiesForUrl, SetCookieForUrl};
-use script_bindings::codegen::GenericBindings::PermissionStatusBinding::{
-    PermissionName, PermissionState,
-};
 use script_bindings::codegen::GenericBindings::ShadowRootBinding::ShadowRootMethods;
 use script_bindings::conversions::is_array_like;
 use script_bindings::js::{
@@ -41,7 +38,6 @@ use servo_base::Epoch;
 use servo_base::generic_channel::{self, GenericOneshotSender, GenericSend, GenericSender};
 use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_config::pref;
-use webdriver::command::SetPermissionState;
 use webdriver::error::ErrorStatus;
 
 use crate::DomTypeHolder;
@@ -2234,42 +2230,10 @@ pub(crate) fn set_protocol_handler_automation_mode(
 }
 
 /// <https://www.w3.org/TR/permissions/#webdriver-command-set-permission>
-pub(crate) fn set_permission(
-    documents: &DocumentCollection,
-    pipeline: PipelineId,
-    name: String,
-    state: SetPermissionState,
-    reply: GenericOneshotSender<Result<(), ErrorStatus>>,
-) {
-    let Ok(name) = name.parse::<PermissionName>() else {
-        if let Err(err) = reply.send(Err(ErrorStatus::InvalidArgument)) {
-            error!("SetPermission Failed to send reply: {err}");
-        }
-        return;
-    };
-    let state = match state {
-        SetPermissionState::Denied => PermissionState::Denied,
-        SetPermissionState::Granted => PermissionState::Granted,
-        SetPermissionState::Prompt => PermissionState::Prompt,
-    };
-
-    let Some(global) = documents.find_global(pipeline) else {
-        if let Err(err) = reply.send(Err(ErrorStatus::NoSuchWindow)) {
-            error!("SetPermission Failed to send reply: {err}");
-        }
-        return;
-    };
-
-    // TODO: Make this per-origin instead of per-document/globalscope according to spec.
-    global
-        .permission_state_invocation_results()
-        .borrow_mut()
-        .insert(name, state);
-
-    // TODO: dispatch "change" event.
-    // This is currently impossible because eventtarget is not registered.
-
-    if let Err(err) = reply.send(Ok(())) {
+///
+/// Only the person decides what a website may do.
+pub(crate) fn set_permission(reply: GenericOneshotSender<Result<(), ErrorStatus>>) {
+    if let Err(err) = reply.send(Err(ErrorStatus::UnsupportedOperation)) {
         error!("SetPermission Failed to send reply: {err}");
     }
 }

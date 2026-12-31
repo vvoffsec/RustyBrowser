@@ -2,28 +2,13 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
 use dom_struct::dom_struct;
-use embedder_traits::{
-    EmbedderMsg, Notification as EmbedderNotification,
-    NotificationAction as EmbedderNotificationAction,
-};
 use js::context::JSContext;
 use js::jsapi::Heap;
 use js::jsval::JSVal;
 use js::rust::{HandleObject, MutableHandleValue};
-use net_traits::image_cache::{
-    ImageCache, ImageCacheResponseMessage, ImageCacheResult, ImageLoadListener,
-    ImageOrMetadataAvailable, ImageResponse, PendingImageId,
-};
-use net_traits::request::{Destination, RequestBuilder, RequestId};
-use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
-use pixels::RasterImage;
-use rustc_hash::FxHashSet;
-use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_constellation_traits::{ScriptToConstellationMessage, WebsiteNote};
@@ -41,22 +26,17 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
 use crate::dom::bindings::codegen::UnionTypes::UnsignedLongOrUnsignedLongSequence;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
-use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
+use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::bindings::utils::to_frozen_array;
-use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::performanceresourcetiming::InitiatorType;
 use crate::dom::permissions::{descriptor_permission_state, request_permission_to_use};
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
-use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request_with_claim};
-use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
-use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 // TODO: Service Worker API (persistent notification)
 // https://notifications.spec.whatwg.org/#service-worker-api
 
@@ -100,21 +80,6 @@ pub(crate) struct Notification {
     require_interaction: bool,
     /// <https://notifications.spec.whatwg.org/#actions>
     actions: Vec<Action>,
-    /// Pending image, icon, badge, action icon resource request's id
-    #[no_trace] // RequestId is not traceable
-    pending_request_ids: DomRefCell<FxHashSet<RequestId>>,
-    /// <https://notifications.spec.whatwg.org/#image-resource>
-    #[conditional_malloc_size_of]
-    #[no_trace]
-    image_resource: DomRefCell<Option<Arc<RasterImage>>>,
-    /// <https://notifications.spec.whatwg.org/#icon-resource>
-    #[conditional_malloc_size_of]
-    #[no_trace]
-    icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
-    /// <https://notifications.spec.whatwg.org/#badge-resource>
-    #[conditional_malloc_size_of]
-    #[no_trace]
-    badge_resource: DomRefCell<Option<Arc<RasterImage>>>,
 }
 
 impl Notification {
@@ -205,7 +170,6 @@ impl Notification {
         let max_actions = Notification::MaxActions(global);
         for action in options.actions.iter().take(max_actions as usize) {
             actions.push(Action {
-                id: Uuid::new_v4().simple().to_string(),
                 name: action.action.clone(),
                 title: action.title.clone(),
                 // If entry["icon"] exists, then parse it using baseURL, and if that does not return failure
@@ -215,7 +179,6 @@ impl Notification {
                         .map(|url| USVString::from(url.to_string()))
                         .ok()
                 }),
-                icon_resource: DomRefCell::new(None),
             });
         }
 
@@ -239,10 +202,6 @@ impl Notification {
             tag: tag.traced(),
             require_interaction,
             actions,
-            pending_request_ids: DomRefCell::new(Default::default()),
-            image_resource: DomRefCell::new(None),
-            icon_resource: DomRefCell::new(None),
-            badge_resource: DomRefCell::new(None),
         }
     }
 
@@ -288,59 +247,6 @@ impl Notification {
                 .task_manager()
                 .dom_manipulation_task_source()
                 .queue_simple_event(self.upcast(), atom!("show"));
-        }
-    }
-
-    /// Create an [`embedder_traits::Notification`].
-    fn to_embedder_notification(&self) -> EmbedderNotification {
-        let icon_resource = self
-            .icon_resource
-            .borrow()
-            .as_ref()
-            .map(|image| image.to_shared());
-        EmbedderNotification {
-            title: self.title.to_string(),
-            body: self.body.to_string(),
-            tag: self.tag.to_string(),
-            language: self.lang.to_string(),
-            require_interaction: self.require_interaction,
-            silent: self.silent,
-            icon_url: self
-                .icon
-                .as_ref()
-                .and_then(|icon| ServoUrl::parse(icon).ok()),
-            badge_url: self
-                .badge
-                .as_ref()
-                .and_then(|badge| ServoUrl::parse(badge).ok()),
-            image_url: self
-                .image
-                .as_ref()
-                .and_then(|image| ServoUrl::parse(image).ok()),
-            actions: self
-                .actions
-                .iter()
-                .map(|action| EmbedderNotificationAction {
-                    name: action.name.to_string(),
-                    title: action.title.to_string(),
-                    icon_url: action
-                        .icon_url
-                        .as_ref()
-                        .and_then(|icon| ServoUrl::parse(icon).ok()),
-                    icon_resource: icon_resource.clone(),
-                })
-                .collect(),
-            icon_resource,
-            badge_resource: self
-                .badge_resource
-                .borrow()
-                .as_ref()
-                .map(|image| image.to_shared()),
-            image_resource: self
-                .image_resource
-                .borrow()
-                .as_ref()
-                .map(|image| image.to_shared()),
         }
     }
 }
@@ -570,17 +476,12 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
 /// <https://notifications.spec.whatwg.org/#actions>
 #[derive(JSTraceable, MallocSizeOf)]
 struct Action {
-    id: String,
     /// <https://notifications.spec.whatwg.org/#action-name>
     name: DOMString,
     /// <https://notifications.spec.whatwg.org/#action-title>
     title: DOMString,
     /// <https://notifications.spec.whatwg.org/#action-icon-url>
     icon_url: Option<USVString>,
-    /// <https://notifications.spec.whatwg.org/#action-icon-resource>
-    #[no_trace]
-    #[conditional_malloc_size_of]
-    icon_resource: DomRefCell<Option<Arc<RasterImage>>>,
 }
 
 /// <https://notifications.spec.whatwg.org/#create-a-notification-with-a-settings-object>
@@ -701,295 +602,5 @@ fn notification_permission(state: PermissionState) -> NotificationPermission {
         PermissionState::Granted => NotificationPermission::Granted,
         PermissionState::Denied => NotificationPermission::Denied,
         PermissionState::Prompt => NotificationPermission::Default,
-    }
-}
-
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum ResourceType {
-    Image,
-    Icon,
-    Badge,
-    ActionIcon(String), // action id
-}
-
-struct ResourceFetchListener {
-    /// The ID of the pending image cache for this request.
-    pending_image_id: PendingImageId,
-    /// A reference to the global image cache.
-    image_cache: Arc<dyn ImageCache>,
-    /// Request status that indicates whether this request failed, and the reason.
-    status: Result<(), NetworkError>,
-    /// Resource URL of this request.
-    url: ServoUrl,
-}
-
-impl FetchResponseListener for ResourceFetchListener {
-    fn process_request_body(&mut self, _: &GlobalScope, _: RequestId) {}
-
-    fn process_response(
-        &mut self,
-        _: &mut js::context::JSContext,
-        _: &GlobalScope,
-        request_id: RequestId,
-        metadata: Result<FetchMetadata, NetworkError>,
-    ) {
-        self.status = network_listener::check_response_status(
-            metadata.as_ref().ok().map(FetchMetadata::metadata),
-        );
-
-        self.image_cache.notify_pending_response(
-            self.pending_image_id,
-            FetchResponseMsg::ProcessResponse(request_id, metadata),
-        );
-    }
-
-    fn process_response_chunk(
-        &mut self,
-        _: &mut js::context::JSContext,
-        _: &GlobalScope,
-        request_id: RequestId,
-        payload: Bytes,
-    ) {
-        if self.status.is_ok() {
-            self.image_cache.notify_pending_response(
-                self.pending_image_id,
-                FetchResponseMsg::ProcessResponseChunk(request_id, payload),
-            );
-        }
-    }
-
-    fn process_response_eof(
-        self,
-        cx: &mut JSContext,
-        global: &GlobalScope,
-        request_id: RequestId,
-        response: Result<(), NetworkError>,
-        timing: ResourceFetchTiming,
-    ) {
-        self.image_cache.notify_pending_response(
-            self.pending_image_id,
-            FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
-        );
-        network_listener::submit_timing(cx, global, &self, &response, &timing);
-    }
-
-    fn process_csp_violations(
-        &mut self,
-        cx: &mut js::context::JSContext,
-        global: &GlobalScope,
-        _request_id: RequestId,
-        violations: Vec<Violation>,
-    ) {
-        global.report_csp_violations(cx, violations, None, None);
-    }
-
-    fn process_content_length(&mut self, request_id: RequestId, size: usize) {
-        self.image_cache.notify_pending_response(
-            self.pending_image_id,
-            FetchResponseMsg::ProcessContentLength(request_id, size),
-        );
-    }
-}
-
-impl ResourceTimingListener for ResourceFetchListener {
-    fn resource_timing_information(&self) -> (InitiatorType, ServoUrl) {
-        (InitiatorType::Other, self.url.clone())
-    }
-}
-
-impl Notification {
-    fn build_resource_request(&self, url: &ServoUrl) -> RequestBuilder {
-        let global = &self.global();
-        let url = ensure_blob_referenced_by_url_is_kept_alive(global, url.clone());
-        create_a_potential_cors_request_with_claim(
-            None,
-            url,
-            Destination::Image,
-            None, // TODO: check which CORS should be used
-            None,
-            global.get_referrer(),
-        )
-        .with_global_scope(global)
-    }
-
-    /// <https://notifications.spec.whatwg.org/#fetch-steps>
-    fn fetch_resources_and_show_when_ready(&self) {
-        let mut pending_requests: Vec<(RequestBuilder, ResourceType)> = vec![];
-        if let Some(image_url) = &self.image &&
-            let Ok(url) = ServoUrl::parse(image_url)
-        {
-            let request = self.build_resource_request(&url);
-            self.pending_request_ids.borrow_mut().insert(request.id);
-            pending_requests.push((request, ResourceType::Image));
-        }
-        if let Some(icon_url) = &self.icon &&
-            let Ok(url) = ServoUrl::parse(icon_url)
-        {
-            let request = self.build_resource_request(&url);
-            self.pending_request_ids.borrow_mut().insert(request.id);
-            pending_requests.push((request, ResourceType::Icon));
-        }
-        if let Some(badge_url) = &self.badge &&
-            let Ok(url) = ServoUrl::parse(badge_url)
-        {
-            let request = self.build_resource_request(&url);
-            self.pending_request_ids.borrow_mut().insert(request.id);
-            pending_requests.push((request, ResourceType::Badge));
-        }
-        for action in self.actions.iter() {
-            if let Some(icon_url) = &action.icon_url &&
-                let Ok(url) = ServoUrl::parse(icon_url)
-            {
-                let request = self.build_resource_request(&url);
-                self.pending_request_ids.borrow_mut().insert(request.id);
-                pending_requests.push((request, ResourceType::ActionIcon(action.id.clone())));
-            }
-        }
-
-        for (request, resource_type) in pending_requests {
-            self.fetch_and_show_when_ready(request, resource_type);
-        }
-    }
-
-    fn fetch_and_show_when_ready(&self, request: RequestBuilder, resource_type: ResourceType) {
-        let global: &GlobalScope = &self.global();
-        let request_id = request.id;
-
-        let cache_result = global.image_cache().get_cached_image_status(
-            request.url.url(),
-            global.origin().immutable(),
-            None, // TODO: check which CORS should be used
-        );
-        match cache_result {
-            ImageCacheResult::Available(ImageOrMetadataAvailable::ImageAvailable {
-                image, ..
-            }) => {
-                let image = image.as_raster_image();
-                if image.is_none() {
-                    warn!("Vector images are not supported in notifications yet");
-                };
-                self.set_resource_and_show_when_ready(request_id, &resource_type, image);
-            },
-            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(
-                _,
-                pending_image_id,
-            )) => {
-                self.register_image_cache_callback(request_id, pending_image_id, resource_type);
-            },
-            ImageCacheResult::Pending(pending_image_id) => {
-                self.register_image_cache_callback(request_id, pending_image_id, resource_type);
-            },
-            ImageCacheResult::ReadyForRequest(pending_image_id) => {
-                self.register_image_cache_callback(request_id, pending_image_id, resource_type);
-                self.fetch(pending_image_id, request, global);
-            },
-            ImageCacheResult::FailedToLoadOrDecode => {
-                self.set_resource_and_show_when_ready(request_id, &resource_type, None);
-            },
-        };
-    }
-
-    fn register_image_cache_callback(
-        &self,
-        request_id: RequestId,
-        pending_image_id: PendingImageId,
-        resource_type: ResourceType,
-    ) {
-        let global: &GlobalScope = &self.global();
-        let trusted_this = Trusted::new(self);
-        let task_source = global.task_manager().networking_task_source().to_sendable();
-
-        let callback = Box::new(move |response| {
-            let trusted_this = trusted_this.clone();
-            let resource_type = resource_type.clone();
-            task_source.queue(task!(handle_response: move || {
-                let this = trusted_this.root();
-                let ImageCacheResponseMessage::NotifyPendingImageLoadStatus(status) = response else {
-                    warn!("Received unexpected message from image cache: {response:?}");
-                    return;
-                };
-                this.handle_image_cache_response(request_id, status.response, resource_type);
-            }));
-        });
-
-        global.image_cache().add_listener(ImageLoadListener::new(
-            callback,
-            global.pipeline_id(),
-            pending_image_id,
-        ));
-    }
-
-    fn handle_image_cache_response(
-        &self,
-        request_id: RequestId,
-        response: ImageResponse,
-        resource_type: ResourceType,
-    ) {
-        match response {
-            ImageResponse::Loaded(image, _) => {
-                let image = image.as_raster_image();
-                if image.is_none() {
-                    warn!("Vector images are not yet supported in notification attribute");
-                };
-                self.set_resource_and_show_when_ready(request_id, &resource_type, image);
-            },
-            ImageResponse::FailedToLoadOrDecode => {
-                self.set_resource_and_show_when_ready(request_id, &resource_type, None);
-            },
-            _ => (),
-        };
-    }
-
-    fn set_resource_and_show_when_ready(
-        &self,
-        request_id: RequestId,
-        resource_type: &ResourceType,
-        image: Option<Arc<RasterImage>>,
-    ) {
-        match resource_type {
-            ResourceType::Image => {
-                *self.image_resource.borrow_mut() = image;
-            },
-            ResourceType::Icon => {
-                *self.icon_resource.borrow_mut() = image;
-            },
-            ResourceType::Badge => {
-                *self.badge_resource.borrow_mut() = image;
-            },
-            ResourceType::ActionIcon(id) => {
-                if let Some(action) = self.actions.iter().find(|&action| *action.id == *id) {
-                    *action.icon_resource.borrow_mut() = image;
-                }
-            },
-        }
-
-        let mut pending_requests_id = self.pending_request_ids.borrow_mut();
-        pending_requests_id.remove(&request_id);
-
-        // <https://notifications.spec.whatwg.org/#notification-show-steps>
-        // step 2: Wait for any fetches to complete and notification’s resources to be set
-        if pending_requests_id.is_empty() {
-            self.show();
-        }
-    }
-
-    fn fetch(
-        &self,
-        pending_image_id: PendingImageId,
-        request: RequestBuilder,
-        global: &GlobalScope,
-    ) {
-        let context = ResourceFetchListener {
-            pending_image_id,
-            image_cache: global.image_cache(),
-            url: request.url.url(),
-            status: Ok(()),
-        };
-
-        global.fetch(
-            request,
-            context,
-            global.task_manager().networking_task_source().into(),
-        );
     }
 }

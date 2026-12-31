@@ -81,6 +81,8 @@ struct PositionRequest {
     /// What a watch has reported last, because it only reports what's new.
     #[no_trace]
     last_result: DomRefCell<Option<GeolocationResult>>,
+    /// Whether it has looked for a position before. Only the first one can be an old one.
+    has_looked: Cell<bool>,
     /// Set when the request has failed for good, so that a watch is forgotten once its error
     /// callback has run rather than waiting for updates that will never come.
     terminated: Cell<bool>,
@@ -195,6 +197,7 @@ impl Geolocation {
                 timeout_handle: Cell::new(None),
                 settled: Cell::new(false),
                 last_result: Default::default(),
+                has_looked: Cell::new(false),
                 terminated: Cell::new(false),
             },
         );
@@ -408,7 +411,7 @@ impl Geolocation {
     fn acquire_position(&self, request_id: RequestId) {
         let Some((options, watch_id, is_first)) =
             self.requests.borrow().get(&request_id).map(|request| {
-                let is_first = request.last_result.borrow().is_none();
+                let is_first = !request.has_looked.replace(true);
                 (request.options.clone(), request.watch_id, is_first)
             })
         else {
