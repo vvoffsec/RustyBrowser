@@ -5798,6 +5798,7 @@ dependencies = [
  "servo-profile-traits",
  "servo-storage-traits",
  "servo-url",
+ "stylo",
  "tar",
  "tempfile",
  "tokio",

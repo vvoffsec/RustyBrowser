@@ -5,6 +5,7 @@
 use std::borrow::ToOwned;
 use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::thread;
 
 use app_units::Au;
@@ -12,6 +13,7 @@ use fonts_traits::{
     FontDescriptor, FontIdentifier, FontTemplate, FontTemplateRef, LowercaseFontFamilyName,
     SystemFontServiceMessage, SystemFontServiceProxySender,
 };
+use log::error;
 use malloc_size_of::MallocSizeOf as MallocSizeOfTrait;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::CrossProcessPaintApi;
@@ -20,7 +22,7 @@ use profile_traits::mem::{
 };
 use profile_traits::path;
 use rustc_hash::FxHashMap;
-use servo_base::generic_channel::{self, GenericReceiver};
+use servo_base::generic_channel::{self, GenericReceiver, ReceiveError};
 use servo_base::id::PainterId;
 use servo_config::pref;
 use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
@@ -119,7 +121,20 @@ impl SystemFontService {
 
     fn run(&mut self) {
         loop {
-            let msg = self.port.recv().unwrap();
+            let msg = match self.port.recv() {
+                Ok(msg) => msg,
+                Err(ReceiveError::Disconnected) => return,
+                // Unlike a message that can't be read, other errors would come again and again.
+                Err(ReceiveError::Io(error)) if error.kind() != ErrorKind::InvalidData => {
+                    error!("The channel for fonts is broken: {error}");
+                    return;
+                },
+                // One bad message must not take the fonts away from all pages.
+                Err(error) => {
+                    error!("Bad message for the thread for fonts: {error}");
+                    continue;
+                },
+            };
 
             let _span = profile_traits::trace_span!("SystemFontServiceMessage").entered();
             match msg {

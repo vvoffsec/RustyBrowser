@@ -136,7 +136,7 @@ pub(crate) struct TextFragment {
     pub run_data: Arc<SharedTextRunData>,
     #[conditional_malloc_size_of]
     pub font_metrics: Arc<FontMetrics>,
-    pub font_key: FontInstanceKey,
+    pub font_key: Option<FontInstanceKey>,
     #[conditional_malloc_size_of]
     pub glyphs: Vec<Arc<ShapedTextSlice>>,
     /// Extra space to add for each justification opportunity.

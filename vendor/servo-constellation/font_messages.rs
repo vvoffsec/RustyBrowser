@@ -5,6 +5,7 @@
 //! Checks what page processes ask the thread that knows the fonts of the system, and the web
 //! fonts that they bring. [`crate::paint_messages`] remembers the keys that they get here.
 
+use std::io::ErrorKind;
 use std::thread;
 
 use fonts::{FontIdentifier, SystemFontServiceMessage, SystemFontServiceProxySender};
@@ -16,6 +17,8 @@ use servo_base::generic_channel::{
 use servo_base::id::ScriptEventLoopId;
 
 use crate::paint_messages::{PaintRules, Refused, SystemFontStyle};
+
+const NO_ANSWER: Refused = "the thread for fonts gave no answer";
 
 /// Starts the checkpoint for a new process, and returns the channel for the process.
 pub(crate) fn start(
@@ -48,9 +51,20 @@ impl FontCheckpoint {
                 Ok(message) => {
                     if let Err(reason) = self.handle(message) {
                         error!("Refused a message about fonts from a page process: {reason}");
+                        // Pages have to end without the thread, and notice it by this end.
+                        if reason == NO_ANSWER
+                            && self.fonts.send(SystemFontServiceMessage::Ping).is_err()
+                        {
+                            return;
+                        }
                     }
                 }
                 Err(ReceiveError::Disconnected) => return,
+                // Unlike a message that can't be read, other errors would come again and again.
+                Err(ReceiveError::Io(error)) if error.kind() != ErrorKind::InvalidData => {
+                    error!("The channel for fonts of a page process is broken: {error}");
+                    return;
+                }
                 Err(error) => error!("Bad message about fonts from a page process: {error}"),
             }
         }
@@ -118,10 +132,16 @@ impl FontCheckpoint {
     where
         T: for<'de> Deserialize<'de> + Serialize,
     {
-        const NO_ANSWER: Refused = "the thread for fonts has ended";
         let (sender, receiver) = generic_channel::channel().ok_or(NO_ANSWER)?;
-        self.fonts.send(message(sender)).map_err(|_| NO_ANSWER)?;
-        receiver.recv().map_err(|_| NO_ANSWER)
+        self.fonts.send(message(sender)).map_err(|error| {
+            error!("Couldn't ask the thread for fonts: {error}");
+            NO_ANSWER
+        })?;
+        // Whether the channel was closed, or the answer couldn't be read.
+        receiver.recv().map_err(|error| {
+            error!("No answer from the thread for fonts: {error}");
+            NO_ANSWER
+        })
     }
 }
 
@@ -161,6 +181,7 @@ pub(crate) mod tests {
         Index, PainterId, PipelineId, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, WebViewId,
     };
     use servo_url::ServoUrl;
+    use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
     use webrender_api::units::Au;
 
     use super::*;
@@ -203,14 +224,44 @@ pub(crate) mod tests {
         SystemFontServiceProxySender(sender)
     }
 
-    #[test]
-    fn fonts_are_only_for_own_tabs() {
+    fn rules() -> PaintRules {
         let (sender, _paint) = crossbeam_channel::unbounded();
-        let rules = PaintRules::new(PaintProxy {
+        PaintRules::new(PaintProxy {
             sender,
             cross_process_paint_api: CrossProcessPaintApi::dummy(),
             event_loop_waker: Box::new(NoWaker),
-        });
+        })
+    }
+
+    #[test]
+    fn pages_notice_that_the_thread_for_fonts_is_gone() {
+        let (fonts, thread) = generic_channel::channel().unwrap();
+        let checkpoint = FontCheckpoint {
+            process: ScriptEventLoopId::new(),
+            rules: rules(),
+            fonts,
+        };
+        let (page, messages) = generic_channel::channel().unwrap();
+        let checkpoint = thread::spawn(move || checkpoint.run(&messages));
+        // The thread serves all pages, so one can't keep it busy with these.
+        page.send(SystemFontServiceMessage::Ping).unwrap();
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        let family = SingleFontFamily::Generic(GenericFontFamily::SansSerif);
+        page.send(SystemFontServiceMessage::GetFontTemplates(
+            None, family, sender,
+        ))
+        .unwrap();
+        assert!(matches!(
+            thread.recv(),
+            Ok(SystemFontServiceMessage::GetFontTemplates(..))
+        ));
+        drop(thread);
+        checkpoint.join().unwrap();
+    }
+
+    #[test]
+    fn fonts_are_only_for_own_tabs() {
+        let rules = rules();
         let process = ScriptEventLoopId::new();
         let _paint_api = rules.start(process, &Site::default(), |_| ()).unwrap();
         let tab = WebViewId::mock_for_testing(TEST_BROWSING_CONTEXT_ID);

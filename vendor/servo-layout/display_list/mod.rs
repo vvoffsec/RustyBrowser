@@ -1341,14 +1341,16 @@ impl Fragment {
         let glyph_fill_color =
             parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
 
-        builder.webrender_display_list_builder.push_text(
-            &common,
-            glyph_bounds,
-            &builder.glyph_buffer,
-            fragment.font_key,
-            rgba(glyph_fill_color),
-            None,
-        );
+        if let Some(font_key) = fragment.font_key {
+            builder.webrender_display_list_builder.push_text(
+                &common,
+                glyph_bounds,
+                &builder.glyph_buffer,
+                font_key,
+                rgba(glyph_fill_color),
+                None,
+            );
+        }
 
         if builder
             .paint_timing_handler
@@ -1413,7 +1415,9 @@ impl Fragment {
         state: &TraversalState,
         line_box_rect: &PhysicalRect<Au>,
     ) {
-        let (Some(found), Some(tag)) = (builder.found.clone(), fragment.base.tag) else {
+        let (Some(found), Some(tag), Some(font_key)) =
+            (builder.found.clone(), fragment.base.tag, fragment.font_key)
+        else {
             return;
         };
         let origin = fragment.base.rect().origin + state.origin.to_vector();
@@ -1437,7 +1441,7 @@ impl Fragment {
                 &common,
                 rect,
                 &builder.glyph_buffer[place.glyphs],
-                fragment.font_key,
+                font_key,
                 wr::ColorF::BLACK,
                 None,
             );

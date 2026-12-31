@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 use std::{iter, str};
 
 use app_units::Au;
@@ -53,6 +54,7 @@ use crate::font_context::SkrifaFontCache;
 use crate::font_feature_values::ResolvedFontVariantAlternates;
 use crate::platform::font::{FontTable, PlatformFont};
 use crate::platform::font_list::fallback_font_families;
+use crate::system_font_service_proxy::PAUSE_WITHOUT_ANSWER;
 use crate::{
     EmojiPresentationPreference, FallbackFontSelectionOptions, FontContext, FontData,
     FontDataAndIndex, FontDataError, FontIdentifier, FontTemplateRef, FontTemplateRefMethods,
@@ -249,7 +251,8 @@ pub struct Font {
 
     shaper: OnceLock<Shaper>,
     cached_shape_data: RwLock<CachedShapeData>,
-    font_instance_key: RwLock<FxHashMap<PainterId, FontInstanceKey>>,
+    /// If there was no answer, the time when it was asked.
+    font_instance_key: RwLock<FxHashMap<PainterId, Result<FontInstanceKey, Instant>>>,
 
     /// If this is a synthesized small caps font, then this font reference is for
     /// the version of the font used to replace lowercase ASCII letters. It's up
@@ -400,15 +403,30 @@ impl Font {
         })
     }
 
-    pub fn key(&self, painter_id: PainterId, font_context: &FontContext) -> FontInstanceKey {
-        if let Some(key) = self.font_instance_key.read().get(&painter_id) {
-            return *key;
-        }
-        *self
+    /// Without a key, the text of this font can't be drawn.
+    pub fn key(
+        &self,
+        painter_id: PainterId,
+        font_context: &FontContext,
+    ) -> Option<FontInstanceKey> {
+        let is_settled = |key: &&Result<_, Instant>| {
+            key.is_ok() || key.is_err_and(|asked| asked.elapsed() < PAUSE_WITHOUT_ANSWER)
+        };
+        if let Some(key) = self
             .font_instance_key
-            .write()
-            .entry(painter_id)
-            .or_insert_with(|| font_context.create_font_instance_key(self, painter_id))
+            .read()
+            .get(&painter_id)
+            .filter(is_settled)
+        {
+            return key.ok();
+        }
+        let mut keys = self.font_instance_key.write();
+        if let Some(key) = keys.get(&painter_id).filter(is_settled) {
+            return key.ok();
+        }
+        let key = font_context.create_font_instance_key(self, painter_id);
+        keys.insert(painter_id, key.ok_or_else(Instant::now));
+        key
     }
 
     /// Return the data for this `Font`. Note that this is currently highly inefficient for system
@@ -1046,15 +1064,15 @@ impl FontGroupFamily {
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
     ) -> impl Iterator<Item = &FontGroupFamilyTemplate> {
-        self.members
-            .get_or_init(|| {
-                font_context
-                    .matching_templates(font_descriptor, &self.family_descriptor)
-                    .into_iter()
-                    .map(Into::into)
-                    .collect()
-            })
-            .iter()
+        if self.members.get().is_none() &&
+            let Some(templates) =
+                font_context.matching_templates(font_descriptor, &self.family_descriptor)
+        {
+            let _ = self
+                .members
+                .set(templates.into_iter().map(Into::into).collect());
+        }
+        self.members.get().into_iter().flatten()
     }
 }
 

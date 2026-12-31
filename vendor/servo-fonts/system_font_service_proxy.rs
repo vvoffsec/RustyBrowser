@@ -4,12 +4,15 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use fonts_traits::{SystemFontServiceMessage, SystemFontServiceProxySender};
 use hashlink::LruCache;
-use log::debug;
+use log::{debug, error};
 use malloc_size_of_derive::MallocSizeOf;
 use parking_lot::{Mutex, RwLock};
+use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::PainterId;
 use style::values::computed::font::SingleFontFamily;
@@ -22,6 +25,9 @@ use crate::font_context::FontCacheKey;
 use crate::{FontDescriptor, FontIdentifier, FontRef, FontTemplateRef, SkrifaFont};
 
 const SYSTEM_FONT_CACHE_CAPACITY: usize = 256;
+
+/// How long nobody asks again after a question had no answer twice.
+pub(crate) const PAUSE_WITHOUT_ANSWER: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Eq, Hash, MallocSizeOf, PartialEq)]
 struct FontTemplateCacheKey {
@@ -69,7 +75,8 @@ impl From<Option<&Arc<SkrifaFont>>> for SkrifaFontCacheEntry {
 #[derive(MallocSizeOf)]
 pub struct SystemFontServiceProxy {
     sender: GenericSender<SystemFontServiceMessage>,
-    templates: RwLock<HashMap<FontTemplateCacheKey, Vec<FontTemplateRef>>>,
+    /// If there was no answer, the time when it was asked.
+    templates: RwLock<HashMap<FontTemplateCacheKey, Result<Vec<FontTemplateRef>, Instant>>>,
     system_font_cache: Mutex<LruCache<FontCacheKey, Option<FontRef>>>,
     skrifa_fonts: RwLock<HashMap<FontIdentifier, SkrifaFontCacheEntry>>,
 }
@@ -99,6 +106,37 @@ impl SystemFontServiceProxy {
         SystemFontServiceProxySender(self.sender.clone())
     }
 
+    /// Asks the thread for fonts, and once more if there's no answer. One that is lost must not end
+    /// the page, which goes on without the font then.
+    // shortcut: that text stays empty until the next layout, ask for one if answers get lost often
+    fn ask<T: Serialize + for<'de> Deserialize<'de>>(
+        &self,
+        message: impl Fn(GenericSender<T>) -> SystemFontServiceMessage,
+    ) -> Option<T> {
+        for attempt in 0..2 {
+            if attempt > 0 {
+                // Files for a channel can be short for a moment.
+                thread::sleep(Duration::from_millis(50));
+            }
+            let Some((sender, receiver)) = generic_channel::channel() else {
+                error!("Couldn't create a channel for a question about fonts");
+                continue;
+            };
+            if let Err(error) = self.sender.send(message(sender)) {
+                error!("Couldn't send a question about fonts: {error}");
+            } else {
+                match receiver.recv() {
+                    Ok(answer) => return Some(answer),
+                    Err(error) => error!("No answer to a question about fonts: {error}"),
+                }
+            }
+            self.sender
+                .send(SystemFontServiceMessage::Ping)
+                .expect("SystemFontService has already exited.");
+        }
+        None
+    }
+
     pub fn get_system_font_instance(
         &self,
         identifier: FontIdentifier,
@@ -107,44 +145,34 @@ impl SystemFontServiceProxy {
         options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
         painter_id: PainterId,
-    ) -> FontInstanceKey {
-        let (response_chan, response_port) =
-            generic_channel::channel().expect("failed to create IPC channel");
-        self.sender
-            .send(SystemFontServiceMessage::GetFontInstance(
+    ) -> Option<FontInstanceKey> {
+        self.ask(|answer| {
+            SystemFontServiceMessage::GetFontInstance(
                 painter_id,
-                identifier,
+                identifier.clone(),
                 size,
                 flags,
                 options,
-                variations,
-                response_chan,
-            ))
-            .expect("failed to send message to system font service");
-
-        let instance_key = response_port.recv();
-        if instance_key.is_err() {
-            let font_thread_has_closed = self.sender.send(SystemFontServiceMessage::Ping).is_err();
-            assert!(
-                font_thread_has_closed,
-                "Failed to receive a response from live font cache"
-            );
-            panic!("SystemFontService has already exited.");
-        }
-        instance_key.unwrap()
+                variations.clone(),
+                answer,
+            )
+        })
     }
 
+    /// `None` if there was no answer.
     pub fn find_matching_font_templates(
         &self,
         descriptor_to_match: Option<&FontDescriptor>,
         family_descriptor: &SingleFontFamily,
-    ) -> Vec<FontTemplateRef> {
+    ) -> Option<Vec<FontTemplateRef>> {
         let cache_key = FontTemplateCacheKey {
             font_descriptor: descriptor_to_match.cloned(),
             family_descriptor: family_descriptor.clone(),
         };
-        if let Some(templates) = self.templates.read().get(&cache_key).cloned() {
-            return templates;
+        match self.templates.read().get(&cache_key) {
+            Some(Ok(templates)) => return Some(templates.clone()),
+            Some(Err(asked)) if asked.elapsed() < PAUSE_WITHOUT_ANSWER => return None,
+            _ => {},
         }
 
         debug!(
@@ -152,57 +180,27 @@ impl SystemFontServiceProxy {
             descriptor_to_match, family_descriptor
         );
 
-        let (response_chan, response_port) =
-            generic_channel::channel().expect("failed to create IPC channel");
-        self.sender
-            .send(SystemFontServiceMessage::GetFontTemplates(
+        let templates = self.ask(|answer| {
+            SystemFontServiceMessage::GetFontTemplates(
                 descriptor_to_match.cloned(),
                 family_descriptor.clone(),
-                response_chan,
-            ))
-            .expect("failed to send message to system font service");
-
-        let Ok(templates) = response_port.recv() else {
-            let font_thread_has_closed = self.sender.send(SystemFontServiceMessage::Ping).is_err();
-            assert!(
-                font_thread_has_closed,
-                "Failed to receive a response from live font cache"
-            );
-            panic!("SystemFontService has already exited.");
-        };
-
-        let templates: Vec<_> = templates.into_iter().map(FontTemplateRef::new).collect();
+                answer,
+            )
+        });
+        let templates = templates
+            .map(|templates| templates.into_iter().map(FontTemplateRef::new).collect())
+            .ok_or_else(Instant::now);
         self.templates.write().insert(cache_key, templates.clone());
 
-        templates
+        templates.ok()
     }
 
-    pub fn generate_font_key(&self, painter_id: PainterId) -> FontKey {
-        let (result_sender, result_receiver) =
-            generic_channel::channel().expect("failed to create IPC channel");
-        self.sender
-            .send(SystemFontServiceMessage::GetFontKey(
-                painter_id,
-                result_sender,
-            ))
-            .expect("failed to send message to system font service");
-        result_receiver
-            .recv()
-            .expect("Failed to communicate with system font service.")
+    pub fn generate_font_key(&self, painter_id: PainterId) -> Option<FontKey> {
+        self.ask(|answer| SystemFontServiceMessage::GetFontKey(painter_id, answer))
     }
 
-    pub fn generate_font_instance_key(&self, painter_id: PainterId) -> FontInstanceKey {
-        let (result_sender, result_receiver) =
-            generic_channel::channel().expect("failed to create IPC channel");
-        self.sender
-            .send(SystemFontServiceMessage::GetFontInstanceKey(
-                painter_id,
-                result_sender,
-            ))
-            .expect("failed to send message to system font service");
-        result_receiver
-            .recv()
-            .expect("Failed to communicate with system font service.")
+    pub fn generate_font_instance_key(&self, painter_id: PainterId) -> Option<FontInstanceKey> {
+        self.ask(|answer| SystemFontServiceMessage::GetFontInstanceKey(painter_id, answer))
     }
 
     pub fn prefetch_font_keys_for_painter(&self, painter_id: PainterId) {

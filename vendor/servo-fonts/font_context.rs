@@ -435,14 +435,15 @@ impl FontContext {
     }
 
     /// Try to find matching templates in this [`FontContext`], first looking in the list of web fonts and
-    /// falling back to asking the [`super::SystemFontService`] for a matching system font.
+    /// falling back to asking the [`super::SystemFontService`] for a matching system font. `None` if
+    /// there was no answer.
     pub fn matching_templates(
         &self,
         descriptor_to_match: &FontDescriptor,
         family_descriptor: &FontFamilyDescriptor,
-    ) -> Vec<FontTemplateRef> {
+    ) -> Option<Vec<FontTemplateRef>> {
         self.matching_web_font_templates(descriptor_to_match, family_descriptor)
-            .unwrap_or_else(|| {
+            .or_else(|| {
                 self.system_font_service_proxy.find_matching_font_templates(
                     Some(descriptor_to_match),
                     &family_descriptor.family,
@@ -472,7 +473,7 @@ impl FontContext {
         &self,
         font: &Font,
         painter_id: PainterId,
-    ) -> FontInstanceKey {
+    ) -> Option<FontInstanceKey> {
         let font_template_identifier = font.template.identifier();
         match &*font_template_identifier {
             FontIdentifier::Local(_) => self.system_font_service_proxy.get_system_font_instance(
@@ -503,24 +504,28 @@ impl FontContext {
         platform_options: FontInstancePlatformOptions,
         variations: Vec<FontVariation>,
         painter_id: PainterId,
-    ) -> FontInstanceKey {
+    ) -> Option<FontInstanceKey> {
         let identifier = font_template.identifier();
         let font_data = self
             .get_font_data(&identifier)
             .expect("Web font should have associated font data");
-        let font_key = *self
-            .webrender_font_keys
-            .write()
-            .entry(identifier.clone())
-            .or_insert_with(|| {
-                let font_key = self.system_font_service_proxy.generate_font_key(painter_id);
+        let mut font_keys = self.webrender_font_keys.write();
+        let font_key = match font_keys.get(&*identifier) {
+            Some(font_key) => *font_key,
+            None => {
+                let font_key = self
+                    .system_font_service_proxy
+                    .generate_font_key(painter_id)?;
                 self.paint_api.lock().add_font(
                     font_key,
                     font_data.as_ipc_shared_memory(),
                     identifier.index(),
                 );
+                font_keys.insert(identifier.clone(), font_key);
                 font_key
-            });
+            },
+        };
+        drop(font_keys);
 
         let entry_key = FontParameters {
             font_key,
@@ -529,24 +534,23 @@ impl FontContext {
             flags,
             platform_options,
         };
-        *self
-            .webrender_font_instance_keys
-            .write()
-            .entry(entry_key)
-            .or_insert_with(|| {
-                let font_instance_key = self
-                    .system_font_service_proxy
-                    .generate_font_instance_key(painter_id);
-                self.paint_api.lock().add_font_instance(
-                    font_instance_key,
-                    font_key,
-                    pt_size.to_f32_px(),
-                    flags,
-                    platform_options,
-                    variations,
-                );
-                font_instance_key
-            })
+        let mut instance_keys = self.webrender_font_instance_keys.write();
+        if let Some(font_instance_key) = instance_keys.get(&entry_key) {
+            return Some(*font_instance_key);
+        }
+        let font_instance_key = self
+            .system_font_service_proxy
+            .generate_font_instance_key(painter_id)?;
+        self.paint_api.lock().add_font_instance(
+            font_instance_key,
+            font_key,
+            pt_size.to_f32_px(),
+            flags,
+            platform_options,
+            variations,
+        );
+        instance_keys.insert(entry_key, font_instance_key);
+        Some(font_instance_key)
     }
 
     fn invalidate_font_groups_after_web_font_load(&self) {
@@ -1144,7 +1148,8 @@ impl FontContext {
                 });
                 let matching_font_templates = self
                     .system_font_service_proxy
-                    .find_matching_font_templates(None, &family);
+                    .find_matching_font_templates(None, &family)
+                    .unwrap_or_default();
                 let value = matching_font_templates.first();
                 (family_name.name.clone(), value.cloned())
             });

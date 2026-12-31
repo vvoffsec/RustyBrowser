@@ -60,6 +60,7 @@ impl SvgFontResolver {
                 .context
                 .matching_templates(&font_descriptor, &family_descriptor)
                 .into_iter()
+                .flatten()
                 .next()
             else {
                 log::debug!(
@@ -199,7 +200,7 @@ impl FontResolver for SvgFontResolver {
                 .context
                 .matching_templates(&fallback_descriptor, &family);
 
-            for font_template in font_templates {
+            for font_template in font_templates.into_iter().flatten() {
                 let Some(font_ref) = self.context.font(font_template, &fallback_descriptor) else {
                     continue;
                 };
