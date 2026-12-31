@@ -5846,6 +5846,47 @@ fn parts_of_a_drawing_are_animated() {
     assert_eq!(said, ["1-0-2-0-0"]);
 }
 
+/// The new width is for the whole page, not only for what is around the change.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_with_a_changed_drawing_gets_its_new_size() {
+    let said = say_in_order(
+        "drawing-resized",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<iframe src="/frame" width="300" style="border: 0"></iframe><script>SAY
+                onload = async () => {
+                    await wait(500);
+                    document.querySelector("iframe").width = 200;
+                };
+                </script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<style>body { margin: 0 } div { position: absolute; left: 0; right: 0 }</style>
+                <p>text</p><div><svg width="9" height="9"><g></g></svg></div><script>SAY
+                const [text, box] = ["p", "div"].map(name => document.querySelector(name));
+                const sizes = () => `${text.offsetWidth}-${box.offsetWidth}`;
+                onload = async () => {
+                    await say(sizes());
+                    onresize = async () => {
+                        document.querySelector("g").setAttribute("fill", "red");
+                        await say(sizes());
+                        await wait(500);
+                        await say(sizes());
+                        say("end");
+                    };
+                };
+                </script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["300-300", "200-200", "200-200"]);
+}
+
 /// Style sheets can't use it yet, so they mustn't be told that they can.
 #[test]
 #[ignore = "opens a browser window"]
