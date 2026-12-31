@@ -521,12 +521,16 @@ const isFrame = location.search === "?frame";
 let target;
 let channel;
 let rounds = 0;
+let last = "nothing";
+// Long before the test gives up, so that it can say what is missing.
+setTimeout(() => fetch(`/report/ports?${last}_after_${rounds}`), 100000);
 const next = () => {
     channel = new MessageChannel();
     send(channel.port2);
 };
 const send = port => isFrame ? target.postMessage("", "*", [port]) : target.postMessage("", [port]);
 const got = ({ data, ports: [port] }) => {
+    last = data;
     if (data === "back") {
         send(port);
         channel.port1.postMessage("arrived");
