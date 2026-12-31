@@ -23,7 +23,7 @@ use dom_struct::dom_struct;
 use embedder_traits::{
     ConsoleLogLevel, EmbedderMsg, JavaScriptEvaluationError, ScriptToEmbedderChan,
 };
-use fonts::{FontContext, WebFontDocumentContext};
+use fonts::{FontContext, FontContextWebFontMethods, WebFontDocumentContext};
 use js::context::{JSContext, NoGC};
 use js::jsapi::{GetNonCCWObjectGlobal, HandleObject, Heap, JSObject};
 use js::jsval::UndefinedValue;
@@ -80,6 +80,7 @@ use webgpu_traits::{DeviceLostReason, WebGPUDevice};
 
 use crate::DomTypeHolder;
 use crate::dom::bindings::codegen::Bindings::BroadcastChannelBinding::BroadcastChannelMethods;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::EventSourceBinding::EventSource_Binding::EventSourceMethods;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
 use crate::dom::bindings::codegen::Bindings::MessagePortBinding::StructuredSerializeOptions;
@@ -551,6 +552,20 @@ impl GlobalScope {
                 task_source: task_source.clone(),
             }),
             network_timing_handler: Box::new(FontNetworkTimingHandler { task_source }),
+        }
+    }
+
+    /// Loads the fonts of style sheets that a text or script needed since the last call.
+    pub(crate) fn load_needed_web_fonts(&self, cx: &mut JSContext) {
+        // Workers have no style sheets.
+        let Some(window) = self.downcast::<Window>() else {
+            return;
+        };
+        if window
+            .font_context()
+            .load_needed_web_fonts(window.webview_id(), || self.web_font_context(cx.no_gc()))
+        {
+            window.Document().Fonts(cx).switch_to_loading(cx);
         }
     }
 

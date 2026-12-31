@@ -1402,11 +1402,9 @@ impl LayoutThread {
                 // Load new @font-face rules and remove old ones if necessary.
                 // TODO: Can we make the invalidation set tell us whether any @font-face rules changed?
                 self.font_context.rebuild_font_face_set(
-                    self.webview_id,
                     &self.stylist,
                     guards,
                     self.web_font_finished_loading_callback.clone(),
-                    &reflow_request.document_context,
                 )
             } else {
                 WebFontSetDifference::default()

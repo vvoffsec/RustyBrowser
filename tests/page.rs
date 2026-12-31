@@ -13392,6 +13392,80 @@ fn files_can_be_dropped_on_pages() {
     });
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+fn fonts_load_when_a_letter_needs_them() {
+    // The first address of each font only says that it was asked for. The A of the second one is
+    // 0.6 times as wide as its size.
+    let said = say_in_order(
+        "fonts",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            concat!(
+                r#"<!DOCTYPE html><body style="font: 100px serif">
+                <span style="font-family: used, serif">A</span><span style="font-family: late, serif">A</span>
+                <script>SAY
+                const FONT = "data:font/ttf;base64,"#,
+                "AAEAAAAKAIAAAwAgT1MvMlvPWwwAAACsAAAAYGNtYXAAdAA8AAABDAAAADRnbHlmB3wKoAAAAUAAAABIaGVhZGFuQ6EAAAGIAAAANmhoZWEFegH4AAABwAAAACRobXR4BdwAyAAAAeQAAAAMbG9jYQASADYAAAHwAAAACG1heHAABQAFAAAB+AAAACBuYW1lBCQUdwAAAhgAAABccG9zdP+fADIAAAJ0AAAAIAAEAfQBkAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAABURVNUAEAAIABBAyD/OAAAAyAAyAAAAAEAAAAAAfQCvAAAACAAAQAAAAEAAwABAAAADAAEACgAAAAGAAQAAQACACAAQf//AAAAIABB////4f/BAAEAAAAAAAAAAQBkAAAB9AK8AAMAAAEBAQEAZAAAAZAAAAAAArwAAP1EAAAAAQBkAAAB9AK8AAMAAAEBAQEAZAAAAZAAAAAAArwAAP1EAAAAAQAAAAEAAPzdGFNfDzz1AAMD6AAAAAAAAAAAAAAAAAAAAAAAZAAAAfQCvAAAAAgAAgAAAAAAAAABAAADIP84AAACWABkAGQB9AABAAAAAAAAAAAAAAAAAAAAAwJYAGQBLAAAAlgAZAAAABIAEgAkAAEAAAADAAQAAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAEADYAAwABBAkAAQAIAAAAAwABBAkAAgAOAAgAAwABBAkABAAIABYAAwABBAkABgAIAB4AVABpAG4AeQBSAGUAZwB1AGwAYQByAFQAaQBuAHkAVABpAG4AeQADAAAAAAAA/5wAMgAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                r#"";
+                const add = (...faces) => {
+                    const style = document.createElement("style");
+                    style.textContent = faces.map(([family, name, more = ""]) =>
+                        `@font-face { font-family: ${family}; src: url(/early-${name}), url(${FONT}); ${more} }`).join("");
+                    document.head.append(style);
+                };
+                add(["used", "used"], ["used", "bold", "font-weight: 700"], ["unused", "unused"],
+                    ["used", "greek", "unicode-range: U+370-3FF"], ["canvas", "canvas"]);
+                const [used, late] = document.querySelectorAll("span");
+                const width = async element => {
+                    await wait(700);
+                    await say(element.getBoundingClientRect().width);
+                };
+                onload = async () => {
+                    await document.fonts.ready;
+                    await say("ready-" + used.getBoundingClientRect().width);
+                    add(["late", "late"]);
+                    await width(late);
+                    used.style.fontWeight = 700;
+                    await document.fonts.ready;
+                    await say("bold-" + used.getBoundingClientRect().width);
+                    late.textContent = "\u03b1";
+                    late.style.fontFamily = "used, serif";
+                    await wait(700);
+                    // The other font of a family steps in for one that can't load.
+                    add(["half", "half-bold", "font-weight: 700"]);
+                    document.styleSheets[0].insertRule("@font-face { font-family: half; src: url(/early-half) }");
+                    late.textContent = "A";
+                    late.style.fontFamily = "half, serif";
+                    await width(late);
+                    const context = document.createElement("canvas").getContext("2d");
+                    context.font = "100px canvas";
+                    context.fillText("A", 0, 0);
+                    await wait(700);
+                    await say(context.measureText("A").width);
+                    say("end");
+                };</script>"#
+            ),
+        )],
+    );
+    let expected = [
+        "early-used from ",
+        "ready-60",
+        "early-late from ",
+        "60",
+        "early-bold from ",
+        "bold-60",
+        "early-greek from ",
+        "early-half from ",
+        "early-half-bold from ",
+        "60",
+        "early-canvas from ",
+        "60",
+    ];
+    assert_eq!(said, expected);
+}
+
 /// A picture that may wait loads near the view, also in a frame of another site, or without `lazy`. None
 /// of them holds up the page.
 #[test]

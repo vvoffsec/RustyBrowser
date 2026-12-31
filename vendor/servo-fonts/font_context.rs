@@ -144,6 +144,9 @@ pub struct FontContext {
 
     web_fonts: CrossThreadFontStore,
 
+    /// What the `@font-face` rules say about their fonts, whether those are loaded or not.
+    named_web_fonts: RwLock<FontStore>,
+
     /// A collection of WebRender [`FontKey`]s generated for the web fonts that this
     /// [`FontContext`] controls.
     webrender_font_keys: RwLock<HashMap<FontIdentifier, FontKey>>,
@@ -250,6 +253,7 @@ impl FontContext {
             fonts: Default::default(),
             resolved_font_groups: Default::default(),
             web_fonts: Default::default(),
+            named_web_fonts: Default::default(),
             webrender_font_keys: RwLock::default(),
             webrender_font_instance_keys: RwLock::default(),
             have_removed_web_fonts: AtomicBool::new(false),
@@ -347,6 +351,10 @@ impl FontContext {
 
         let cache_key = FontCacheKey {
             font_identifier: font_template.identifier().to_owned(),
+            template_descriptor: font_template.descriptor().clone(),
+            font_face_rule: font_template
+                .font_face_rule()
+                .map(|rule| rule.heap_ptr() as usize),
             font_descriptor: font_descriptor.clone(),
         };
 
@@ -405,6 +413,7 @@ impl FontContext {
 
     fn matching_web_font_templates(
         &self,
+        web_fonts: &RwLock<FontStore>,
         descriptor_to_match: &FontDescriptor,
         family_descriptor: &FontFamilyDescriptor,
     ) -> Option<Vec<FontTemplateRef>> {
@@ -417,7 +426,7 @@ impl FontContext {
             return None;
         };
 
-        self.web_fonts
+        web_fonts
             .read()
             .families
             .get(&family_name.name.clone().into())
@@ -442,13 +451,52 @@ impl FontContext {
         descriptor_to_match: &FontDescriptor,
         family_descriptor: &FontFamilyDescriptor,
     ) -> Option<Vec<FontTemplateRef>> {
-        self.matching_web_font_templates(descriptor_to_match, family_descriptor)
+        self.matching_web_font_templates(&self.web_fonts, descriptor_to_match, family_descriptor)
             .or_else(|| {
                 self.system_font_service_proxy.find_matching_font_templates(
                     Some(descriptor_to_match),
                     &family_descriptor.family,
                 )
             })
+    }
+
+    /// The `@font-face` rules that fit best, whether their fonts are loaded or not.
+    pub(crate) fn matching_named_web_fonts(
+        &self,
+        descriptor_to_match: &FontDescriptor,
+        family_descriptor: &FontFamilyDescriptor,
+    ) -> Vec<FontTemplateRef> {
+        self.matching_web_font_templates(
+            &self.named_web_fonts,
+            descriptor_to_match,
+            family_descriptor,
+        )
+        .unwrap_or_default()
+    }
+
+    /// The next [`FontContextWebFontMethods::load_needed_web_fonts`] loads the font of this rule,
+    /// unless an earlier one did.
+    pub fn need_web_font(&self, font_face_rule: &ServoArc<FontFaceRuleInfo>) {
+        let rules = &mut *self.known_font_face_rules.lock();
+        let rule = rules
+            .contents
+            .values_mut()
+            .flatten()
+            .find(|rule| ServoArc::ptr_eq(&rule.font_face_rule_entry, font_face_rule));
+        if let Some(rule) = rule &&
+            !std::mem::replace(&mut rule.needed, true)
+        {
+            rules.needed.push(font_face_rule.clone());
+        }
+    }
+
+    pub fn is_web_font_needed(&self, font_face_rule: &ServoArc<FontFaceRuleInfo>) -> bool {
+        self.known_font_face_rules
+            .lock()
+            .contents
+            .values()
+            .flatten()
+            .any(|rule| rule.needed && ServoArc::ptr_eq(&rule.font_face_rule_entry, font_face_rule))
     }
 
     /// Create a `Font` for use in layout calculations, from a `FontTemplateData` returned by the
@@ -595,35 +643,6 @@ impl FontContext {
         false
     }
 
-    fn is_local_or_unknown_url_font(
-        &self,
-        family_name: &LowercaseFontFamilyName,
-        source: &Source,
-    ) -> bool {
-        match source {
-            Source::Url(url) => !url
-                .url
-                .url()
-                .cloned()
-                .map(ServoUrl::from)
-                .map(FontIdentifier::Web)
-                .filter(|font_identifier| self.font_data.read().contains_key(font_identifier))
-                .is_some_and(|font_identifier| {
-                    self.web_fonts
-                        .read()
-                        .families
-                        .get(family_name)
-                        .is_some_and(|templates| {
-                            templates
-                                .templates
-                                .iter()
-                                .any(|template| template.borrow().identifier == font_identifier)
-                        })
-                }),
-            Source::Local(_) => true,
-        }
-    }
-
     /// Adds the provided new web font request to the list of pending downloads.
     ///
     /// Returns a boolean indicating whether a new download should be started. If there is
@@ -670,7 +689,11 @@ impl FontContext {
             return false;
         };
 
-        self.font_data.write().insert(identifier.clone(), font_data);
+        // If the server sent another file before, that one is in the cache above.
+        self.font_data
+            .write()
+            .entry(identifier.clone())
+            .or_insert(font_data);
         let descriptor = FontTemplateDescriptor::from_skrifa_font(&skrifa_font);
         for download_state in download_states {
             let mut descriptor = descriptor.clone();
@@ -791,6 +814,24 @@ impl WebFontDownloadState {
         let family_name = self.css_font_face_descriptors.family_name.clone();
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
+                // The family is as if it didn't have this rule, so another one may be needed.
+                let mut named = self.font_context.named_web_fonts.write();
+                let was_named = self
+                    .font_context
+                    .remove_single_font_face_rule(&initiator.font_face_rule, &mut named);
+                let has_others = named
+                    .families
+                    .get(&family_name)
+                    .is_some_and(|family| !family.templates.is_empty());
+                drop(named);
+                if was_named && has_others {
+                    self.font_context
+                        .invalidate_font_groups_after_web_font_load();
+                    // The page's text looks for its fonts again, as after a font that loaded.
+                    (initiator.callback)(WebFontLoadEvent::LoadedSuccessfully);
+                    return;
+                }
+
                 if self
                     .font_context
                     .number_of_loading_web_fonts
@@ -813,12 +854,17 @@ impl WebFontDownloadState {
 pub trait FontContextWebFontMethods {
     fn rebuild_font_face_set(
         &self,
-        webview_id: WebViewId,
         stylist: &Stylist,
         guards: &StylesheetGuards<'_>,
         callback: StylesheetWebFontLoadFinishedCallback,
-        document_context: &WebFontDocumentContext,
     ) -> WebFontSetDifference;
+    /// Loads the fonts of `@font-face` rules that a text or script needed since the last call.
+    /// Returns whether there were any.
+    fn load_needed_web_fonts(
+        &self,
+        webview_id: WebViewId,
+        document_context: impl FnOnce() -> WebFontDocumentContext,
+    ) -> bool;
     fn load_single_font_face_rule(
         &self,
         webview_id: WebViewId,
@@ -866,28 +912,43 @@ impl FontContextWebFontMethods for Arc<FontContext> {
     }
     fn rebuild_font_face_set(
         &self,
-        webview_id: WebViewId,
         stylist: &Stylist,
         guards: &StylesheetGuards<'_>,
         callback: StylesheetWebFontLoadFinishedCallback,
-        document_context: &WebFontDocumentContext,
     ) -> WebFontSetDifference {
-        let difference = self
-            .known_font_face_rules
-            .lock()
-            .diff_old_and_new_font_face_rules(stylist, guards);
+        let mut difference = {
+            let mut rules = self.known_font_face_rules.lock();
+            rules.callback = Some(callback);
+            rules.diff_old_and_new_font_face_rules(stylist, guards)
+        };
 
-        for added_rule in &difference.added_font_faces {
-            self.load_single_font_face_rule(
-                webview_id,
-                added_rule.clone(),
-                callback.clone(),
-                document_context,
-            );
-        }
         for removed_rule in &difference.removed_font_faces {
             self.remove_single_font_face_rule(removed_rule, &mut self.web_fonts.write());
+            self.remove_single_font_face_rule(removed_rule, &mut self.named_web_fonts.write());
         }
+        let mut added_families = HashSet::new();
+        for added_rule in &difference.added_font_faces {
+            let css_descriptors = CSSFontFaceDescriptors::from(&added_rule.descriptors);
+            let mut descriptor = FontTemplateDescriptor::default();
+            descriptor.override_values_with_css_font_template_descriptors(&css_descriptors);
+            added_families.insert(css_descriptors.family_name.clone());
+            self.named_web_fonts.write().add_new_template(
+                css_descriptors.family_name,
+                FontTemplate::new(
+                    // Only tells it apart from the others.
+                    FontIdentifier::ArrayBuffer(Uuid::new_v4()),
+                    descriptor,
+                    Some(added_rule.clone()),
+                ),
+            );
+        }
+
+        // A text that named one of these families earlier has to look for its font again.
+        difference.cascade_index_of_any_rule_changed |= self
+            .resolved_font_groups
+            .read()
+            .values()
+            .any(|group| group.names_any_of(&added_families));
 
         if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
         {
@@ -901,6 +962,25 @@ impl FontContextWebFontMethods for Arc<FontContext> {
         }
 
         difference
+    }
+
+    fn load_needed_web_fonts(
+        &self,
+        webview_id: WebViewId,
+        document_context: impl FnOnce() -> WebFontDocumentContext,
+    ) -> bool {
+        let (needed, callback) = {
+            let mut rules = self.known_font_face_rules.lock();
+            (std::mem::take(&mut rules.needed), rules.callback.clone())
+        };
+        let Some(callback) = callback.filter(|_| !needed.is_empty()) else {
+            return false;
+        };
+        let document_context = document_context();
+        for rule in needed {
+            self.load_single_font_face_rule(webview_id, rule, callback.clone(), &document_context);
+        }
+        true
     }
 
     fn load_web_font_for_script(
@@ -1113,15 +1193,6 @@ impl FontContext {
             .iter()
             .rev()
             .filter(Self::is_supported_web_font_source)
-            // A script `FontFace` must load even if the same URL was already loaded for this
-            // family, otherwise the load would fail with no sources left.
-            .filter(|source| {
-                matches!(completion_handler, WebFontLoadInitiator::Script(_)) ||
-                    self.is_local_or_unknown_url_font(
-                        &css_font_face_descriptors.family_name,
-                        source,
-                    )
-            })
             .cloned()
             .collect();
 
@@ -1551,11 +1622,16 @@ impl RemoteWebFontDownloader {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq)]
+#[derive(Clone, Debug, Hash, MallocSizeOf, PartialEq)]
 pub(crate) struct FontCacheKey {
     font_identifier: FontIdentifier,
+    /// Two `@font-face` rules can name the same file, but say other things about it.
+    template_descriptor: FontTemplateDescriptor,
+    font_face_rule: Option<usize>,
     font_descriptor: FontDescriptor,
 }
+
+impl Eq for FontCacheKey {}
 
 #[derive(Debug, MallocSizeOf)]
 struct FontGroupCacheKey {
@@ -1591,6 +1667,11 @@ struct KnownFontFaceRules {
     /// Maps from a font family name to a list of `@font-face` rules declaring fonts
     /// that belong to said family.
     contents: HashMap<Atom, Vec<KnownFontFaceRule>>,
+    /// The rules whose fonts are needed, but not asked for yet.
+    #[ignore_malloc_size_of = "They are measured in the contents"]
+    needed: Vec<ServoArc<FontFaceRuleInfo>>,
+    #[ignore_malloc_size_of = "dyn Fn"]
+    callback: Option<StylesheetWebFontLoadFinishedCallback>,
 }
 
 #[derive(MallocSizeOf)]
@@ -1598,6 +1679,8 @@ struct KnownFontFaceRule {
     #[conditional_malloc_size_of]
     font_face_rule_entry: ServoArc<FontFaceRuleInfo>,
     generation: bool,
+    /// Whether anything needed the font so far.
+    needed: bool,
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -1735,6 +1818,7 @@ impl KnownFontFaceRules {
                 known_font_faces_for_family.push(KnownFontFaceRule {
                     font_face_rule_entry,
                     generation: self.generation,
+                    needed: false,
                 });
             }
         }

@@ -2,9 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use std::{iter, str};
@@ -16,7 +17,7 @@ use euclid::default::Rect;
 use euclid::num::Zero;
 use font_types::{BigEndian, NameId};
 use fonts_traits::tag::{CBDT, COLR, ITAL, SBIX, SLNT, WDTH, WGHT};
-use fonts_traits::{FontDescriptor, SkrifaFont};
+use fonts_traits::{FontDescriptor, LowercaseFontFamilyName, SkrifaFont};
 use hashlink::LruCache;
 use icu_locale_core::subtags::Language;
 use icu_properties::props::{EnumeratedProperty, GeneralCategory};
@@ -859,7 +860,7 @@ impl FontGroup {
 
         if let Some(font) = self.find(
             font_context,
-            &char_in_template,
+            options.character,
             &font_has_glyph_and_presentation,
         ) {
             return font_or_synthesized_small_caps(font);
@@ -914,36 +915,48 @@ impl FontGroup {
         // > Note: it does not matter whether that font actually has a glyph for the space character.
         let space_in_template = |template: FontTemplateRef| template.char_in_unicode_range(' ');
         let font_predicate = |_: &FontRef| true;
-        self.find(font_context, &space_in_template, &font_predicate)
-            .or_else(|| {
-                self.find_fallback_using_system_font_list(
-                    font_context,
-                    FallbackFontSelectionOptions::default(),
-                    &space_in_template,
-                    &font_predicate,
-                )
-            })
+        self.find(font_context, ' ', &font_predicate).or_else(|| {
+            self.find_fallback_using_system_font_list(
+                font_context,
+                FallbackFontSelectionOptions::default(),
+                &space_in_template,
+                &font_predicate,
+            )
+        })
     }
 
-    /// Attempts to find a font which matches the given `template_predicate` and `font_predicate`.
+    /// Attempts to find a font for the given `character` which matches the `font_predicate`. Web
+    /// fonts that would come first, but aren't loaded yet, are noted as needed.
     /// This method mutates because we may need to load new font data in the process of finding
     /// a suitable font.
     fn find(
         &self,
         font_context: &FontContext,
-        template_predicate: &impl Fn(FontTemplateRef) -> bool,
+        character: char,
         font_predicate: &impl Fn(&FontRef) -> bool,
     ) -> Option<FontRef> {
+        self.families.iter().find_map(|family| {
+            family.need_web_fonts(font_context, &self.descriptor, character);
+            family
+                .templates(font_context, &self.descriptor)
+                .find_map(|template| {
+                    template.font_if_matches(
+                        font_context,
+                        &self.descriptor,
+                        &|template| template.char_in_unicode_range(character),
+                        font_predicate,
+                    )
+                })
+        })
+    }
+
+    /// Whether the style of this group names one of these families.
+    pub(crate) fn names_any_of(&self, names: &HashSet<LowercaseFontFamilyName>) -> bool {
         self.families
             .iter()
-            .flat_map(|family| family.templates(font_context, &self.descriptor))
-            .find_map(|template| {
-                template.font_if_matches(
-                    font_context,
-                    &self.descriptor,
-                    template_predicate,
-                    font_predicate,
-                )
+            .any(|family| match &family.family_descriptor.family {
+                SingleFontFamily::FamilyName(family) => names.contains(&family.name.clone().into()),
+                SingleFontFamily::Generic(_) => false,
             })
     }
 
@@ -1043,6 +1056,9 @@ impl FontGroupFamilyTemplate {
 struct FontGroupFamily {
     family_descriptor: FontFamilyDescriptor,
     members: OnceLock<Vec<FontGroupFamilyTemplate>>,
+    /// The `@font-face` rules that fit best, and whether this group needed their fonts so far.
+    #[ignore_malloc_size_of = "The templates are measured in the FontContext."]
+    named: OnceLock<Vec<(FontTemplateRef, AtomicBool)>>,
 }
 
 impl From<FontFamilyDescriptor> for FontGroupFamily {
@@ -1050,6 +1066,7 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
         Self {
             family_descriptor,
             members: Default::default(),
+            named: Default::default(),
         }
     }
 }
@@ -1057,6 +1074,29 @@ impl From<FontFamilyDescriptor> for FontGroupFamily {
 impl FontGroupFamily {
     fn local_or_web(family: &SingleFontFamily) -> FontGroupFamily {
         FontFamilyDescriptor::new(family.clone(), FontSearchScope::Any).into()
+    }
+
+    fn need_web_fonts(
+        &self,
+        font_context: &FontContext,
+        font_descriptor: &FontDescriptor,
+        character: char,
+    ) {
+        let named = self.named.get_or_init(|| {
+            font_context
+                .matching_named_web_fonts(font_descriptor, &self.family_descriptor)
+                .into_iter()
+                .map(|template| (template, AtomicBool::new(false)))
+                .collect()
+        });
+        for (template, needed) in named {
+            if !needed.load(Ordering::Relaxed) && template.char_in_unicode_range(character) {
+                needed.store(true, Ordering::Relaxed);
+                if let Some(rule) = template.font_face_rule() {
+                    font_context.need_web_font(&rule);
+                }
+            }
+        }
     }
 
     fn templates(

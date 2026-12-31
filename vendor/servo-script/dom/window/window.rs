@@ -3087,6 +3087,7 @@ impl Window {
         }
 
         self.handle_new_or_removed_web_fonts_post_reflow(cx, reflow_result.changed_web_fonts);
+        self.as_global_scope().load_needed_web_fonts(cx);
 
         if reflow_result
             .reflow_phases_run
@@ -4169,14 +4170,9 @@ impl Window {
             document.dirty_all_nodes(cx.no_gc());
         }
 
-        if !changed_web_fonts.added_font_faces.is_empty() {
-            fonts.switch_to_loading(cx);
-
-            for new_web_font in changed_web_fonts.added_font_faces {
-                if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font)
-                {
-                    fonts.add(cx, font_face);
-                }
+        for new_web_font in changed_web_fonts.added_font_faces {
+            if let Some(font_face) = FontFace::new_for_web_font(cx, self.upcast(), new_web_font) {
+                fonts.add(cx, font_face);
             }
         }
     }

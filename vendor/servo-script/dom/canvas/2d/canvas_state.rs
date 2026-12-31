@@ -1570,6 +1570,7 @@ impl CanvasState {
         ) else {
             return;
         };
+        global_scope.load_needed_web_fonts(cx);
         self.send_canvas_command(CanvasCommand::FillText(
             bounds,
             text_run,
@@ -1619,6 +1620,7 @@ impl CanvasState {
         ) else {
             return;
         };
+        global_scope.load_needed_web_fonts(cx);
         self.send_canvas_command(CanvasCommand::StrokeText(
             bounds,
             text_run,
@@ -1667,6 +1669,7 @@ impl CanvasState {
         let ascent = font.metrics().ascent.to_f64_px();
         let descent = font.metrics().descent.to_f64_px();
         let runs = self.build_unshaped_text_runs(font_context, &text, &font_group);
+        global.load_needed_web_fonts(cx);
 
         let mut total_advance = 0.0;
         let shaped_runs: Vec<_> = runs

@@ -434,9 +434,11 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontfaceset-ready>
     fn Ready(&self, cx: &mut JSContext) -> RootedPromise {
         if self.promise.borrow().is_fulfilled() {
-            // There may be pending style changes that cause new web fonts to start loading,
-            // re-initializing document.fonts.ready.
-            self.flush_author_font_set(cx);
+            // There may be pending changes of any kind that cause new web fonts to start loading,
+            // re-initializing document.fonts.ready. Only a layout finds out which ones are needed.
+            if let Some(window) = DomRoot::downcast::<Window>(self.global()) {
+                window.reflow(cx, ReflowGoal::LayoutQuery(QueryMsg::BoxArea));
+            }
         }
         self.promise.borrow().root(cx)
     }
@@ -574,6 +576,7 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
             .queue(task!(resolve_font_face_set_load_task: move |cx| {
                 let load_promise = trusted_load_promise.root(cx);
                 let this = trusted_this.root();
+                this.flush_author_font_set(cx);
 
                 // Step 3. Find the matching font faces from font face set using the font and text
                 // arguments passed to the function, and let font face list be the return value (ignoring
@@ -583,6 +586,10 @@ impl FontFaceSetMethods<crate::DomTypeHolder> for FontFaceSet {
                     load_promise.reject_error(cx, Error::Syntax(Some("Failed to parse font query".into())));
                     return;
                 };
+                for font_face in &font_face_objects {
+                    font_face.need_css_font();
+                }
+                this.global().load_needed_web_fonts(cx);
 
                 // Step 4.1. For all of the font faces in the font face list, call their load()
                 // method.
