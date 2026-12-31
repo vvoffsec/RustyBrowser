@@ -1808,7 +1808,12 @@ impl Document {
             .upcast::<Node>()
             .traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
         {
-            node.dirty(no_gc, NodeDamage::Other)
+            // The markup is the same, so no version changes: each inline drawing would be made again.
+            if let Some(element) = node.downcast::<Element>() {
+                element.restyle(no_gc, NodeDamage::Other);
+            } else if node.is::<Text>() {
+                node.clear_layout_data();
+            }
         }
     }
 
