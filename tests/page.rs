@@ -6290,6 +6290,31 @@ fn large_rounded_boxes_need_little_room() {
     say_and_look("circle", pages, |browser| wait_for_color(browser, RED));
 }
 
+/// Also for mistakes that come after the script has run. The page's own errors say everything.
+#[test]
+#[ignore = "opens a browser window"]
+fn errors_in_scripts_of_other_sites_say_nothing_about_them() {
+    const PAGE: &str = r#"<script>SAY
+        onerror = (message, address, line, column, error) =>
+            say(encodeURIComponent([message, address && "address", line && "line", !!error]));
+        setTimeout(() => ownName);
+        </script><script src="FAR/other"></script><script src="FAR/later"></script>
+        <script>setTimeout(() => say("end"), 500)</script>"#;
+    let pages = &[
+        ("/", "Content-Type: text/html", PAGE),
+        ("/other", "Content-Type: text/javascript", "otherName"),
+        (
+            "/later",
+            "Content-Type: text/javascript",
+            "setTimeout(() => laterName)",
+        ),
+    ];
+    let said = visit("errors", pages);
+    let hidden = "Script%20error.%2C%2C0%2Cfalse";
+    let own = "ownName%20is%20not%20defined%2Caddress%2Cline%2Ctrue";
+    assert_eq!(said, [hidden, hidden, own]);
+}
+
 /// The boxes at the bottom need more than the limit, so the one above isn't drawn. Later the page
 /// only takes the first ones away. WebRender draws the page in tiles that are 512 pixels high, and
 /// the box above is in another one, so the window has to be larger than that.

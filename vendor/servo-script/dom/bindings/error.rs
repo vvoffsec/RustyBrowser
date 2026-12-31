@@ -18,7 +18,7 @@ use js::gc::{HandleObject, HandleValue, MutableHandleValue};
 use js::jsapi::ExceptionStackBehavior;
 #[cfg(feature = "js_backtrace")]
 use js::jsapi::StackFormat as JSStackFormat;
-use js::jsval::UndefinedValue;
+use js::jsval::{NullValue, UndefinedValue};
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
     JS_ClearPendingException, JS_ErrorFromException, JS_GetPendingException,
@@ -352,13 +352,22 @@ pub(crate) fn report_pending_exception(cx: &mut CurrentRealm) {
 
 fn error_info_from_pending_exception(
     cx: &mut JSContext,
-    value: MutableHandleValue,
+    mut value: MutableHandleValue,
 ) -> Option<ErrorInfo> {
     if !JS_IsExceptionPending(cx) {
         return None;
     }
 
-    let error_info = error_info_from_exception_stack(cx, value)?;
+    let error_info = error_info_from_exception_stack(cx, value.reborrow())?;
+
+    // Step 4 of <https://html.spec.whatwg.org/multipage/#report-an-exception>
+    if error_info.muted_errors {
+        value.set(NullValue());
+        return Some(ErrorInfo {
+            message: String::from("Script error."),
+            ..Default::default()
+        });
+    }
 
     Some(ErrorInfo {
         message: error_info.message,
