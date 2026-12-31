@@ -2891,7 +2891,7 @@ fn files_that_need_a_decision_are_named() {
         "can't be read, so nobody can tell whether an older recovery code opens them: notes.txt.",
         "These backups have something that is missing in your vault: newer (made on",
         "passwords.csv in the folder /somewhere.",
-        "Your saved sign-ins are of another vault",
+        "Your saved sign-ins don't fit this vault",
         "The file with your saved sign-ins can't be read",
         "only your recovery code would open it.",
     ] {

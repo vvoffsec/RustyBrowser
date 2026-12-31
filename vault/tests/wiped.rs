@@ -257,15 +257,7 @@ fn nothing_is_left_after_locking() {
     let code_words = Hidden::new(code.words().reveal().as_bytes());
     let code_number = number(code.words().reveal());
     let backup_key = Hidden::new(code.backup_key().bytes());
-    setup::create(
-        &places_of_files,
-        &master.reveal(),
-        &device,
-        cost,
-        &code,
-        false,
-    )
-    .unwrap();
+    setup::create(&places_of_files, &master.reveal(), &device, cost, &code).unwrap();
     drop(code);
     let vault = places_of_files.vault();
     let keys = store::unlock(&vault, &master.reveal(), &device.key).unwrap();

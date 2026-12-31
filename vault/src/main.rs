@@ -107,7 +107,7 @@ fn make_vault(places: &Places, device: &DeviceSecret) -> Result<()> {
     let password = std::fs::read_to_string(places.folder.join("test-password"))?;
     let password = SecretString::new(password);
     let (cost, code) = (PasswordCost::FOR_TESTS, RecoveryCode::generate());
-    setup::create(places, &password, device, cost, &code, false)?;
+    setup::create(places, &password, device, cost, &code)?;
     Ok(())
 }
 

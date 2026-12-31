@@ -19,7 +19,7 @@ pub fn show(ui: &mut Ui, desk: &mut Desk, overview: &Overview) -> Option<Next> {
             ui.add_space(look::NEAR);
         }
         if overview.sign_ins_do_not_fit {
-            let text = "Your saved sign-ins are of another vault. If all your logins are here, this is \
+            let text = "Your saved sign-ins don't fit this vault. If all your logins are here, this is \
                         yours, and you can start again without the old sign-ins. Then you have to sign \
                         in to your websites again. If not, restore your newest backup.";
             repair(ui, desk, text, "Start without them", Command::ForgetSignIns);
@@ -133,8 +133,8 @@ fn locks_after(overview: &Overview) -> String {
         ),
         None if overview.method_needs_password => (
             OPEN_FOR,
-            "Once you have typed your master password again, Windows Hello or Touch ID opens it \
-             too.",
+            "Once you have typed your master password again, Windows Hello or Touch ID can open \
+             it too.",
         ),
         None => (OPEN_FOR, "Your master password opens it again."),
     };

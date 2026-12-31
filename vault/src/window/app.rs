@@ -944,10 +944,11 @@ impl News {
         }
         if found.sign_ins_do_not_fit {
             self.add(
-                "Your saved sign-ins are of another vault, so websites don't know you for now, and new \
-                 sign-ins aren't saved. Somebody may have put their own vault in place of yours, so don't \
-                 save any passwords for now. Open your vault. If your password works and everything is \
-                 there, say so in the settings. Otherwise restore your newest backup."
+                "Your saved sign-ins don't fit this vault, so websites don't know you for now, and new \
+                 sign-ins aren't saved. Their file may be damaged, or somebody may have put their own \
+                 vault in place of yours, so don't save any passwords for now. Open your vault. If your \
+                 password works and everything is there, say so in the settings. Otherwise restore your \
+                 newest backup."
                     .into(),
             );
         }

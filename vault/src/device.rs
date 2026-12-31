@@ -88,7 +88,6 @@ pub fn load_or_create(folder: &Path, vault_exists: bool) -> Result<DeviceSecret>
 ///
 /// A security chip can take many seconds for this.
 pub fn create(folder: &Path) -> Result<DeviceSecret> {
-    files::make_private_folder(folder)?;
     let key = Key::random();
     let protection = write_in_place(folder, &key)?;
     Ok(DeviceSecret { key, protection })
@@ -96,6 +95,7 @@ pub fn create(folder: &Path) -> Result<DeviceSecret> {
 
 /// Writes the secret in place of whatever is there, which is set aside.
 fn write_in_place(folder: &Path, key: &Key) -> Result<Protection> {
+    files::make_private_folder(folder)?;
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     write(folder, key, || {
         set_kept_aside(folder)?;

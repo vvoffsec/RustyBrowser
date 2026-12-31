@@ -119,16 +119,14 @@ impl<S: Surroundings> Session<S> {
             } => {
                 refuse_weak(&password)?;
                 let places = self.places.clone();
+                if !anyway {
+                    setup::refuse_with_backups(&places)?;
+                }
                 if !places.has_vault() {
-                    // Read again, as its file may be gone since the start. If it doesn't work,
-                    // nothing here needs it any more, and it's only set aside.
-                    let device = device::load_or_create(&places.folder, false)
-                        .or_else(|_| device::create(&places.folder))?;
-                    self.device = Some(device);
+                    self.prepare_device()?;
                 }
                 let device = self.device()?;
-                let (store, keys) =
-                    setup::create(&places, &password, device, cost()?, &code, anyway)?;
+                let (store, keys) = setup::create(&places, &password, device, cost()?, &code)?;
                 self.stored_files.clear();
                 // Of a vault that is gone. If this fails, the person hears that they don't fit.
                 let _ = setup::remove_sign_ins(&places);
@@ -284,8 +282,11 @@ impl<S: Surroundings> Session<S> {
             }
             Command::ForgetSignIns => {
                 self.opened()?;
-                if self.unfit_sign_ins.is_some() {
-                    // First, so that the person can try again if this fails.
+                if let (Some(key), Some(device)) = (&self.unfit_sign_ins, &self.device)
+                    // The right ones may be back by now.
+                    && setup::open_sign_ins(&self.places, key, &device.key).is_err()
+                {
+                    // Before the key goes, so that the person can try again if this fails.
                     setup::remove_sign_ins(&self.places)?;
                 }
                 let key = self.unfit_sign_ins.take().ok_or(Error::NotFound)?;
@@ -294,7 +295,12 @@ impl<S: Surroundings> Session<S> {
                 Reply::Done
             }
             Command::RepairDevice => {
-                self.opened()?;
+                // If that was exchanged too, it may need the secret that is there.
+                let result = self.opened()?.store.check_file();
+                result.map_err(|error| match error {
+                    Error::NotFound => Error::Refused("the vault file is missing"),
+                    error => error,
+                })?;
                 let folder = self.places.folder.clone();
                 let device = self.device.as_mut().ok_or(Error::NotFound)?;
                 device::repair(&folder, device)?;
@@ -302,6 +308,21 @@ impl<S: Surroundings> Session<S> {
                 Reply::Done
             }
         })
+    }
+
+    /// Makes sure that the file has the device secret for a new vault, if there is no other one.
+    fn prepare_device(&mut self) -> Result<()> {
+        let folder = &self.places.folder;
+        let on_disk = device::load_or_create(folder, self.device.is_some());
+        match (&mut self.device, on_disk) {
+            (Some(device), Ok(found)) if found.key == device.key => {}
+            // A vault that is only away for now may still need the one in memory.
+            (Some(device), _) => device::repair(folder, device)?,
+            (device, Ok(found)) => *device = Some(found),
+            // Nothing here needs the old one, and it's only set aside.
+            (device, Err(_)) => *device = Some(device::create(folder)?),
+        }
+        Ok(())
     }
 
     fn overview(&self) -> Overview {

@@ -89,7 +89,7 @@ pub enum Command {
     },
     /// The person is sure that nothing is missing after a restore.
     ConfirmRestore,
-    /// Removes saved sign-ins that are of another vault: see [`Overview::sign_ins_do_not_fit`].
+    /// Removes saved sign-ins that don't fit this vault: see [`Overview::sign_ins_do_not_fit`].
     ForgetSignIns,
     /// Writes the device secret again in place of one that doesn't fit, which is set aside: see
     /// [`Overview::device_does_not_fit`].
@@ -151,8 +151,8 @@ pub struct Overview {
     /// A vault was restored, and the person hasn't said yet that nothing is missing. Only known
     /// while the vault is open.
     pub restore_not_confirmed: bool,
-    /// The saved sign-ins are of another vault. Either this vault isn't the one that the person used
-    /// before, or something was interrupted. Until they decide, no sign-ins are given or saved.
+    /// The saved sign-ins don't fit this vault. Either it isn't the one that the person used before, or
+    /// their file is damaged, or something was interrupted. Until they decide, no sign-ins are given or saved.
     pub sign_ins_do_not_fit: bool,
     /// At the next start, the file with the device secret wouldn't open this vault, and only the
     /// recovery code would help.

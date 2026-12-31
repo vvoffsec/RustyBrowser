@@ -54,7 +54,7 @@ fn computer() -> Computer {
     let Computer { places, code, .. } = &computer;
     let device = device::load_or_create(&places.folder, false).unwrap();
     let cost = PasswordCost::FOR_TESTS;
-    setup::create(places, &PASSWORD.into(), &device, cost, code, false).unwrap();
+    setup::create(places, &PASSWORD.into(), &device, cost, code).unwrap();
     computer
 }
 

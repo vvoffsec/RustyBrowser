@@ -156,7 +156,7 @@ fn setup() -> Setup {
     files::make_private_folder(&places.folder).unwrap();
     let device = device::load_or_create(&places.folder, false).unwrap();
     let code = RecoveryCode::generate();
-    setup::create(&places, &PASSWORD.into(), &device, COST, &code, false).unwrap();
+    setup::create(&places, &PASSWORD.into(), &device, COST, &code).unwrap();
     let person = Rc::new(Person {
         password: RefCell::new(Some(PASSWORD)),
         agrees: Cell::new(true),
@@ -2139,7 +2139,7 @@ fn exchange_vault_for(setup: &Setup, password: &str) {
     };
     files::make_private_folder(&other.folder).unwrap();
     let code = RecoveryCode::generate();
-    setup::create(&other, &password.into(), &setup.device, COST, &code, false).unwrap();
+    setup::create(&other, &password.into(), &setup.device, COST, &code).unwrap();
     std::fs::copy(other.vault(), setup.places.vault()).unwrap();
 }
 
@@ -2314,23 +2314,60 @@ fn the_person_can_start_without_sign_ins_that_do_not_fit() {
     ));
 }
 
-/// The other vault was tried first, and then the person's own one can't read the file either.
-#[cfg(unix)]
+/// The person's password was right, so their vault is the one that was open.
 #[test]
-fn another_vault_does_not_get_the_sign_ins_of_a_new_start() {
+fn no_other_vault_opens_after_sign_ins_that_do_not_fit() {
     let mut setup = setup();
     have_everything(&mut setup);
+    // Only the sign-ins are of the other one.
     let own = std::fs::read(setup.places.vault()).unwrap();
+    exchange_vault_for(&setup, "something else");
+    let other = std::fs::read(setup.places.vault()).unwrap();
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
     setup.restart();
-    exchange_vault(&setup);
+    setup.person.password.replace(Some("something else"));
+    let answer = setup.session.handle(save_sign_in(SITE, b"theirs"));
+    assert_eq!(answer, Answer::Refused(Reason::Locked));
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    let answer = setup.session.handle(save_sign_in(SITE, b"theirs"));
+    assert_eq!(answer, all_saved());
+    let theirs = std::fs::read(setup.places.sign_ins()).unwrap();
+
+    std::fs::write(setup.places.vault(), own).unwrap();
+    setup.person.password.replace(Some(PASSWORD));
+    setup.restart();
     let failed = Answer::Refused(Reason::Failed);
     assert_eq!(setup.session.handle(load(SITE)), failed);
     assert!(setup.overview().sign_ins_do_not_fit);
-    std::fs::write(setup.places.vault(), own).unwrap();
-    std::fs::remove_file(setup.places.sign_ins()).unwrap();
-    std::os::unix::fs::symlink("sign-ins", setup.places.sign_ins()).unwrap();
-    setup.person.backups.take();
+    std::fs::write(setup.places.vault(), other).unwrap();
+    setup.person.password.replace(Some("something else"));
+    assert!(setup.session.unlock_by_person().is_err());
+    let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
+    assert_eq!(answer, Answer::Refused(Reason::Locked));
+    assert_eq!(std::fs::read(setup.places.sign_ins()).unwrap(), theirs);
+}
+
+/// The key from before a new recovery code must not get the next sign-ins.
+#[test]
+fn an_old_key_does_not_get_the_sign_ins_of_a_new_start() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    exchange_vault(&setup);
     setup.unlock();
+    assert!(setup.overview().sign_ins_do_not_fit);
+    // It can't be read or removed.
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
+    std::fs::create_dir(setup.places.sign_ins()).unwrap();
+    std::fs::write(setup.places.sign_ins().join("file"), "").unwrap();
+    setup.person.backups.take();
+    let change = Command::ChangePassword {
+        old: PASSWORD.into(),
+        new: "a whole new password for it".into(),
+        code: Some(RecoveryCode::generate()),
+        although_not_confirmed: true,
+    };
+    assert!(matches!(setup.session.obey(change), Reply::Unfinished(_)));
     let heard = setup.person.backups.take();
     let is_told = |it: &Option<String>| {
         (it.as_ref()).is_some_and(|it| it.contains("sign_ins_are_unreadable: true"))
@@ -2341,7 +2378,29 @@ fn another_vault_does_not_get_the_sign_ins_of_a_new_start() {
         setup.session.obey(Command::ForgetSignIns),
         Reply::Failed(Error::NotFound)
     ));
-    assert!(setup.session.sign_ins.is_none());
+}
+
+#[test]
+fn sign_ins_that_fit_again_are_not_forgotten() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let own = std::fs::read(setup.places.sign_ins()).unwrap();
+    // Where it says whose they are.
+    let mut damaged = own.clone();
+    damaged[10] ^= 1;
+    std::fs::write(setup.places.sign_ins(), damaged).unwrap();
+    setup.restart();
+    setup.unlock();
+    assert!(setup.overview().sign_ins_do_not_fit);
+    std::fs::write(setup.places.sign_ins(), own).unwrap();
+    assert!(matches!(
+        setup.session.obey(Command::ForgetSignIns),
+        Reply::Done
+    ));
+    assert!(matches!(
+        setup.session.handle(load(SITE)),
+        Answer::SignIn(Some(_))
+    ));
 }
 
 #[test]
@@ -2379,6 +2438,17 @@ fn the_device_secret_is_looked_at_with_the_sign_ins_too() {
         Answer::SignIn(Some(_))
     ));
     assert!(setup.overview().device_does_not_fit);
+
+    // Also if the sign-ins don't fit.
+    let mut setup = self::setup();
+    have_everything(&mut setup);
+    setup.restart();
+    exchange_vault(&setup);
+    std::fs::write(setup.places.folder.join(device::FILE_NAME), "broken").unwrap();
+    let failed = Answer::Refused(Reason::Failed);
+    assert_eq!(setup.session.handle(load(SITE)), failed);
+    let overview = setup.overview();
+    assert!(overview.sign_ins_do_not_fit && overview.device_does_not_fit);
 }
 
 /// Otherwise the browser would take the website for a new one, and overwrite what is saved.

@@ -119,19 +119,14 @@ pub struct Unfinished(pub Option<Error>);
 /// Makes a vault. `code` comes from [`RecoveryCode::generate`], and the person must have written it
 /// down and confirmed it before this.
 ///
-/// Refused if there are backups, as the person may have lost a vault and need [`restore`] instead.
-/// With `although_backups_exist` it goes on, and leaves them alone.
+/// If there are backups, it leaves them alone: see [`refuse_with_backups`].
 pub fn create(
     places: &Places,
     password: &SecretString,
     device: &DeviceSecret,
     cost: PasswordCost,
     code: &RecoveryCode,
-    although_backups_exist: bool,
 ) -> Result<(Store, Keys)> {
-    if !although_backups_exist && !backup::list(&places.backups)?.is_empty() {
-        return Err(Error::Refused("there are backups of a vault"));
-    }
     store::create(
         &places.vault(),
         password,
@@ -143,6 +138,16 @@ pub fn create(
             ..Contents::default()
         },
     )
+}
+
+/// Comes before [`create`], and before anything is changed for it. If there are backups, the person may
+/// have lost a vault and need [`restore`] instead, so they have to say that they want a new one.
+pub fn refuse_with_backups(places: &Places) -> Result<()> {
+    if backup::list(&places.backups)?.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::Refused("there are backups of a vault"))
+    }
 }
 
 /// What the person should hear about the backups, old vaults, saved sign-ins and the device secret.
@@ -173,7 +178,7 @@ pub struct Notices {
     pub with_more: Vec<Backup>,
     /// Exports that never finished. Their files may have passwords without encryption.
     pub unfinished_exports: Vec<PathBuf>,
-    /// The saved sign-ins are of another vault, and stay until the person decides: see
+    /// The saved sign-ins don't fit this vault, and stay until the person decides: see
     /// [`crate::desk::Command::ForgetSignIns`].
     pub sign_ins_do_not_fit: bool,
     /// Their file can't be read right now, or is something else.
@@ -948,7 +953,7 @@ mod tests {
         let (_folder, places) = places();
         let device = device::load_or_create(&places.folder, false).unwrap();
         let code = RecoveryCode::generate();
-        create(&places, &"old".into(), &device, COST, &code, false).unwrap();
+        create(&places, &"old".into(), &device, COST, &code).unwrap();
         let (mut store, keys) = open(&places, "old", &device);
         let item = Entry {
             changed: 5,
@@ -1168,10 +1173,11 @@ mod tests {
         let places = &setup.places;
         fs::remove_file(places.vault()).unwrap();
         let code = RecoveryCode::generate();
-        let create = |anyway| create(places, &"x".into(), &setup.device, COST, &code, anyway);
-        assert!(matches!(create(false), Err(Error::Refused(_))));
-        assert!(!places.has_vault());
-        create(true).unwrap();
+        assert!(matches!(
+            refuse_with_backups(places),
+            Err(Error::Refused(_))
+        ));
+        create(places, &"x".into(), &setup.device, COST, &code).unwrap();
         let (store, keys) = open(places, "x", &setup.device);
         let contents = store.contents(&keys.items).unwrap();
         for _ in 0..10 {
@@ -1454,7 +1460,6 @@ mod tests {
             &device,
             COST,
             &RecoveryCode::generate(),
-            false,
         )
         .unwrap();
         let (mut other, other_keys) = open(&there, "old", &device);
@@ -2362,7 +2367,7 @@ mod tests {
         fs::remove_file(places.vault()).unwrap();
         fs::write(&secret, "broken").unwrap();
         let device = device::create(&places.folder).unwrap();
-        create(places, &"old".into(), &device, COST, &setup.code, false).unwrap();
+        create(places, &"old".into(), &device, COST, &setup.code).unwrap();
         assert!(files::has_old(&secret).unwrap() && is_confirmed("old", &device));
 
         fs::remove_file(places.vault()).unwrap();

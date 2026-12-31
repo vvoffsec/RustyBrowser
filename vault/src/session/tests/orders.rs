@@ -894,6 +894,56 @@ fn a_device_secret_that_was_exchanged_can_be_repaired() {
     }
 }
 
+/// Such as with a copy of the whole folder. The other vault still needs that secret.
+#[test]
+fn the_device_secret_of_another_vault_is_not_repaired() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    let folder = tempfile::tempdir().unwrap();
+    let other = device::create(folder.path()).unwrap();
+    let path = setup.places.folder.join(device::FILE_NAME);
+    fs::copy(folder.path().join(device::FILE_NAME), &path).unwrap();
+    setup.done(Command::Lock);
+    setup.done(Command::Unlock);
+    assert!(setup.overview().device_does_not_fit);
+    let own = fs::read(setup.places.vault()).unwrap();
+    fs::remove_file(setup.places.vault()).unwrap();
+    assert!(is_refused(&setup.error(Command::RepairDevice)));
+    exchange_vault(&setup);
+    assert!(is_refused(&setup.error(Command::RepairDevice)));
+    let found = device::load_or_create(&setup.places.folder, true).unwrap();
+    assert_eq!(found.key, other.key);
+    fs::write(setup.places.vault(), own).unwrap();
+    setup.done(Command::RepairDevice);
+}
+
+/// The vault may only be away for now, such as with its drive.
+#[test]
+fn a_new_vault_keeps_the_device_secret_that_was_open() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    let path = setup.places.folder.join(device::FILE_NAME);
+    fs::write(&path, "broken").unwrap();
+    let own = fs::read(setup.places.vault()).unwrap();
+    fs::remove_file(setup.places.vault()).unwrap();
+    let create = |although_backups_exist| Command::Create {
+        password: NEW.into(),
+        code: RecoveryCode::generate(),
+        although_backups_exist,
+    };
+    assert!(is_refused(&setup.error(create(false))));
+    assert_eq!(fs::read(&path).unwrap(), b"broken");
+    setup.done(create(true));
+    let device = device::load_or_create(&setup.places.folder, true).unwrap();
+    assert_eq!(device.key, setup.device.key);
+    assert_eq!(set_aside(&setup), 1);
+
+    fs::write(setup.places.vault(), own).unwrap();
+    setup.device = device;
+    setup.restart();
+    assert_eq!(setup.found(SITE).len(), 1);
+}
+
 /// How many device secrets have another name now.
 fn set_aside(setup: &Setup) -> usize {
     let names = fs::read_dir(&setup.places.folder).unwrap();
@@ -2242,15 +2292,7 @@ fn a_key_that_fits_another_vault_does_not_open_it() {
     // The person's own one.
     let code = RecoveryCode::generate();
     fs::remove_file(setup.places.vault()).unwrap();
-    setup::create(
-        &setup.places,
-        &PASSWORD.into(),
-        &setup.device,
-        COST,
-        &code,
-        true,
-    )
-    .unwrap();
+    setup::create(&setup.places, &PASSWORD.into(), &setup.device, COST, &code).unwrap();
     setup.done(Command::Unlock);
     setup.done(Command::Lock);
     fs::write(setup.places.vault(), theirs).unwrap();
@@ -2326,10 +2368,8 @@ fn the_person_can_choose_the_master_password() {
 #[test]
 fn a_sealed_key_does_not_open_the_sign_ins() {
     let mut setup = Setup::with_finger(Finger::Right);
-    fs::create_dir(setup.places.sign_ins()).unwrap();
     setup.save(SITE, "someone", "hunter2");
-    assert!(setup.session.sign_ins.is_none());
-    fs::remove_dir(setup.places.sign_ins()).unwrap();
+    setup.session.sign_ins = None;
     setup.done(Command::Lock);
     setup.done(Command::Unlock);
     assert!(setup.session.sign_ins.is_none());
@@ -2377,7 +2417,7 @@ fn an_unlock_without_the_password_ends_the_wait_of_open_sign_ins() {
     assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
     assert_eq!((setup.questions(), setup.prompts()), (0, 2));
 
-    // Those that are locked need the password, so they still wait.
+    // Those that couldn't be read need the password, so the next unlock asks for it.
     setup.restart();
     fs::remove_file(setup.places.sign_ins()).unwrap_or_default();
     fs::create_dir(setup.places.sign_ins()).unwrap();
@@ -2386,9 +2426,38 @@ fn an_unlock_without_the_password_ends_the_wait_of_open_sign_ins() {
     assert_eq!(answer, Answer::Refused(Reason::Failed));
     fs::remove_dir(setup.places.sign_ins()).unwrap();
     setup.done(Command::Lock);
+    setup.prompts();
+    setup.questions();
     setup.done(Command::Unlock);
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    assert_eq!((setup.questions(), setup.prompts()), (1, 0));
+
+    // A password that was typed for something else is enough too.
+    setup.restart();
+    fs::remove_file(setup.places.sign_ins()).unwrap_or_default();
+    fs::create_dir(setup.places.sign_ins()).unwrap();
+    let id = setup.save(SITE, "someone", "hunter2");
     let answer = setup.session.handle(load(SITE));
-    assert_eq!(answer, Answer::Refused(Reason::Paused));
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+    fs::remove_dir(setup.places.sign_ins()).unwrap();
+    setup.wait(CHECKED_WITHIN);
+    setup.questions();
+    assert!(matches!(
+        setup.session.obey(Command::Show(id)),
+        Reply::Login(_)
+    ));
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    assert_eq!((setup.questions(), setup.prompts()), (1, 0));
+
+    // The same if they are what was opened first.
+    setup.restart();
+    fs::remove_file(setup.places.sign_ins()).unwrap_or_default();
+    fs::create_dir(setup.places.sign_ins()).unwrap();
+    let answer = setup.session.handle(load(SITE));
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+    fs::remove_dir(setup.places.sign_ins()).unwrap();
+    setup.done(Command::Unlock);
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
 }
 
 #[test]

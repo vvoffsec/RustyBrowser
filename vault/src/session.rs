@@ -441,8 +441,8 @@ pub struct Session<S> {
     /// The website that the person was asked about for the current request.
     asked: Option<Cause>,
     /// Once the person didn't type the password for the sign-ins, or it failed, these don't ask
-    /// again until the next unlock. Otherwise every tab would ask when the browser starts. With
-    /// `unfit_sign_ins`, an unlock of the same vault doesn't end this.
+    /// again until the next unlock or check of the person. Otherwise every tab would ask when the
+    /// browser starts. With `unfit_sign_ins`, neither ends this.
     sign_ins_wait: bool,
     /// When the person last proved who they are.
     checked: Option<Time>,
@@ -1137,12 +1137,7 @@ impl<S: Surroundings> Session<S> {
                 ..Notices::default()
             }));
         }
-        // The passwords are of use without the sign-ins too.
-        if let Some(key) = sign_ins {
-            let _ = self.load_sign_ins(key);
-        }
-        // Those that are still locked would ask for the password again.
-        self.sign_ins_wait &= self.sign_ins.is_none();
+        self.try_sign_ins(sign_ins);
         self.items = Some(OpenItems {
             store,
             key: items,
@@ -1150,6 +1145,15 @@ impl<S: Surroundings> Session<S> {
             is_checked,
         });
         Ok(())
+    }
+
+    /// The passwords are of use without the sign-ins too.
+    fn try_sign_ins(&mut self, key: Option<Key>) {
+        if let Some(key) = key {
+            let _ = self.load_sign_ins(key);
+        }
+        // Those that are still locked would ask for the password again.
+        self.sign_ins_wait &= self.sign_ins.is_none();
     }
 
     /// Makes sure that the key is of the vault that was open before, if there was one. The password
@@ -1183,6 +1187,9 @@ impl<S: Surroundings> Session<S> {
                     self.unfit_sign_ins = Some(key);
                     // The password wouldn't help.
                     self.sign_ins_wait = true;
+                } else {
+                    // Only the master password brings their key again.
+                    self.sealed = None;
                 }
                 self.surroundings.hears_about_backups(Ok(Notices {
                     sign_ins_do_not_fit: is_unfit,
@@ -1229,13 +1236,17 @@ impl<S: Surroundings> Session<S> {
             self.ask_password(question)?
         };
         self.is_known(&proof.items).map_err(No::from)?;
-        let was_typed = proof.sign_ins.is_some();
+        // Also if the sign-ins don't fit: no other vault may open after this one.
+        self.person_is_here(
+            &proof.items,
+            store::header(&proof.file)?,
+            proof.sign_ins.is_some(),
+        );
+        self.look_at_device();
         if let Some(key) = proof.sign_ins {
             self.load_sign_ins(key)?;
         }
-        self.person_is_here(&proof.items, store::header(&proof.file)?, was_typed);
         self.sign_ins_wait = false;
-        self.look_at_device();
         Ok(())
     }
 
@@ -1261,6 +1272,7 @@ impl<S: Surroundings> Session<S> {
                 open.since = since;
                 let header = store::header(&proof.file)?;
                 self.person_is_here(&proof.items, header, proof.sign_ins.is_some());
+                self.try_sign_ins(proof.sign_ins);
                 Ok(())
             }
             // It was locked, or had to be in the meantime.
