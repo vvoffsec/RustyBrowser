@@ -1030,6 +1030,12 @@ impl<'a> SceneBuilder<'a> {
                     DisplayItem::Iframe(ref info) => {
                         profile_scope!("iframe");
 
+                        // A page can't be inside itself.
+                        let mut around = stack.iter().chain(std::iter::once(&bc));
+                        if around.any(|context| context.pipeline_id == info.pipeline_id) {
+                            continue;
+                        }
+
                         let space = self.get_space(info.space_and_clip.spatial_id);
                         let subtraversal = match self.push_iframe(info, space) {
                             Some(pair) => pair,

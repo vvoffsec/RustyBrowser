@@ -1029,8 +1029,11 @@ impl PaintRules {
                 page.is_early = false;
             }
             known => {
-                if known.is_some() {
+                if let Some(page) = known {
+                    // Another process drew it, and what it shows goes with it.
+                    let clear = PaintMessage::SendInitialTransaction(page.tab, id.into());
                     rules.show(id, Vec::new(), HashSet::new(), Depth::default());
+                    self.send_all(&rules, vec![clear]);
                 }
                 let mut page = Page::new(process, tab, parent);
                 page.top_site = top_site;
@@ -1859,7 +1862,9 @@ pub(crate) mod tests {
 
         // The constellation puts the frame in another process.
         let (a, b, tab) = (browser.a.process, browser.b.process, browser.tab);
+        browser.sent();
         browser.rules.page_opened(inner, b, tab, Some(outer));
+        assert_eq!(browser.sent(), ["SendInitialTransaction"]);
         assert_eq!(browser.draw(false, inner, |_, _| {}), Err(OTHER_PAGE));
         assert_eq!(browser.draw(true, inner, |_, _| {}), Ok(()));
         browser.rules.page_opened(outer, a, tab, Some(page_a));
