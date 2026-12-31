@@ -65,21 +65,35 @@ pub enum Protection {
     Chip = 4,
 }
 
-/// Reads the device secret, or makes one if there is none and `vault_exists` is false.
-///
-/// Anything else is an error, and never leads to a new secret, as the old one may still turn up:
-/// - [`Error::NotFound`]: there is a vault, but its secret is gone.
+/// Reads the device secret. An error never leads to a new one by itself, as the old one may still turn
+/// up:
+/// - [`Error::NotFound`]: there is none. If there is a vault, its secret is gone.
 /// - [`Error::Damaged`]: the file was changed or cut off.
 /// - [`Error::WrongKey`]: the file is fine, but comes from another computer or account.
 /// - Others may be temporary, such as a security chip that isn't ready.
 ///
 /// The recovery code opens the vault in all these cases. Then it needs a new secret: [`create`].
 /// Two vaults must not do this at the same time, so lock the folder first.
-pub fn load_or_create(folder: &Path, vault_exists: bool) -> Result<DeviceSecret> {
-    match load(folder) {
-        Err(Error::NotFound) if !vault_exists => create(folder),
-        result => result,
+pub fn load(folder: &Path) -> Result<DeviceSecret> {
+    let path = folder.join(FILE_NAME);
+    #[cfg(unix)]
+    match make_private(&path) {
+        Err(Error::NotFound) => {}
+        result => result?,
     }
+    let data = match files::read(&path, LARGEST_FILE) {
+        // Something has removed it, and any other secret would have taken the kept one away.
+        Err(Error::NotFound) => {
+            return open(&kept(folder)?.1);
+        }
+        data => data?,
+    };
+    open(&data).or_else(|error| {
+        // The first error says more about what is wrong.
+        kept_for(folder, &data)
+            .and_then(|before| open(&before))
+            .map_err(|_| error)
+    })
 }
 
 /// Makes a new device secret, in place of any old one, which is set aside: it may only have failed
@@ -309,28 +323,6 @@ fn seal_again(
     result
 }
 
-fn load(folder: &Path) -> Result<DeviceSecret> {
-    let path = folder.join(FILE_NAME);
-    #[cfg(unix)]
-    match make_private(&path) {
-        Err(Error::NotFound) => {}
-        result => result?,
-    }
-    let data = match files::read(&path, LARGEST_FILE) {
-        // Something has removed it, and any other secret would have taken the kept one away.
-        Err(Error::NotFound) => {
-            return open(&kept(folder)?.1);
-        }
-        data => data?,
-    };
-    open(&data).or_else(|error| {
-        // The first error says more about what is wrong.
-        kept_for(folder, &data)
-            .and_then(|before| open(&before))
-            .map_err(|_| error)
-    })
-}
-
 fn open(data: &[u8]) -> Result<DeviceSecret> {
     let (protection, sealed) = decode(data)?;
     Ok(DeviceSecret {
@@ -414,12 +406,10 @@ mod tests {
     fn stays_the_same() {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path().join("new");
-        let first = load_or_create(&folder, false).unwrap();
-        for vault_exists in [false, true] {
-            let again = load_or_create(&folder, vault_exists).unwrap();
-            assert_eq!(again.key, first.key);
-            assert_eq!(again.protection, first.protection);
-        }
+        let first = create(&folder).unwrap();
+        let again = load(&folder).unwrap();
+        assert_eq!(again.key, first.key);
+        assert_eq!(again.protection, first.protection);
         assert_eq!(first.protection == Protection::FileOnly, cfg!(not(windows)));
 
         // Only when asked to, and the old one stays.
@@ -517,7 +507,7 @@ mod tests {
         let before = sealed_in(&folder.join(FILE_NAME));
         seal_again(folder, &[first.protection], seal_in_vain, |_| {}).unwrap();
         fs::remove_file(folder.join(FILE_NAME)).unwrap();
-        let mut loaded = load_or_create(folder, true).unwrap();
+        let mut loaded = load(folder).unwrap();
         assert_eq!(loaded.key, first.key);
         put_back(folder, &mut loaded).unwrap();
         // The same bytes as before, and not a new key of the chip. Only Windows can show that, as other
@@ -679,7 +669,7 @@ mod tests {
     fn a_lost_secret_is_not_a_first_start() {
         let folder = tempfile::tempdir().unwrap();
         for folder in [folder.path(), &folder.path().join("gone")] {
-            let result = load_or_create(folder, true);
+            let result = load(folder);
             assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
             assert!(!folder.join(FILE_NAME).exists());
         }
@@ -702,16 +692,14 @@ mod tests {
         }
         for bad in bad {
             fs::write(&path, &bad).unwrap();
-            for vault_exists in [false, true] {
-                assert!(matches!(
-                    load_or_create(folder.path(), vault_exists),
-                    Err(Error::Damaged(_) | Error::Unsupported(_))
-                ));
-            }
+            assert!(matches!(
+                load(folder.path()),
+                Err(Error::Damaged(_) | Error::Unsupported(_))
+            ));
             assert!(fs::read(&path).unwrap() == bad, "the file was replaced");
         }
         fs::write(&path, &good).unwrap();
-        load_or_create(folder.path(), true).unwrap();
+        load(folder.path()).unwrap();
     }
 
     #[test]
@@ -780,7 +768,7 @@ mod tests {
         assert_eq!(mode(), 0o600);
         for wrong in [0o644, 0o666, 0o640] {
             fs::set_permissions(&path, PermissionsExt::from_mode(wrong)).unwrap();
-            assert_eq!(load_or_create(folder.path(), true).unwrap().key, first.key);
+            assert_eq!(load(folder.path()).unwrap().key, first.key);
             assert_eq!(mode(), 0o600);
         }
 
@@ -789,7 +777,7 @@ mod tests {
         // Something else is wrong, and that says nothing about the file.
         assert!(fits(&elsewhere, &first));
         symlink(&elsewhere, &path).unwrap();
-        assert!(load_or_create(folder.path(), true).is_err());
+        assert!(load(folder.path()).is_err());
     }
 
     #[test]

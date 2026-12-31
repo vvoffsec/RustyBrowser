@@ -317,7 +317,7 @@ mod person {
     pub fn asks_while_it_hangs(folder: &Path) {
         // Asks for the master password, whatever is in the file.
         let places = Places::standard().unwrap();
-        device::load_or_create(&places.folder, false).unwrap();
+        device::create(&places.folder).unwrap();
         fs::write(places.vault(), "made up").unwrap();
         let mut vault = launch::start(&folder.join("vault.exe")).unwrap();
         let mut person = Person::new();

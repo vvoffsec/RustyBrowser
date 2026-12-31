@@ -52,7 +52,7 @@ fn computer_without_vault() -> Computer {
 fn computer() -> Computer {
     let computer = computer_without_vault();
     let Computer { places, code, .. } = &computer;
-    let device = device::load_or_create(&places.folder, false).unwrap();
+    let device = device::create(&places.folder).unwrap();
     let cost = PasswordCost::FOR_TESTS;
     setup::create(places, &PASSWORD.into(), &device, cost, code).unwrap();
     computer
@@ -140,7 +140,7 @@ fn copied_files_are_useless() {
     let thief = tempfile::tempdir().unwrap();
     let copy = thief.path().join("vault");
     fs::copy(computer.places.vault(), &copy).unwrap();
-    let device = device::load_or_create(thief.path(), false).unwrap();
+    let device = device::create(thief.path()).unwrap();
     let result = store::unlock(&copy, &PASSWORD.into(), &device.key);
     assert!(matches!(result, Err(Error::WrongKey)));
 
@@ -230,7 +230,7 @@ fn what_was_sent_before_closing_is_saved() {
     // The browser doesn't wait longer than this.
     assert!(child.wait(Duration::from_secs(2)).unwrap());
 
-    let device = device::load_or_create(&computer.places.folder, true).unwrap();
+    let device = device::load(&computer.places.folder).unwrap();
     let path = computer.places.vault();
     let keys = store::unlock(&path, &PASSWORD.into(), &device.key).unwrap();
     let all = setup::open_sign_ins(&computer.places, &keys.sign_ins, &device.key).unwrap();
@@ -255,6 +255,8 @@ fn sign_ins_come_back_after_a_restart() {
         answer => panic!("{answer:?}"),
     };
     assert_eq!(status(&start()), (false, false));
+    // It may be a vault whose folder isn't there yet, so nothing gets in its way.
+    assert!(!computer.places.folder.join(device::FILE_NAME).exists());
     fs::write(computer.places.folder.join("test-new-vault"), "").unwrap();
 
     let might_have = |site: &str| Request::MightHaveSignIn { site: site.into() };
@@ -320,7 +322,7 @@ fn a_crash_while_saving_loses_nothing() {
     saved(ask(&vault, &save("first")));
     drop(vault);
 
-    let device = device::load_or_create(&computer.places.folder, true).unwrap();
+    let device = device::load(&computer.places.folder).unwrap();
     let mut before = 1;
     for round in 0..25_u64 {
         let vault = start();

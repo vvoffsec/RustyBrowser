@@ -341,7 +341,7 @@ mod tests {
             dpapi_error(NTE_BAD_KEY_STATE as u32),
             Error::WrongKey
         ));
-        // At a first start, NotFound would even lead to a new secret.
+        // NotFound would say that there is no secret.
         for other in [
             ERROR_FILE_NOT_FOUND,
             ERROR_PATH_NOT_FOUND,

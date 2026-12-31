@@ -2882,7 +2882,7 @@ fn files_that_need_a_decision_are_named() {
         sign_ins_do_not_fit: true,
         sign_ins_are_unreadable: true,
         device_does_not_fit: true,
-        vault_file: Some("the vault file is odd"),
+        not_usable: Some(crate::Error::Refused("the vault file is odd")),
         ..Default::default()
     })));
     for text in [
@@ -2895,7 +2895,7 @@ fn files_that_need_a_decision_are_named() {
         "Your saved sign-ins don't fit this vault",
         "The file with your saved sign-ins can't be read",
         "only your recovery code would open it.",
-        "The vault file is odd.",
+        "Something is wrong with your vault. The vault file is odd.",
     ] {
         assert!(stage.shows(text), "{text}");
     }

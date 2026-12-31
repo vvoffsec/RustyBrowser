@@ -401,17 +401,6 @@ impl From<Error> for No {
     }
 }
 
-impl From<No> for Reason {
-    fn from(no: No) -> Self {
-        match no {
-            No::Declined => Self::Declined,
-            // About the vault file, and never about the page.
-            No::Failed(Error::Refused(_)) => Self::Failed,
-            No::Failed(error) => error.into(),
-        }
-    }
-}
-
 /// What to tell the person who tries to open another vault than before.
 const OTHER_VAULT: &str = "this isn't the vault that was open before. Somebody may have exchanged its \
      file. If that was you, close the browser and start it again";
@@ -665,8 +654,13 @@ impl<S: Surroundings> Session<S> {
                 let might = if let Some(open) = &self.sign_ins {
                     open.all.has(&page.origin())
                 } else {
-                    let device = self.device.as_ref().ok_or(Reason::Failed)?;
-                    might_have(&self.places.sign_ins(), &page.origin(), &device.key)?
+                    if self.device.is_none() && self.places.has_vault() {
+                        self.device().map_err(|_| Reason::Failed)?;
+                    }
+                    match &self.device {
+                        Some(it) => might_have(&self.places.sign_ins(), &page.origin(), &it.key)?,
+                        None => false,
+                    }
                 };
                 Ok(Answer::MightHaveSignIn(might))
             }
@@ -1206,23 +1200,39 @@ impl<S: Surroundings> Session<S> {
     /// Tries a password on the vault that was in `file`. If it doesn't fit, and the file is another one
     /// than before, the person hears that. The password may be right for their own.
     fn try_password(&mut self, file: &[u8], password: &SecretString) -> crate::Result<Keys> {
-        match store::open_keys(file, password, &self.device()?.key) {
-            Err(Error::WrongKey) if self.is_exchanged(store::header(file)?) => {
-                Err(Error::Refused(OTHER_VAULT))
-            }
-            result => result,
+        let device = self.device()?;
+        let result = store::open_keys(file, password, &device.key);
+        if !matches!(result, Err(Error::WrongKey)) {
+            return result;
         }
+        if self.is_exchanged(store::header(file)?) {
+            return Err(Error::Refused(OTHER_VAULT));
+        }
+        // The one in memory hasn't opened anything yet, and the vault's folder may have changed since
+        // the start.
+        if self.known.is_none()
+            && let Ok(found) = device::load(&self.places.folder)
+            && self.device.as_ref().is_none_or(|it| it.key != found.key)
+        {
+            let keys = store::open_keys(file, password, &found.key)?;
+            self.device = Some(found);
+            return Ok(keys);
+        }
+        result
     }
 
     /// The browser only learns that it didn't work, so the vault's window says why.
-    fn say_why<T>(&mut self, result: Result<T, No>) -> Result<T, No> {
-        if let Err(No::Failed(Error::Refused(why))) = result {
-            self.surroundings.hears_about_backups(Ok(Notices {
-                vault_file: Some(why),
-                ..Notices::default()
-            }));
-        }
-        result
+    fn say_why<T>(&mut self, result: Result<T, No>) -> Outcome<T> {
+        result.map_err(|no| match no {
+            No::Failed(error) => {
+                self.surroundings.hears_about_backups(Ok(Notices {
+                    not_usable: Some(error),
+                    ..Notices::default()
+                }));
+                Reason::Failed
+            }
+            No::Declined => Reason::Declined,
+        })
     }
 
     /// If they are open already, those in memory are the right ones, whatever is in the file.
@@ -1391,6 +1401,14 @@ impl<S: Surroundings> Session<S> {
             return Err(Error::NotFound.into());
         }
         if let Err(error) = self.device() {
+            let error = match error {
+                // Nobody has typed a password yet that could be wrong.
+                Error::WrongKey | Error::NotFound => Error::Refused(
+                    "the part of your key that stays on this computer is missing or doesn't fit. \
+                     Restore a backup to use your vault again",
+                ),
+                error => error,
+            };
             return Err(self.broken(error).into());
         }
         for attempt in 0..PASSWORD_TRIES {
@@ -1441,7 +1459,7 @@ impl<S: Surroundings> Session<S> {
                 let _ = device::put_back(&self.places.folder, &mut device);
                 device
             }
-            None => device::load_or_create(&self.places.folder, self.places.has_vault())?,
+            None => device::load(&self.places.folder)?,
         };
         Ok(self.device.insert(device))
     }

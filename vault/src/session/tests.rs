@@ -154,7 +154,7 @@ fn setup() -> Setup {
         backups: folder.path().join("backups"),
     };
     files::make_private_folder(&places.folder).unwrap();
-    let device = device::load_or_create(&places.folder, false).unwrap();
+    let device = device::create(&places.folder).unwrap();
     let code = RecoveryCode::generate();
     setup::create(&places, &PASSWORD.into(), &device, COST, &code).unwrap();
     let person = Rc::new(Person {

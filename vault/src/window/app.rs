@@ -969,8 +969,8 @@ impl News {
                     .into(),
             );
         }
-        if let Some(problem) = found.vault_file {
-            self.add_again(sentence(problem));
+        if let Some(error) = &found.not_usable {
+            self.failed("Something is wrong with your vault.", &explain(error));
         }
         for path in &found.unfinished_exports {
             self.add(format!(

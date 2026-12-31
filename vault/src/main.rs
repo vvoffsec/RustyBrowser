@@ -9,7 +9,6 @@ use rustybrowser_vault::{Result, device, harden, launch, session::Session};
 #[cfg(feature = "test-prompts")]
 use rustybrowser_vault::{
     crypto::PasswordCost,
-    device::DeviceSecret,
     recovery::RecoveryCode,
     secret::SecretString,
     setup::{self, Notices},
@@ -41,17 +40,17 @@ fn run() -> Result<()> {
     let places = Places::standard()?;
     let _lock = places.lock()?;
     note("locked the folder");
+    #[cfg(feature = "test-prompts")]
+    make_vault(&places)?;
     // Without it, the recovery code can still bring everything back.
-    let device = device::load_or_create(&places.folder, places.has_vault()).ok();
+    // A new one comes only with a new vault, as the files may turn up later.
+    let device = device::load(&places.folder).ok();
     note("has the device secret");
     let folder = places.folder.clone();
     // Fails on every computer without a chip, and then everything stays as it was.
     std::thread::spawn(move || device::upgrade(&folder));
     #[cfg(feature = "test-prompts")]
     {
-        if let Some(device) = &device {
-            make_vault(&places, device)?;
-        }
         let window = Window::new(&places);
         Session::new(places, device, window).serve(connection);
     }
@@ -100,14 +99,15 @@ fn note(_: &str) {}
 /// `test-new-vault` is beside it. The tests of the browser want this, as the browser's part of the
 /// library can't make one.
 #[cfg(feature = "test-prompts")]
-fn make_vault(places: &Places, device: &DeviceSecret) -> Result<()> {
+fn make_vault(places: &Places) -> Result<()> {
     if places.has_vault() || !places.folder.join("test-new-vault").exists() {
         return Ok(());
     }
     let password = std::fs::read_to_string(places.folder.join("test-password"))?;
     let password = SecretString::new(password);
     let (cost, code) = (PasswordCost::FOR_TESTS, RecoveryCode::generate());
-    setup::create(places, &password, device, cost, &code)?;
+    let device = device::create(&places.folder)?;
+    setup::create(places, &password, &device, cost, &code)?;
     Ok(())
 }
 

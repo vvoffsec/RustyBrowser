@@ -313,10 +313,10 @@ impl<S: Surroundings> Session<S> {
                 self.device_does_not_fit = false;
                 if !is_there {
                     self.surroundings.hears_about_backups(Ok(Notices {
-                        vault_file: Some(
-                            "your key on this computer is repaired, but the vault file is missing. If \
-                             it doesn't come back, restore your newest backup",
-                        ),
+                        not_usable: Some(Error::Refused(
+                            "the vault file is missing. If it doesn't come back, restore your newest \
+                             backup",
+                        )),
                         ..Notices::default()
                     }));
                 }
@@ -328,8 +328,7 @@ impl<S: Surroundings> Session<S> {
     /// Makes sure that the file has the device secret for a new vault, if there is no other one.
     fn prepare_device(&mut self) -> Result<()> {
         let folder = &self.places.folder;
-        let on_disk = device::load_or_create(folder, self.device.is_some());
-        match (&mut self.device, on_disk) {
+        match (&mut self.device, device::load(folder)) {
             (Some(device), Ok(found)) if found.key == device.key => {}
             // A vault that is only away for now may still need the one in memory.
             (Some(device), _) => device::repair(folder, device)?,

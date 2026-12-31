@@ -186,9 +186,9 @@ pub struct Notices {
     /// The file with the device secret wouldn't open this vault at the next start: see
     /// [`crate::desk::Command::RepairDevice`].
     pub device_does_not_fit: bool,
-    /// What is wrong with the vault file or the device secret, if the window wouldn't say it otherwise.
-    /// The person hears it each time.
-    pub vault_file: Option<&'static str>,
+    /// Why the vault can't be opened, if the window wouldn't say it otherwise. The person hears it each
+    /// time.
+    pub not_usable: Option<Error>,
 }
 
 impl Notices {
@@ -325,7 +325,7 @@ fn check_newest(places: &Places, store: &mut Store, items_key: &Key) -> Result<N
         sign_ins_do_not_fit: false,
         sign_ins_are_unreadable: false,
         device_does_not_fit: false,
-        vault_file: None,
+        not_usable: None,
     })
 }
 
@@ -865,7 +865,7 @@ fn restore_in(
     cost: PasswordCost,
     may_replace_device: bool,
 ) -> Result<(DeviceSecret, Keys)> {
-    let (device, is_new) = match device::load_or_create(&places.folder, true) {
+    let (device, is_new) = match device::load(&places.folder) {
         Ok(device) => (device, false),
         // Another computer, where nothing can be lost.
         Err(Error::NotFound) if !places.has_vault() => (device::create(new)?, true),
@@ -955,7 +955,7 @@ mod tests {
 
     fn setup() -> Setup {
         let (_folder, places) = places();
-        let device = device::load_or_create(&places.folder, false).unwrap();
+        let device = device::create(&places.folder).unwrap();
         let code = RecoveryCode::generate();
         create(&places, &"old".into(), &device, COST, &code).unwrap();
         let (mut store, keys) = open(&places, "old", &device);
@@ -1154,7 +1154,7 @@ mod tests {
 
             let device = setup.restore(true).unwrap();
             assert!(device.key != setup.device.key);
-            let loaded = device::load_or_create(&setup.places.folder, true).unwrap();
+            let loaded = device::load(&setup.places.folder).unwrap();
             open(&setup.places, "new", &loaded);
             let old = setup.old_files();
             assert!(old.len() == 2 && old.contains(&bad.to_vec()) && old.contains(&vault));
@@ -1457,7 +1457,7 @@ mod tests {
         transfer::write_sealed(&file, &contents, |salt| code.key(salt)).unwrap();
         let (moved, ..) = transfer::read_sealed(&file, |salt| code.key(salt)).unwrap();
         let (_other, there) = self::places();
-        let device = device::load_or_create(&there.folder, false).unwrap();
+        let device = device::create(&there.folder).unwrap();
         create(
             &there,
             &"old".into(),
@@ -2713,7 +2713,7 @@ mod tests {
                     "vault" => store::unlock(&places.vault(), &"old".into(), &key).is_ok(),
                     "sign-ins" => open_sign_ins(&places, &key, &key).is_ok(),
                     "in-use" => places.lock().is_ok(),
-                    _ => device::load_or_create(&places.folder, true).is_ok(),
+                    _ => device::load(&places.folder).is_ok(),
                 };
                 sender.send(result)
             });

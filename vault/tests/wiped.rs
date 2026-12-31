@@ -252,7 +252,7 @@ fn nothing_is_left_after_locking() {
     };
     let backups = places_of_files.backups.clone();
     files::make_private_folder(&places_of_files.folder).unwrap();
-    let device = device::load_or_create(&places_of_files.folder, false).unwrap();
+    let device = device::create(&places_of_files.folder).unwrap();
     let (cost, code) = (PasswordCost::MINIMUM, RecoveryCode::generate());
     let code_words = Hidden::new(code.words().reveal().as_bytes());
     let code_number = number(code.words().reveal());
