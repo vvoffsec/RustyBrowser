@@ -2063,7 +2063,9 @@ fn policies_only_know_hashes_that_are_checked() {
     };
     assert!(runs(HASH_OF_SMALL, HASH_OF_SMALL.to_owned()));
     assert!(!runs(HASH, HASH.to_owned()));
-    assert_eq!(requests.try_iter().count(), 2);
+    for _ in 0..2 {
+        requests.recv_timeout(QUICK).unwrap();
+    }
     let upper = HASH.replace("sha", "SHA");
     for ignored in [upper, format!("x{HASH}"), format!("x?{HASH}")] {
         assert!(!runs(HASH, ignored));
