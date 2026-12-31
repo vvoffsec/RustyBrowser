@@ -501,6 +501,12 @@ impl Ask {
         matches!(self.from, From::Passkey { .. })
     }
 
+    /// Whether the same page or frame wants both.
+    pub fn is_same_page(&self, other: &Self) -> bool {
+        let page = |ask: &Self| ask.id.map(|id| id.pipeline_id);
+        page(self).is_some() && page(self) == page(other)
+    }
+
     /// Whether a page hears the answer, or that there is none.
     pub fn is_from_page(&self) -> bool {
         matches!(

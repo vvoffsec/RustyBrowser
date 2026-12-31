@@ -29,8 +29,8 @@ use servo_geometry::{DeviceIndependentPixel, FastLayoutTransform, au_rect_to_f32
 use style_traits::CSSPixel;
 use webrender::RenderApi;
 use webrender_api::units::{
-    Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutTransform, LayoutVector2D,
-    RectExt,
+    Au, DevicePixel, DevicePoint, DeviceRect, DeviceVector2D, LayoutPoint, LayoutRect,
+    LayoutTransform, LayoutVector2D, RectExt,
 };
 use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
 
@@ -1237,38 +1237,49 @@ impl WebViewRenderer {
 
     /// Map a rectangle in pipeline viewport coordinates in the pipeline specified by the given
     /// [`PipelineId`] into device coordinates relative to the WebView origin.
+    ///
+    /// The process of a frame can say anything, so only what is inside of the frame counts, or else
+    /// the nearest place at its edge. Nobody can see where a frame ends, and something outside of it
+    /// would look as if it belonged to the page around it.
     pub(crate) fn map_rect_to_device_pixel(
         &self,
         mut pipeline_id: PipelineId,
         rect: Rect<Au, CSSPixel>,
     ) -> DeviceRect {
-        let mut transform = FastLayoutTransform::identity();
+        let mut rect: LayoutRect = au_rect_to_f32_rect(rect.cast_unit()).to_box2d();
         while Some(pipeline_id) != self.root_pipeline_id {
+            // One that can't be seen has no place.
             let Some((parent_pipeline_id, parent_details)) = self.parent_pipeline(pipeline_id)
             else {
-                break;
+                return DeviceRect::zero();
             };
             let Some((iframe_spatial_node, iframe_rect)) =
                 parent_details.iframes.get(&(pipeline_id.into()))
             else {
-                break;
+                return DeviceRect::zero();
             };
+            let end = LayoutPoint::zero() + iframe_rect.size().to_vector();
+            rect = Box2D::new(
+                rect.min.clamp(LayoutPoint::zero(), end),
+                rect.max.clamp(LayoutPoint::zero(), end),
+            );
 
             let pipeline_transform = &parent_details
                 .scroll_tree
                 .cumulative_node_to_root_transform(*iframe_spatial_node);
-            transform = transform
+            let transform = FastLayoutTransform::identity()
                 .then_translate(iframe_rect.top_left().to_vector())
                 .then(pipeline_transform);
+            rect = (transform.to_transform())
+                .outer_transformed_box2d(&rect)
+                .unwrap_or_default();
 
             pipeline_id = parent_pipeline_id;
         }
 
-        let transform = transform.to_transform().then(&self.root_transform());
-        let rect = transform
-            .outer_transformed_rect(&au_rect_to_f32_rect(rect.cast_unit()))
+        let rect = (self.root_transform())
+            .outer_transformed_box2d(&rect)
             .unwrap_or_default()
-            .to_box2d()
             .cast_unit();
         let webview_max_point = DevicePoint::zero() + self.rect.size().to_vector();
         Box2D::new(

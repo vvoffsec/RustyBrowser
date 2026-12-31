@@ -1284,6 +1284,12 @@ impl Browser {
                 self.leave_full_screen();
             }
         } else {
+            // It can come long after the click. The person is somewhere else by now, and would take it
+            // for what they have just opened.
+            let is_other = |open: &Ask| !open.is_question() && !open.is_same_page(&ask);
+            if ask.is_from_page() && self.look_at_ask(is_other) == Some(true) {
+                return;
+            }
             self.close_lists();
             if !is_front || self.shown_question() {
                 return;
@@ -3107,9 +3113,8 @@ impl Browser {
         // The title and the address come in separate messages. Only after all of them do they
         // surely belong to the same page.
         if self.is_changed.get() {
-            let page = self.page();
-            let title = page.as_ref().and_then(WebView::page_title);
-            let url = page.and_then(|page| page.url());
+            let title = self.page().as_ref().and_then(WebView::page_title);
+            let url = address(self.tabs.borrow().front());
             let mut title = shown_text::window_title(url.as_ref(), title.as_deref());
             if self.is_private() {
                 title += " (private)";
@@ -3180,9 +3185,14 @@ fn mark(place: &Place) -> Mark {
 
 /// Whose page is in a tab. Before the first page has come, nothing of any page can be seen, so it's
 /// where the person wants to go. After that, it only changes together with the page.
+///
+/// A tab that a page has opened can have no address, but the page can write into it. Then it mustn't
+/// look like an empty tab of the browser.
 fn address(tab: &Tab<WebView>) -> Option<Url> {
     let page = tab.page.as_ref();
-    page.and_then(WebView::url).or_else(|| tab.opened.clone())
+    page.and_then(WebView::url)
+        .or_else(|| tab.opened.clone())
+        .or_else(|| page.and_then(|_| Url::parse("about:blank").ok()))
 }
 
 /// Who a question comes from.

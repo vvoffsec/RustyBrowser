@@ -8300,6 +8300,95 @@ fn the_calendar_of_a_frame_is_not_at_the_field_of_the_page() {
     });
 }
 
+/// A list belongs to where the person pressed. The frame moves its field over the page around it, and
+/// opens its list only when that page has its menu open already.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_list_of_a_frame_stays_there_and_closes_no_other() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>html { background: black }
+            iframe { position: absolute; top: 0; left: 500px; height: 200px; border: 0 }</style>
+            <iframe src="FAR/frame"></iframe><script>SAY
+            onmessage = event => { document.title = event.data; };
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<style>* { margin: 0; background: black }
+            select { position: absolute; width: 100vw; height: 100vh; opacity: 0 }</style>
+            <select><option>four<option>five<option>six</select><script>
+            const field = document.querySelector("select");
+            let count = 0;
+            field.onchange = () => parent.postMessage(`frame ${field.value}`, "*");
+            onmousedown = () => {
+                field.style = "left: -500px; width: 200px; height: 50px";
+                const end = Date.now() + (count++ ? 2000 : 0);
+                while (Date.now() < end);
+                setTimeout(() => { field.style = ""; }, 500);
+            };</script>"#,
+        ),
+    ];
+    say_and_look("frame-list", pages, |browser| {
+        wait_for_color(browser, [0; 3]);
+        let titles = Titles::new(browser);
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let is_black = |x: i16, y: i16| {
+            let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, x, y, 1, 1, !0);
+            pixel.unwrap().reply().unwrap().data[..3] == [0; 3]
+        };
+        const DOWN: u8 = 116;
+        const ENTER: u8 = 36;
+        click(browser, 650, 84 + 100);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(is_black(150, 84 + 70), "it's over the page around it");
+        type_keys(browser, &[DOWN, ENTER]);
+        let is_chosen = |title: &str| title.contains("frame five");
+        let seen = titles.wait_for(is_chosen);
+        assert!(seen.iter().any(|title| is_chosen(title)), "{seen:?}");
+
+        click(browser, 650, 84 + 100);
+        std::thread::sleep(Duration::from_millis(500));
+        click_with(browser, 3, 100, 84 + 100);
+        std::thread::sleep(Duration::from_millis(1000));
+        assert!(!is_black(110, 84 + 110), "the page has no menu");
+        std::thread::sleep(Duration::from_millis(1500));
+        assert!(!is_black(110, 84 + 110), "the frame has closed it");
+        assert!(is_black(650, 84 + 100), "the frame has a list too");
+    });
+}
+
+/// Another page can write into such a tab, so it mustn't look like an empty one of the browser.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_tab_without_an_address_says_so() {
+    let page = r#"<body style="margin: 0; height: 100vh"><script>SAY
+        onclick = () => {
+            const tab = open("");
+            tab.document.write("<p>Search");
+            tab.document.close();
+        };
+        onload = () => say("end");</script>"#;
+    let pages = Vec::from([("/", "Content-Type: text/html", page)]).leak();
+    say_and_look("written-tab", pages, |browser| {
+        let titles = Titles::new(browser);
+        type_keys(browser, &[]);
+        click(browser, 300, 300);
+        let seen = titles.wait_for(|title| title.contains("[about:blank]"));
+        let last = seen.last().unwrap();
+        assert!(last.contains("[about:blank]"), "{seen:?}");
+        write(browser, CONTROL, "t");
+        let seen = titles.wait_for(|title| title == "RustyBrowser");
+        assert_eq!(seen.last().unwrap(), "RustyBrowser");
+    });
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]

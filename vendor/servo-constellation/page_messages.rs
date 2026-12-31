@@ -58,7 +58,7 @@ use crate::icons;
 use crate::logins::{self, Field, Sent};
 use crate::passkeys;
 use crate::page_loads::{
-    add_rules_around, check_load, clean_load, is_from, keep_what_rules_ask_for,
+    add_rules_around, check_load, check_origins, clean_load, is_from, keep_what_rules_ask_for,
 };
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
@@ -889,7 +889,18 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let site = event_loop.as_deref().map_or(&no_site, EventLoop::site);
         // The new page can end up in the process of the one that made it, so that one has to exist.
         let is_in_process = |page: PipelineId| self.pipelines.contains_key(&page) && owns(page);
-        let check_load = |load_data: &LoadData| check_load(load_data, site, &is_in_process);
+        let check_load = |load_data: &LoadData| {
+            check_load(load_data, site, &is_in_process)?;
+            let is_one = |is_it: &dyn Fn(&Pipeline) -> bool| {
+                let mut pages = self.pipelines.values();
+                pages.any(|page| page.event_loop.id() == event_loop_id && is_it(page))
+            };
+            check_origins(
+                load_data,
+                |origin| is_one(&|page| origin_of_page(page) == *origin),
+                |origin| is_one(&|page| origin_of_source(page) == *origin),
+            )
+        };
 
         match message {
             ScriptToConstellationMessage::LoadUrl(load_data, ..) => {

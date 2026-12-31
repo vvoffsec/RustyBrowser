@@ -100,6 +100,7 @@ fn site(url: &Url) -> (String, bool) {
     let Origin::Tuple(scheme, host, port) = url.origin() else {
         // Any other scheme could look like the name of a site.
         let kind = match url.scheme() {
+            "about" if url.as_str() == "about:blank" => "about:blank",
             known @ ("about" | "blob" | "data" | "file") => known,
             _ => "unknown page",
         };
@@ -202,7 +203,7 @@ mod tests {
             ("https://bank.test@example.com/", "example.com"),
             ("blob:https://www.example.com/1-2", "example.com"),
             ("data:text/html,https://bank.test", "data"),
-            ("about:blank", "about"),
+            ("about:blank", "about:blank"),
             ("file:///page.html", "file"),
             ("bank.test:page", "unknown page"),
         ] {
@@ -240,7 +241,7 @@ mod tests {
             ("https://[::1]/", "", "[::1]", "", true),
             ("blob:https://example.com/1-2", "", "example.com", "", true),
             ("data:text/html,https://bank.test", "", "data", "", true),
-            ("about:blank", "", "about", "", true),
+            ("about:blank", "", "about:blank", "", true),
             ("file:///home/a.html", "", "file", "/home/a.html", true),
             ("bank.test:page", "", "unknown page", "", true),
         ] {

@@ -67,6 +67,31 @@ pub(crate) fn check_load(
     check_request(load_data)
 }
 
+/// Whether a load names only origins that the browser knows pages of the process by. The site alone
+/// isn't enough, because a page that came without encryption belongs to the same one as the
+/// encrypted pages next to it.
+///
+/// `is_page` says whether a page of the process has an origin, and `is_source` whether one came from
+/// there, even if it's in a sandbox now.
+pub(crate) fn check_origins(
+    load_data: &LoadData,
+    is_page: impl Fn(&ImmutableOrigin) -> bool,
+    is_source: impl Fn(&ImmutableOrigin) -> bool,
+) -> Result<(), &'static str> {
+    if let LoadOrigin::Script(origin) = &load_data.load_origin
+        && origin.immutable().is_tuple()
+        && !is_page(origin.immutable())
+    {
+        return Err("it's in the name of a page that the process doesn't have");
+    }
+    // The new page gets the address of the one that it replaces.
+    let address = load_data.url.origin();
+    if load_data.js_eval_result.is_some() && address.is_tuple() && !is_source(&address) {
+        return Err("it has the address of a page that the process doesn't have");
+    }
+    Ok(())
+}
+
 /// The result of a script is shown as the page that has the address of the load.
 fn may_replace(load_data: &LoadData, site: &Site) -> bool {
     let url = &load_data.url;
@@ -527,6 +552,41 @@ mod tests {
         );
         assert_eq!(load_data.method, Method::GET);
         assert!(load_data.headers.is_empty());
+    }
+
+    #[test]
+    fn a_load_only_names_origins_that_the_process_has() {
+        let own = url("http://a.example").origin();
+        let sandboxed = url("http://www.a.example").origin();
+        let check = |load_data: &LoadData| {
+            let is_source = |origin: &ImmutableOrigin| [&own, &sandboxed].contains(&origin);
+            check_origins(load_data, |origin| *origin == own, is_source)
+        };
+        for address in ["about:blank", "about:srcdoc", "https://b.example"] {
+            assert_eq!(check(&load("http://a.example", address)), Ok(()));
+            for other in [
+                "https://a.example",
+                "http://www.a.example",
+                "http://a.example:81",
+            ] {
+                assert!(check(&load(other, address)).is_err(), "{other}");
+            }
+        }
+        let script = |address| {
+            let mut script = load("http://a.example", address);
+            script.js_eval_result = Some("changed".to_owned());
+            check(&script)
+        };
+        for address in ["about:blank", "http://a.example/1", "http://www.a.example"] {
+            assert_eq!(script(address), Ok(()));
+        }
+        assert!(script("https://a.example/1").is_err());
+        assert!(script("blob:https://a.example/1").is_err());
+
+        let mut nobody = load("https://a.example", "about:blank");
+        nobody.load_origin =
+            LoadOrigin::Script(MutableOrigin::new(ImmutableOrigin::new_opaque()).snapshot());
+        assert_eq!(check(&nobody), Ok(()));
     }
 
     #[test]
