@@ -24,7 +24,7 @@ use servo::{
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, StartCause, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -180,12 +180,19 @@ enum Writes {
     Page(DeviceIntRect),
 }
 
+/// A field in a page that the person writes in.
+struct Field {
+    id: EmbedderControlId,
+    asker: Asker,
+    place: DeviceIntRect,
+}
+
 struct Tooltip {
     id: EmbedderControlId,
-    page: WebViewId,
     text: String,
     /// Not before this, because the mouse passes many things on its way.
     from: Instant,
+    is_shown: bool,
 }
 
 struct Browser {
@@ -213,9 +220,8 @@ struct Browser {
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
     picking: RefCell<Option<Picking>>,
-    /// The field in a page that the person writes in. A closed page ends only if nothing here keeps
-    /// it, so this is only its id.
-    field: RefCell<Option<(WebViewId, EmbedderControlId, DeviceIntRect)>>,
+    /// A closed page ends only if nothing here keeps it, so this only has its id.
+    field: RefCell<Option<Field>>,
     writes: Cell<Writes>,
     /// An input method has begun a word in the page.
     is_composing: Cell<bool>,
@@ -603,10 +609,22 @@ impl Browser {
             self.draw_soon();
         }
         let end = notice.as_ref().map(|(_, end)| *end);
-        let tooltip = self.tooltip.borrow();
-        let from = tooltip.as_ref().map(|tooltip| tooltip.from);
+        let mut tooltip = self.tooltip.borrow_mut();
+        let is_over =
+            |tooltip: &mut Tooltip| tooltip.is_shown && !questions::is_under_mouse(tooltip.id);
+        if tooltip.take_if(is_over).is_some() {
+            self.draw_soon();
+        }
+        let next = tooltip.as_mut().map(|tooltip| {
+            if now >= tooltip.from && !tooltip.is_shown {
+                tooltip.is_shown = true;
+                self.draw_soon();
+            }
+            // The page may not say that the mouse has left it.
+            tooltip.from.max(now + Duration::from_millis(100))
+        });
         // It stays hidden while a notice is there.
-        end.or(from.filter(|from| *from > now))
+        end.or(next)
     }
 
     /// A page has the whole screen, or gives it back.
@@ -834,8 +852,10 @@ impl Browser {
             }
         } else {
             match &*self.field.borrow() {
-                Some((owner, _, place)) if page.is_some_and(|page| page.id() == *owner) => {
-                    Writes::Page(*place)
+                Some(field)
+                    if page.is_some_and(|page| questions::is_shown(page.id(), &field.asker)) =>
+                {
+                    Writes::Page(field.place)
                 }
                 _ => Writes::Nobody,
             }
@@ -964,8 +984,9 @@ impl Browser {
             return None;
         }
         if let Some(tooltip) = &*self.tooltip.borrow()
-            && tooltip.page == page.id()
-            && Instant::now() >= tooltip.from
+            && tooltip.id.webview_id == page.id()
+            && tooltip.is_shown
+            && questions::is_under_mouse(tooltip.id)
         {
             let pointer = self.pointer.get();
             let at = egui::pos2(pointer.x, pointer.y) / self.window.scale_factor() as f32;
@@ -1611,9 +1632,9 @@ impl WebViewDelegate for Browser {
                     let from = Instant::now() + HOVER;
                     let tooltip = Tooltip {
                         id,
-                        page: page.id(),
                         text,
                         from,
+                        is_shown: false,
                     };
                     self.tooltip.replace(Some(tooltip));
                 }
@@ -1621,7 +1642,11 @@ impl WebViewDelegate for Browser {
             }
             EmbedderControl::FilePicker(picker) => return self.pick_files(page, picker, asker),
             EmbedderControl::InputMethod(field) => {
-                self.field.replace(Some((page.id(), id, field.position())));
+                self.field.replace(Some(Field {
+                    id,
+                    asker,
+                    place: field.position(),
+                }));
                 return self.follow_field();
             }
         };
@@ -1630,11 +1655,11 @@ impl WebViewDelegate for Browser {
 
     fn hide_embedder_control(&self, page: WebView, id: EmbedderControlId) {
         self.take_asks(|ask| ask.page == page && ask.id == Some(id));
-        let is_it = |tooltip: &mut Tooltip| tooltip.page == page.id() && tooltip.id == id;
+        let is_it = |tooltip: &mut Tooltip| tooltip.id == id;
         if self.tooltip.borrow_mut().take_if(is_it).is_some() {
             self.draw_soon();
         }
-        let is_it = |field: &mut (WebViewId, _, _)| field.0 == page.id() && field.1 == id;
+        let is_it = |field: &mut Field| field.id == id;
         if self.field.borrow_mut().take_if(is_it).is_some() {
             self.follow_field();
         }
@@ -1751,12 +1776,6 @@ impl ApplicationHandler<Wake> for App {
         }
         // Servo has shut down now, so no more cookies come.
         finish();
-    }
-
-    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
-        if let (StartCause::ResumeTimeReached { .. }, Some(browser)) = (cause, &self.browser) {
-            browser.draw_soon();
-        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {

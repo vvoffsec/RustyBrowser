@@ -23,6 +23,7 @@ use crate::browsingcontext::{BrowsingContext, FullyActiveBrowsingContextsIterato
 use crate::connections::Connection;
 use crate::constellation::BrowsingContextGroup;
 use crate::pipeline::Pipeline;
+use crate::questions;
 use crate::screenshot_readiness_request::{ScreenshotReadinessRequest, ScreenshotRequestState};
 use crate::session_history::{JointSessionHistory, SessionHistoryChange};
 
@@ -259,10 +260,12 @@ impl ConstellationWebView {
             };
 
         if let InputEvent::MouseLeftViewport(_) = &event.event.event {
+            questions::move_mouse(self.webview_id, None);
             return update_hovered_browsing_context(None, false);
         }
 
         if let InputEvent::MouseMove(_) = &event.event.event {
+            questions::move_mouse(self.webview_id, Some(pipeline.id));
             update_hovered_browsing_context(Some(pipeline.browsing_context_id), true);
         }
 

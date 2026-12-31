@@ -8001,6 +8001,62 @@ fn the_lock_shows_how_a_page_was_encrypted() {
     let _ = std::fs::remove_dir_all(&temporary);
 }
 
+/// The frame is too busy to say that the mouse has left it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_tooltip_goes_when_the_mouse_leaves_its_frame() {
+    const HTML: &str = "Content-Type: text/html";
+    let pages = &[
+        (
+            "/",
+            HTML,
+            r#"<body style="margin: 0"><script>SAY say("end");</script>
+            <iframe src="FAR/frame" style="border: 0; width: 700px; height: 200px"></iframe>"#,
+        ),
+        (
+            "/frame",
+            HTML,
+            r#"<div title="a tooltip" style="height: 150px"></div><script>
+            onmousemove = () => {
+                onmousemove = null;
+                setTimeout(() => {
+                    for (const end = Date.now() + 20000; Date.now() < end;);
+                }, 500);
+            };
+            </script>"#,
+        ),
+    ];
+    say_and_look("tooltip", pages, |browser| {
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let wait_for = |has_tooltip: bool| {
+            let start = Instant::now();
+            loop {
+                let format = ImageFormat::Z_PIXMAP;
+                let picture = display.get_image(format, window, 200, BAR, 500, 450, !0);
+                let picture = picture.unwrap().reply().unwrap().data;
+                let is_white = |pixel: &[u8]| pixel[..3] == [255; 3];
+                if picture.chunks(4).all(is_white) != has_tooltip {
+                    return;
+                }
+                assert!(start.elapsed() < Duration::from_secs(8), "{has_tooltip}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let move_to = |y| {
+            let input = display.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, 300, y, 0);
+            input.unwrap().check().unwrap();
+        };
+        wait_for(false);
+        move_to(BAR + 50);
+        wait_for(true);
+        move_to(BAR + 300);
+        wait_for(false);
+    });
+}
+
 /// Looks at the window for this long. Returns each new pair of a site, as a picture of its name, and
 /// the color of the page below it. White is left out, because nothing is drawn then.
 #[cfg(target_os = "linux")]

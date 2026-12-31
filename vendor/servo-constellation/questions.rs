@@ -30,6 +30,8 @@ struct Questions {
     asked: Vec<(EmbedderControlId, Asker)>,
     /// The tabs whose page wants the whole screen.
     filling: BTreeSet<WebViewId>,
+    /// The page or frame that the mouse is over in each tab.
+    under_mouse: BTreeMap<WebViewId, PipelineId>,
 }
 
 static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
@@ -37,6 +39,7 @@ static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
     shown: BTreeMap::new(),
     asked: Vec::new(),
     filling: BTreeSet::new(),
+    under_mouse: BTreeMap::new(),
 });
 
 fn questions() -> MutexGuard<'static, Questions> {
@@ -73,6 +76,20 @@ pub fn is_filling(tab: WebViewId) -> bool {
     questions().filling.contains(&tab)
 }
 
+/// Whether the mouse is still over the page that wants to show this. That page may be too busy to
+/// say that it's over, or gone.
+pub fn is_under_mouse(id: EmbedderControlId) -> bool {
+    questions().under_mouse.get(&id.webview_id) == Some(&id.pipeline_id)
+}
+
+pub(crate) fn move_mouse(tab: WebViewId, page: Option<PipelineId>) {
+    let under_mouse = &mut questions().under_mouse;
+    match page {
+        Some(page) => under_mouse.insert(tab, page),
+        None => under_mouse.remove(&tab),
+    };
+}
+
 pub(crate) fn ask(id: EmbedderControlId, asker: Asker) {
     questions().asked.push((id, asker));
 }
@@ -98,6 +115,7 @@ pub(crate) fn show(tab: WebViewId, main_page: Option<PipelineId>) -> Option<Pipe
     questions.answered.remove(&tab);
     questions.asked.retain(|(id, _)| id.webview_id != tab);
     questions.filling.remove(&tab);
+    questions.under_mouse.remove(&tab);
     Some(last)
 }
 
@@ -134,6 +152,10 @@ mod tests {
         }
         fill(tab, true);
         assert!(is_filling(tab));
+        move_mouse(tab, Some(next_page));
+        assert!(!is_under_mouse(id(0)));
+        move_mouse(tab, Some(TEST_PIPELINE_ID));
+        assert!(is_under_mouse(id(0)));
         let taken = take_asker(id(0)).unwrap();
         assert!(is_shown(tab, &taken));
         assert!(take_asker(id(0)).is_none());
@@ -142,6 +164,7 @@ mod tests {
         assert!(!is_shown(tab, &taken));
         assert!(take_asker(id(1)).is_none());
         assert!(!is_filling(tab));
+        assert!(!is_under_mouse(id(0)));
         assert_eq!(show(tab, None), Some(next_page));
     }
 }
