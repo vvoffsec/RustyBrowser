@@ -1854,9 +1854,9 @@ mod tests {
     use servo_base::Epoch;
     use servo_base::generic_channel::GenericReceiver;
     use servo_base::id::{
-        BroadcastChannelRouterId, BrowsingContextId, Index, PainterId, PipelineNamespace,
-        PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID,
-        TEST_WEBVIEW_ID,
+        BroadcastChannelRouterId, BrowsingContextId, Index, MessagePortId, MessagePortRouterId,
+        PainterId, PipelineNamespace, PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID,
+        TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID,
     };
     use servo_config::prefs::{self, Preferences};
     use servo_constellation_traits::{IFrameSizeMsg, LoadOrigin, WindowSizeType};
@@ -2821,7 +2821,7 @@ mod tests {
                 .send((TEST_WEBVIEW_ID, TEST_PIPELINE_ID, message))
                 .unwrap();
         }
-        let mut read = 0;
+        let (mut read, mut waits) = (0, 0);
         while read < 3 * MOST_AHEAD {
             match between.constellation.recv().unwrap() {
                 GateMessage::Done(done) => {
@@ -2829,10 +2829,12 @@ mod tests {
                     thread::sleep(Duration::from_millis(100));
                     assert!(between.constellation.is_empty());
                     drop(done);
+                    waits += 1;
                 }
                 _ => read += 1,
             }
         }
+        assert_eq!(waits, 2);
     }
 
     #[test]
@@ -2847,26 +2849,48 @@ mod tests {
             size: Default::default(),
             type_: WindowSizeType::Resize,
         };
-        let is_passed_on = |sizes: Vec<_>| {
-            for message in [
-                ScriptToConstellationMessage::IFrameSizes(sizes),
-                ScriptToConstellationMessage::ActivateDocument,
-            ] {
+        let is_passed_on = |message| {
+            for message in [message, ScriptToConstellationMessage::ActivateDocument] {
                 let message = (TEST_WEBVIEW_ID, TEST_PIPELINE_ID, message);
                 between.page.script.send(message).unwrap();
             }
             let mut is_passed_on = false;
-            while let GateMessage::Script(_, _, ScriptToConstellationMessage::IFrameSizes(_), _) =
-                between.constellation.recv().unwrap()
-            {
+            while !matches!(
+                between.constellation.recv().unwrap(),
+                GateMessage::Script(_, _, ScriptToConstellationMessage::ActivateDocument, _)
+            ) {
                 is_passed_on = true;
             }
             is_passed_on
         };
         let sizes: Vec<_> = frames.by_ref().take(MOST_LISTED + 1).map(size).collect();
-        assert!(is_passed_on(sizes[1..].to_vec()));
-        assert!(!is_passed_on(sizes.clone()));
-        assert!(!is_passed_on(vec![sizes[0], sizes[0]]));
+        let twice = vec![sizes[0], sizes[0]];
+        let sizes_of = ScriptToConstellationMessage::IFrameSizes;
+        assert!(is_passed_on(sizes_of(sizes[1..].to_vec())));
+        assert!(!is_passed_on(sizes_of(sizes)));
+        assert!(!is_passed_on(sizes_of(twice)));
+
+        let router = MessagePortRouterId {
+            namespace_id: OWN_NAMESPACE,
+            index: Index::new(1).unwrap(),
+        };
+        let port = MessagePortId {
+            namespace_id: OWN_NAMESPACE,
+            index: Index::new(1).unwrap(),
+        };
+        for (count, may_pass) in [(MOST_LISTED, true), (MOST_LISTED + 1, false)] {
+            let ports = vec![port; count];
+            for message in [
+                ScriptToConstellationMessage::CompleteMessagePortTransfer(router, ports.clone()),
+                ScriptToConstellationMessage::MessagePortTransferResult(
+                    None,
+                    ports,
+                    Default::default(),
+                ),
+            ] {
+                assert_eq!(is_passed_on(message), may_pass);
+            }
+        }
     }
 
     #[test]

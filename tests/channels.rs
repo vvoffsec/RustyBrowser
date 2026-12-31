@@ -382,6 +382,27 @@ fn a_busy_process_gets_all_messages_later() {
     assert!(soon(move || process.wait().unwrap()).success());
 }
 
+/// Another process can send the browser a sender for one of the browser's own channels.
+#[test]
+fn a_sender_that_came_in_a_message_never_waits() {
+    ipc::never_wait_for_other_processes();
+    let (sender, receiver) = ipc::channel::<Vec<u32>>().unwrap();
+    let (outer, inner) = ipc::channel().unwrap();
+    outer.send(sender).unwrap();
+    let received = inner.recv().unwrap();
+    let received = soon(move || {
+        // More than the 1,024 messages that a channel on macOS has space for.
+        for number in 0..2000u32 {
+            received.send(vec![number; 250]).unwrap();
+        }
+        received
+    });
+    for number in 0..2000 {
+        assert_eq!(receiver.recv().unwrap(), [number; 250]);
+    }
+    drop(received);
+}
+
 #[test]
 fn a_sender_sees_what_still_waits() {
     ipc::never_wait_for_other_processes();

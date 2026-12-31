@@ -282,7 +282,10 @@ impl OsIpcReceiver {
         let (right, acquired_right) =
             mach_port_extract_right(port, MACH_MSG_TYPE_MAKE_SEND as u32)?;
         debug_assert!(acquired_right == MACH_MSG_TYPE_PORT_SEND);
-        Ok(OsIpcSender::from_name(right))
+        Ok(OsIpcSender {
+            port: right,
+            made_here: true,
+        })
     }
 
     fn register_bootstrap_name(&self) -> Result<(u32, String), MachError> {
@@ -439,6 +442,8 @@ impl SendData<'_> {
 #[derive(Debug)]
 pub struct OsIpcSender {
     port: mach_port_t,
+    /// Not one that came in a message.
+    made_here: bool,
 }
 
 impl Drop for OsIpcSender {
@@ -462,13 +467,19 @@ impl Clone for OsIpcSender {
                 Err(_) => cloned_port = MACH_PORT_NULL,
             }
         }
-        OsIpcSender { port: cloned_port }
+        OsIpcSender {
+            port: cloned_port,
+            made_here: self.made_here,
+        }
     }
 }
 
 impl OsIpcSender {
     fn from_name(port: mach_port_t) -> OsIpcSender {
-        OsIpcSender { port }
+        OsIpcSender {
+            port,
+            made_here: false,
+        }
     }
 
     pub fn connect(name: String) -> Result<OsIpcSender, MachError> {
@@ -679,7 +690,7 @@ impl OsIpcSender {
     }
 
     pub(super) fn receiver_is_here(&self) -> bool {
-        self.port_type() & MACH_PORT_TYPE_RECEIVE != 0
+        self.made_here && self.port_type() & MACH_PORT_TYPE_RECEIVE != 0
     }
 
     pub(super) fn receiver_is_gone(&self) -> bool {
