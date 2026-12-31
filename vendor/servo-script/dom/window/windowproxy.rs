@@ -2023,11 +2023,6 @@ impl WindowOrDissimilarOriginWindow {
         cx: &mut CurrentRealm,
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
-        // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        if let Self::DissimilarOriginWindow(_) = self {
-            return None;
-        }
-
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;

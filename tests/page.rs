@@ -1939,8 +1939,11 @@ fn frames_find_others_of_their_origin_by_name() {
     ]
     .map(|(name, report)| (name.to_owned(), report.to_owned()));
     let expected = BTreeMap::from(expected);
-    // The page around them is in the same process, with another origin.
-    for (own, near, far) in [("localhost", "localhost", "127.0.0.1")] {
+    // The page around them is in another process, or in the same one with another origin.
+    for (own, near, far) in [
+        ("127.0.0.1", "127.0.0.1", "localhost"),
+        ("localhost", "localhost", "127.0.0.1"),
+    ] {
         let (port, _reports) = serve();
         let (own_port, reports) = serve();
         let temporary = temporary_folder("named");
