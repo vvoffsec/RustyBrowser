@@ -1077,6 +1077,8 @@ impl WindowProxy {
         let global_scope = window.as_global_scope();
         self.set_window(cx, global_scope);
         self.currently_active.set(Some(global_scope.pipeline_id()));
+        // It was the page before that wanted to close.
+        self.is_closing.set(false);
     }
 
     pub(crate) fn unset_currently_active(&self, cx: &mut JSContext) {

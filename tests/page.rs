@@ -7130,6 +7130,55 @@ fn the_window_for_signing_in_stays_until_there_is_an_answer() {
     assert!(seen.last().unwrap().contains("result: 200"), "{seen:?}");
 }
 
+/// Otherwise the rest of the password would go to the page that comes to the front.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_is_left_cannot_take_the_window_for_signing_in_away() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            "<title>NEAR first got ()</title><script>SAY
+            onclick = () => open('/second');
+            onload = () => say('end');</script>",
+        ),
+        (
+            "/second",
+            "Content-Type: text/html",
+            "<title>second</title><script>onclick = () => setTimeout(() => {
+                open('/third');
+                close();
+            }, 2000);</script>",
+        ),
+        ("/third", "Content-Type: text/html", ""),
+        (
+            "/locked",
+            "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"YTpi\"",
+            "<title>result: open</title>",
+        ),
+    ];
+    let (_, seen) = say_and_look("closing-page", pages, |browser| {
+        let titles = Titles::new(browser);
+        let other = other_address(&titles);
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("second"));
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{other}/locked\n"));
+        std::thread::sleep(Duration::from_secs(3));
+        // A, Tab, B and Enter.
+        type_keys(browser, &[38, 23, 56, 36]);
+        titles.wait_for(|title| title.contains("result: "))
+    });
+    assert!(
+        seen.last().is_some_and(|seen| seen.contains("result: ")),
+        "{seen:?}"
+    );
+}
+
 /// The tab stays behind, and hears where the link was unless the link says that it shouldn't.
 #[test]
 #[ignore = "opens a browser window"]

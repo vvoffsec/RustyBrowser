@@ -1033,16 +1033,16 @@ impl Window {
     }
 
     /// <https://html.spec.whatwg.org/multipage/#destroy-a-top-level-traversable>
-    fn destroy_top_level_traversable(&self, cx: &mut JSContext) {
+    fn destroy_top_level_traversable(&self) {
         // Step 1. Let browsingContext be traversable's active browsing context.
         // TODO
         // Step 2. For each historyEntry in traversable's session history entries:
-        // TODO
         // Step 2.1. Let document be historyEntry's document.
-        let document = self.Document();
         // Step 2.2. If document is not null, then destroy a document and its descendants given document.
-        document.destroy_document_and_its_descendants(cx);
         // Step 3-6.
+        //
+        // The constellation does this. It keeps the tab if the person already waits for another
+        // page in it, which can come to this process too.
         self.send_to_constellation(ScriptToConstellationMessage::DiscardTopLevelBrowsingContext);
     }
 
@@ -1061,7 +1061,7 @@ impl Window {
         // Step 3.2. Unload a document and its descendants given traversable's active document, null, and afterAllUnloads.
         document.unload(cx, false);
         // Step 3.1. Let afterAllUnloads be an algorithm step which destroys traversable.
-        self.destroy_top_level_traversable(cx);
+        self.destroy_top_level_traversable();
     }
 
     /// <https://html.spec.whatwg.org/multipage/#cannot-show-simple-dialogs>

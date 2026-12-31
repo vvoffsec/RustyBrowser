@@ -1948,7 +1948,10 @@ where
                 self.handle_discard_document(webview_id, source_pipeline_id);
             },
             ScriptToConstellationMessage::DiscardTopLevelBrowsingContext => {
-                self.handle_close_top_level_browsing_context(webview_id);
+                // The tab is for the next page then, whose server may be asking for a password.
+                if !self.is_loading_for_person(webview_id) {
+                    self.handle_close_top_level_browsing_context(webview_id);
+                }
             },
             ScriptToConstellationMessage::ScriptLoadedURLInIFrame(load_info) => {
                 self.handle_script_loaded_url_in_iframe_msg(load_info);
@@ -4898,8 +4901,9 @@ where
     fn forget_choices_in(&mut self, webview_id: WebViewId) {
         for page in self.pipelines.values() {
             if page.webview_id == webview_id {
-                self.person_input
-                    .take_choice(page.event_loop.id(), Instant::now());
+                let process = page.event_loop.id();
+                self.person_input.take_choice(process, Instant::now());
+                self.person_input.left(process);
             }
         }
         for (page, navigation) in &mut self.pending_approval_navigations {
