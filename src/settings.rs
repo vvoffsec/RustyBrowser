@@ -82,6 +82,8 @@ pub struct Settings {
     /// Whether the tabs from last time come back at the start.
     pub brings_tabs_back: bool,
     pub keeps_history: bool,
+    /// Whether the bookmarks have a row below the address.
+    pub shows_bookmarks: bool,
     /// Whether MP4 videos can use Cisco's library. Only Linux needs it.
     pub openh264: bool,
     /// The websites that can show ads.
@@ -96,6 +98,7 @@ impl Default for Settings {
             zoom: 100,
             brings_tabs_back: false,
             keeps_history: true,
+            shows_bookmarks: false,
             openh264: true,
             with_ads: BTreeSet::new(),
         }
@@ -121,6 +124,7 @@ impl Settings {
             zoom,
             brings_tabs_back,
             keeps_history,
+            shows_bookmarks,
             openh264,
             with_ads,
         } = self;
@@ -133,6 +137,11 @@ impl Settings {
             &after.brings_tabs_back,
         );
         follow(keeps_history, &before.keeps_history, &after.keeps_history);
+        follow(
+            shows_bookmarks,
+            &before.shows_bookmarks,
+            &after.shows_bookmarks,
+        );
         follow(openh264, &before.openh264, &after.openh264);
         with_ads.retain(|site| !before.with_ads.contains(site) || after.with_ads.contains(site));
         with_ads.extend(after.with_ads.difference(&before.with_ads).cloned());

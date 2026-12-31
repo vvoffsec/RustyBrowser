@@ -9,6 +9,7 @@ mod bar;
 mod blocking;
 mod downloads;
 mod drag;
+mod folders;
 mod import;
 mod input;
 mod keep;

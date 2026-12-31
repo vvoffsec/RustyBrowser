@@ -42,17 +42,19 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Then};
-use crate::bar::{self, Bar, Order, Shown};
+use crate::bar::{self, Bar, Mark, Order, Shown};
 use crate::blocking::{self, BLOCKING};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
 use crate::import;
 use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
-use crate::over::{self, Answer, Choices, Deed, Note, Over, Places, Row, Spot, What, Wish};
+use crate::over::{
+    self, Answer, Bookmark, Choices, Deed, Note, Over, Places, Row, Spot, What, Wish,
+};
 use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
-use crate::places::{self, Cause, now};
+use crate::places::{self, Cause, Place, now};
 use crate::printing::{self, Document, Job};
 use crate::private;
 use crate::settings::{Search, Settings};
@@ -171,8 +173,13 @@ enum Listed {
     Menu,
     History,
     Bookmarks,
+    Bookmark,
     Settings,
+    /// A menu of the bookmark bar that begins so far from the left.
+    Marks(i32),
 }
+
+type Marks = ([u64; 2], Arc<[Mark]>);
 
 /// The parts of the window.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -271,6 +278,8 @@ struct Browser {
     picking: RefCell<Option<Picking>>,
     /// The person chooses a file with bookmarks, or it's being read.
     importing: RefCell<Option<Receiver<Imported>>>,
+    /// What stands on the bookmark bar, and the versions of the bookmarks and folders that it's from.
+    marks: RefCell<Option<Marks>>,
     /// The person drags files over the window.
     drag: RefCell<Option<Drag>>,
     /// A file that was dropped on a page that has no use for it.
@@ -500,6 +509,7 @@ impl Browser {
             tooltip: RefCell::default(),
             picking: RefCell::default(),
             importing: RefCell::default(),
+            marks: RefCell::default(),
             drag: RefCell::default(),
             unwanted: RefCell::default(),
             printing: RefCell::default(),
@@ -878,6 +888,39 @@ impl Browser {
                 self.suggested.replace((text, found));
             }
             (Order::Mark, Some(page)) => self.mark(&page),
+            (Order::EditMark(address), _) => self.edit_mark(&address, false),
+            (Order::KeepMark(address, parts), _) => self.keep_mark(&address, parts),
+            (Order::RemoveMark(address), _) => {
+                let mut memory = self.memory.borrow_mut();
+                memory.bookmarks.remove(&address);
+                memory.has_changed();
+                self.is_changed.set(true);
+            }
+            (Order::ShowMarkMenu(address, left), page) => {
+                let lines = vec![
+                    Some(("Open in new tab", Order::OpenBehind(address.clone()), true)),
+                    None,
+                    Some(("Edit bookmark", Order::EditMark(address.clone()), true)),
+                    Some(("Remove bookmark", Order::RemoveMark(address), true)),
+                ];
+                self.show_menu_of_marks(page, left, lines);
+            }
+            (Order::ShowFolder(name, left), page) => self.show_folder(page, &name, left),
+            (Order::ShowOtherMarks(first, left), page) => {
+                if let Some(marks) = self.marks() {
+                    self.show_marks(page, marks.get(first..).unwrap_or_default(), left);
+                }
+            }
+            (Order::SwitchMarks, _) => {
+                let mut settings = self.memory.borrow().settings.clone();
+                settings.shows_bookmarks = !settings.shows_bookmarks;
+                self.set(settings);
+            }
+            (Order::OpenBehind(address), _) => {
+                if let Ok(url) = Url::parse(&address) {
+                    self.load_behind(url);
+                }
+            }
             (Order::Reload, Some(page)) => {
                 self.drop_asks(&page);
                 page.reload();
@@ -1431,7 +1474,9 @@ impl Browser {
             What::Places(places) if places.are_marked => Some(Listed::Bookmarks),
             What::Places(_) => Some(Listed::History),
             What::Settings(_) => Some(Listed::Settings),
-            _ => ask.is_browser_menu().then_some(Listed::Menu),
+            What::Bookmark(_) => Some(Listed::Bookmark),
+            _ if ask.is_browser_menu() => Some(Listed::Menu),
+            _ => ask.menu_left().map(Listed::Marks),
         });
         listed.flatten()
     }
@@ -1513,9 +1558,118 @@ impl Browser {
             )),
         ];
         drop(tabs);
-        let corner = egui::pos2(left.max(8) as f32, self.room().top() + 4.0);
-        let beside = egui::Rect::from_min_max(corner, corner);
+        let beside = self.below_bar(left);
         self.ask(Ask::tab(self.next_ask(), page, lines, beside));
+    }
+
+    /// Where a menu hangs that begins so far from the left.
+    fn below_bar(&self, left: i32) -> egui::Rect {
+        let corner = egui::pos2(left.max(8) as f32, self.room().top() + 4.0);
+        egui::Rect::from_min_max(corner, corner)
+    }
+
+    fn show_menu_of_marks(
+        &self,
+        page: Option<WebView>,
+        left: i32,
+        lines: Vec<Option<(&str, Order, bool)>>,
+    ) {
+        if self.may_list(Listed::Marks(left)) {
+            let beside = self.below_bar(left);
+            self.ask(Ask::marks(self.next_ask(), page, lines, beside));
+        }
+    }
+
+    /// What stands on the bookmark bar, if the person wants it.
+    fn marks(&self) -> Option<Arc<[Mark]>> {
+        let memory = self.memory.borrow();
+        if !memory.settings.shows_bookmarks || memory.is_private() {
+            return None;
+        }
+        let state = [memory.bookmarks.version, memory.folders.version];
+        let mut last = self.marks.borrow_mut();
+        if let Some((_, marks)) = last.as_ref().filter(|(of, _)| *of == state) {
+            return Some(marks.clone());
+        }
+        let sorted = memory.folders.sort(&memory.bookmarks);
+        let folders = sorted.folders.iter().map(|(name, _)| Mark {
+            name: name.to_string(),
+            address: None,
+        });
+        let marks: Arc<[_]> = folders.chain(sorted.others.into_iter().map(mark)).collect();
+        last.replace((state, marks.clone()));
+        Some(marks)
+    }
+
+    /// Shows a menu with these bookmarks and folders.
+    fn show_marks(&self, page: Option<WebView>, marks: &[Mark], left: i32) {
+        /// Nobody looks through more, and the list can search.
+        const MOST: usize = 200;
+        let lines = marks.iter().take(MOST).map(|mark| {
+            let order = match &mark.address {
+                Some(address) => Order::Open(address.clone()),
+                None => Order::ShowFolder(mark.name.clone(), left),
+            };
+            Some((&*mark.name, order, true))
+        });
+        let mut lines: Vec<_> = lines.collect();
+        if marks.len() > MOST {
+            lines.extend([None, Some(("All bookmarks", Order::ShowBookmarks, true))]);
+        }
+        self.show_menu_of_marks(page, left, lines);
+    }
+
+    fn show_folder(&self, page: Option<WebView>, name: &str, left: i32) {
+        let marks: Vec<_> = {
+            let memory = self.memory.borrow();
+            let sorted = memory.folders.sort(&memory.bookmarks);
+            let mut folders = sorted.folders.iter();
+            let folder = folders.find(|(folder, _)| *folder == name);
+            let places = folder.map(|(_, places)| &**places).unwrap_or_default();
+            places.iter().map(|place| mark(place)).collect()
+        };
+        self.show_marks(page, &marks, left);
+    }
+
+    /// Lets the person change a bookmark.
+    fn edit_mark(&self, address: &str, is_new: bool) {
+        if !self.may_list(Listed::Bookmark) {
+            return;
+        }
+        let bookmark = {
+            let memory = self.memory.borrow();
+            let Some(place) = memory.bookmarks.get(address) else {
+                return;
+            };
+            let sorted = memory.folders.sort(&memory.bookmarks);
+            Bookmark {
+                address: address.into(),
+                link: link(place),
+                is_new,
+                name: shown_text::clean(&place.title, 200),
+                folder: memory.folders.of(address).into(),
+                folders: (sorted.folders.iter())
+                    .map(|(name, _)| name.to_string())
+                    .collect(),
+                warning: self.memory_warning(),
+                beside: self.corner(),
+            }
+        };
+        // It has fields of its own to type in.
+        self.bar.borrow_mut().leave();
+        self.leave_full_screen();
+        self.ask(Ask::bookmark(self.next_ask(), bookmark));
+    }
+
+    fn keep_mark(&self, address: &str, [name, folder]: [String; 2]) {
+        let mut memory = self.memory.borrow_mut();
+        // Another list may have removed it meanwhile.
+        if memory.bookmarks.has_kept(address) {
+            memory.bookmarks.rename(address, &name);
+            memory.folders.put(address, &folder);
+            memory.has_changed();
+            self.is_changed.set(true);
+        }
     }
 
     fn show_places(&self, page: Option<WebView>, are_marked: bool) {
@@ -1541,6 +1695,7 @@ impl Browser {
             count: 0,
             is_sure: false,
             imported: None,
+            has_bar: self.memory.borrow().settings.shows_bookmarks,
             beside: self.corner(),
         };
         self.fill_places(&mut places);
@@ -1583,7 +1738,7 @@ impl Browser {
         } else {
             &memory.history
         };
-        let state = Some((list.words.clone(), all.version));
+        let state = Some((list.words.clone(), [all.version, memory.folders.version]));
         if list.state == state {
             return;
         }
@@ -1593,10 +1748,16 @@ impl Browser {
         list.rows = (found.into_iter().take(MOST))
             .map(|place| over::Page {
                 address: place.address.clone(),
-                link: Url::parse(&place.address)
-                    .map_or(String::new(), |url| shown_text::link(&url)),
+                link: link(place),
                 title: shown_text::clean(&place.title, 100),
-                about: places::ago(place.time, now),
+                about: match memory.folders.of(&place.address) {
+                    folder if list.are_marked && !folder.is_empty() => {
+                        // The address needs room beside it.
+                        let folder = shown_text::clean(folder, 30);
+                        format!("{folder}, {}", places::ago(place.time, now).to_lowercase())
+                    }
+                    _ => places::ago(place.time, now),
+                },
             })
             .collect();
     }
@@ -1608,10 +1769,10 @@ impl Browser {
                 self.close_lists();
                 self.carry_out(Order::Open(address));
             }
-            Wish::OpenBehind(address) => {
-                if let Ok(url) = Url::parse(&address) {
-                    self.load_behind(url);
-                }
+            Wish::OpenBehind(address) => self.carry_out(Order::OpenBehind(address)),
+            Wish::Edit(address) => {
+                self.close_lists();
+                self.carry_out(Order::EditMark(address));
             }
             Wish::Remove(address) => {
                 let are_marked = self.open_list() == Some(Listed::Bookmarks);
@@ -1664,9 +1825,8 @@ impl Browser {
         let text = match imported {
             Ok(found) => {
                 let mut memory = self.memory.borrow_mut();
-                let added = memory.bookmarks.add(&found.places);
+                let added = memory.add_bookmarks(&found.places);
                 let is_full = memory.bookmarks.is_full();
-                memory.has_changed();
                 import::result(&found, added, is_full)
             }
             Err(error) => {
@@ -1706,22 +1866,26 @@ impl Browser {
         found.collect()
     }
 
-    /// Marks the page, or takes the mark away.
+    /// Marks the page if it isn't yet, and shows its bookmark.
     fn mark(&self, page: &WebView) {
-        let url = page.url().filter(|url| places::whole(url).is_some());
         // It would be gone with the window.
-        let Some(url) = url.filter(|_| !self.is_private()) else {
+        let url = page.url().filter(|_| !self.is_private());
+        let Some((address, url)) = url.and_then(|url| Some((places::whole(&url)?, url))) else {
             return;
         };
-        let mut memory = self.memory.borrow_mut();
-        if memory.bookmarks.has(&url) {
-            memory.bookmarks.remove_url(&url);
-        } else {
-            let title = page.page_title().filter(|title| !title.starts_with(FAILED));
-            let title = title.unwrap_or_default();
-            memory.bookmarks.visit(&url, &title, now(), Cause::Person);
-        }
-        memory.has_changed();
+        let title = page.page_title().filter(|title| !title.starts_with(FAILED));
+        let title = title.unwrap_or_default();
+        let is_new = {
+            let mut memory = self.memory.borrow_mut();
+            let is_new = !memory.bookmarks.has(&url);
+            if is_new {
+                memory.bookmarks.visit(&url, &title, now(), Cause::Person);
+                memory.folders.put(&address, "");
+                memory.has_changed();
+            }
+            is_new
+        };
+        self.edit_mark(&address, is_new);
     }
 
     fn restore(&self, last: &Session, is_wanted: bool) {
@@ -2208,7 +2372,10 @@ impl Browser {
         let was_open = !lists.is_empty();
         for mut list in lists.drain(..) {
             let answer = list.what.leave();
-            list.answer(answer);
+            // Only a bookmark still has something to do then.
+            if let Then::Do(Order::KeepMark(address, parts)) = list.answer(answer) {
+                self.keep_mark(&address, parts);
+            }
         }
         if was_open {
             self.is_changed.set(true);
@@ -2458,6 +2625,7 @@ impl Browser {
                 "r" if modifiers.shift_key() => self.reload_all(),
                 "r" => self.carry_out(Order::Reload),
                 // The key with the plus often has this below it.
+                "b" if is_first && modifiers.shift_key() => self.carry_out(Order::SwitchMarks),
                 "+" | "=" => self.zoom(|zoom| next_zoom(zoom, true)),
                 "-" => self.zoom(|zoom| next_zoom(zoom, false)),
                 "0" => {
@@ -2672,6 +2840,7 @@ impl Browser {
                     let is_marked = self.memory.borrow().bookmarks.has(&url);
                     places::whole(&url).map(|_| is_marked)
                 }),
+            marks: self.marks(),
             suggested: self.suggested.borrow().clone(),
         }
     }
@@ -2993,6 +3162,20 @@ fn next_zoom(zoom: f32, is_larger: bool) -> f32 {
 fn page_size(window: PhysicalSize<u32>, bar: u32) -> PhysicalSize<u32> {
     let height = window.height.saturating_sub(bar);
     PhysicalSize::new(window.width.max(1), height.max(1))
+}
+
+/// The address of a place as the person sees it.
+fn link(place: &Place) -> String {
+    let url = Url::parse(&place.address);
+    url.map_or(String::new(), |url| shown_text::link(&url))
+}
+
+fn mark(place: &Place) -> Mark {
+    let title = shown_text::clean(&place.title, 100);
+    Mark {
+        name: if title.is_empty() { link(place) } else { title },
+        address: Some(place.address.clone()),
+    }
 }
 
 /// Whose page is in a tab. Before the first page has come, nothing of any page can be seen, so it's

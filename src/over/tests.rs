@@ -5,8 +5,8 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec
 
 use super::calendar::Calendar;
 use super::view::{
-    self, Answer, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row,
-    Spot, What, Wish,
+    self, Answer, Bookmark, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question,
+    Row, Spot, What, Wish,
 };
 
 use jiff::civil::date;
@@ -536,6 +536,7 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
         count: 5,
         is_sure: false,
         imported: None,
+        has_bar: false,
         beside: Rect::from_min_max(corner, corner),
     }));
     assert!(ROOM.contains_rect(stage.place));
@@ -583,6 +584,7 @@ fn bookmarks_can_come_from_another_browser() {
             count: 0,
             is_sure: false,
             imported: None,
+            has_bar: false,
             beside: Rect::from_min_max(corner, corner),
         }))
     };
@@ -591,11 +593,27 @@ fn bookmarks_can_come_from_another_browser() {
     let import = Some(Answer::Page(Wish::Import));
     assert_eq!(stage.click("Choose the exported file"), import);
     stage.find("Import from another browser");
+    let switch = Some(Answer::Do(Order::SwitchMarks));
+    assert_eq!(stage.click("Show the bookmark bar"), switch);
     let What::Places(places) = &mut stage.what else {
         unreachable!()
     };
     places.imported = Some("Added 2 bookmarks.".into());
+    places.rows = vec![Page {
+        address: "https://news.test/".into(),
+        link: "news.test".into(),
+        title: "News".into(),
+        about: "Work, just now".into(),
+    }];
     stage.find("Added 2 bookmarks.");
+    let row = stage.find("news.test").y;
+    for (away, wish) in [
+        (60.0, Wish::Edit("https://news.test/".into())),
+        (32.0, Wish::Remove("https://news.test/".into())),
+    ] {
+        let sign = pos2(stage.place.right() - away, row);
+        assert_eq!(stage.click_at(sign), Some(Answer::Page(wish)));
+    }
     for (are_marked, is_private) in [(false, false), (true, true)] {
         let texts = list(are_marked, is_private).pass(vec![]).1;
         assert!(!texts.iter().any(|(text, _)| text.starts_with("Import")));
@@ -626,8 +644,8 @@ fn settings_are_changed_one_at_a_time() {
     assert_eq!(stage.click("125%"), set(&settings));
     settings.keeps_history = false;
     assert_eq!(stage.click("Remember the pages"), set(&settings));
-    settings.with_ads.remove("a.example");
-    assert_eq!(stage.click("Block again"), set(&settings));
+    settings.shows_bookmarks = true;
+    assert_eq!(stage.click("Show the bookmark bar"), set(&settings));
     // Nothing is new now.
     assert_eq!(stage.click("125%"), None);
     assert_eq!(
@@ -635,15 +653,19 @@ fn settings_are_changed_one_at_a_time() {
         Some(Answer::Do(Order::ShowHistory))
     );
 
+    stage.pass(vec![Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, -1000.0),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+        modifiers: Modifiers::NONE,
+    }]);
+    (0..20).for_each(|_| drop(stage.pass(vec![])));
+    settings.with_ads.remove("a.example");
+    assert_eq!(stage.click("Block again"), set(&settings));
     #[cfg(target_os = "linux")]
     {
-        stage.pass(vec![Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -1000.0),
-            phase: egui::TouchPhase::Move,
-            source: egui::MouseWheelSource::Wheel,
-            modifiers: Modifiers::NONE,
-        }]);
+        // The list is shorter now, and moves.
         (0..20).for_each(|_| drop(stage.pass(vec![])));
         settings.openh264 = false;
         assert_eq!(stage.click("Play MP4 videos"), set(&settings));
@@ -660,4 +682,63 @@ fn settings_are_changed_one_at_a_time() {
     stage.ready = 1.0;
     assert_eq!(stage.pass(vec![]).0, None);
     assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn a_bookmark_gets_a_name_and_a_folder() {
+    let corner = pos2(990.0, 94.0);
+    let mut stage = Stage::new(What::Bookmark(Bookmark {
+        address: "https://news.test/".into(),
+        link: "news.test".into(),
+        is_new: true,
+        name: "News".into(),
+        folder: String::new(),
+        folders: vec![
+            "Home".into(),
+            "Work".into(),
+            "Work / Later".into(),
+            "long ".repeat(20),
+        ],
+        warning: None,
+        beside: Rect::from_min_max(corner, corner),
+    }));
+    assert!(ROOM.contains_rect(stage.place));
+    fn parts(stage: &Stage) -> [&str; 2] {
+        match &stage.what {
+            What::Bookmark(it) => [&it.name, &it.folder],
+            _ => unreachable!(),
+        }
+    }
+    stage.find("Bookmark added");
+    // The name has the keyboard from the start.
+    stage.select_all();
+    stage.write("Today");
+    assert_eq!(stage.click("Work / Later"), None);
+    assert_eq!(parts(&stage), ["Today", "Work / Later"]);
+    let all = stage.pass(vec![]).1;
+    let long = all.iter().find(|(text, _)| text.starts_with("long"));
+    assert!(stage.place.contains_rect(long.unwrap().1));
+    let folder = stage.find("No folder");
+    assert_eq!(stage.click_at(folder), None);
+    assert_eq!(parts(&stage), ["Today", ""]);
+
+    // Only those that fit what the person writes are there.
+    stage.click("Work");
+    let field = stage.find("Folder") + vec2(20.0, 30.0);
+    stage.click_at(field);
+    stage.select_all();
+    stage.write("ho");
+    let texts = stage.pass(vec![]).1;
+    let has = |name: &str| texts.iter().any(|(text, _)| text == name);
+    assert!(has("Home") && !has("Work"));
+    stage.write("bbies");
+    assert_eq!(parts(&stage), ["Today", "hobbies"]);
+
+    assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
+    assert_eq!(stage.click("Done"), Some(Answer::Yes));
+    let remove = Order::RemoveMark("https://news.test/".into());
+    assert_eq!(stage.click("Remove"), Some(Answer::Do(remove)));
+    assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+    // Going elsewhere loses nothing.
+    assert_eq!(stage.what.leave(), Answer::Yes);
 }

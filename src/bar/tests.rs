@@ -8,7 +8,7 @@ use url::Url;
 // Brings the list of domains that are shared by several people.
 use servo as _;
 
-use super::view::{HEIGHT, Order, Shown, Suggestion, Tab, View};
+use super::view::{HEIGHT, Mark, Order, Shown, Suggestion, Tab, View};
 use super::{SOON, difference, rows};
 
 const FIELD: Pos2 = pos2(500.0, 60.0);
@@ -926,4 +926,72 @@ fn a_tab_can_be_dragged_to_where_the_others_are_hidden() {
     let_go(&mut stage, 940.0);
     assert_eq!(numbers(&stage)[39], 1);
     stage.settle();
+}
+
+#[test]
+fn bookmarks_stand_below_the_address() {
+    let mark = |name: &str, address: Option<&str>| Mark {
+        name: name.into(),
+        address: address.map(Into::into),
+    };
+    let mut stage = Stage::new("https://a.test");
+    stage.shown.marks = Some([].into());
+    let texts = stage.settle();
+    assert!(
+        find(
+            &texts,
+            "The pages that you mark with the star show up here."
+        )
+        .rect
+        .top()
+            > HEIGHT
+    );
+    let height = stage.view.height();
+    assert!(height > HEIGHT);
+    assert_eq!(stage.view.heights(), [height; 2]);
+
+    let marks = [
+        mark("Work", None),
+        mark("News", Some("https://news.test/")),
+        mark(
+            "A very long name that doesn't fit on the bar",
+            Some("https://long.test/"),
+        ),
+        mark("Last", Some("https://last.test/")),
+    ];
+    stage.shown.marks = Some(marks.into());
+    let texts = stage.settle();
+    let at = |name| find(&texts, name).rect.center();
+    let left = |orders: Vec<Order>| match &orders[..] {
+        [Order::ShowFolder(name, left)] if name == "Work" => *left,
+        [Order::ShowMarkMenu(address, left)] if address == "https://news.test/" => *left,
+        _ => panic!("{orders:?}"),
+    };
+    let first = left(stage.click(at("Work"), PointerButton::Primary));
+    assert_eq!(first, 8);
+    assert!(left(stage.click(at("News"), PointerButton::Secondary)) > first);
+    let news = || "https://news.test/".to_owned();
+    let open = [Order::Open(news())];
+    assert_eq!(stage.click(at("News"), PointerButton::Primary), open);
+    let behind = [Order::OpenBehind(news())];
+    assert_eq!(stage.click(at("News"), PointerButton::Middle), behind);
+    // The page has the keyboard after that.
+    assert!(!stage.view.has_keyboard());
+    let long = find(&texts, "A very long name that doesn't fit on the bar");
+    assert!(long.clip.right() < long.rect.right() && long.clip.right() < at("Last").x);
+
+    // The last ones are in a menu if there is no room.
+    stage.width = 330.0;
+    let texts = stage.settle();
+    assert!(!texts.iter().any(|text| text.text == "Last"));
+    let end = find(&texts, "News").rect.right() + 24.0;
+    let orders = stage.click(pos2(end, at("News").y), PointerButton::Primary);
+    assert!(
+        matches!(orders[..], [Order::ShowOtherMarks(2, _)]),
+        "{orders:?}"
+    );
+
+    stage.shown.marks = None;
+    stage.settle();
+    assert_eq!(stage.view.heights(), [HEIGHT; 2]);
 }

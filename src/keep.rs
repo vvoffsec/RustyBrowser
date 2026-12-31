@@ -37,7 +37,7 @@ const LARGEST: u64 = 256 * 1024 * 1024;
 const MOST_OLD: usize = 9;
 
 /// One file for each of these.
-const NAMES: [&str; 4] = ["history", "bookmarks", "tabs", "settings"];
+const NAMES: [&str; 5] = ["history", "bookmarks", "tabs", "settings", "folders"];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Name {
@@ -45,6 +45,7 @@ pub enum Name {
     Bookmarks,
     Tabs,
     Settings,
+    Folders,
 }
 
 /// What was in the files.

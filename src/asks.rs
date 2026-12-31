@@ -17,7 +17,8 @@ use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
 use crate::logins;
 use crate::over::{
-    Answer, Calendar, Choices, Color, Field, Files, Line, List, Places, Question, Row, What,
+    Answer, Bookmark, Calendar, Choices, Color, Field, Files, Line, List, Places, Question, Row,
+    What,
 };
 use crate::passkeys::Refusal;
 use crate::printing;
@@ -54,10 +55,12 @@ enum From {
     File(Keep),
     Files,
     Places,
+    Bookmark,
     Settings,
     /// What each line does.
     Browser(Vec<Option<Order>>),
     Tab(Vec<Option<Order>>),
+    Marks(Vec<Option<Order>>),
     Print,
     /// Dropping it is the answer to the page.
     Passkey {
@@ -384,6 +387,11 @@ impl Ask {
         Self::own(number, page, What::Places(places), From::Places)
     }
 
+    /// It stays when the page goes, because the person can be writing.
+    pub fn bookmark(number: u64, bookmark: Bookmark) -> Self {
+        Self::own(number, None, What::Bookmark(bookmark), From::Bookmark)
+    }
+
     pub fn settings(number: u64, page: Option<WebView>, choices: Choices) -> Self {
         Self::own(number, page, What::Settings(choices), From::Settings)
     }
@@ -419,6 +427,25 @@ impl Ask {
     ) -> Self {
         let (what, orders) = menu(lines.into_iter(), beside);
         Self::own(number, page, what, From::Tab(orders))
+    }
+
+    /// The same below the bookmark bar.
+    pub fn marks(
+        number: u64,
+        page: Option<WebView>,
+        lines: Vec<Option<(&str, Order, bool)>>,
+        beside: Rect,
+    ) -> Self {
+        let (what, orders) = menu(lines.into_iter(), beside);
+        Self::own(number, page, what, From::Marks(orders))
+    }
+
+    /// How far from the left the menu of the bookmark bar is, if this is one.
+    pub fn menu_left(&self) -> Option<i32> {
+        match (&self.from, &self.what) {
+            (From::Marks(_), What::List(list)) => Some(list.beside.left() as i32),
+            _ => None,
+        }
     }
 
     pub fn is_browser_menu(&self) -> bool {
@@ -547,11 +574,18 @@ impl Ask {
                 }
             }
             (From::Menu(menu), ..) => menu.dismiss(),
-            (From::Browser(orders) | From::Tab(orders), _, Answer::Picked(keys)) => {
+            (
+                From::Browser(orders) | From::Tab(orders) | From::Marks(orders),
+                _,
+                Answer::Picked(keys),
+            ) => {
                 let order = keys.first().and_then(|key| orders.into_iter().nth(*key));
                 if let Some(order) = order.flatten() {
                     return Then::Do(order);
                 }
+            }
+            (From::Bookmark, What::Bookmark(it), Answer::Yes) => {
+                return Then::Do(Order::KeepMark(it.address, [it.name, it.folder]));
             }
             (From::Color(mut picker), What::Color(color), Answer::Yes) => {
                 let [red, green, blue, _] = color.chosen().to_array();

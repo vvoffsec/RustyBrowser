@@ -26,6 +26,9 @@ use crate::shown_text::{self, Address};
 pub const HEIGHT: f32 = 84.0;
 /// How high the strip is that comes below it while the person looks for words in a page.
 const STRIP: f32 = 44.0;
+/// How high the bookmark bar is.
+const MARKS: f32 = 34.0;
+const WIDEST_MARK: f32 = 180.0;
 /// The room above and below the suggested pages.
 const EDGE: f32 = 6.0;
 const TABS: f32 = 38.0;
@@ -93,8 +96,23 @@ pub enum Order {
     ShowFiles,
     /// The person has typed this, and may want to open a page from before.
     Suggest(String),
-    /// Marks the page in front, or takes the mark away.
+    /// Marks the page in front, and shows its bookmark.
     Mark,
+    /// Shows the bookmark with this address, to change it.
+    EditMark(String),
+    /// Gives a bookmark this name and this folder.
+    KeepMark(String, [String; 2]),
+    RemoveMark(String),
+    /// Shows what can be done with a bookmark, so far from the left.
+    ShowMarkMenu(String, i32),
+    /// Shows the bookmarks in this folder, so far from the left.
+    ShowFolder(String, i32),
+    /// Shows what doesn't fit on the bookmark bar, from this one on.
+    ShowOtherMarks(usize, i32),
+    /// Shows the bookmark bar, or hides it.
+    SwitchMarks,
+    /// Opens it in a tab behind this one.
+    OpenBehind(String),
     /// Opens the tab again that was closed last, or the tabs from before the start.
     Reopen,
     ShowMenu,
@@ -142,8 +160,18 @@ pub struct Shown {
     pub found: Option<[u32; 2]>,
     /// Whether the person has marked this page. Nothing if it can't be marked.
     pub is_marked: Option<bool>,
+    /// The bookmark bar, if the person wants it.
+    pub marks: Option<Arc<[Mark]>>,
     /// What the person may want to open when they've typed this.
     pub suggested: (String, Vec<Suggestion>),
+}
+
+/// Something on the bookmark bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub name: String,
+    /// A folder has none.
+    pub address: Option<String>,
 }
 
 /// A page from before.
@@ -246,6 +274,8 @@ pub struct View {
     list: Tween,
     /// Where the address is.
     field: Rect,
+    /// How far the bookmark bar has come out. Nothing while there is none.
+    marks: Option<Tween>,
     search: Option<Search>,
     /// What the person looked for the last time.
     words: String,
@@ -291,6 +321,7 @@ impl View {
             has_typed: false,
             list: Tween::resting(0.0),
             field: Rect::NOTHING,
+            marks: None,
             search: None,
             words: String::new(),
             words_for: None,
@@ -313,7 +344,8 @@ impl View {
 
     /// Without what only lies over the page for a while.
     pub fn height(&self) -> f32 {
-        HEIGHT + if self.search.is_some() { STRIP } else { 0.0 }
+        let marks = if self.marks.is_some() { MARKS } else { 0.0 };
+        HEIGHT + marks + if self.search.is_some() { STRIP } else { 0.0 }
     }
 
     /// Lets the person type words to look for, with the last ones selected. The page doesn't hear of
@@ -386,7 +418,7 @@ impl View {
     pub fn show(&mut self, mut input: RawInput, shown: &Shown) -> (FullOutput, Vec<Order>) {
         let width = input.screen_rect.map_or(0.0, |rect| rect.width());
         let all = Rect::from_min_size(Pos2::ZERO, vec2(width, HEIGHT));
-        input.screen_rect = Some(all.with_max_y(HEIGHT + STRIP + HIGHEST_DRAWER));
+        input.screen_rect = Some(all.with_max_y(HEIGHT + MARKS + STRIP + HIGHEST_DRAWER));
         // The picture with all letters starts small, and grows when it's needed.
         input.max_texture_side = Some(2048);
         self.context
@@ -400,6 +432,7 @@ impl View {
             ui.painter().rect_filled(row, 0, look.page);
             self.show_tabs(ui, tabs, shown, &mut orders);
             self.show_row(ui, row, shown, &mut orders);
+            let all = self.show_marks(ui, all, shown, &mut orders);
             let edge = Stroke::new(1.0, look.line);
             ui.painter().hline(all.x_range(), all.bottom() - 0.5, edge);
             self.show_line(ui, all, shown);
@@ -1036,7 +1069,7 @@ impl View {
     ) -> Option<Rect> {
         let is_marked = shown.is_marked.filter(|_| has_room(field))?;
         let name = if is_marked {
-            "Remove bookmark"
+            "Edit bookmark"
         } else {
             "Add bookmark"
         };
@@ -1054,6 +1087,110 @@ impl View {
             response.surrender_focus();
         }
         Some(response.rect)
+    }
+
+    /// Shows the bookmark bar below the rest. Returns where all of it is then.
+    fn show_marks(
+        &mut self,
+        ui: &mut Ui,
+        all: Rect,
+        shown: &Shown,
+        orders: &mut Vec<Order>,
+    ) -> Rect {
+        let Some(marks) = &shown.marks else {
+            self.marks = None;
+            return all;
+        };
+        let look = Look::of(ui);
+        let whole = all.with_max_y(all.bottom() + MARKS);
+        let row = whole.with_min_y(all.bottom());
+        ui.painter().rect_filled(row, 0, look.page);
+        // It's there at once if the browser starts with it.
+        let rest = if self.width == 0.0 { 1.0 } else { 0.0 };
+        let open = self.marks.get_or_insert(Tween::resting(rest));
+        let open = open.follow(ui, 1.0, motion::CHANGE);
+        let mut inner = ui.new_child(UiBuilder::new().id_salt("marks").max_rect(row));
+        inner.set_clip_rect(row);
+        let row = row.translate(vec2(0.0, (open - 1.0) * MARKS));
+        let ui = &mut inner;
+        let font = FontId::proportional(13.5);
+        if marks.is_empty() {
+            let hint = "The pages that you mark with the star show up here.";
+            let at = row.left_center() + vec2(16.0, -2.0);
+            ui.painter()
+                .text(at, Align2::LEFT_CENTER, hint, font, look.muted);
+            return whole;
+        }
+        let end = row.right() - 8.0;
+        let mut left = row.left() + 8.0;
+        for (number, mark) in marks.iter().enumerate() {
+            let name = look::readable(ui, &mark.name).into_owned();
+            let is_folder = mark.address.is_none();
+            let sign = if is_folder { 22.0 } else { 0.0 };
+            let galley = ui.painter().layout_no_wrap(name, font.clone(), look.text);
+            let words = galley.size().x.min(WIDEST_MARK);
+            let width = words + sign + 18.0;
+            let is_last = number + 1 == marks.len();
+            let more = if is_last { 0.0 } else { BUTTON };
+            if left + width + more > end {
+                let center = pos2(left + BUTTON / 2.0, row.center().y - 2.0);
+                let id = Id::unique("more bookmarks");
+                let more =
+                    small_sign_button(ui, id, center, 26.0, "More bookmarks", true, double_arrow);
+                if more.clicked() {
+                    more.surrender_focus();
+                    orders.push(Order::ShowOtherMarks(number, left as i32));
+                }
+                break;
+            }
+            let rect = Rect::from_min_size(pos2(left, row.top() + 2.0), vec2(width, 26.0));
+            let id = Id::unique(("mark", number));
+            let response = ui.interact(rect, id, Sense::click());
+            let hovered = f32::from(u8::from(response.hovered()));
+            let hovered = motion::follow(ui, id, hovered, motion::HOVER);
+            let ground = look.quiet_hovered.gamma_multiply(hovered);
+            ui.painter().rect_filled(rect, 7, ground);
+            if is_folder {
+                folder(
+                    ui.painter(),
+                    rect.left_center() + vec2(18.0, 0.0),
+                    look.muted,
+                );
+            }
+            let inside = rect.with_min_x(rect.left() + 9.0 + sign);
+            let inside = inside.with_max_x(inside.left() + words);
+            let at = pos2(inside.left(), rect.center().y - galley.size().y / 2.0);
+            let is_cut = galley.size().x > words;
+            ui.painter_at(inside).galley(at, galley, look.text);
+            if is_cut {
+                let ground = look.page.lerp_to_gamma(look.quiet_hovered, hovered);
+                fade_out(ui.painter(), inside, ground);
+            }
+            look::focus_ring(ui, rect.shrink(1.0), &response, 6);
+            response.widget_info(|| {
+                let role = if is_folder { Role::Button } else { Role::Link };
+                WidgetInfo::labeled(role, true, &mark.name)
+            });
+            let at = rect.left() as i32;
+            let behind = ui.input(|input| input.modifiers.command);
+            let is_clicked = response.clicked();
+            match &mark.address {
+                None if is_clicked => orders.push(Order::ShowFolder(mark.name.clone(), at)),
+                Some(address) if response.secondary_clicked() => {
+                    orders.push(Order::ShowMarkMenu(address.clone(), at));
+                }
+                Some(address) if response.middle_clicked() || is_clicked && behind => {
+                    orders.push(Order::OpenBehind(address.clone()));
+                }
+                Some(address) if is_clicked => orders.push(Order::Open(address.clone())),
+                _ => {}
+            }
+            if is_clicked {
+                response.surrender_focus();
+            }
+            left += width + 2.0;
+        }
+        whole
     }
 
     /// Returns where the lock is, if the page was encrypted.
@@ -1703,6 +1840,28 @@ fn forward(painter: &Painter, center: Pos2, ink: Color32) {
         ink,
         &[&[(-2.4, -5.2), (2.8, 0.0), (-2.4, 5.2)]],
     );
+}
+
+fn double_arrow(painter: &Painter, center: Pos2, ink: Color32) {
+    let lines: [&[_]; 2] = [
+        &[(-5.0, -4.0), (-1.0, 0.0), (-5.0, 4.0)],
+        &[(1.0, -4.0), (5.0, 0.0), (1.0, 4.0)],
+    ];
+    draw_lines(painter, center, ink, &lines);
+}
+
+fn folder(painter: &Painter, center: Pos2, ink: Color32) {
+    let line = [
+        (-6.0, 4.5),
+        (-6.0, -4.5),
+        (-1.5, -4.5),
+        (0.0, -2.5),
+        (6.0, -2.5),
+        (6.0, 4.5),
+        (-6.0, 4.5),
+        (-6.0, 3.8),
+    ];
+    draw_lines(painter, center, ink, &[&line]);
 }
 
 fn star(painter: &Painter, center: Pos2, ink: Color32, is_full: bool) {

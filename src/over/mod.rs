@@ -19,8 +19,8 @@ use crate::bar::raster::{Canvas, Textures};
 use crate::less_motion::wants_less_motion;
 pub use calendar::Calendar;
 pub use view::{
-    Answer, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row, Spot,
-    What, Wish,
+    Answer, Bookmark, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row,
+    Spot, What, Wish,
 };
 
 mod calendar;
@@ -199,6 +199,7 @@ impl Over {
             | What::Date(_)
             | What::Files(_)
             | What::Places(_)
+            | What::Bookmark(_)
             | What::Settings(_) => TIME_TO_SEE,
         };
         self.has_fields = what.has_fields();
@@ -229,6 +230,7 @@ impl Over {
             | What::Date(_)
             | What::Files(_)
             | What::Places(_)
+            | What::Bookmark(_)
             | What::Settings(_)
                 if !self.is_still =>
             {

@@ -12022,6 +12022,53 @@ fn pages_can_be_found_again() {
     });
 }
 
+/// The person puts a page in a folder, and opens it from the bookmark bar. The bar takes room from the
+/// page, which tells how much it has.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_bookmark_opens_from_its_folder_on_the_bar() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><script>SAY
+        const number = (Number(localStorage.count) || 0) + 1;
+        localStorage.count = number;
+        const usual = innerHeight;
+        onload = () => {
+            document.title = `opened ${number}`;
+            say("end");
+            onresize = () => document.title = `opened ${number}, ${usual - innerHeight} less`;
+        };
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("bookmark-bar", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |wanted: &str| {
+            let seen = titles.wait_for(|title| title.contains(wanted));
+            assert!(
+                seen.iter().any(|title| title.contains(wanted)),
+                "no {wanted} in {seen:?}"
+            );
+        };
+        let pause = || std::thread::sleep(Duration::from_millis(700));
+        type_keys(browser, &[]);
+        next("opened 1");
+        write(browser, CONTROL, "d");
+        pause();
+        // From the name to the folder.
+        write(browser, &[], "\twork\n");
+        pause();
+        write(browser, &[CONTROL[0], SHIFT[0]], "b");
+        next("opened 1, 34 less");
+        write(browser, CONTROL, "t");
+        pause();
+        click(browser, 40, 100);
+        pause();
+        click(browser, 60, 140);
+        next("opened 2");
+        write(browser, &[CONTROL[0], SHIFT[0]], "b");
+        next("opened 2, -34 less");
+    });
+}
+
 /// Pages that offer it become dark, with a background to go with the text. All others stay light.
 #[test]
 #[ignore = "opens a browser window"]

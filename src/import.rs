@@ -8,17 +8,23 @@ use std::path::Path;
 
 use url::Url;
 
+use crate::folders;
 use crate::places::Place;
 
 /// In bytes. The icons of the websites are in there too.
 const LARGEST: u64 = 128 * 1024 * 1024;
 /// An entity such as `&quot;` isn't longer.
 const LONGEST_ENTITY: usize = 10;
+/// How many folders can be inside each other. Deeper ones count as the last of these.
+const DEEPEST: usize = 50;
+/// Where bookmarks go that the other browser doesn't show on its bar.
+const OTHERS: &str = "Other bookmarks";
 
 /// What was in the file.
 #[derive(Debug, Default, PartialEq)]
 pub struct Found {
-    pub places: Vec<Place>,
+    /// Each with the name of its folder, or an empty one for the bar.
+    pub places: Vec<(Place, String)>,
     /// How many links lead to something that can't be a bookmark here, such as a script.
     pub others: usize,
 }
@@ -34,42 +40,86 @@ pub fn read(path: &Path, now: u64) -> io::Result<Found> {
 }
 
 fn find(html: &str, now: u64) -> Found {
-    let mut found = Found::default();
+    let mut found = Vec::new();
+    let mut others = 0;
+    // The folders that the next link is in. Each has the names of those around it, and none for the
+    // bar. Nothing is outside of all.
+    let mut open: Vec<Option<String>> = Vec::new();
+    let mut too_deep = 0;
+    let mut heading = None;
+    let mut has_bar = false;
     let mut rest = html;
     while let Some((_, tag)) = rest.split_once('<') {
-        rest = tag;
-        let Some(link) = tag.strip_prefix(['a', 'A']) else {
-            continue;
-        };
-        if !link.starts_with(|letter: char| letter.is_ascii_whitespace()) {
-            continue;
-        }
-        let (mut address, mut time) = (None, None);
-        rest = link;
-        while let Some((name, value, after)) = attribute(rest) {
-            rest = after;
-            if name.eq_ignore_ascii_case("href") {
-                address = Some(value);
-            } else if name.eq_ignore_ascii_case("add_date") {
-                time = value.parse().ok();
+        let end = tag.find(|letter: char| letter.is_ascii_whitespace() || "<>".contains(letter));
+        let (name, inside) = tag.split_at(end.unwrap_or(tag.len()));
+        rest = inside;
+        let around = open.last().cloned().flatten();
+        match &*name.to_ascii_lowercase() {
+            "dl" if open.len() == DEEPEST => too_deep += 1,
+            // The first one has no heading, and is no folder.
+            "dl" => open.push(heading.take().or(around)),
+            "/dl" if too_deep > 0 => too_deep -= 1,
+            "/dl" => {
+                open.pop();
             }
-        }
-        // The tags in a name are written as entities, so the next one ends it.
-        let title = rest.trim_start().strip_prefix('>').unwrap_or(rest);
-        let title = title.split('<').next().unwrap_or("");
-        let Some(address) = address else { continue };
-        let place = Url::parse(&decode(address)).ok().and_then(|address| {
-            let title: Vec<_> = title.split_whitespace().collect();
-            // Safari doesn't say when it was, and others can be wrong.
-            let time = time.unwrap_or(now).min(now);
-            Place::marked(&address, &decode(&title.join(" ")), time)
-        });
-        match place {
-            Some(place) => found.places.push(place),
-            None => found.others += 1,
+            "h3" => {
+                let mut is_bar = false;
+                while let Some((name, value, after)) = attribute(rest) {
+                    rest = after;
+                    is_bar |= name.eq_ignore_ascii_case("personal_toolbar_folder")
+                        && value.eq_ignore_ascii_case("true");
+                }
+                has_bar |= is_bar;
+                let name = text(rest);
+                heading = match around {
+                    _ if is_bar => Some(String::new()),
+                    around if name.is_empty() => around,
+                    Some(around) if !around.is_empty() => {
+                        Some(folders::name(&format!("{around} / {name}")))
+                    }
+                    _ => Some(folders::name(&name)),
+                };
+            }
+            "a" => {
+                let (mut address, mut time) = (None, None);
+                while let Some((name, value, after)) = attribute(rest) {
+                    rest = after;
+                    if name.eq_ignore_ascii_case("href") {
+                        address = Some(value);
+                    } else if name.eq_ignore_ascii_case("add_date") {
+                        time = value.parse().ok();
+                    }
+                }
+                let Some(address) = address else { continue };
+                let place = Url::parse(&decode(address)).ok().and_then(|address| {
+                    // Safari doesn't say when it was, and others can be wrong.
+                    let time = time.unwrap_or(now).min(now);
+                    Place::marked(&address, &text(rest), time)
+                });
+                match place {
+                    Some(place) => found.push((place, around)),
+                    None => others += 1,
+                }
+            }
+            _ => {}
         }
     }
-    found
+    let outside = if has_bar { OTHERS } else { "" };
+    let places = found.into_iter();
+    let places = places.map(|(place, folder)| (place, folder.unwrap_or_else(|| outside.into())));
+    Found {
+        places: places.collect(),
+        others,
+    }
+}
+
+/// What stands after a tag, whose attributes are read already. Tags in a name are written as entities,
+/// so the next one ends it.
+fn text(rest: &str) -> String {
+    let text = rest.trim_start().strip_prefix('>').unwrap_or(rest);
+    let text = text.split('<').next().unwrap_or("");
+    let words: Vec<_> = text.split_whitespace().collect();
+    decode(&words.join(" "))
 }
 
 /// The next name and value in a tag, and what comes after them. Nothing at its end.
@@ -161,7 +211,7 @@ mod tests {
     fn links(html: &str) -> Vec<(String, String, u64)> {
         let found = find(html, NOW).places.into_iter();
         found
-            .map(|place| (place.address, place.title, place.time))
+            .map(|(place, _)| (place.address, place.title, place.time))
             .collect()
     }
 
@@ -206,6 +256,67 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_keep_their_folders() {
+        let folders = |html: &str| {
+            let found = find(html, NOW).places.into_iter();
+            let found = found.map(|(place, folder)| format!("{} {folder}", place.title));
+            found.collect::<Vec<_>>()
+        };
+        let file = |bar: &str| {
+            let link = |name| format!("<DT><A HREF=\"https://{name}.example\">{name}</A>\n");
+            let folder = |name: &str, contents: &str| {
+                format!("<DT><H3 ADD_DATE=\"1\"{name}</H3>\n<DL><p>\n{contents}</DL><p>\n")
+            };
+            let work = folder(">R&amp;D", &link("c"));
+            let work = folder(">Work", &[link("b"), work, link("d")].concat());
+            let own = folder(bar, &[link("a"), work, link("e")].concat());
+            format!(
+                "<H1>All</H1><DL><p>\n{own}{}{}</DL><p>",
+                link("f"),
+                folder(">", &link("g"))
+            )
+        };
+        assert_eq!(
+            folders(&file(" PERSONAL_TOOLBAR_FOLDER=\"true\">Bar")),
+            [
+                "a ",
+                "b Work",
+                "c Work / R&D",
+                "d Work",
+                "e ",
+                "f Other bookmarks",
+                "g Other bookmarks"
+            ]
+        );
+        // Safari doesn't say which one is the bar.
+        assert_eq!(
+            folders(&file(">Bar"))[..6],
+            [
+                "a Bar",
+                "b Bar / Work",
+                "c Bar / Work / R&D",
+                "d Bar / Work",
+                "e Bar",
+                "f "
+            ]
+        );
+        let deep = "<h3>a</h3><dl>".repeat(DEEPEST + 9);
+        let link = "<a href=https://a.example>b</a>";
+        let html = [
+            &*deep,
+            link,
+            &"</dl>".repeat(10),
+            link,
+            &"</dl>".repeat(99),
+            link,
+        ]
+        .concat();
+        let found = folders(&html);
+        assert!(found[0].len() > found[1].len() || found[0].ends_with('…'));
+        assert_eq!(found[2], "b ");
+    }
+
+    #[test]
     fn a_file_with_mistakes_is_read_as_far_as_it_goes() {
         let one = |title, time| vec![link("https://a.example/", title, time)];
         for (html, expected) in [
@@ -241,7 +352,7 @@ mod tests {
     #[test]
     fn the_person_hears_what_came_of_it() {
         let found = |places, others| Found {
-            places: vec![Place::default(); places],
+            places: vec![Default::default(); places],
             others,
         };
         for (found, added, is_full, expected) in [

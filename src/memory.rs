@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::folders::Folders;
 use crate::keep::{Found, Keeper, Name};
-use crate::places::{self, Places, now};
+use crate::places::{self, Place, Places, now};
 use crate::settings::{Search, Settings};
 
 /// The longest time that something new isn't on the disk yet.
@@ -41,6 +42,7 @@ enum Disk {
 pub struct Memory {
     pub history: Places,
     pub bookmarks: Places,
+    pub folders: Folders,
     pub settings: Settings,
     /// Those on the disk. None if they're lost, and then these wait for the person to say whether
     /// there is a history, because they may have turned it off.
@@ -91,6 +93,7 @@ impl Memory {
         Self {
             history: Places::new(Name::History),
             bookmarks: Places::new(Name::Bookmarks),
+            folders: Folders::default(),
             settings: Settings::default(),
             kept_settings: Some(Settings::default()),
             changes: Vec::new(),
@@ -123,7 +126,7 @@ impl Memory {
             }
         };
         self.disk = Disk::Works;
-        let [history, bookmarks, tabs, settings] = found.pieces;
+        let [history, bookmarks, tabs, settings, folders] = found.pieces;
         self.kept_settings = match settings.last() {
             Some(settings) => Settings::read(settings),
             None => (!found.has_lost_settings).then(Settings::default),
@@ -141,6 +144,7 @@ impl Memory {
         }
         self.history.load(&history, now());
         self.bookmarks.load(&bookmarks, now());
+        self.folders.load(&folders);
         self.has_news = true;
         if self.has_forgotten {
             self.write_tabs();
@@ -208,6 +212,19 @@ impl Memory {
         self.has_news = true;
     }
 
+    /// Adds bookmarks from elsewhere, each with its folder. Returns how many are new.
+    pub fn add_bookmarks(&mut self, found: &[(Place, String)]) -> usize {
+        let mut count = 0;
+        for (place, folder) in found {
+            if self.bookmarks.add(place.clone()) {
+                self.folders.put(&place.address, folder);
+                count += 1;
+            }
+        }
+        self.has_news |= count > 0;
+        count
+    }
+
     pub fn set_tabs(&mut self, tabs: Session) {
         if self.tabs != tabs {
             self.tabs = tabs;
@@ -268,6 +285,9 @@ impl Memory {
     fn write(&mut self) {
         self.history.write(&self.keeper, now());
         self.bookmarks.write(&self.keeper, now());
+        if let Some(folders) = self.folders.write(&self.bookmarks) {
+            self.keeper.replace(Name::Folders, folders);
+        }
         let is_new = self.kept_settings.as_ref() != Some(&self.settings);
         if is_new && !self.has_lost_settings {
             self.kept_settings = Some(self.settings.clone());
@@ -379,6 +399,38 @@ mod tests {
         };
         assert_eq!(memory.settings, expected);
         assert_eq!(memory.history.list("").len(), 1);
+    }
+
+    #[test]
+    fn imported_bookmarks_come_back_with_their_folders() {
+        let folder = tempfile::tempdir().unwrap();
+        let bookmark = |name: &str, folder: &str| {
+            let url = Url::parse(&format!("https://{name}.test")).unwrap();
+            (Place::marked(&url, name, 5).unwrap(), folder.to_owned())
+        };
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        let found = [
+            bookmark("b", "Work"),
+            bookmark("a", "Work"),
+            bookmark("c", ""),
+        ];
+        assert_eq!(memory.add_bookmarks(&found), 3);
+        // The one that is here stays where it is.
+        assert_eq!(memory.add_bookmarks(&[bookmark("a", "Home")]), 0);
+        memory.finish(false);
+
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        let sorted = memory.folders.sort(&memory.bookmarks);
+        let titles = |places: &[&Place]| places.iter().map(|it| it.title.clone()).collect();
+        let work: Vec<String> = titles(&sorted.folders[0].1);
+        let others: Vec<String> = titles(&sorted.others);
+        assert_eq!(
+            (work, others),
+            (vec!["b".into(), "a".into()], vec!["c".into()])
+        );
+        assert_eq!(sorted.folders.len(), 1);
     }
 
     #[test]

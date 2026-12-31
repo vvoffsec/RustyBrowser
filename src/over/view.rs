@@ -11,6 +11,7 @@ use super::calendar::Calendar;
 use crate::bar::Order;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
+use crate::folders;
 use crate::settings::{Colors, Search, Settings, ZOOMS};
 use crate::versions::Version;
 
@@ -35,7 +36,24 @@ pub enum What {
     Date(Calendar),
     Files(Files),
     Places(Places),
+    Bookmark(Bookmark),
     Settings(Choices),
+}
+
+/// One bookmark, to change it.
+pub struct Bookmark {
+    /// As it's kept, and as it's shown.
+    pub address: String,
+    pub link: String,
+    pub is_new: bool,
+    pub name: String,
+    /// Empty if it's in none.
+    pub folder: String,
+    /// Those that there are.
+    pub folders: Vec<String>,
+    /// Why it doesn't last longer than the browser is open, if that's so.
+    pub warning: Option<String>,
+    pub beside: Rect,
 }
 
 /// Pages that the person was on, or has marked.
@@ -47,7 +65,7 @@ pub struct Places {
     pub warning: Option<String>,
     pub words: String,
     /// What the rows are for.
-    pub state: Option<(String, u64)>,
+    pub state: Option<(String, [u64; 2])>,
     /// Those with these words. `count` is how many there are, also if not all are listed.
     pub rows: Vec<Page>,
     pub count: usize,
@@ -55,6 +73,8 @@ pub struct Places {
     pub is_sure: bool,
     /// What came of the import.
     pub imported: Option<String>,
+    /// The bookmark bar is there.
+    pub has_bar: bool,
     pub beside: Rect,
 }
 
@@ -73,6 +93,8 @@ pub enum Wish {
     /// In a tab behind this one.
     OpenBehind(String),
     Remove(String),
+    /// Changes a bookmark.
+    Edit(String),
     /// Forgets the last hour, or everything.
     ForgetHour,
     ForgetAll,
@@ -194,7 +216,7 @@ impl What {
     pub fn has_fields(&self) -> bool {
         match self {
             Self::Question(question) => !question.fields.is_empty(),
-            Self::Places(_) => true,
+            Self::Places(_) | Self::Bookmark(_) => true,
             _ => false,
         }
     }
@@ -203,6 +225,8 @@ impl What {
     pub fn leave(&mut self) -> Answer {
         match self {
             Self::List(list) => list.close(),
+            // Nothing asks before it's lost.
+            Self::Bookmark(_) => Answer::Yes,
             _ => Answer::No,
         }
     }
@@ -581,7 +605,7 @@ impl Places {
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for page in &self.rows {
-                if let Some(wish) = page.show(ui) {
+                if let Some(wish) = page.show(ui, self.are_marked) {
                     answer = Some(Answer::Page(wish));
                 }
             }
@@ -600,7 +624,14 @@ impl Places {
                 look::small(ui, imported);
             }
             if !self.is_sure {
-                self.is_sure = look::link(ui, "Import from another browser").clicked();
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 20.0;
+                    self.is_sure = look::link(ui, "Import from another browser").clicked();
+                    let turn = if self.has_bar { "Hide" } else { "Show" };
+                    if look::link(ui, &format!("{turn} the bookmark bar")).clicked() {
+                        answer = Some(Answer::Do(Order::SwitchMarks));
+                    }
+                });
             } else {
                 look::small(
                     ui,
@@ -644,6 +675,68 @@ impl Places {
     }
 }
 
+impl Bookmark {
+    fn show(&mut self, ui: &mut Ui, ready: f32) -> Option<Answer> {
+        const MOST: usize = 8;
+        let title = if self.is_new {
+            "Bookmark added"
+        } else {
+            "Edit bookmark"
+        };
+        look::title(ui, title);
+        look::small(ui, &self.link);
+        ui.add_space(4.0);
+        if let Some(warning) = &self.warning {
+            look::note(ui, look::Tone::Warning, warning);
+        }
+        let name = look::text_field(ui, "Name", &mut self.name, &self.link);
+        if ui.memory(|memory| memory.focused().is_none()) {
+            name.request_focus();
+        }
+        look::text_field(ui, "Folder", &mut self.folder, "No folder");
+        let folder = folders::name(&self.folder);
+        let is_one = folder.is_empty() || self.folders.contains(&folder);
+        let start = folder.to_lowercase();
+        // While the person writes the name of one, only those that they may mean.
+        let fitting = |(_, name): &(usize, &String)| is_one || name.to_lowercase().contains(&start);
+        let all = self.folders.iter().enumerate().filter(fitting).take(MOST);
+        let width = ui.available_width() - 20.0;
+        let all = all.map(|(place, name)| (Some(place), shorten(ui, name.clone(), width)));
+        let all: Vec<_> = all.collect();
+        let mut all: Vec<_> = all.iter().map(|(place, name)| (*place, &**name)).collect();
+        if !all.is_empty() {
+            all.insert(0, (None, "No folder"));
+            let at = self.folders.iter().position(|name| *name == folder);
+            // One that isn't there yet is none of these.
+            let last = at.or((!folder.is_empty()).then_some(usize::MAX));
+            let mut chosen = last;
+            look::choice(ui, &mut chosen, &all);
+            if chosen != last {
+                self.folder = chosen.map_or(String::new(), |place| self.folders[place].clone());
+            }
+        }
+        ui.add_space(6.0);
+        let mut answer = None;
+        ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if look::button(ui, Kind::Main, "Done").clicked() {
+                answer = Some(Answer::Yes);
+            }
+            if look::button(ui, Kind::Quiet, "Remove").clicked() {
+                answer = Some(Answer::Do(Order::RemoveMark(self.address.clone())));
+            }
+        });
+        ui.input(|input| {
+            if input.key_pressed(Key::Escape) {
+                answer = Some(Answer::No);
+            } else if input.key_pressed(Key::Enter) && answer.is_none() {
+                answer = Some(Answer::Yes);
+            }
+        });
+        answer.filter(|_| ready >= 1.0)
+    }
+}
+
 impl Choices {
     fn show(&mut self, ui: &mut Ui, room: Rect, ready: f32) -> Option<Answer> {
         look::title(ui, "Settings");
@@ -669,6 +762,9 @@ impl Choices {
             part(ui, "At the start, show");
             let starts = [(false, "An empty tab"), (true, "The tabs from last time")];
             look::choice(ui, &mut now.brings_tabs_back, &starts);
+            look::divide(ui);
+
+            look::checkbox(ui, &mut now.shows_bookmarks, "Show the bookmark bar");
             look::divide(ui);
 
             look::checkbox(ui, &mut now.keeps_history, "Remember the pages that you open");
@@ -747,7 +843,8 @@ impl Choices {
 }
 
 impl Page {
-    fn show(&self, ui: &mut Ui) -> Option<Wish> {
+    /// A bookmark can be changed too.
+    fn show(&self, ui: &mut Ui, is_marked: bool) -> Option<Wish> {
         let look = Look::of(ui);
         let size = vec2(ui.available_width(), 50.0);
         let id = Id::unique(("page", &self.address));
@@ -763,7 +860,7 @@ impl Page {
         ui.painter().rect_filled(plate, 7, ground);
         look::focus_ring(ui, plate.shrink(2.0), &response, 5);
 
-        let inside = rect.with_max_x(rect.right() - 34.0);
+        let inside = rect.with_max_x(rect.right() - if is_marked { 62.0 } else { 34.0 });
         let title = if self.title.is_empty() {
             &self.link
         } else {
@@ -796,34 +893,47 @@ impl Page {
         let name = format!("{}, {}, {}", self.title, self.link, self.about);
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, &name));
-        let cross =
-            Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(26.0, 26.0));
-        let remove = ui.interact(cross, id.with("remove"), Sense::click());
-        remove.widget_info(|| {
-            let name = format!("Remove {}", self.link);
-            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name)
-        });
-        if hovered > 0.0 || remove.has_focus() {
-            let ink = if remove.contains_pointer() {
+        // A sign that comes with the mouse or the keyboard.
+        let is_pressed = |what: &str, away: f32, lines: &[&[[f32; 2]]]| {
+            let center = pos2(rect.right() - away, rect.center().y);
+            let place = Rect::from_center_size(center, vec2(26.0, 26.0));
+            let button = ui.interact(place, id.with(what), Sense::click());
+            button.widget_info(|| {
+                let name = format!("{what} {}", self.link);
+                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name)
+            });
+            let ink = if button.has_focus() {
                 look.text
+            } else if button.contains_pointer() {
+                look.text.gamma_multiply(hovered)
             } else {
-                look.muted
+                look.muted.gamma_multiply(hovered)
             };
-            let ink = if remove.has_focus() {
-                look.text
-            } else {
-                ink.gamma_multiply(hovered)
-            };
-            let at = |x: f32, y: f32| cross.center() + vec2(x, y);
-            let stroke = Stroke::new(1.5, ink);
-            ui.painter()
-                .line_segment([at(-4.0, -4.0), at(4.0, 4.0)], stroke);
-            ui.painter()
-                .line_segment([at(-4.0, 4.0), at(4.0, -4.0)], stroke);
-        }
-        look::focus_ring(ui, cross, &remove, 5);
+            for line in lines {
+                let line = line.iter().map(|[x, y]| center + vec2(*x, *y));
+                ui.painter().line(line.collect(), Stroke::new(1.5, ink));
+            }
+            look::focus_ring(ui, place, &button, 5);
+            button.clicked()
+        };
+        let pencil: [&[_]; 2] = [
+            &[
+                [-5.0, 5.0],
+                [-4.0, 1.5],
+                [3.0, -5.5],
+                [5.5, -3.0],
+                [-1.5, 4.0],
+                [-5.0, 5.0],
+            ],
+            &[[1.0, -3.5], [3.5, -1.0]],
+        ];
+        let cross: [&[_]; 2] = [&[[-4.0, -4.0], [4.0, 4.0]], &[[-4.0, 4.0], [4.0, -4.0]]];
+        let edits = is_marked && is_pressed("Edit", 40.0, &pencil);
+        let removes = is_pressed("Remove", 12.0, &cross);
         let behind = ui.input(|input| input.modifiers.command);
-        if remove.clicked() {
+        if edits {
+            Some(Wish::Edit(self.address.clone()))
+        } else if removes {
             Some(Wish::Remove(self.address.clone()))
         } else if response.middle_clicked() || response.clicked() && behind {
             Some(Wish::OpenBehind(self.address.clone()))
@@ -1115,6 +1225,12 @@ pub fn show(
                 let left = (places.beside.right() - width).max(room.left() + 8.0);
                 let top = pos2(left, places.beside.bottom());
                 boxed(ui, top, width, |ui| places.show(ui, room, ready))
+            }
+            What::Bookmark(bookmark) => {
+                let width = (room.width() - 16.0).clamp(200.0, 380.0);
+                let left = (bookmark.beside.right() - width).max(room.left() + 8.0);
+                let top = pos2(left, bookmark.beside.bottom());
+                boxed(ui, top, width, |ui| bookmark.show(ui, ready))
             }
             What::Settings(choices) => {
                 let width = (room.width() - 16.0).clamp(200.0, 460.0);

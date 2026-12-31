@@ -205,19 +205,28 @@ impl Places {
         }
     }
 
-    /// Adds bookmarks from elsewhere. Those that are here already stay as they are. Returns how many
-    /// are new.
-    pub fn add(&mut self, places: &[Place]) -> usize {
-        let count = self.all.len();
-        for place in places {
-            // Finding one among more takes too long while the person types.
-            if !self.is_full() && !self.all.contains_key(&place.address) {
-                self.changed.insert(place.address.clone());
-                self.all.insert(place.address.clone(), place.clone());
-            }
+    /// Adds a bookmark from elsewhere, and returns whether it's new. One that is here already stays as
+    /// it is.
+    pub fn add(&mut self, place: Place) -> bool {
+        // Finding one among more takes too long while the person types.
+        if self.is_full() || self.has_kept(&place.address) {
+            return false;
         }
+        self.changed.insert(place.address.clone());
+        self.all.insert(place.address.clone(), place);
         self.version += 1;
-        self.all.len() - count
+        true
+    }
+
+    /// The person calls it like this from now on. The page has no say in that.
+    pub fn rename(&mut self, address: &str, title: &str) {
+        let title: String = title.trim().chars().take(LONGEST_TITLE).collect();
+        let place = self.all.get_mut(address);
+        if let Some(place) = place.filter(|place| place.title != title) {
+            place.title = title;
+            self.changed.insert(address.into());
+            self.version += 1;
+        }
     }
 
     /// Whether there is no room for other bookmarks from elsewhere.
@@ -236,7 +245,20 @@ impl Places {
     }
 
     pub fn has(&self, address: &Url) -> bool {
-        to_keep(address).is_some_and(|address| self.all.contains_key(&address))
+        to_keep(address).is_some_and(|address| self.has_kept(&address))
+    }
+
+    /// The same for an address as it's kept.
+    pub fn has_kept(&self, address: &str) -> bool {
+        self.all.contains_key(address)
+    }
+
+    pub fn get(&self, address: &str) -> Option<&Place> {
+        self.all.get(address)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Place> {
+        self.all.values()
     }
 
     pub fn remove(&mut self, address: &str) {
@@ -245,12 +267,6 @@ impl Places {
             self.gone.insert(address.into());
         }
         self.version += 1;
-    }
-
-    pub fn remove_url(&mut self, address: &Url) {
-        if let Some(address) = to_keep(address) {
-            self.remove(&address);
-        }
     }
 
     /// Forgets all pages where the person was at or after this time. What they did before that on the
@@ -474,7 +490,7 @@ mod tests {
         ];
         let new = new.map(|address| marked(address, 5).unwrap());
         let version = bookmarks.version;
-        assert_eq!(bookmarks.add(&new), 1);
+        assert_eq!(new.map(|place| bookmarks.add(place)), [false, true, false]);
         assert_ne!(bookmarks.version, version);
         let titles: Vec<_> = bookmarks.list("").iter().map(|it| &*it.title).collect();
         assert_eq!(titles, ["Own", "New"]);
@@ -482,10 +498,17 @@ mod tests {
         assert_eq!(marked("javascript:a", 5), None);
 
         let many = (0..=MOST).map(|number| marked(&format!("https://c.example/{number}"), 5));
-        let many: Vec<_> = many.map(Option::unwrap).collect();
         assert!(!bookmarks.is_full());
-        assert_eq!(bookmarks.add(&many), MOST - 2);
+        let added = many.filter(|place| bookmarks.add(place.clone().unwrap()));
+        assert_eq!(added.count(), MOST - 2);
         assert!(bookmarks.is_full());
+
+        let version = bookmarks.version;
+        bookmarks.rename("https://b.example/", "New ");
+        assert_eq!(bookmarks.version, version);
+        bookmarks.rename("https://b.example/", "Newer");
+        assert_ne!(bookmarks.version, version);
+        assert_eq!(bookmarks.get("https://b.example/").unwrap().title, "Newer");
     }
 
     #[test]
