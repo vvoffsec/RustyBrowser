@@ -1023,10 +1023,10 @@ impl Browser {
             self.draw_soon();
         }
         if let Some(job) = &*self.printing.borrow() {
-            if now >= job.end {
+            if now >= job.next() {
                 self.waker.wake();
             }
-            return Some(job.end);
+            return Some(job.next());
         }
         let end = notice.as_ref().map(|(_, end)| *end);
         let mut tooltip = self.tooltip.borrow_mut();

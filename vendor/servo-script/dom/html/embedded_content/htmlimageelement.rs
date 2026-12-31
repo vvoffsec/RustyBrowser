@@ -75,6 +75,7 @@ use crate::event_loop::document_loader::{LoadBlocker, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
 use crate::fetch::network_listener::{self, FetchResponseListener, ResourceTimingListener};
+use crate::printing::is_printing;
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::MicrotaskRunnable;
 
@@ -668,7 +669,11 @@ impl HTMLImageElement {
         image_url: &ServoUrl,
     ) {
         // <https://html.spec.whatwg.org/multipage/#will-lazy-load-element-steps>
-        let is_lazy = self.owner_document().scripting_enabled() && self.Loading() == "lazy";
+        // On paper, nobody can scroll to them.
+        let document = self.owner_document();
+        let is_lazy = document.scripting_enabled() &&
+            self.Loading() == "lazy" &&
+            !is_printing(document.window().pipeline_id());
 
         match self.image_request.get() {
             ImageRequestPhase::Pending => {

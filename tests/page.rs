@@ -8559,14 +8559,19 @@ fn pdfs_open_in_a_page_of_their_own() {
 #[cfg(target_os = "linux")]
 fn pages_are_printed_with_their_styles_for_paper() {
     const KEY_P: u8 = 33;
-    let pages = &[(
-        "/",
-        "Content-Type: text/html",
-        r#"<style>
+    // Nobody has scrolled to it, and it takes a second.
+    const PICTURE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"
+        preserveAspectRatio="none"><rect width="1" height="1" fill="lime"/></svg>"#;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
             body { margin: 0; background: red }
             div { height: 100vh }
-            @media print { body { background: blue } div { height: 150vh } }
-        </style><div></div><script>SAY
+            img { position: absolute; top: 9000px; width: 100vw; height: 50vh }
+            @media print { body { background: blue } div { height: 150vh } img { top: 100vh } }
+        </style><div></div><img loading="lazy" src="/slow-picture"><script>SAY
         document.title = "sheets";
         // Only the browser's own page for PDFs may draw the sheets itself.
         self.pdfForPrint = { count: 3, show() {} };
@@ -8585,7 +8590,9 @@ fn pages_are_printed_with_their_styles_for_paper() {
             document.title = "long";
         };
         onkeydown = event => { if (event.key == "e") document.title = `seen: ${seen}`; };</script>"#,
-    )];
+        ),
+        ("/slow-picture", "Content-Type: image/svg+xml", PICTURE),
+    ];
     let (_, seen) = say_and_look("print", pages, |browser| {
         let folder = browser.2.join("downloads");
         let titles = Titles::new(browser);
@@ -8597,16 +8604,18 @@ fn pages_are_printed_with_their_styles_for_paper() {
         let pdf = std::fs::read(folder.join("sheets.pdf")).unwrap();
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/Count 2 "), "{}", &text[..300]);
-        let picture = pdf.windows(12).position(|it| it == b"/FlateDecode");
-        let start = pdf[picture.unwrap()..]
-            .windows(7)
-            .position(|it| it == b"stream\n");
-        let packed = &pdf[picture.unwrap() + start.unwrap() + 7..];
-        let mut dot = [0; 3];
-        flate2::read::ZlibDecoder::new(packed)
-            .read_exact(&mut dot)
-            .unwrap();
-        assert_eq!(dot, [0, 0, 255]);
+        let pictures = pdf.windows(12).enumerate();
+        let pictures = pictures.filter(|(_, it)| it == b"/FlateDecode");
+        let first_dots = pictures.map(|(picture, _)| {
+            let start = pdf[picture..].windows(7).position(|it| it == b"stream\n");
+            let mut dot = [0; 3];
+            flate2::read::ZlibDecoder::new(&pdf[picture + start.unwrap() + 7..])
+                .read_exact(&mut dot)
+                .unwrap();
+            dot
+        });
+        let first_dots: Vec<_> = first_dots.collect();
+        assert_eq!(first_dots, [[0, 0, 255], [0, 255, 0]]);
 
         click(browser, 300, 200);
         titles.wait_for(|title| title.contains("long"));

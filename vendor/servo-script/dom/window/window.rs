@@ -3858,6 +3858,7 @@ impl Window {
         self.set_viewport_details(self.viewport_details());
         self.pending_media_query_evaluation.set(true);
         if is_printing {
+            self.Document().load_lazy_images(cx);
             return;
         }
         if was_printing {

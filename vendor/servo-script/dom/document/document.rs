@@ -3879,6 +3879,18 @@ impl Document {
             .retain(|observer| *observer != intersection_observer)
     }
 
+    /// Loads the images now that wait to come near the view.
+    pub(crate) fn load_lazy_images(&self, cx: &mut JSContext) {
+        let images: Vec<_> = self
+            .upcast::<Node>()
+            .traverse_preorder(ShadowIncluding::Yes)
+            .filter_map(DomRoot::downcast::<HTMLImageElement>)
+            .collect();
+        for image in images {
+            image.resume_lazy_load(cx);
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#start-intersection-observing-a-lazy-loading-element>
     pub(crate) fn start_intersection_observing_a_lazy_loading_element(
         &self,

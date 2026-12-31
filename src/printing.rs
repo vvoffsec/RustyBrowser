@@ -36,6 +36,9 @@ const POINTS: f32 = 72.0;
 const MARGIN: f32 = 28.35;
 /// How long a page can take to get ready for one sheet.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// How long the first sheet waits for pictures that haven't loaded yet. One slow server doesn't stop
+/// the rest.
+const PATIENCE_FOR_PICTURES: Duration = Duration::from_secs(5);
 const MOST_SHEETS: usize = 300;
 /// How much memory the sheets may need, in bytes. Noise can't be packed, and has 26 MB on each.
 const MOST_BYTES: usize = 1_000_000_000;
@@ -129,7 +132,10 @@ pub enum State {
 pub struct Job {
     pub page: WebView,
     /// The page has to answer until then.
-    pub end: Instant,
+    end: Instant,
+    /// Until when to wait for pictures, and when to look again whether they are there.
+    pictures_end: Instant,
+    looks_again: Option<Instant>,
     title: String,
     paper: Paper,
     margin: f32,
@@ -160,6 +166,8 @@ impl Job {
         let job = Self {
             page,
             end: Instant::now() + PATIENCE,
+            pictures_end: Instant::now() + PATIENCE_FOR_PICTURES,
+            looks_again: None,
             title,
             paper,
             margin: MARGIN,
@@ -199,8 +207,20 @@ impl Job {
         PhysicalSize::new(dots(self.paper.width), dots(self.paper.height))
     }
 
+    /// When to call `go_on`, also if the page says nothing.
+    pub fn next(&self) -> Instant {
+        self.looks_again.unwrap_or(self.end)
+    }
+
     /// Goes on if the page has answered.
     pub fn go_on(&mut self) -> State {
+        if self
+            .looks_again
+            .take_if(|at| Instant::now() >= *at)
+            .is_some()
+        {
+            self.look();
+        }
         let Some(news) = self.news.take() else {
             return if Instant::now() < self.end {
                 State::Working
@@ -227,10 +247,15 @@ impl Job {
                 State::Working
             }
             (Step::Look, News::Numbers(numbers)) => {
-                let [room, at, width, height] = numbers[..] else {
+                let [room, at, width, height, missing] = numbers[..] else {
                     return State::Failed(NO_ANSWER);
                 };
-                self.see(room, at, width, height);
+                let now = Instant::now();
+                if missing > 0.0 && self.sheets.is_empty() && now < self.pictures_end {
+                    self.looks_again = Some(now + Duration::from_millis(100));
+                } else {
+                    self.see(room, at, width, height);
+                }
                 State::Working
             }
             (
@@ -261,7 +286,8 @@ impl Job {
             "(() => {{
                 if (Math.abs(innerWidth - {room}) < 1.5) {go};
                 const page = document.scrollingElement ?? document.documentElement;
-                return [innerWidth, scrollY, page.scrollWidth, page.scrollHeight];
+                const missing = [...document.querySelectorAll('img')].filter(it => !it.complete);
+                return [innerWidth, scrollY, page.scrollWidth, page.scrollHeight, missing.length];
             }})()"
         ));
     }
