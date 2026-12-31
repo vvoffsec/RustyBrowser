@@ -3464,6 +3464,7 @@ fn answer_for_site(
 /// Each page has a path, headers and a body. `OWN` stands for the origin of the first one, `NEAR`
 /// for another origin of the same site, and `FAR` for another site. All of them have all pages.
 /// Pages with `slow` in their path take a second. Who asks for a path with `early` in it is said too.
+/// So is what `Accept` says for a path with `accepts` in it.
 /// The first request for a path with `fails-at-first` in it gets no answer.
 /// What comes after `PAUSE` in a page arrives later.
 fn visit(name: &str, pages: &'static [(&str, &str, &str)]) -> Vec<String> {
@@ -3511,6 +3512,9 @@ fn say_and_look<T>(
                 let from = header("referer").map(|page| page.splitn(4, '/').nth(3).unwrap());
                 let from = from.unwrap_or("nowhere");
                 let _ = sender.send(format!("{} from {from}", &path[1..]));
+            }
+            if path.contains("accepts") {
+                let _ = sender.send(header("accept").unwrap_or("anything").to_owned());
             }
             if path.contains("slow") {
                 let seconds = if path.contains("slower") { 4 } else { 1 };
@@ -6333,6 +6337,45 @@ fn a_script_still_runs_if_its_early_load_fails() {
     ];
     let early = "fails-at-first-early.js from ";
     assert_eq!(say_in_order("early-fails", pages), [early, early, "ran"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn webp_pictures_are_asked_for_and_shown() {
+    // Lossy, lossless, moving, and cut off.
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><body><script>SAY
+const pictures = [
+    "UklGRkAAAABXRUJQVlA4IDQAAAAQAwCdASoUAAoAPtFUo0uoJKMhsAgBABoJQBdl0AAQNgAA/uuOX6+ZZwv5/jebzWrKWgAA",
+    "UklGRhwAAABXRUJQVlA4TA8AAAAvE0ACEAdQwIgCBiKi/wEA",
+    "UklGRoQAAABXRUJQVlA4WAoAAAACAAAAEwAACQAAQU5JTQYAAAAAAAAAAABBTk1GKAAAAAAAAAAAABMAAAkAAGQAAAJWUDhMDwAAAC8TQAIAB1DAiP4HIqL/AQBBTk1GKAAAAAAAAAAAABMAAAkAAGQAAABWUDhMDwAAAC8TQAIABxDR//4HIqL/AQA=",
+    "UklGRkAAAABXRUJQVlA4IDQAAAAQAwCdASoUAAoAPtFUo0uoJKMh",
+];
+const show = address => new Promise(done => {
+    const picture = new Image();
+    picture.onload = () => done(picture.naturalWidth + "x" + picture.naturalHeight);
+    picture.onerror = () => done("broken");
+    picture.src = address;
+    document.body.append(picture);
+});
+(async () => {
+    const seen = [];
+    for (const picture of pictures) seen.push(await show("data:image/webp;base64," + picture));
+    await show("/accepts-what.webp");
+    say(seen.join("-"));
+    say("end");
+})();
+</script>"#,
+    )];
+    assert_eq!(
+        say_in_order("webp", pages),
+        [
+            "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+            "20x10-20x10-20x10-broken"
+        ]
+    );
 }
 
 #[test]

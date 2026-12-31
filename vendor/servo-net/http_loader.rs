@@ -204,7 +204,10 @@ pub(crate) fn set_default_accept(request: &mut Request) {
                 DOCUMENT_ACCEPT_HEADER_VALUE
             },
             Destination::Image => {
-                HeaderValue::from_static("image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5")
+                HeaderValue::from_static(
+                    // Many servers only send the smaller WebP pictures if this names them.
+                    "image/webp,image/png,image/svg+xml,image/*;q=0.8,*/*;q=0.5",
+                )
             },
             Destination::Json => HeaderValue::from_static("application/json,*/*;q=0.5"),
             Destination::Style => HeaderValue::from_static("text/css,*/*;q=0.1"),
