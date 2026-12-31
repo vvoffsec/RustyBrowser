@@ -5574,6 +5574,33 @@ fn a_polygon_clips_an_element() {
     );
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+fn a_button_can_be_as_narrow_as_its_longest_word() {
+    let said = say_in_order(
+        "narrow-button",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<div style="width: 1px">
+                <button style="display: flex; font: inherit; padding: 0; border: 0; white-space: normal">
+                    <span style="flex-shrink: 10; min-width: 50px">Shop by category</span>
+                    <i style="width: 12px; height: 12px"></i>
+                </button>
+                <u>category</u>
+            </div><script>SAY
+            onload = () => {
+                const width = (name) =>
+                    document.querySelector(name).getBoundingClientRect().width;
+                const word = Math.max(50, width("u"));
+                say(Math.abs(width("button") - word - 12) < 1);
+                say("end");
+            };</script>"#,
+        )],
+    );
+    assert_eq!(said, ["true"]);
+}
+
 /// Some pages of Apple log an element that contains itself, and then try a selector that isn't valid.
 #[test]
 #[ignore = "opens a browser window"]
