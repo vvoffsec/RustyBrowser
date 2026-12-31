@@ -2,7 +2,7 @@
 //! closed, and the logins. See `vault/docs/vault.md`.
 
 use std::mem::take;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,6 +37,10 @@ const SPACE_FOR_LENGTHS: usize = 16;
 /// Sends a message to the vault and waits for the answer. Nothing comes back if the vault is gone.
 type Line = Box<dyn FnMut(&[u8]) -> Option<Zeroizing<Vec<u8>>> + Send>;
 
+/// Brings a question that the vault has asked back to the front. Works while somebody waits for an
+/// answer, because the vault doesn't send one for this.
+type Raise = Arc<dyn Fn() + Send + Sync>;
+
 /// There is one for as long as the browser runs, whether its program is there or not.
 pub struct Vault {
     state: Mutex<State>,
@@ -46,6 +50,7 @@ pub struct Vault {
 struct State {
     /// Whoever talks to the vault takes this out, because it carries one request at a time.
     line: Option<Line>,
+    raise: Option<Raise>,
     /// It didn't start or has ended. It isn't started again.
     is_gone: bool,
     /// Whether the person can still be asked to open the sign-ins, so that new ones can be saved.
@@ -79,7 +84,10 @@ pub fn start() -> &'static Vault {
     sign_ins::keep_in(Arc::new(vault));
     thread::spawn(move || {
         match open_line() {
-            Ok(line) => turn.line = Some(line),
+            Ok((line, raise)) => {
+                turn.line = Some(line);
+                vault.state().raise = Some(raise);
+            }
             Err(error) => return log(&format!("The vault didn't start: {error}")),
         }
         drop(turn);
@@ -92,15 +100,26 @@ pub fn start() -> &'static Vault {
 }
 
 /// Only takes the program from the browser's own folder, so that no other one can come first.
-fn open_line() -> rustybrowser_vault::Result<Line> {
+fn open_line() -> rustybrowser_vault::Result<(Line, Raise)> {
     let program = format!("rustybrowser-vault{}", std::env::consts::EXE_SUFFIX);
-    let vault = launch::start(&std::env::current_exe()?.with_file_name(program))?;
-    Ok(Box::new(move |message| {
+    let vault = Arc::new(launch::start(
+        &std::env::current_exe()?.with_file_name(program),
+    )?);
+    // The program ends with the line.
+    let raised = Arc::downgrade(&vault);
+    let raise = move || {
+        let message = encode(&Request::Raise).ok();
+        if let (Some(vault), Some(message)) = (Weak::upgrade(&raised), message) {
+            let _ = vault.connection.send(&message);
+        }
+    };
+    let line = move |message: &[u8]| {
         // All of it moves in here, not only the connection. Otherwise the program ends right away.
         let vault = &vault;
         vault.connection.send(message).ok()?;
         vault.connection.receive().ok()?
-    }))
+    };
+    Ok((Box::new(line), Arc::new(raise)))
 }
 
 impl Vault {
@@ -109,6 +128,7 @@ impl Vault {
         let vault = Box::leak(Box::new(Self {
             state: Mutex::new(State {
                 line: None,
+                raise: None,
                 is_gone: false,
                 may_ask_to_save: true,
                 is_closing: false,
@@ -273,10 +293,21 @@ impl Vault {
         thread::spawn(move || drop(self.turn_after(true)));
     }
 
-    /// Brings the vault's own window to the front. If it has asked the person something, that
-    /// window is there already.
+    /// Brings the vault's own window to the front, with the question that it has asked, if there is one.
     pub fn show_window(&'static self) {
-        thread::spawn(move || self.turn()?.ask(&Request::ShowWindow));
+        if self.is_asking() {
+            self.raise_question();
+        } else {
+            thread::spawn(move || self.turn()?.ask(&Request::ShowWindow));
+        }
+    }
+
+    /// Does nothing if the vault hasn't asked anything.
+    pub fn raise_question(&self) {
+        let state = self.state();
+        if let Some(raise) = state.raise.clone().filter(|_| state.is_asking) {
+            thread::spawn(move || raise());
+        }
     }
 }
 

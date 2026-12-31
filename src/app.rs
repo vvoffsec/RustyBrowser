@@ -1198,7 +1198,8 @@ impl Browser {
         self.draw_soon();
     }
 
-    /// Without this, nobody would know why the pages do nothing. The vault's window can be behind this one.
+    /// Without this, nobody would know why the pages do nothing. The vault's window can be behind this
+    /// one, and some systems don't let it come to the front.
     fn say_vault_asks(&self) {
         let passkeys = self.passkeys.borrow();
         let about = passkeys
@@ -3147,6 +3148,7 @@ impl Browser {
                 let front = self.page().map(|page| page.id());
                 if is_down && !self.is_asked() && self.is_page_held() {
                     self.say_vault_asks();
+                    self.vault.raise_question();
                 }
                 if self.is_asked()
                     || self.is_page_held()

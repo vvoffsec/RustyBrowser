@@ -337,6 +337,8 @@ fn a_page_makes_passkeys_and_signs_in_with_them() {
 
     // The page notices nothing of what the person does until it has its answer, and its own question
     // has to wait as well. So it can't tell whether the vault asks now.
+    let was_raised = || !computer.files_with("raised").is_empty();
+    assert!(!was_raised());
     for has_passkey in [true, false] {
         if has_passkey {
             computer.person_is_away();
@@ -367,6 +369,7 @@ fn a_page_makes_passkeys_and_signs_in_with_them() {
         if has_passkey {
             enter();
             assert!(seen.recv_timeout(Duration::from_secs(1)).is_err());
+            assert!(was_raised(), "a click didn't bring the question back");
             computer.person_knows(PASSWORD);
         }
         let noticed = repeat_until(|pause| {

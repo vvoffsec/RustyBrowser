@@ -186,6 +186,7 @@ mod tests {
         assert!(folders.write(&bookmarks).unwrap().len() < kept.len());
         bookmarks.add(Place {
             address: "c".into(),
+            time: 2,
             ..Place::default()
         });
 

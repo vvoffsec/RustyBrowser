@@ -23,6 +23,10 @@ impl MadeUpVault {
         let (vault, mut turn) = Vault::new();
         let (to_vault, requests) = channel();
         let (answers, from_vault) = channel();
+        let raises = to_vault.clone();
+        vault.state().raise = Some(Arc::new(move || {
+            let _ = raises.send(encode(&Request::Raise).unwrap().to_vec());
+        }));
         turn.line = Some(Box::new(move |message| {
             to_vault.send(message.to_vec()).ok()?;
             from_vault.recv().ok().map(Zeroizing::new)
@@ -591,6 +595,26 @@ fn the_window_comes_when_the_vault_is_free() {
     other_end.says(&status(false, false).1);
     other_end.plays(&[(Request::ShowWindow, Answer::Done)]);
     assert_eq!(page.join().unwrap(), "nothing");
+}
+
+#[test]
+fn an_open_question_comes_back_to_the_front() {
+    let (vault, other_end) = MadeUpVault::start();
+    let page = loading(vault, "example.com");
+    other_end.gets(&Request::Status);
+    vault.raise_question();
+    other_end.says(&status(true, false).1);
+    other_end.plays(&[(might("example.com"), YES)]);
+    other_end.gets(&load("example.com"));
+    for raise in [Vault::show_window, |vault: &'static Vault| {
+        vault.raise_question()
+    }] {
+        raise(vault);
+        other_end.gets(&Request::Raise);
+    }
+    other_end.says(&Answer::SignIn(None));
+    assert_eq!(page.join().unwrap(), "nothing");
+    other_end.got_nothing_else();
 }
 
 #[test]
