@@ -801,11 +801,11 @@ fn lines_for(
     can_go_forward: bool,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
-    let groups = [0..4, 4..7, 7..11, 11..16];
+    let groups = [0..5, 5..8, 8..12, 12..17];
     let is_editable = offers(Action::Page(ContextMenuAction::Paste));
     for (number, group) in groups.into_iter().enumerate() {
         // Whoever points at something wants to do something with it.
-        if number == 3 && !lines.is_empty() && !matches!(lines[..], [Line::Choice { key: 10, .. }])
+        if number == 3 && !lines.is_empty() && !matches!(lines[..], [Line::Choice { key: 11, .. }])
         {
             break;
         }
@@ -961,6 +961,7 @@ mod tests {
             texts(&[OpenLinkInNewWebView, CopyLink, Copy, SelectAll], true),
             [
                 "Open link in new tab",
+                "Open link in new window",
                 "Open link in private window",
                 "Save link",
                 "Copy link address",

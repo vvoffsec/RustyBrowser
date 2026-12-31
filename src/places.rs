@@ -26,8 +26,9 @@ pub const LONGEST_TITLE: usize = 200;
 const MOST_PIECES: usize = 1_000;
 /// The same for what the pieces after the first one have together.
 const MOST_BYTES: usize = 32 * 1024 * 1024;
-/// Whoever comes back to a page before that has never left it, in seconds.
-const SHORTEST: u64 = 60;
+/// Whoever comes back to a page before that has never left it, in seconds. A page can change its address
+/// each time that the person does something.
+const SHORTEST: u64 = 30 * 60;
 /// How many pages of one site are suggested, apart from those that the person has chosen before.
 const SUGGESTED_OF_ONE: usize = 3;
 
@@ -360,6 +361,16 @@ impl Places {
         }
     }
 
+    /// The first page of the website that this one is from, with its title if it's known.
+    fn first_page(&self, place: &Place) -> Option<Place> {
+        let address = String::from(Url::parse(&place.address).ok()?.join("/").ok()?);
+        let known = self.all.get(&address).cloned();
+        Some(known.unwrap_or(Place {
+            address,
+            ..Place::default()
+        }))
+    }
+
     /// Those with all of these words, the last one first.
     pub fn list(&self, text: &str) -> Vec<&Place> {
         let words = words(text);
@@ -381,33 +392,43 @@ pub fn site(address: &str) -> String {
     Address::of(&url).site
 }
 
-/// The websites that the person opens most, each with the page that they open most there. Those in
-/// `without` are left out.
-pub fn most_visited<'a>(
-    history: &'a Places,
+/// The websites that the person opens most. Those in `without` are left out. Which page of one it is
+/// matters, because a link on any website could have led there. So it's one whose address the person has
+/// typed or picked, or else the first page of the website.
+pub fn most_visited(
+    history: &Places,
     without: &BTreeSet<String>,
     most: usize,
     now: u64,
-) -> Vec<&'a Place> {
+) -> Vec<Place> {
     /// The rest can't change much, and it takes a while to find out which site each one is from.
     const LOOKED_AT: usize = 500;
+    // Those with the same weight need a fixed order.
+    let order = |place: &&Place| (Reverse(place.weight(now)), place.address.len());
+    let mut servers = HashMap::<&str, (&Place, Option<&Place>)>::new();
     let is_site = |place: &&Place| place.visits > 0 && place.address.starts_with("http");
-    let mut all: Vec<_> = (history.all.values().filter(is_site))
-        .map(|place| (Reverse(place.weight(now)), place.address.len(), place))
-        .collect();
-    all.sort_unstable_by_key(|(weight, length, place)| (*weight, *length, &place.address));
-    let mut sites = Vec::<(String, u64, &Place)>::new();
-    for (Reverse(weight), _, place) in all.into_iter().take(LOOKED_AT) {
-        let site = place.site();
-        match sites.iter_mut().find(|(other, ..)| *other == site) {
-            Some((_, sum, _)) => *sum += weight,
-            None if without.contains(&site) => {}
-            None => sites.push((site, weight, place)),
+    for place in history.all.values().filter(is_site) {
+        let comes_first =
+            |other: &Place| (order(&place), &place.address) < (order(&other), &other.address);
+        // One page can have any number of addresses, so they don't add up.
+        let (first, chosen) = servers.entry(place.server()).or_insert((place, None));
+        if comes_first(first) {
+            *first = place;
+        }
+        // What the person has searched for has a question mark.
+        let is_chosen = place.is_typed && !place.address.contains('?');
+        if is_chosen && chosen.is_none_or(comes_first) {
+            *chosen = Some(place);
         }
     }
-    // Those with the same weight stay in their order.
-    sites.sort_by_key(|(_, sum, _)| Reverse(*sum));
-    sites.into_iter().take(most).map(|(.., it)| it).collect()
+    let mut servers: Vec<_> = servers.into_values().collect();
+    servers.sort_unstable_by_key(|(first, _)| (order(first), &first.address));
+    let mut sites = without.clone();
+    let servers = servers.into_iter().take(LOOKED_AT);
+    let new = servers.filter(|(first, _)| sites.insert(first.site()));
+    new.filter_map(|(first, chosen)| chosen.cloned().or_else(|| history.first_page(first)))
+        .take(most)
+        .collect()
 }
 
 /// What the person may want to open when they've typed this, and whether it's marked.
@@ -542,35 +563,48 @@ mod tests {
     fn each_website_counts_once_at_the_start() {
         const NOW: u64 = 100 * DAY;
         let mut history = Places::new(Name::History);
-        let mut visit = |address: &str, times: u64, day: u64| {
-            for time in 1..=times {
+        let mut visit = |address: &str, times: u64, day: u64, cause| {
+            for time in (1..=times).rev() {
                 let time = (100 - day) * DAY - time * 2 * SHORTEST;
-                history.visit(&Url::parse(address).unwrap(), "", time, Cause::Person);
+                history.visit(&url(address), "A title", time, cause);
             }
         };
-        visit("https://news.example/", 3, 1);
-        visit("https://news.example/one", 1, 1);
-        visit("https://www.news.example/two", 1, 1);
-        visit("https://shop.example/basket", 4, 1);
-        visit("https://old.example/", 20, 60);
-        visit("https://gone.example/", 9, 1);
-        visit("file:///home/list.html", 9, 1);
-        history.visit(
-            &Url::parse("https://alone.example/").unwrap(),
-            "",
-            NOW,
-            Cause::Page,
+        visit("https://news.example/", 5, 1, Cause::Person);
+        visit("https://news.example/one", 1, 1, Cause::Person);
+        visit("https://shop.example/basket", 4, 1, Cause::Address);
+        visit("https://shop.example/basket?of=other", 6, 1, Cause::Person);
+        visit("https://old.example/", 20, 60, Cause::Person);
+        visit("https://gone.example/", 9, 1, Cause::Person);
+        visit("file:///home/list.html", 9, 1, Cause::Person);
+        visit("https://alone.example/", 9, 1, Cause::Page);
+        // Another website has led there.
+        visit(
+            "https://bank.example:444/give?to=other",
+            3,
+            1,
+            Cause::Person,
         );
+        // They are all from one visit.
+        for number in 0..600 {
+            let address = format!("https://a.example/{number}");
+            visit(&address, 1, 0, Cause::Person);
+        }
+        visit("https://find.example/?q=secret", 1, 5, Cause::Address);
         let without = ["gone.example".to_owned()].into();
         let of = |most| {
             let found = most_visited(&history, &without, most, NOW);
-            found.iter().map(|it| &*it.address).collect::<Vec<_>>()
+            let found = found.into_iter().map(|it| (it.address, it.title));
+            found.collect::<Vec<_>>()
         };
         let all = [
-            "https://news.example/",
-            "https://shop.example/basket",
-            "https://old.example/",
+            ("https://shop.example/basket", "A title"),
+            ("https://news.example/", "A title"),
+            ("https://bank.example:444/", ""),
+            ("https://old.example/", "A title"),
+            ("https://a.example/", ""),
+            ("https://find.example/", ""),
         ];
+        let all = all.map(|(address, title)| (address.to_owned(), title.to_owned()));
         assert_eq!(of(8), all);
         assert_eq!(of(2), all[..2]);
     }

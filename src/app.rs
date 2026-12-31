@@ -1717,11 +1717,11 @@ impl Browser {
         tab.empty();
         if opener.is_some() && tabs.close(number) && is_front {
             tabs.show(opener.unwrap_or_default());
-            // The page chose this moment, and the next click may have been meant for it.
-            self.keep_calm();
         }
         drop(tabs);
         if is_front {
+            // The page chose this moment, and the next click may have been meant for it.
+            self.keep_calm();
             self.show_front();
         }
         self.is_changed.set(true);
@@ -3432,12 +3432,14 @@ impl Browser {
             memory.folders.sort(&memory.bookmarks)
         };
         let in_folders = sorted.folders.into_iter().flat_map(|(_, places)| places);
-        let marked = sorted.others.into_iter().chain(in_folders).take(MOST);
-        let marked: Vec<_> = marked.map(page).collect();
+        let mut marked: Vec<_> = sorted.others.into_iter().chain(in_folders).collect();
+        // Those from a file never take the place of the person's own.
+        marked.sort_by_key(|place| place.visits == 0);
+        let marked: Vec<_> = marked.into_iter().take(MOST).map(page).collect();
         let is_empty = visited.is_empty() && marked.is_empty();
         let has_hint = is_empty && memory.is_ready() && settings.shows_most_visited;
         over::Start {
-            visited: visited.into_iter().map(page).collect(),
+            visited: visited.iter().map(page).collect(),
             marked,
             hint: (has_hint && settings.keeps_history).then_some(EMPTY_START),
             gets_keyboard: false,
