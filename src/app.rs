@@ -1370,6 +1370,11 @@ impl Browser {
             #[cfg(feature = "test-updates")]
             self.update();
         }
+        // Otherwise the next page could look like the whole browser.
+        let page = self.page();
+        if !page.is_some_and(|page| questions::is_filling(page.id())) {
+            self.leave_full_screen();
+        }
         self.look_for_files();
         if self.pace.is_due() {
             if self.moves.take() {
@@ -1636,7 +1641,7 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_fullscreen_state_changed(&self, page: WebView, is_full: bool) {
-        let is_asked = !is_full || questions::take_filling(page.id());
+        let is_asked = !is_full || questions::is_filling(page.id());
         if self.page().as_ref() != Some(&page) || self.shown_question() || !is_asked {
             if is_full {
                 page.exit_fullscreen();

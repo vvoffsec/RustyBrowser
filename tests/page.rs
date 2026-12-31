@@ -8526,6 +8526,41 @@ if (location.pathname === "/") onload = () => setTimeout(() => {
     }
 }
 
+/// It could look like the whole browser, with any address in it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_next_page_does_not_keep_the_whole_screen() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>first</title><body style="height: 100vh"><script>SAY
+        document.title = `small ${innerHeight}`;
+        onclick = () => document.documentElement.requestFullscreen();
+        onresize = () => {
+            document.title = `large ${innerHeight}`;
+            setTimeout(() => location = "FAR/other", 500);
+        };
+        say("end");</script>"#;
+    let other = "<script>const tell = () => document.title = `other ${innerHeight}`;
+        onresize = tell; tell();</script>";
+    let pages = vec![("/", html, first), ("/other", html, other)];
+    say_and_look("screen-next", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let height = |name: &str| {
+            let seen = titles.wait_for(|title| title.contains(name));
+            let title = seen.last().expect("no title");
+            let number = title.split(name).nth(1);
+            let number = number.and_then(|rest| rest.split(' ').next()?.parse::<u32>().ok());
+            number.unwrap_or_else(|| panic!("no {name}: {seen:?}"))
+        };
+        let small = height("small ");
+        click(browser, 300, 300);
+        assert!(height("large ") > small);
+        let other = titles.wait_for(|title| title.contains(&format!("other {small}")));
+        let last = other.last().expect("no other page");
+        assert!(last.contains(&format!("other {small}")), "{other:?}");
+    });
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]

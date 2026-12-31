@@ -67,17 +67,23 @@ pub fn is_shown(tab: WebViewId, asker: &Asker) -> bool {
     questions().shown.get(&tab) == Some(&asker.main_page)
 }
 
-/// Whether the page that is shown in this tab has asked for the whole screen.
-pub fn take_filling(tab: WebViewId) -> bool {
-    questions().filling.remove(&tab)
+/// Whether the page that is shown in this tab wants the whole screen. The next page has to ask
+/// again, and the one before may never say that it's over.
+pub fn is_filling(tab: WebViewId) -> bool {
+    questions().filling.contains(&tab)
 }
 
 pub(crate) fn ask(id: EmbedderControlId, asker: Asker) {
     questions().asked.push((id, asker));
 }
 
-pub(crate) fn fill(tab: WebViewId) {
-    questions().filling.insert(tab);
+pub(crate) fn fill(tab: WebViewId, is_full: bool) {
+    let filling = &mut questions().filling;
+    if is_full {
+        filling.insert(tab);
+    } else {
+        filling.remove(&tab);
+    }
 }
 
 /// The tab shows this page now, or none any more. Returns the page before it if that's another one,
@@ -126,7 +132,8 @@ mod tests {
         for number in 0..2 {
             ask(id(number), asker.clone());
         }
-        fill(tab);
+        fill(tab, true);
+        assert!(is_filling(tab));
         let taken = take_asker(id(0)).unwrap();
         assert!(is_shown(tab, &taken));
         assert!(take_asker(id(0)).is_none());
@@ -134,7 +141,7 @@ mod tests {
         assert_eq!(show(tab, Some(next_page)), Some(TEST_PIPELINE_ID));
         assert!(!is_shown(tab, &taken));
         assert!(take_asker(id(1)).is_none());
-        assert!(!take_filling(tab));
+        assert!(!is_filling(tab));
         assert_eq!(show(tab, None), Some(next_page));
     }
 }

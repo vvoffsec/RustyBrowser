@@ -409,7 +409,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                         | SimpleDialogRequest::Confirm { id, .. }
                         | SimpleDialogRequest::Prompt { id, .. },
                     ) => self.note_asker(*id),
-                    EmbedderMsg::NotifyFullscreenStateChanged(tab, true) => questions::fill(*tab),
+                    EmbedderMsg::NotifyFullscreenStateChanged(tab, is_full) => {
+                        questions::fill(*tab, *is_full);
+                    },
                     _ => {}
                 }
                 return self.embedder_proxy.send(message);
