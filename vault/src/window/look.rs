@@ -407,6 +407,11 @@ fn button_with(ui: &mut Ui, kind: Kind, text: &str, width: Option<f32>) -> Respo
     response
 }
 
+/// The last field for secrets that had the keyboard. It says so itself, also while another window is
+/// in front.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct LastField(pub egui::Id);
+
 /// Whether the Tab key was pressed while nothing had the keyboard. The view says so in each pass.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct IsFirstTab(pub bool);

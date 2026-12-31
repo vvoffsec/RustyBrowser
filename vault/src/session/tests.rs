@@ -2106,6 +2106,35 @@ fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &Orders) + Sen
 
 #[cfg(unix)]
 #[test]
+fn an_open_question_ends_with_the_browser() {
+    serve_browser(|browser, remote, _| {
+        assert_eq!(browser.ask(&Request::Lock), Answer::Done);
+        remote.0.thinks.store(true, Ordering::Relaxed);
+        let find = Request::FindLogins {
+            page: page(SITE),
+            ask: true,
+        };
+        browser.send(&encode(&find).unwrap());
+        let start = Instant::now();
+        // The first one asked to open the vault.
+        while remote.0.asked.load(Ordering::Relaxed) < 2 {
+            assert!(start.elapsed() < MINUTE, "the vault doesn't ask");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        browser.send(&encode(&Request::EndQuestions).unwrap());
+        let declined = Answer::Refused(Reason::Declined);
+        assert_eq!(browser.receive(), declined);
+        // Everything that asks nobody still works.
+        let sites = vec![("https://example.com".to_owned(), b"new"[..].into())];
+        let saved = browser.ask(&Request::SaveSignIns { sites });
+        assert!(matches!(saved, Answer::SignInsSaved { .. }), "{saved:?}");
+        assert_eq!(browser.ask(&find), declined);
+        assert_eq!(remote.0.asked.load(Ordering::Relaxed), 2);
+    });
+}
+
+#[cfg(unix)]
+#[test]
 fn an_open_question_can_be_raised() {
     serve_browser(|browser, remote, _| {
         assert_eq!(browser.ask(&Request::Lock), Answer::Done);

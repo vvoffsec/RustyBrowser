@@ -32,7 +32,7 @@ use crate::sign_ins::{Domain, is_same};
 pub struct CookieStorage {
     version: u32,
     pub(crate) cookies_map: HashMap<String, Vec<ServoCookie>>,
-    pub(crate) max_per_host: usize,
+    max_per_host: usize,
     #[serde(skip)]
     listeners: HashMap<CookieStoreId, (ServoUrl, GenericCallback<CookieAsyncResponse>)>,
     /// What `sign_ins` knows about the keys of `cookies_map`, if it keeps them.
@@ -463,7 +463,7 @@ pub(crate) fn reg_host(url: &str) -> String {
 }
 
 /// Whether a server could take `new`, which isn't `Secure`, for `existing`, which is.
-pub(crate) fn is_hidden_by(existing: &ServoCookie, new: &ServoCookie) -> bool {
+fn is_hidden_by(existing: &ServoCookie, new: &ServoCookie) -> bool {
     let (existing, new) = (&existing.cookie, &new.cookie);
     let existing_domain = existing.domain().unwrap_or("");
     let new_domain = new.domain().unwrap_or("");
@@ -479,7 +479,7 @@ fn is_cookie_expired(cookie: &ServoCookie) -> bool {
     matches!(cookie.expiry_time, Some(date_time) if date_time <= SystemTime::now())
 }
 
-pub(crate) fn evict_one_cookie(
+fn evict_one_cookie(
     is_secure_cookie: bool,
     cookies: &mut Vec<ServoCookie>,
 ) -> Option<ServoCookie> {

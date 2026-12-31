@@ -25,7 +25,7 @@ use tokio::task::spawn_blocking;
 use zeroize::Zeroizing;
 
 use crate::cookie::ServoCookie;
-use crate::cookie_storage::{CookieStorage, evict_one_cookie, is_hidden_by, reg_host};
+use crate::cookie_storage::{CookieStorage, reg_host};
 use crate::http_loader::is_name_too_long;
 
 /// Where sign-ins are kept while the browser is closed.
@@ -146,9 +146,10 @@ pub fn forget(domain: Option<&str>) {
 /// What is known about the sign-in of a registrable domain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Domain {
-    /// What was saved is among the cookies now. Until then, half of the cookies could replace it.
+    /// What was saved is there now, if there was something. Until then, half of the cookies could
+    /// replace it.
     is_settled: bool,
-    /// Cookies were saved, and they are better than those for a stranger.
+    /// A sign-in was saved, and it's better than the cookies for a stranger.
     came_back: bool,
     may_have_changed: bool,
     /// A hash of what is saved, if anything is.
@@ -234,17 +235,16 @@ impl CookieStorage {
         !is_kept(&domain) || domains.get(&domain).is_some_and(|known| known.is_settled)
     }
 
-    /// Whether this would replace a cookie of somebody who was signed in before. The answer to a
-    /// request that went out without the saved cookies must not do that.
-    pub(crate) fn came_back(&mut self, new: &ServoCookie) -> bool {
+    /// Whether this is for a website that has got a saved sign-in back. The answer to a request that
+    /// went out before that is for a stranger, and none of its cookies must join the sign-in. Scripts
+    /// of a page that was loaded before still can add some.
+    pub(crate) fn came_back(&self, new: &ServoCookie) -> bool {
         let domain = reg_host(new.cookie.domain().unwrap_or(""));
-        self.domain(&domain).is_some_and(|known| known.came_back) &&
-            self.cookies_map
-                .get(&domain)
-                .is_some_and(|cookies| cookies.iter().any(|old| is_same(old, new)))
+        let known = self.domains.as_ref().and_then(|all| all.get(&domain));
+        known.is_some_and(|known| known.came_back)
     }
 
-    /// Adds what was saved to the cookies that came meanwhile.
+    /// A saved sign-in takes the place of all cookies that came meanwhile.
     fn join(&mut self, domain: &str, load: Load) {
         let Some(known) = self.domain(domain) else {
             return;
@@ -264,24 +264,14 @@ impl CookieStorage {
         known.is_settled = true;
         known.may_have_changed = true;
         known.saved = Some(hash(&saved));
+        let cookies = decode(&saved, domain);
+        // What is left of a sign-in that has expired isn't worth anything, as in `encode`.
+        if !cookies.iter().any(|it| it.cookie.http_only() == Some(true)) {
+            return;
+        }
         known.came_back = true;
-
-        let cookies = self.cookies_map.entry(domain.into()).or_default();
-        let all_saved = decode(&saved, domain);
-        // Somebody in the same network can set such a cookie, and the website would take it for a
-        // saved one. It's too late for the check that comes with new cookies.
-        cookies.retain(|new| !all_saved.iter().any(|saved| is_hidden_by(saved, new)));
-        for saved in all_saved {
-            match cookies.iter_mut().find(|new| is_same(new, &saved)) {
-                // The site gave the new one to somebody it didn't know. If the person has signed in
-                // again meanwhile, they are still signed in.
-                Some(new) => *new = saved,
-                None => cookies.push(saved),
-            }
-        }
-        while cookies.len() > self.max_per_host {
-            evict_one_cookie(true, cookies);
-        }
+        // The website gave the others to somebody it didn't know.
+        self.cookies_map.insert(domain.into(), cookies);
     }
 }
 

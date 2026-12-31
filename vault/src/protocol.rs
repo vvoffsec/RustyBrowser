@@ -158,11 +158,14 @@ pub enum Request {
     SetTheme {
         is_dark: Option<bool>,
     },
-    /// Brings an open question to the front, if its window isn't there. The only request without an
-    /// answer, so it can come at any time, also while the vault still works on another one. At most
-    /// once a second, and ten times for each question. Does nothing while Windows Hello or Touch ID is
-    /// open.
+    /// Brings an open question to the front, if its window isn't there. Has no answer, so it can come
+    /// at any time, also while the vault still works on another request. At most once a second, and ten
+    /// times until the person does something, such as typing a wrong password. Does nothing while Windows
+    /// Hello or Touch ID is open.
     Raise,
+    /// The browser closes, so an open question is over, and the vault asks nothing until it ends. Other
+    /// requests still work. Has no answer either. Nobody can close Windows Hello or Touch ID.
+    EndQuestions,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

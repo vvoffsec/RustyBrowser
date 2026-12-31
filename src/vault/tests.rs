@@ -23,9 +23,9 @@ impl MadeUpVault {
         let (vault, mut turn) = Vault::new();
         let (to_vault, requests) = channel();
         let (answers, from_vault) = channel();
-        let raises = to_vault.clone();
-        vault.state().raise = Some(Arc::new(move || {
-            let _ = raises.send(encode(&Request::Raise).unwrap().to_vec());
+        let aside = to_vault.clone();
+        vault.state().aside = Some(Arc::new(move |request: &Request| {
+            let _ = aside.send(encode(request).unwrap().to_vec());
         }));
         turn.line = Some(Box::new(move |message| {
             to_vault.send(message.to_vec()).ok()?;
@@ -471,6 +471,7 @@ fn no_question_opens_while_the_browser_closes() {
     other_end.plays(&[status(true, false)]);
     other_end.gets(&might("example.com"));
     vault.close();
+    other_end.gets(&Request::EndQuestions);
     other_end.says(&YES);
     assert_eq!(page.join().unwrap(), "locked");
     let saving = saving(vault, vec![change("example.com", Some(b"new"))]);
@@ -675,15 +676,17 @@ fn nobody_waits_for_the_question_about_a_login() {
     assert_eq!(text(&vault.load("example.com", true)), "locked");
     assert!(vault.ask(&Request::Status, false).is_none());
     vault.save(|| panic!("nobody can save them"), |_| ());
+    other_end.got_nothing_else();
+
+    // When the browser closes, the question ends, and what waited is saved. Nobody is asked any more.
     vault.close();
-    vault.finish();
+    other_end.gets(&Request::EndQuestions);
+    let saving = saving(vault, vec![change("example.com", Some(b"new"))]);
+    thread::sleep(MOMENT);
     other_end.got_nothing_else();
     other_end.says(&Answer::Refused(Reason::Declined));
     let answer = asking.join().unwrap();
     assert!(matches!(answer, Some(Answer::Refused(Reason::Declined))));
-
-    // What waited is saved, but nobody is asked any more.
-    let saving = saving(vault, vec![change("example.com", Some(b"new"))]);
     let request = save(&[("example.com", b"new")]);
     other_end.plays(&[status(true, true), (request, saved(&[]))]);
     assert!(saving.join().unwrap().is_empty());

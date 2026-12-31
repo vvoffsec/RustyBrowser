@@ -167,12 +167,12 @@ pub struct Choice {
 /// When a question has to be closed.
 pub struct Limit {
     asked: Time,
-    browser_gone: Arc<AtomicBool>,
+    asks_nothing: Arc<AtomicBool>,
 }
 
 impl Limit {
     pub fn is_over(&self, now: Time) -> bool {
-        self.browser_gone.load(Ordering::Relaxed) || now.is_past(QUESTION_LIMIT, self.asked)
+        self.asks_nothing.load(Ordering::Relaxed) || now.is_past(QUESTION_LIMIT, self.asked)
     }
 }
 
@@ -486,6 +486,8 @@ pub struct Session<S> {
     /// Files whose contents are all stored, so that they may be deleted.
     stored_files: Vec<FileId>,
     browser_gone: Arc<AtomicBool>,
+    /// The browser is gone, or about to be: see [`Request::EndQuestions`].
+    asks_nothing: Arc<AtomicBool>,
     sender: SyncSender<Event>,
     events: Receiver<Event>,
     /// Apart from the events, so that a browser that sends a lot can't hold them up.
@@ -536,6 +538,7 @@ impl<S: Surroundings> Session<S> {
             window_used: None,
             stored_files: Vec::new(),
             browser_gone: Arc::default(),
+            asks_nothing: Arc::default(),
             to_orders: Orders::new(to_orders, sender.clone()),
             sender,
             events,
@@ -551,16 +554,21 @@ impl<S: Surroundings> Session<S> {
     pub fn serve(&mut self, connection: Connection) {
         let connection = Arc::new(connection);
         let gone = self.browser_gone.clone();
+        let asks_nothing = self.asks_nothing.clone();
         let events = self.sender.clone();
         let input = connection.clone();
         let raise = self.surroundings.raiser();
         std::thread::spawn(move || {
-            let to_raise = encode(&Request::Raise).ok();
+            let is = |message: &[u8], request| encode(&request).is_ok_and(|it| *it == *message);
             let mut raised = None;
             // Ends on damage too: nobody knows where the next message would begin.
             while let Ok(Some(message)) = input.receive() {
                 // Here, because the session waits for the person while a question is open.
-                if to_raise.as_ref() == Some(&message) {
+                if is(&message, Request::EndQuestions) {
+                    asks_nothing.store(true, Ordering::Relaxed);
+                    continue;
+                }
+                if is(&message, Request::Raise) {
                     let now = Instant::now();
                     if raised.is_none_or(|last| is_over(SHOW_WINDOW_EVERY, last, now)) {
                         raised = Some(now);
@@ -576,6 +584,7 @@ impl<S: Surroundings> Session<S> {
                 }
             }
             gone.store(true, Ordering::Relaxed);
+            asks_nothing.store(true, Ordering::Relaxed);
             let _ = events.send(Event::BrowserGone);
         });
         // On a thread of its own, because only this one can lock the vault, and a browser that
@@ -632,6 +641,7 @@ impl<S: Surroundings> Session<S> {
             };
             if !was_sent {
                 self.browser_gone.store(true, Ordering::Relaxed);
+                self.asks_nothing.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -771,8 +781,8 @@ impl<S: Surroundings> Session<S> {
                 self.surroundings.set_theme(is_dark);
                 Ok(Answer::Done)
             }
-            // `serve` keeps it, as it has no answer.
-            Request::Raise => Err(Reason::Invalid),
+            // `serve` keeps them, as they have no answer.
+            Request::Raise | Request::EndQuestions => Err(Reason::Invalid),
         }
     }
 
@@ -1726,12 +1736,12 @@ impl<S: Surroundings> Session<S> {
     /// while the question is open, that doesn't wait for the answer: the system's own prompt can stay
     /// open for as long as it likes.
     fn answer_in_time<T>(&mut self, ask: impl FnOnce(&mut S, &Limit) -> Option<T>) -> Option<T> {
-        if self.is_browser_gone() {
+        if self.asks_nothing.load(Ordering::Relaxed) {
             return None;
         }
         let limit = Limit {
             asked: self.surroundings.time(),
-            browser_gone: self.browser_gone.clone(),
+            asks_nothing: self.asks_nothing.clone(),
         };
         let items = self.items.take().map(|open| {
             let left = self
@@ -1771,7 +1781,7 @@ impl<S: Surroundings> Session<S> {
 
     /// Comes before every question that a request leads to.
     fn may_ask(&mut self, page: &Page) -> Outcome<()> {
-        if self.is_browser_gone() {
+        if self.asks_nothing.load(Ordering::Relaxed) {
             return Err(Reason::Declined);
         }
         if !self.places.has_vault() {

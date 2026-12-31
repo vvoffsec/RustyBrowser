@@ -37,9 +37,8 @@ const SPACE_FOR_LENGTHS: usize = 16;
 /// Sends a message to the vault and waits for the answer. Nothing comes back if the vault is gone.
 type Line = Box<dyn FnMut(&[u8]) -> Option<Zeroizing<Vec<u8>>> + Send>;
 
-/// Brings a question that the vault has asked back to the front. Works while somebody waits for an
-/// answer, because the vault doesn't send one for this.
-type Raise = Arc<dyn Fn() + Send + Sync>;
+/// Sends a request that the vault doesn't answer. Works while somebody waits for the answer to another.
+type Aside = Arc<dyn Fn(&Request) + Send + Sync>;
 
 /// There is one for as long as the browser runs, whether its program is there or not.
 pub struct Vault {
@@ -50,7 +49,7 @@ pub struct Vault {
 struct State {
     /// Whoever talks to the vault takes this out, because it carries one request at a time.
     line: Option<Line>,
-    raise: Option<Raise>,
+    aside: Option<Aside>,
     /// It didn't start or has ended. It isn't started again.
     is_gone: bool,
     /// This browser mustn't have any, so there's nothing in it either.
@@ -86,9 +85,9 @@ pub fn start() -> &'static Vault {
     sign_ins::keep_in(Arc::new(vault));
     thread::spawn(move || {
         match open_line() {
-            Ok((line, raise)) => {
+            Ok((line, aside)) => {
                 turn.line = Some(line);
-                vault.state().raise = Some(raise);
+                vault.state().aside = Some(aside);
             }
             Err(error) => return log(&format!("The vault didn't start: {error}")),
         }
@@ -102,16 +101,15 @@ pub fn start() -> &'static Vault {
 }
 
 /// Only takes the program from the browser's own folder, so that no other one can come first.
-fn open_line() -> rustybrowser_vault::Result<(Line, Raise)> {
+fn open_line() -> rustybrowser_vault::Result<(Line, Aside)> {
     let program = format!("rustybrowser-vault{}", std::env::consts::EXE_SUFFIX);
     let vault = Arc::new(launch::start(
         &std::env::current_exe()?.with_file_name(program),
     )?);
     // The program ends with the line.
-    let raised = Arc::downgrade(&vault);
-    let raise = move || {
-        let message = encode(&Request::Raise).ok();
-        if let (Some(vault), Some(message)) = (Weak::upgrade(&raised), message) {
+    let other = Arc::downgrade(&vault);
+    let aside = move |request: &Request| {
+        if let (Some(vault), Ok(message)) = (Weak::upgrade(&other), encode(request)) {
             let _ = vault.connection.send(&message);
         }
     };
@@ -121,7 +119,7 @@ fn open_line() -> rustybrowser_vault::Result<(Line, Raise)> {
         vault.connection.send(message).ok()?;
         vault.connection.receive().ok()?
     };
-    Ok((Box::new(line), Arc::new(raise)))
+    Ok((Box::new(line), Arc::new(aside)))
 }
 
 impl Vault {
@@ -130,7 +128,7 @@ impl Vault {
         let vault = Box::leak(Box::new(Self {
             state: Mutex::new(State {
                 line: None,
-                raise: None,
+                aside: None,
                 is_gone: false,
                 is_nobody: false,
                 may_ask_to_save: true,
@@ -161,7 +159,7 @@ impl Vault {
     }
 
     /// Waits until nobody else talks to the vault, and tells it the theme if that has changed. Nothing
-    /// if it's gone, or if it waits for the person.
+    /// if it's gone, or if it waits for the person. That ends soon if the browser closes.
     fn turn(&'static self) -> Option<Turn> {
         self.turn_after(false)
     }
@@ -182,7 +180,7 @@ impl Vault {
                 }
                 return Some(turn);
             }
-            if state.is_gone || (state.is_asking && !question) {
+            if state.is_gone || (state.is_asking && !question && !state.is_closing) {
                 return None;
             }
             let waited = self.changed.wait(state);
@@ -213,13 +211,21 @@ impl Vault {
         works
     }
 
-    /// The browser closes, so nobody has to answer a question any more.
+    /// The browser closes, so nobody has to answer a question any more, also not one that is open.
     pub fn close(&self) {
         self.state().is_closing = true;
+        self.send_aside(Request::EndQuestions);
     }
 
-    /// Saves what is left when the browser closes. Does nothing if the vault has asked the person
-    /// something, and gives up if it takes too long.
+    /// On a thread of its own, because the vault may not read it at once.
+    fn send_aside(&self, request: Request) {
+        if let Some(aside) = self.state().aside.clone() {
+            thread::spawn(move || aside(&request));
+        }
+    }
+
+    /// Saves what is left when the browser closes. Comes after `close`, and gives up if it takes too
+    /// long.
     pub fn finish(&'static self) {
         let (sender, is_done) = mpsc::channel();
         thread::spawn(move || {
@@ -333,9 +339,8 @@ impl Vault {
 
     /// Does nothing if the vault hasn't asked anything.
     pub fn raise_question(&self) {
-        let state = self.state();
-        if let Some(raise) = state.raise.clone().filter(|_| state.is_asking) {
-            thread::spawn(move || raise());
+        if self.is_asking() {
+            self.send_aside(Request::Raise);
         }
     }
 }

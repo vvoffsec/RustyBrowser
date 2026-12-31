@@ -263,6 +263,9 @@ impl SecretField {
             // The Enter key is a click for egui too.
             self.is_all_selected &= !is_pressed;
         }
+        if ui.memory(|memory| memory.has_focus(id)) {
+            ui.data_mut(|data| data.insert_temp(egui::Id::NULL, look::LastField(id)));
+        }
         look::keep_in_view(ui, &response);
         let has_focus = response.has_focus();
         let changes = if has_focus {

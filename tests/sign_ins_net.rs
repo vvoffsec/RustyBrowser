@@ -180,7 +180,6 @@ fn hosts_file() -> String {
         "other",
         "gone",
         "panic",
-        "full",
         "last",
         "crowd",
         "from",
@@ -433,7 +432,7 @@ fn only_a_page_brings_what_was_saved() {
         assert_eq!(calls(domain), 0, "{domain}");
         // Nobody knows yet what is saved.
         assert_eq!(changes_of(domain), []);
-        assert_eq!(sorted(&visit(domain, "later")), ["here=1", "id=known"]);
+        assert_eq!(visit(domain, "later"), "id=known");
     }
 
     let domain = "page.example";
@@ -525,8 +524,7 @@ fn a_late_answer_does_not_replace_what_came_back() {
         assert_eq!(visit(domain, "page"), "id=known");
         drop(held);
         wait();
-        // Only what would replace it is left out.
-        assert_eq!(sorted(&visit(domain, "later")), ["id=known", "new=1"]);
+        assert_eq!(visit(domain, "later"), "id=known");
         assert_eq!(changes_of(domain), []);
         // The website knows the person now.
         visit(domain, "out?id=;Max-Age=0");
@@ -535,12 +533,16 @@ fn a_late_answer_does_not_replace_what_came_back() {
 }
 
 #[test]
-fn a_saved_cookie_replaces_the_one_for_a_stranger() {
+fn a_saved_sign_in_replaces_all_cookies_for_a_stranger() {
     let domain = "stranger.example";
     let bytes = saved(domain, SIGNED_IN);
     when_asked(domain, || Load::Locked);
-    assert_eq!(visit(domain, "a?id=stranger;HttpOnly;Max-Age=1000"), "");
-    assert_eq!(visit(domain, "b"), "id=stranger");
+    let stranger = "a?id=stranger;HttpOnly;Max-Age=1000&session=stranger";
+    assert_eq!(visit(domain, stranger), "");
+    assert_eq!(
+        sorted(&visit(domain, "b")),
+        ["id=stranger", "session=stranger"]
+    );
     // It isn't clear yet what this would replace.
     assert_eq!(changes_of(domain), []);
 
@@ -697,8 +699,12 @@ fn expired_cookies_do_not_come_back() {
     visit(twin, "later");
     assert_eq!(changes_of(twin), [None]);
 
-    // It doesn't replace one that is still good either.
-    let bytes = for_the_other(&bytes);
+    // It doesn't replace one that is still good either, also if something else is left.
+    let expired: Vec<Saved> = postcard::from_bytes(&for_the_other(&bytes)).unwrap();
+    let saved: Vec<_> = (expired.into_iter())
+        .chain([saved_cookie("banner", domain)])
+        .collect();
+    let bytes = postcard::to_allocvec(&saved).unwrap();
     when_asked(domain, || Load::Locked);
     visit(domain, "a?id=new;HttpOnly;Max-Age=1000");
     when_asked(domain, move || Load::Saved(bytes.clone().into()));
@@ -796,9 +802,15 @@ fn saved_cookie(name: &str, domain: &str) -> Saved {
     }
 }
 
-/// What a script can read at the host after its first page, if this was saved.
-fn restore(host: &str, domain: &str, cookies: &[Saved]) -> String {
-    let bytes = postcard::to_allocvec(cookies).unwrap();
+/// What a script can read at the host after its first page, if this was saved together with a
+/// sign-in, which it can't read.
+fn restore(host: &str, domain: &str, cookies: Vec<Saved>) -> String {
+    let sign_in = Saved {
+        http_only: Some(true),
+        ..saved_cookie("sign-in", host)
+    };
+    let cookies: Vec<_> = cookies.into_iter().chain([sign_in]).collect();
+    let bytes = postcard::to_allocvec(&cookies).unwrap();
     when_asked(domain, move || Load::Saved(bytes.clone().into()));
     // The cookies come back even if no server is there.
     start(page(host, "")).recv_timeout(LONG).unwrap();
@@ -825,10 +837,8 @@ fn saved_cookies_follow_the_rules_for_new_ones() {
         // Later than a cookie can say, if the system knows such a time. All end after 400 days.
         let late = cookie.expires.checked_add(Duration::from_secs(1 << 50));
         cookie.expires = late.unwrap_or(cookie.expires + LONG * 1_000_000);
-        // For `encode`, there has to be one like this.
-        cookie.http_only = Some(true);
     });
-    let cookies = [
+    let cookies = vec![
         good("__Host-good"),
         good("__Secure-good"),
         plain,
@@ -845,14 +855,15 @@ fn saved_cookies_follow_the_rules_for_new_ones() {
         other(|cookie| (cookie.name, cookie.host_only) = ("__Host-other".into(), false)),
         other(|cookie| (cookie.name, cookie.path) = ("__Host-other".into(), "/a".into())),
     ];
-    let read = restore(domain, domain, &cookies);
-    assert_eq!(sorted(&read), ["__Host-good=1", "__Secure-good=1"]);
+    let read = restore(domain, domain, cookies);
+    let good = ["__Host-good=1", "__Secure-good=1", "plain=1"];
+    assert_eq!(sorted(&read), good);
     // Only the one without `Secure` goes through a connection that others can read.
     assert_eq!(visit(domain, "later"), "plain=1");
 
     let bytes = last_change(domain).unwrap().unwrap();
     let left: Vec<Saved> = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(left.len(), 3);
+    assert_eq!(left.len(), 4);
     let longest = SystemTime::now() + Duration::from_secs(400 * 24 * 60 * 60);
     assert!(left.iter().all(|cookie| cookie.expires <= longest));
 }
@@ -865,9 +876,12 @@ fn saved_cookies_are_never_for_a_shared_domain() {
         ..saved_cookie("shared", "github.io")
     };
     let (own, person) = (saved_cookie("own", "person.github.io"), "person.github.io");
-    assert_eq!(restore(person, person, &[shared(), own]), "own=1");
+    assert_eq!(restore(person, person, vec![shared(), own]), "own=1");
     // The domain itself can have cookies, but they are for nobody else.
-    assert_eq!(restore("github.io", "github.io", &[shared()]), "shared=1");
+    assert_eq!(
+        restore("github.io", "github.io", vec![shared()]),
+        "shared=1"
+    );
     assert_eq!(script_reads(https(person)).unwrap(), "own=1");
 }
 
@@ -876,7 +890,7 @@ fn saved_cookies_are_never_for_a_shared_domain() {
 fn addresses_of_computers_are_not_kept() {
     for (domain, host) in [("127.0.0.1", "127.0.0.1"), ("::1", "[::1]")] {
         let hidden = saved_cookie("hidden", host);
-        assert_eq!(restore(host, domain, &[hidden]), "", "{host}");
+        assert_eq!(restore(host, domain, vec![hidden]), "", "{host}");
         script_sets(https(host), "script=1;Max-Age=1000");
         assert_eq!(script_reads(https(host)).unwrap(), "script=1");
         assert_eq!((calls(domain), changes_of(domain)), (0, vec![]));
@@ -898,7 +912,7 @@ fn nobody_can_plant_a_cookie_beside_a_saved_one() {
     let subdomain = format!("www.{domain}");
     let planted = format!(
         "id=theirs;Max-Age=1000&id=theirs;Path=/account;Max-Age=1000\
-         &id=theirs;Domain={domain};Path=/account/x;Max-Age=1000&other=1;Path=/;Max-Age=1000"
+         &id=theirs;Domain={domain};Path=/account/x;Max-Age=1000"
     );
     visit(domain, &format!("account/a?{planted}"));
     visit(&subdomain, &format!("account/a?{planted}"));
@@ -908,16 +922,13 @@ fn nobody_can_plant_a_cookie_beside_a_saved_one() {
         host_only: false,
         ..saved_cookie("id", domain)
     };
-    assert_eq!(
-        sorted(&restore(domain, domain, &[plain, own])),
-        ["id=1", "other=1"]
-    );
+    assert_eq!(restore(domain, domain, vec![plain, own]), "id=1");
     for host in [domain, subdomain.as_str()] {
         let read = script_reads(https(host).join("account/x/").unwrap()).unwrap();
-        assert_eq!(sorted(&read), ["id=1", "other=1"], "{host}");
+        assert_eq!(read, "id=1", "{host}");
     }
     let read = script_reads(https(domain).join("account/x/plain").unwrap()).unwrap();
-    assert_eq!(sorted(&read), ["id=1", "id=1", "other=1"]);
+    assert_eq!(sorted(&read), ["id=1", "id=1"]);
 }
 
 #[test]
@@ -1085,23 +1096,6 @@ fn nobody_waits_for_ever_if_the_place_breaks() {
     for answer in answers {
         assert!(answer.recv_timeout(LONG).unwrap());
     }
-}
-
-#[test]
-fn a_domain_never_has_more_cookies_than_it_may() {
-    let domain = "full.example";
-    let many = |name: &str, flags: &str| -> String {
-        let all = (0..90).map(|number| format!("{name}{number}=1{flags}"));
-        all.collect::<Vec<_>>().join("&")
-    };
-    let bytes = saved(domain, &many("known", ";HttpOnly;Max-Age=1000"));
-    when_asked(domain, || Load::Locked);
-    visit(domain, &format!("a?{}", many("new", "")));
-    when_asked(domain, move || Load::Saved(bytes.clone().into()));
-    let cookies = visit(domain, "b");
-    let cookies = sorted(&cookies);
-    let known = cookies.iter().filter(|cookie| cookie.starts_with("known"));
-    assert_eq!((cookies.len(), known.count()), (150, 90));
 }
 
 fn ends_the_network() -> bool {

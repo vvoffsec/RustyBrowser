@@ -14,7 +14,7 @@ use zeroize::{Zeroize, Zeroizing};
 use super::app::{self, App, Effect};
 use super::field::Typed;
 use super::gate::{Gate, Pressed};
-use super::look::{self, IsFirstTab, Look};
+use super::look::{self, IsFirstTab, LastField, Look};
 use super::look::{HasLostSecrets, Secrets};
 use super::motion::{self, FRAME, IsStill, Ready};
 use super::person::Message;
@@ -463,7 +463,8 @@ impl View {
                         .take_if(|top| top.card.is_none() && !top.has_run_out);
                 }
                 self.wants_front = true;
-                // The person is doing something in the browser, and may click just now.
+                // The person is doing something in the browser, and may click or press Tab just now.
+                self.leave_button();
                 self.guard();
             }
             Message::Raise => {
@@ -599,11 +600,29 @@ impl View {
 
     /// Everything that is pressed now is for something else that was there.
     fn guard(&mut self) {
+        if self.top.is_some() {
+            self.leave_button();
+        }
         self.close_gate();
         self.gate.end_all();
         self.waits = Waits::Everything;
         self.stop_typing();
         self.typed.wipe();
+    }
+
+    /// No button has the keyboard any more, so that the Tab key begins with the no again. A field
+    /// keeps it.
+    fn leave_button(&self) {
+        let Some(context) = self.layer().map(|layer| &layer.context) else {
+            return;
+        };
+        let Some(focused) = context.memory(|memory| memory.focused()) else {
+            return;
+        };
+        let last_field = context.data(|data| data.get_temp(Id::NULL));
+        if !context.text_edit_focused() && last_field != Some(LastField(focused)) {
+            context.memory_mut(|memory| memory.surrender_focus(focused));
+        }
     }
 
     /// The same is in the window, but may have moved, or something else was above it. Questions

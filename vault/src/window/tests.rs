@@ -598,6 +598,55 @@ fn a_question_comes_back_to_the_front() {
     assert!(!stage.view.wants_front);
 }
 
+/// The Tab key comes to the no first, and each of these times is a new first one.
+#[test]
+fn a_question_that_comes_back_has_no_button_chosen() {
+    let ways: [fn(&mut Stage); 2] = [
+        |stage| {
+            stage.focus(false);
+            stage.focus(true);
+        },
+        |stage| {
+            stage.focus(false);
+            stage.hear(Message::Raise);
+            stage.focus(true);
+        },
+    ];
+    for comes_back in ways {
+        for tabs in 0..=1 {
+            let mut stage = Stage::new(overview(None));
+            let answers = stage.ask(sign_in());
+            stage.pass(ABOVE_TIME_TO_READ);
+            stage.hit(Key::Tab);
+            comes_back(&mut stage);
+            stage.pass(ABOVE_TIME_TO_READ);
+            tab_and_enter(&mut stage, tabs);
+            match tabs {
+                0 => assert!(answers.try_recv().is_err()),
+                _ => assert!(matches!(answers.try_recv(), Ok(Answer::No))),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_question_that_comes_back_keeps_the_keyboard_in_its_field() {
+    let mut stage = Stage::new(overview(None));
+    let answers = stage.ask(unlock());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.write("a");
+    stage.focus(false);
+    stage.hear(Message::Raise);
+    stage.focus(true);
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.write("b");
+    stage.hit(Key::Enter);
+    let Ok(Answer::Password(password)) = answers.try_recv() else {
+        panic!("another answer");
+    };
+    assert_eq!(password.reveal(), "ab");
+}
+
 #[test]
 fn a_question_only_comes_back_some_times() {
     let mut stage = Stage::new(overview(None));
