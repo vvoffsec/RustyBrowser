@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "mozjs"
-# Really 0.29.1. Servo 0.9.0 only accepts this number.
+# Really 0.29.4. Servo 0.9.0 only accepts this number.
 version = "0.28.0"
 authors = ["The Servo Project Developers"]
 build = false
@@ -56,7 +56,7 @@ version = "0.2"
 version = "0.4"
 
 [dependencies.mozjs_sys]
-version = "=153.9.0-0"
+version = "=153.9.0-3"
 
 [dependencies.num-traits]
 version = "0.2"

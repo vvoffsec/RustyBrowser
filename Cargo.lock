@@ -3670,9 +3670,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_sys"
-version = "153.9.0-0"
+version = "153.9.0-3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19b4ff0a56583210227c1f036bea7101d4c0d11f3b1c18281ed5f0df8a90abde"
+checksum = "042cbe5ed8b14bfcb85ba51690b64e66bd98561aeb89552aa5969f96069dc229"
 dependencies = [
  "bindgen",
  "cc",
