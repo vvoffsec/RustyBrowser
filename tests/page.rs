@@ -7325,6 +7325,57 @@ fn links_can_open_one_tab_after_another() {
     });
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_in_a_sandbox_cannot_move_or_close_the_tab_that_opened_it() {
+    const TRIES: &str = r#"<script>
+        for (const act of [() => { opener.location = "/moved"; }, () => opener.close()]) {
+            try { act(); } catch {}
+        }
+        setTimeout(() => document.title = `tried: ${!!opener}`, 1000);</script>"#;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            "<title>first</title><style>a { position: fixed; inset: 0 0 50% } a + a { inset: 50% 0 0 }</style>
+            <a href='/boxed' target='_blank' rel='opener'>1</a>
+            <a href='/free' target='_blank' rel='opener'>2</a>
+            <script>SAY onload = () => say('end');</script>",
+        ),
+        (
+            "/boxed",
+            "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts allow-popups",
+            TRIES,
+        ),
+        (
+            "/free",
+            "Content-Type: text/html",
+            r#"<script>opener.location = "/moved";
+            setTimeout(() => document.title = `tried: ${!!opener}`, 1000);</script>"#,
+        ),
+        ("/moved", "Content-Type: text/html", "<title>moved</title>"),
+    ];
+    say_and_look("tab-boxed", pages, |browser| {
+        let titles = Titles::new(browser);
+        // Goes back to the first tab after the page that this link opens has tried it.
+        let after = |y, expected: &str| {
+            std::thread::sleep(Duration::from_secs(1));
+            click(browser, 300, y);
+            titles.wait_for(|title| title.contains("tried: true"));
+            write(browser, CONTROL, "1");
+            let seen = titles.wait_for(|title| title.contains(expected));
+            assert!(
+                seen.last().is_some_and(|title| title.contains(expected)),
+                "{seen:?}"
+            );
+        };
+        after(200, "first");
+        // Without the sandbox, it can.
+        after(500, "moved");
+    });
+}
+
 /// The page is back in the history, and its links still lead to pages without an origin.
 #[test]
 #[ignore = "opens a browser window"]

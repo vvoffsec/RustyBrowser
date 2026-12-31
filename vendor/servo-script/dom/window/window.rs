@@ -208,7 +208,7 @@ use crate::event_loop::webdriver_handlers::find_node_by_unique_id_in_document;
 use crate::fetch::fetch;
 use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
 use crate::messaging::{MainThreadScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
-use crate::navigation::inherits_policy;
+use crate::navigation::{inherits_policy, may_navigate};
 use crate::printing::{is_printing as is_printing_page, set_printing};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::UserMicrotask;
@@ -1695,10 +1695,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                 is_auxiliary ||
                 pref!(dom_allow_scripts_to_close_windows);
 
-            // TODO: rest of Step 3:
-            // Is the incumbent settings object's responsible browsing context familiar with current?
-            // Is the incumbent settings object's responsible browsing context allowed to navigate current?
-            if is_script_closable {
+            // Whether the page that calls this may navigate the tab. Nobody calls it after `print()`.
+            let caller = GlobalScope::incumbent().and_then(DomRoot::downcast::<Window>);
+            let is_allowed =
+                caller.is_none_or(|caller| may_navigate(&caller, self, &self.get_url()));
+            if is_script_closable && is_allowed {
                 // Step 6.1. Set thisTraversable's is closing to true.
                 window_proxy.close();
 

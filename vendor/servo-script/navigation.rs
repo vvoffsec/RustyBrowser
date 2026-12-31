@@ -482,8 +482,14 @@ pub(crate) fn may_navigate(source: &Window, target: &Window, url: &ServoUrl) -> 
         let opener = target_proxy
             .opener_id()
             .and_then(|opener| ScriptThread::window_proxies().find_window_proxy(opener));
-        if source_proxy.opener_id() == Some(target_proxy.browsing_context_id()) ||
-            opener.is_some_and(|opener| *opener == *source_proxy || is_same_origin(&opener))
+        // A page in a sandbox can only do this with the tabs that it opened itself.
+        let is_free = !source.Document().has_active_sandboxing_flag(
+            SandboxingFlagSet::SANDBOXED_NAVIGATION_BROWSING_CONTEXT_FLAG,
+        );
+        if opener.as_ref().is_some_and(|opener| **opener == *source_proxy) ||
+            is_free &&
+                (source_proxy.opener_id() == Some(target_proxy.browsing_context_id()) ||
+                    opener.is_some_and(|opener| is_same_origin(&opener)))
         {
             return true;
         }
