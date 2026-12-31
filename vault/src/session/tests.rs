@@ -655,8 +655,11 @@ fn sign_ins_need_one_unlock() {
 fn the_window_hears_about_backups() {
     let mut setup = setup();
     setup.save(SITE, "me", "one");
-    let nothing = format!("{:?}", Notices::default());
-    assert_eq!(setup.person.backups.take(), [Some(nothing)]);
+    let nothing = Notices {
+        has_opened: true,
+        ..Notices::default()
+    };
+    assert_eq!(setup.person.backups.take(), [Some(format!("{nothing:?}"))]);
 
     // Something else is in the way.
     std::fs::remove_dir_all(&setup.places.backups).unwrap();
@@ -683,6 +686,7 @@ fn the_window_hears_about_backups() {
     setup.found(SITE);
     let expected = Notices {
         unfinished_exports: vec![export],
+        has_opened: true,
         ..Notices::default()
     };
     let expected = Some(format!("{expected:?}"));
@@ -2261,7 +2265,10 @@ fn sign_ins_of_another_vault_stay_until_the_person_decides() {
     let failed = Answer::Refused(Reason::Failed);
     assert_eq!(setup.session.handle(load(SITE)), failed);
     let notices = setup.person.backups.take();
-    assert!(matches!(&notices[..], [Some(notice)] if notice.contains("sign_ins_do_not_fit: true")));
+    let [Some(opened), Some(unfit)] = &notices[..] else {
+        panic!("{notices:?}");
+    };
+    assert!(opened.contains("has_opened: true") && unfit.contains("sign_ins_do_not_fit: true"));
     let locked = Answer::Refused(Reason::Locked);
     let save = || save_sign_in(SITE, b"newer");
     assert_eq!(setup.session.handle(save()), locked);

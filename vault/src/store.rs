@@ -24,8 +24,6 @@
 //! The checksum protects nothing from an attacker. It tells a damaged file from a wrong password.
 
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
@@ -131,11 +129,8 @@ pub fn create(
     backup_key: &Key,
     contents: &Contents,
 ) -> Result<(Store, Keys)> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => return Err(Error::Refused("there is a vault already")),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    // Before the slow part. It's looked at once more at the end.
+    files::refuse_existing(path)?;
     if contents.items.len() > MOST_ITEMS {
         return Err(FULL);
     }
@@ -164,9 +159,11 @@ pub fn create(
     for entry in &contents.items {
         store.set(None, entry.id, &entry.item, entry.changed, &keys.items)?;
     }
-    store.write(&keys.items, files::limit(MOST_IN_FILE), |written| {
+    let file = store.to_file(&keys.items, files::limit(MOST_IN_FILE))?;
+    files::create_checked(path, &file, |written| {
         check_new(written, password, device, &keys, backup_key, contents)
     })?;
+    store.on_disk = crypto::sha256(&file);
     Ok((store, keys))
 }
 
@@ -529,6 +526,13 @@ impl Store {
         most: usize,
         check: impl FnOnce(&[u8]) -> Result<()>,
     ) -> Result<()> {
+        let file = self.to_file(key, most)?;
+        files::replace_checked(&self.path, &file, check)?;
+        self.on_disk = crypto::sha256(&file);
+        Ok(())
+    }
+
+    fn to_file(&self, key: &Key, most: usize) -> Result<Vec<u8>> {
         let mut file = seal_start(&self.header, &self.list, key)?;
         let size = file.len() + self.items.iter().map(Vec::len).sum::<usize>();
         if size > most {
@@ -536,9 +540,7 @@ impl Store {
         }
         file.reserve_exact(size - file.len());
         (self.items.iter()).for_each(|item| file.extend_from_slice(item));
-        files::replace_checked(&self.path, &file, check)?;
-        self.on_disk = crypto::sha256(&file);
-        Ok(())
+        Ok(file)
     }
 
     /// Without a place, the item is a new one.
@@ -745,6 +747,7 @@ mod tests {
     use proptest::prelude::*;
     use tempfile::TempDir;
 
+    use std::fs;
     use std::time::Instant;
 
     use super::*;

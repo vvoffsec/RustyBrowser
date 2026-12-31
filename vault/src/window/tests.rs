@@ -2862,6 +2862,37 @@ fn news_stays_until_it_is_closed() {
 }
 
 #[test]
+fn what_kept_the_vault_closed_goes_once_it_opens() {
+    let mut stage = Stage::opened(overview(None));
+    let odd = || crate::Error::Refused("the vault file is odd");
+    stage.activate("Unlock");
+    stage.reply(Reply::Failed(odd()));
+    stage.hear(Message::Backups(Err(crate::Error::Refused("full"))));
+    stage.hear(Message::Backups(Ok(crate::setup::Notices {
+        sign_ins_do_not_fit: true,
+        vault_is_missing: true,
+        not_usable: Some(odd()),
+        ..Default::default()
+    })));
+    let closed = [
+        "Your vault couldn't be unlocked. The vault file is odd.",
+        "Something is wrong with your vault. The vault file is odd.",
+        "The vault file is missing.",
+    ];
+    // A check of the backups doesn't need the vault file.
+    stage.hear(Message::Backups(Ok(crate::setup::Notices::default())));
+    assert!(closed.iter().all(|it| stage.shows(it)));
+    stage.hear(Message::Backups(Ok(crate::setup::Notices {
+        has_opened: true,
+        ..Default::default()
+    })));
+    assert!(!closed.iter().any(|it| stage.shows(it)));
+    // Nothing has changed about these.
+    assert!(stage.shows("There is no new backup of your vault."));
+    assert!(stage.shows("Your saved sign-ins don't fit this vault"));
+}
+
+#[test]
 fn files_that_need_a_decision_are_named() {
     let mut stage = Stage::new(overview(None));
     let one = |name: &str| vec![std::path::Path::new("/somewhere").join(name)];

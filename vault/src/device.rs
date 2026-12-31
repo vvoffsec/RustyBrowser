@@ -31,6 +31,7 @@ const MAGIC: &[u8; 8] = b"RB-DEVIC";
 /// Version 1 had no [`Protection::Chip`].
 const VERSION: u8 = 2;
 const CHECKSUM_SIZE: usize = 32;
+pub type Hash = [u8; CHECKSUM_SIZE];
 /// Far more than any kind of protection needs.
 const LARGEST_FILE: u64 = 16 * 1024;
 const LARGEST_KEPT: u64 = LARGEST_FILE + CHECKSUM_SIZE as u64;
@@ -102,19 +103,35 @@ pub fn load(folder: &Path) -> Result<DeviceSecret> {
 ///
 /// A security chip can take many seconds for this.
 pub fn create(folder: &Path) -> Result<DeviceSecret> {
-    let key = Key::random();
-    let protection = write_in_place(folder, &key)?;
-    Ok(DeviceSecret { key, protection })
+    Ok(make(folder, false)?.0)
 }
 
-/// Writes the secret in place of whatever is there, which is set aside.
-fn write_in_place(folder: &Path, key: &Key) -> Result<Protection> {
+/// Like [`create`], but refused if there is one by the time that the new one is ready. The vault that
+/// it belongs to may come back too. Also returns what [`give_up`] needs.
+pub fn create_first(folder: &Path) -> Result<(DeviceSecret, Hash)> {
+    make(folder, true).map_err(|error| match error {
+        Error::Refused(_) => Error::Refused("files of a vault have just come back. Try again"),
+        error => error,
+    })
+}
+
+fn make(folder: &Path, is_first: bool) -> Result<(DeviceSecret, Hash)> {
     files::make_private_folder(folder)?;
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    write(folder, key, || {
-        set_kept_aside(folder)?;
-        files::set_aside(&folder.join(FILE_NAME))
-    })
+    let key = Key::random();
+    let (protection, written) = write(folder, &key, is_first)?;
+    Ok((DeviceSecret { key, protection }, written))
+}
+
+/// Gives the file that [`create_first`] has `written` another name, because the vault that it was for
+/// wasn't made. Another file stays: the person's own may be back.
+pub fn give_up(folder: &Path, written: &Hash) -> Result<()> {
+    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let path = folder.join(FILE_NAME);
+    if sha256(&files::read(&path, LARGEST_FILE)?) == *written {
+        files::move_aside(&path)?;
+    }
+    Ok(())
 }
 
 /// Whether the next start would get this secret from the file. If the file can't be read just now, that
@@ -136,7 +153,9 @@ pub fn fits(folder: &Path, secret: &DeviceSecret) -> bool {
 /// Writes the secret again, although there is something else in its place. That may belong to another
 /// vault, so the person has to agree, and it's only set aside.
 pub fn repair(folder: &Path, secret: &mut DeviceSecret) -> Result<()> {
-    secret.protection = write_in_place(folder, &secret.key)?;
+    files::make_private_folder(folder)?;
+    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    secret.protection = write(folder, &secret.key, false)?.0;
     Ok(())
 }
 
@@ -164,32 +183,36 @@ pub fn put_back(folder: &Path, secret: &mut DeviceSecret) -> Result<()> {
         && let Ok(found) = open(&before.1)
         && found.key == secret.key
     {
-        files::replace(&path, &before.1)?;
+        files::create_checked(&path, &before.1, |_| Ok(()))?;
         secret.protection = found.protection;
         return Ok(());
     }
-    secret.protection = write(folder, &secret.key, || Ok(()))?;
+    secret.protection = write(folder, &secret.key, true)?.0;
     Ok(())
 }
 
-/// Seals the key and writes it to the file. `prepare` comes right before that. The caller has to hold
-/// [`CHANGING`]. Then [`upgrade`] waits for a slow chip, but nobody else does.
-fn write(folder: &Path, key: &Key, prepare: impl FnOnce() -> Result<()>) -> Result<Protection> {
+/// Seals the key and writes it to the file, and returns the hash of that. If something is there by
+/// then, this is refused if it has to be the first one, and otherwise sets that aside. The caller has to
+/// hold [`CHANGING`]. Then [`upgrade`] waits for a slow chip, but nobody else does.
+fn write(folder: &Path, key: &Key, is_first: bool) -> Result<(Protection, Hash)> {
     let (protection, sealed) = system::seal(key)?;
-    prepare()?;
-    files::replace_checked(
-        &folder.join(FILE_NAME),
-        &encode(protection, &sealed),
-        |written| {
-            // Before anything depends on it.
-            let (protection, sealed) = decode(written)?;
-            if system::unseal(protection, sealed)? != *key {
-                return Err(Error::Damaged("the new device secret"));
-            }
-            Ok(())
-        },
-    )?;
-    Ok(protection)
+    let (path, data) = (folder.join(FILE_NAME), encode(protection, &sealed));
+    let check = |written: &[u8]| {
+        // Before anything depends on it.
+        let (protection, sealed) = decode(written)?;
+        if system::unseal(protection, sealed)? != *key {
+            return Err(Error::Damaged("the new device secret"));
+        }
+        Ok(())
+    };
+    if is_first {
+        files::create_checked(&path, &data, check)?;
+    } else {
+        set_kept_aside(folder)?;
+        files::set_aside(&path)?;
+        files::replace_checked(&path, &data, check)?;
+    }
+    Ok((protection, sha256(&data)))
 }
 
 /// Comes before another secret takes the place of this one, so that the kept file is never beside one
@@ -259,7 +282,10 @@ fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(&[u8])) -> Result
     };
     let path = folder.join(FILE_NAME);
     let data = files::read(&path, LARGEST_FILE)?;
-    if open(&data).is_ok() {
+    if let Ok(DeviceSecret { key, .. }) = open(&data) {
+        if !is_kept_for(folder, &data, &key)? {
+            return set_kept_aside(folder);
+        }
         if is_from_earlier_start {
             fs::remove_file(&kept)?;
         }
@@ -275,7 +301,7 @@ fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(&[u8])) -> Result
 }
 
 /// The hash of the file that has replaced the kept one, and what the kept one was.
-fn kept(folder: &Path) -> Result<([u8; CHECKSUM_SIZE], Zeroizing<Vec<u8>>)> {
+fn kept(folder: &Path) -> Result<(Hash, Zeroizing<Vec<u8>>)> {
     let kept = files::read(&folder.join(KEPT), LARGEST_KEPT)?;
     let (replaced_by, before) = kept.split_first_chunk().ok_or(Error::NotFound)?;
     Ok((*replaced_by, Zeroizing::new(before.to_vec())))
@@ -287,6 +313,20 @@ fn kept_for(folder: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     (replaced_by == sha256(data))
         .then_some(before)
         .ok_or(Error::NotFound)
+}
+
+/// Whether the kept file has this `key` too, or is what the file with this `data` has replaced. One
+/// of another secret may have come back beside a new one, and the person's own vault may need it.
+/// Nobody knows if it can't be read just now.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_kept_for(folder: &Path, data: &[u8], key: &Key) -> Result<bool> {
+    match kept(folder) {
+        Ok((replaced_by, before)) => {
+            Ok(replaced_by == sha256(data) || open(&before).is_ok_and(|it| it.key == *key))
+        }
+        Err(error @ Error::Io(_)) => Err(error),
+        Err(_) => Ok(false),
+    }
 }
 
 // Built everywhere, so that CodeQL reads it, which runs on Linux and without the tests.
@@ -304,12 +344,16 @@ fn seal_again(
         return Ok(());
     }
     // Not under the lock, because nobody should have to wait for a slow chip.
-    let (protection, sealed) = seal(&system::unseal(protection, sealed)?)?;
+    let key = system::unseal(protection, sealed)?;
+    let (protection, sealed) = seal(&key)?;
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
     let result = files::read(&path, LARGEST_FILE).and_then(|now| {
         // The person may have restored a backup in the meantime, with a new secret.
         if now != before {
             return Err(Error::Refused("the device secret has changed"));
+        }
+        if !is_kept_for(folder, &before, &key)? {
+            set_kept_aside(folder)?;
         }
         let new = encode(protection, &sealed);
         let kept = Zeroizing::new([&sha256(&new)[..], &before].concat());
@@ -601,6 +645,66 @@ mod tests {
         );
         assert!(matches!(result, Err(Error::Refused(_))));
         assert_eq!(*forgotten.0.borrow(), [b"in vain", b"in vain"]);
+    }
+
+    /// Such as if the file of the person comes back from a slow drive, beside a new one.
+    #[test]
+    fn a_kept_file_of_another_secret_is_never_lost() {
+        let changes: [fn(&Path, Protection) -> Result<()>; 2] = [
+            |folder, _| settle(folder, HOUR, |_| {}),
+            |folder, from| seal_again(folder, &[from], system::seal, |_| {}),
+        ];
+        for change in changes {
+            let folder = tempfile::tempdir().unwrap();
+            let folder = folder.path();
+            create(folder).unwrap();
+            let own = fs::read(folder.join(FILE_NAME)).unwrap();
+            let new = create(folder).unwrap();
+            remove_old(folder).unwrap();
+            let own = [&sha256(b"")[..], &own].concat();
+            fs::write(folder.join(KEPT), &own).unwrap();
+            wait_a_day(folder);
+            change(folder, new.protection).unwrap();
+            assert_eq!(load(folder).unwrap().key, new.key);
+            assert!(files::has_old(&folder.join(KEPT)).unwrap());
+            let mut files = fs::read_dir(folder).unwrap();
+            assert!(files.any(|file| fs::read(file.unwrap().path()).unwrap() == own));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_file_that_cannot_be_read_stays() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let secret = create(folder).unwrap();
+        let kept = folder.join(KEPT);
+        std::os::unix::fs::symlink(&kept, &kept).unwrap();
+        assert!(matches!(files::read(&kept, 1), Err(Error::Io(_))));
+        assert!(settle(folder, HOUR, |_| {}).is_err());
+        assert!(seal_again(folder, &[secret.protection], system::seal, |_| {}).is_err());
+        assert!(fs::symlink_metadata(&kept).is_ok());
+        assert_eq!(load(folder).unwrap().key, secret.key);
+    }
+
+    #[test]
+    fn a_file_that_comes_back_is_not_replaced() {
+        for has_kept in [true, false] {
+            let folder = tempfile::tempdir().unwrap();
+            let folder = folder.path();
+            let path = folder.join(FILE_NAME);
+            let mut secret = create(folder).unwrap();
+            if has_kept {
+                seal_again(folder, &[secret.protection], seal_in_vain, |_| {}).unwrap();
+            }
+            fs::remove_file(&path).unwrap();
+            let own = path.clone();
+            files::once_read(&folder.join("device-secret.new"), move || {
+                fs::write(own, "own").unwrap();
+            });
+            assert!(put_back(folder, &mut secret).is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"own");
+        }
     }
 
     #[test]

@@ -804,6 +804,93 @@ fn a_new_vault_does_not_keep_the_sign_ins_of_one_that_is_gone() {
     assert_eq!(setup.session.handle(load), Answer::SignIn(None));
 }
 
+impl Setup {
+    /// The vault's folder is empty at the start. While `written` is made for a new vault, the files
+    /// `back` come back, such as from a drive that connects late. Returns where the others are, and why
+    /// there is no new vault.
+    fn create_while(&mut self, written: &str, back: &'static [&str]) -> (PathBuf, Error) {
+        let (folder, away) = (self.places.folder.clone(), self.file("away"));
+        fs::rename(&folder, &away).unwrap();
+        fs::create_dir(&folder).unwrap();
+        self.session = Session::new(self.places.clone(), None, self.person.clone());
+        let from = away.clone();
+        files::once_read(&folder.join(format!("{written}.new")), move || {
+            for name in back {
+                fs::rename(from.join(name), folder.join(name)).unwrap();
+            }
+        });
+        (away, self.error(create_anyway()))
+    }
+}
+
+fn create_anyway() -> Command {
+    Command::Create {
+        password: NEW.into(),
+        code: RecoveryCode::generate(),
+        although_backups_exist: true,
+    }
+}
+
+#[test]
+fn files_that_come_back_while_a_new_vault_is_made_stay() {
+    const NAMES: [&str; 3] = [device::FILE_NAME, "vault", "sign-ins"];
+    // The new device secret is written first, and then the new vault.
+    for written in &NAMES[..2] {
+        let mut setup = setup();
+        have_everything(&mut setup);
+        let folder = setup.places.folder.clone();
+        let files = || NAMES.map(|name| fs::read(folder.join(name)).unwrap());
+        let own = files();
+        let (_, error) = setup.create_while(written, &NAMES);
+        assert!(is_refused(&error));
+        assert!(files() == own);
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), NAMES.len());
+        let answer = setup.session.handle(hint(SITE));
+        assert_eq!(answer, Answer::MightHaveSignIn(true));
+
+        setup.device = device::load(&folder).unwrap();
+        setup.restart();
+        setup.done(Command::Unlock);
+        let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+        assert_eq!(setup.session.handle(load(SITE)), cookies);
+    }
+}
+
+/// Otherwise the right password would be called wrong.
+#[test]
+fn a_new_device_secret_does_not_stay_beside_a_vault_that_came_back() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let (away, error) = setup.create_while("vault", &["vault"]);
+    assert!(is_refused(&error));
+    let path = setup.places.folder.join(device::FILE_NAME);
+    assert!(!path.exists());
+    assert_eq!(set_aside(&setup), 1);
+    let error = setup.error(Command::Unlock);
+    assert!(error.to_string().contains("missing or doesn't fit"));
+
+    for name in [device::FILE_NAME, "sign-ins"] {
+        fs::rename(away.join(name), setup.places.folder.join(name)).unwrap();
+    }
+    setup.done(Command::Unlock);
+    let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
+    let found = device::load(&setup.places.folder).unwrap();
+    assert_eq!(found.key, setup.device.key);
+}
+
+#[test]
+fn a_new_vault_takes_a_device_secret_that_came_back() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let (_, error) = setup.create_while(device::FILE_NAME, &[device::FILE_NAME]);
+    assert!(error.to_string().contains("have just come back"));
+    assert!(!setup.places.has_vault());
+    setup.done(create_anyway());
+    let found = device::load(&setup.places.folder).unwrap();
+    assert_eq!(found.key, setup.device.key);
+}
+
 #[test]
 fn a_new_vault_opens_again_after_the_device_secret_was_gone() {
     let mut setup = setup();
@@ -924,7 +1011,8 @@ fn the_device_secret_is_repaired_while_the_vault_file_is_away() {
     fs::remove_file(setup.places.vault()).unwrap();
     setup.person.backups.take();
     setup.done(Command::RepairDevice);
-    assert!(setup.hears_why_not());
+    let heard = setup.person.backups.take();
+    assert!(matches!(&heard[..], [Some(it)] if it.contains("vault_is_missing: true")));
 
     fs::write(setup.places.vault(), own).unwrap();
     setup.device = device::load(&setup.places.folder).unwrap();
@@ -1055,6 +1143,26 @@ fn a_missing_device_secret_is_not_called_a_wrong_password() {
     let answer = setup.session.handle(hint(SITE));
     assert_eq!(answer, Answer::Refused(Reason::Failed));
     assert_eq!(setup.questions(), 0);
+}
+
+/// Otherwise the person may restore a backup for nothing.
+#[test]
+fn the_window_hears_that_the_vault_opens_again() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let (path, away) = (setup.file("vault/device-secret"), setup.file("away"));
+    fs::rename(&path, &away).unwrap();
+    setup.session = Session::new(setup.places.clone(), None, setup.person.clone());
+    setup.person.backups.take();
+    assert_eq!(setup.find(SITE), Answer::Refused(Reason::Failed));
+    assert!(setup.hears_why_not());
+
+    fs::rename(&away, &path).unwrap();
+    // This opens only the sign-ins, so nobody looks at the backups.
+    let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
+    let heard = setup.person.backups.take();
+    assert!(matches!(&heard[..], [Some(it)] if it.contains("has_opened: true")));
 }
 
 /// The old vault may have more than its backups.

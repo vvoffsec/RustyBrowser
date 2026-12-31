@@ -1137,12 +1137,17 @@ impl<S: Surroundings> Session<S> {
         // Finishes what a crash may have interrupted. The person can go on without it.
         let found = setup::check_backups(&self.places, &mut store, &items);
         let is_checked = found.is_ok();
-        self.surroundings.hears_about_backups(found);
+        self.surroundings
+            .hears_about_backups(found.map(|found| Notices {
+                has_opened: true,
+                ..found
+            }));
         if !is_checked {
             // These matter all the same.
             let unfinished_exports = transfer::unfinished_exports(&self.places.folder);
             self.surroundings.hears_about_backups(Ok(Notices {
                 unfinished_exports,
+                has_opened: true,
                 ..Notices::default()
             }));
         }
@@ -1315,6 +1320,11 @@ impl<S: Surroundings> Session<S> {
             store::header(&proof.file)?,
             proof.sign_ins.is_some(),
         );
+        // Nobody looks at the backups here, but the window may still say that the vault doesn't open.
+        self.surroundings.hears_about_backups(Ok(Notices {
+            has_opened: true,
+            ..Notices::default()
+        }));
         self.look_at_device();
         if let Some(key) = proof.sign_ins {
             self.load_sign_ins(key)?;
@@ -1404,8 +1414,9 @@ impl<S: Surroundings> Session<S> {
             let error = match error {
                 // Nobody has typed a password yet that could be wrong.
                 Error::WrongKey | Error::NotFound => Error::Refused(
-                    "the part of your key that stays on this computer is missing or doesn't fit. \
-                     Restore a backup to use your vault again",
+                    "the part of your key that stays on this computer is missing or doesn't fit. If \
+                     you moved the vault's files, put them back. Otherwise start the browser again. \
+                     Restore a backup only if that doesn't help",
                 ),
                 error => error,
             };

@@ -153,8 +153,9 @@ fn weaker_protection(protection: Option<Protection>) -> Option<&'static str> {
              which websites you stay signed in to.",
         ),
         None => Some(
-            "The part of the key that stays on this computer is missing. Restore a backup to use \
-             your vault again.",
+            "The part of the key that stays on this computer is missing. If you moved the vault's \
+             files, put them back. Otherwise start the browser again. Restore a backup only if that \
+             doesn't help.",
         ),
     }
 }

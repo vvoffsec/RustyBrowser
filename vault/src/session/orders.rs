@@ -122,11 +122,29 @@ impl<S: Surroundings> Session<S> {
                 if !anyway {
                     setup::refuse_with_backups(&places)?;
                 }
-                if !places.has_vault() {
-                    self.prepare_device()?;
-                }
+                let first = if places.has_vault() {
+                    None
+                } else {
+                    self.prepare_device()?
+                };
                 let device = self.device()?;
-                let (store, keys) = setup::create(&places, &password, device, cost()?, &code)?;
+                let made = setup::create(&places, &password, device, cost()?, &code);
+                // After other errors, the new vault may be there and need it.
+                if matches!(made, Err(Error::Refused(_)))
+                    && places.has_vault()
+                    && let Some(written) = first
+                {
+                    let _ = device::give_up(&places.folder, &written);
+                    self.device = None;
+                }
+                if made.is_err()
+                    && self.known.is_none()
+                    && let Ok(found) = device::load(&places.folder)
+                {
+                    // The person's own files may have come back, with another secret.
+                    self.device = Some(found);
+                }
+                let (store, keys) = made?;
                 self.stored_files.clear();
                 // Of a vault that is gone. If this fails, the person hears that they don't fit.
                 let _ = setup::remove_sign_ins(&places);
@@ -313,10 +331,7 @@ impl<S: Surroundings> Session<S> {
                 self.device_does_not_fit = false;
                 if !is_there {
                     self.surroundings.hears_about_backups(Ok(Notices {
-                        not_usable: Some(Error::Refused(
-                            "the vault file is missing. If it doesn't come back, restore your newest \
-                             backup",
-                        )),
+                        vault_is_missing: true,
                         ..Notices::default()
                     }));
                 }
@@ -325,18 +340,24 @@ impl<S: Surroundings> Session<S> {
         })
     }
 
-    /// Makes sure that the file has the device secret for a new vault, if there is no other one.
-    fn prepare_device(&mut self) -> Result<()> {
+    /// Makes sure that the file has the device secret for a new vault, if there is no other one. Returns
+    /// what [`device::give_up`] needs if this has made the first one.
+    fn prepare_device(&mut self) -> Result<Option<device::Hash>> {
         let folder = &self.places.folder;
         match (&mut self.device, device::load(folder)) {
             (Some(device), Ok(found)) if found.key == device.key => {}
             // A vault that is only away for now may still need the one in memory.
             (Some(device), _) => device::repair(folder, device)?,
             (device, Ok(found)) => *device = Some(found),
+            (device, Err(Error::NotFound)) => {
+                let (first, written) = device::create_first(folder)?;
+                *device = Some(first);
+                return Ok(Some(written));
+            }
             // Nothing here needs the old one, and it's only set aside.
             (device, Err(_)) => *device = Some(device::create(folder)?),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn overview(&self) -> Overview {

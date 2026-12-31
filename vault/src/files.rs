@@ -57,8 +57,8 @@ pub fn read(path: &Path, limit: u64) -> Result<Zeroizing<Vec<u8>>> {
         return Err(TOO_LARGE);
     }
     #[cfg(test)]
-    if let Some((_, other)) = EXCHANGE.with_borrow_mut(|it| it.take_if(|(it, _)| it == path)) {
-        fs::write(path, other).unwrap();
+    if let Some((_, act)) = ONCE_READ.with_borrow_mut(|it| it.take_if(|(it, _)| it == path)) {
+        act();
     }
     Ok(data)
 }
@@ -96,13 +96,47 @@ pub fn replace_checked(
     data: &[u8],
     check: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<()> {
+    write_checked(path, data, check, rename)
+}
+
+/// Like [`replace_checked`], but only if nothing is there, also right at the end: the person's own
+/// file may come back at any moment, such as from a drive that connects late.
+pub fn create_checked(
+    path: &Path,
+    data: &[u8],
+    check: impl FnOnce(&[u8]) -> Result<()>,
+) -> Result<()> {
+    write_checked(path, data, check, |new, path| {
+        // Unlike a rename, this never replaces anything. Some file systems can't do it, so there a
+        // moment is left in which a file could come.
+        hard_link(new, path).or_else(|_| {
+            refuse_existing(path)?;
+            rename(new, path)
+        })
+    })
+}
+
+/// A new vault never takes the place of anything.
+pub fn refuse_existing(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::Refused("there is a vault already")),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_checked(
+    path: &Path,
+    data: &[u8],
+    check: impl FnOnce(&[u8]) -> Result<()>,
+    put: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Result<()> {
     let new_path = without_left_over(path)?;
     let result = write_and_read(&new_path, data)
         .and_then(|written| check(&written))
-        .and_then(|()| move_over(&new_path, path, data));
-    if result.is_err() {
-        let _ = fs::remove_file(&new_path);
-    }
+        .and_then(|()| finish(put(&new_path, path), path, data));
+    // Also a second name that a finished file still has.
+    let _ = fs::remove_file(&new_path);
     result
 }
 
@@ -148,9 +182,17 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
     Ok(result?)
 }
 
-/// Moves a finished file with these contents to `path`. An error means that it isn't there.
-fn move_over(new: &Path, path: &Path, data: &[u8]) -> Result<()> {
-    let moved = fs::rename(new, path).map_err(Error::from);
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_HARD_LINKS.get() {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    fs::hard_link(from, to)
+}
+
+/// Comes after a finished file with these contents was `moved` to `path`. An error means that it isn't
+/// there.
+fn finish(moved: Result<()>, path: &Path, data: &[u8]) -> Result<()> {
     moved.and_then(|()| sync_folder_of(path)).or_else(|error| {
         match read(path, data.len() as u64) {
             // The new file is in place already. Nobody should then be told that, for example,
@@ -189,17 +231,14 @@ pub fn sync_folder_of(path: &Path) -> Result<()> {
 pub fn put_in_place(new: &Path, path: &Path) -> Result<()> {
     let data = read(new, u64::MAX)?;
     set_aside(path)?;
-    move_over(new, path, &data)
+    finish(rename(new, path), path, &data)
 }
 
 /// Gives a file another name that nothing ever overwrites, before something new takes its place.
 /// It isn't read, because it may be unreadable. It's fine if there is none.
 pub fn set_aside(path: &Path) -> Result<()> {
-    let mut name = old_names(path);
-    let random = u64::from_le_bytes(crypto::random_array());
-    name.push(format!("{:012}-{random:016x}", now()));
-    let old = path.with_file_name(name);
-    match fs::hard_link(path, &old) {
+    let old = new_old_name(path);
+    match hard_link(path, &old) {
         // For a moment the file has both names, so that a crash never leaves it without this one.
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -216,6 +255,13 @@ pub fn set_aside(path: &Path) -> Result<()> {
         let _ = file.sync_all();
     }
     sync_folder_of(&old)
+}
+
+/// Like [`set_aside`], but the file is gone from `path` afterwards. That takes a single step, so that
+/// nothing that comes there in the meantime is removed.
+pub fn move_aside(path: &Path) -> Result<()> {
+    rename(path, &new_old_name(path))?;
+    sync_folder_of(path)
 }
 
 /// Removes everything that was set aside for this path. Tries all before it fails.
@@ -257,6 +303,13 @@ fn is_folder(entry: &DirEntry) -> bool {
     entry.file_type().is_ok_and(|kind| kind.is_dir())
 }
 
+fn new_old_name(path: &Path) -> PathBuf {
+    let mut name = old_names(path);
+    let random = u64::from_le_bytes(crypto::random_array());
+    name.push(format!("{:012}-{random:016x}", now()));
+    path.with_file_name(name)
+}
+
 /// How the names of old files start.
 fn old_names(path: &Path) -> OsString {
     let mut name = path.file_name().unwrap_or_default().to_owned();
@@ -284,6 +337,9 @@ fn write_and_read(path: &Path, data: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(written)
 }
 
+#[cfg(test)]
+type Act = Box<dyn FnOnce()>;
+
 /// Files whose names end with this can be opened, but not read to the end.
 #[cfg(test)]
 pub const BAD_SECTOR: &str = "bad-sector";
@@ -293,7 +349,8 @@ thread_local! {
     static FULL_DISK: Cell<bool> = const { Cell::new(false) };
     static NO_FOLDER_SYNC: Cell<bool> = const { Cell::new(false) };
     static LOW_LIMITS: Cell<bool> = const { Cell::new(false) };
-    static EXCHANGE: RefCell<Option<(PathBuf, Vec<u8>)>> = const { RefCell::new(None) };
+    static NO_HARD_LINKS: Cell<bool> = const { Cell::new(false) };
+    static ONCE_READ: RefCell<Option<(PathBuf, Act)>> = const { RefCell::new(None) };
 }
 
 /// Something is broken for this thread until this is dropped.
@@ -314,10 +371,24 @@ pub fn no_folder_sync() -> Broken {
     Broken(&NO_FOLDER_SYNC)
 }
 
-/// Another program puts something else in place of a file, right after it's read for the next time.
+/// Like on some memory cards and folders of a network.
+#[cfg(test)]
+fn no_hard_links() -> Broken {
+    NO_HARD_LINKS.set(true);
+    Broken(&NO_HARD_LINKS)
+}
+
+/// Another program does something right after a file is read for the next time.
+#[cfg(test)]
+pub fn once_read(path: &Path, act: impl FnOnce() + 'static) {
+    ONCE_READ.set(Some((path.to_owned(), Box::new(act))));
+}
+
+/// It puts something else in place of that file.
 #[cfg(test)]
 pub fn exchange_once_read(path: &Path, other: Vec<u8>) {
-    EXCHANGE.set(Some((path.to_owned(), other)));
+    let file = path.to_owned();
+    once_read(path, move || fs::write(file, other).unwrap());
 }
 
 /// Every [`limit`] is 60 MiB lower, so that a full vault is quick to write.
@@ -368,6 +439,24 @@ mod tests {
             read(&folder.path().join("missing"), 3),
             Err(Error::NotFound)
         ));
+    }
+
+    #[test]
+    fn a_new_file_never_replaces_another() {
+        for has_links in [true, false] {
+            let _broken = (!has_links).then(no_hard_links);
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("file");
+            let refused = create_checked(&path, b"new", |_| Ok(fs::write(&path, "own")?));
+            assert!(matches!(refused, Err(Error::Refused(_))));
+            assert_eq!(fs::read(&path).unwrap(), b"own");
+            assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+
+            fs::remove_file(&path).unwrap();
+            create_checked(&path, b"new", |_| Ok(())).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+            assert_eq!(fs::read_dir(folder.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

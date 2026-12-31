@@ -866,6 +866,9 @@ pub fn again(code: &RecoveryCode) -> Option<RecoveryCode> {
     RecoveryCode::parse(code.words().reveal()).ok()
 }
 
+const NOT_USABLE: &str = "Something is wrong with your vault.";
+const IS_MISSING: &str = "The vault file is missing.";
+
 /// What the person has to hear, until they close it.
 #[derive(Default)]
 pub struct News {
@@ -969,8 +972,18 @@ impl News {
                     .into(),
             );
         }
+        if found.vault_is_missing {
+            self.add_again(format!(
+                "{IS_MISSING} If it doesn't come back, restore your newest backup."
+            ));
+        }
         if let Some(error) = &found.not_usable {
-            self.failed("Something is wrong with your vault.", &explain(error));
+            self.failed(NOT_USABLE, &explain(error));
+        }
+        if found.has_opened {
+            // What these say to do could cost the sign-ins for nothing.
+            let over = [NOT_USABLE, For::Unlocking.what_failed(), IS_MISSING];
+            (self.lines).retain(|line| !over.iter().any(|it| line.starts_with(it)));
         }
         for path in &found.unfinished_exports {
             self.add(format!(

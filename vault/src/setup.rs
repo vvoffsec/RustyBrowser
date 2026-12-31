@@ -186,9 +186,13 @@ pub struct Notices {
     /// The file with the device secret wouldn't open this vault at the next start: see
     /// [`crate::desk::Command::RepairDevice`].
     pub device_does_not_fit: bool,
+    /// The vault is open, but its file is gone.
+    pub vault_is_missing: bool,
     /// Why the vault can't be opened, if the window wouldn't say it otherwise. The person hears it each
-    /// time.
+    /// time, until the vault opens.
     pub not_usable: Option<Error>,
+    /// The vault has just opened from its file, so the last two are over.
+    pub has_opened: bool,
 }
 
 impl Notices {
@@ -325,7 +329,9 @@ fn check_newest(places: &Places, store: &mut Store, items_key: &Key) -> Result<N
         sign_ins_do_not_fit: false,
         sign_ins_are_unreadable: false,
         device_does_not_fit: false,
+        vault_is_missing: false,
         not_usable: None,
+        has_opened: false,
     })
 }
 

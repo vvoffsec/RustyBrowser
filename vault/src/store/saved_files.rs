@@ -9,6 +9,8 @@
 //!
 //! Everything in them is made up.
 
+use std::fs;
+
 use super::*;
 use crate::backup;
 use crate::model::{Address, Algorithm, Login, Matching, Passkey, Previous};
