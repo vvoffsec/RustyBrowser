@@ -105,9 +105,12 @@ const PROFILE: &str = r#"
 
 /// Only for decoder processes, which run the video and sound decoders of macOS. They load and use
 /// them once before they enter the sandbox, but each new video may look these services up again.
-/// Chrome and Firefox allow both for the same decoders. No decoder outside of the process is
-/// allowed, nor the graphics chip.
+/// Chrome and Firefox allow all of them for the same decoders. The graphics chip isn't allowed.
 const DECODER_RULES: &str = r#"
+; Decodes H.264 in a process of macOS, which it starts for this one and which has a sandbox from
+; Apple. It takes packets and gives pictures back.
+(allow mach-lookup (xpc-service-name "com.apple.coremedia.videodecoder"))
+
 ; Checks Apple's signature on the H.264 decoder. Without it, no decoder starts.
 (allow mach-lookup (global-name "com.apple.trustd.agent"))
 

@@ -1003,7 +1003,7 @@ mod tests {
     fn he_aac_doubles_the_rate() {
         let (mut track, packets) = read(include_bytes!("../../tests/macos-half.mp4"));
         // The second kind of AAC, with 22050 and then 44100 samples in a second, in stereo.
-        track.setup = vec![0x2B, 0x92, 0x10];
+        track.setup = vec![0x2B, 0x92, 0x08];
         let samples = hear(&track, &packets);
         assert_eq!((samples.channels, samples.rate), (2, 44_100));
         let length = samples.values.len() / 2 / 2048;
