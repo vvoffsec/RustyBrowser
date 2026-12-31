@@ -1321,9 +1321,13 @@ impl ResourceCache {
             let mut known_bytes = None;
             match glyph_key_cache.try_get(&cache_key) {
                 Some(GlyphCacheEntry::Cached(glyph)) => {
-                    // Another page can have needed it first, so this isn't left out.
+                    // The letters of this frame can't be evicted, so those of earlier ones count too.
                     let bytes = texture_cache.bytes_for_use(&glyph.texture_cache_handle) as i64;
-                    self.glyph_limit.has_room(bytes);
+                    if bytes > 0 && !self.glyph_limit.has_room(bytes) {
+                        self.skipped_glyphs = true;
+                        glyph_key_cache.add_glyph(cache_key, GlyphCacheEntry::Skipped(bytes));
+                        continue;
+                    }
                     self.glyph_limit.count(bytes);
                     if !texture_cache.request(&glyph.texture_cache_handle, gpu_buffer) {
                         continue;

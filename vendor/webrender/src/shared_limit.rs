@@ -10,7 +10,7 @@ use crate::spatial_tree::SpatialTree;
 
 /// One half is for whoever asks first. The other half is divided, so that a page can't use up
 /// everything for the pages around it or beside it: each page has one half of its part for itself,
-/// and its frames share the rest evenly.
+/// and its frames share the rest evenly. A page without frames has all of it.
 pub struct SharedLimit {
     /// What is left of the first half
     for_all: i64,
@@ -25,7 +25,6 @@ struct Part {
     parent: Option<PipelineId>,
     own: i64,
     for_frames: i64,
-    for_each_frame: i64,
 }
 
 impl SharedLimit {
@@ -46,16 +45,14 @@ impl SharedLimit {
 
         let mut parts: FastHashMap<PipelineId, Part> = FastHashMap::default();
         for (page, parent) in pages {
-            let whole = parent.map_or(most / 2, |parent| parts[&parent].for_each_frame);
+            let whole = parent.map_or(most / 2, |parent| parts[&parent].for_frames / frames[&parent]);
             let own = match page {
                 // These are the browser's own, around the page of the tab.
                 PipelineId(0, _) => 0,
                 _ if frames[&page] == 0 => whole,
                 _ => whole / 2,
             };
-            let for_frames = whole - own;
-            let for_each_frame = for_frames / frames[&page].max(1);
-            parts.insert(page, Part { parent, own, for_frames, for_each_frame });
+            parts.insert(page, Part { parent, own, for_frames: whole - own });
         }
         SharedLimit {
             for_all: most / 2,

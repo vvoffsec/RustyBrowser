@@ -5744,62 +5744,91 @@ fn effects_have_a_limit_for_memory() {
     }
 }
 
-/// The frame uses more effects or letters than there's room for, so its last one is left out. The
-/// page around it keeps its own part. It uses another letter, because one that is drawn for a page
-/// is there for all.
+/// The first frame needs more than there's room for, so its last box is left out. The page around
+/// it and the other frame keep their own parts. The letters differ, because one that is drawn for a
+/// page is there for all.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
-fn a_frame_leaves_room_for_the_page_around_it() {
+fn a_frame_leaves_room_for_other_pages() {
     const STYLE: &str = r#"
         body { margin: 0; overflow: hidden }
-        div, iframe { position: absolute; border: 0; left: 0; top: 0; width: 250px; height: 500px }
+        div, iframe { position: absolute; border: 0; left: 0; top: 0; width: 100%; height: 500px }
         .effect { background: var(--c); opacity: .999 }
         .letter { color: var(--c); font-size: 400px; line-height: 500px; overflow: hidden }"#;
     let page = r#"<style>STYLE
-        #own { --c: red; left: 250px }
+        iframe { width: 450px }
+        #other { left: 150px; width: 150px }
+        #own { --c: red; left: 300px; width: 150px }
         </style><iframe src="NEAR/frame"></iframe><script>SAY
         onmessage = () => setTimeout(() => {
-            document.body.insertAdjacentHTML("beforeend", `<div id="own" class="KIND">M</div>`);
+            document.body.insertAdjacentHTML("beforeend",
+                `<iframe id="other" src="NEAR/other"></iframe><div id="own" class="OWN">M</div>`);
             say("end");
         }, 1000);</script>"#;
+    let other = r#"<style>STYLE</style><div class="OWN" style="--c: lime">N</div>"#;
     let frame = r#"<style>STYLE
-        .many { --c: #0f01 }
+        .many { --c: #0f01; white-space: nowrap }
         .many.effect { opacity: .5 }
-        .many.letter { font-size: calc(300px - var(--i) * .1px); white-space: nowrap }
+        .many.letter { font-size: calc(300px - var(--i) * .1px) }
+        .many.gradient {
+            background: linear-gradient(to right, var(--colors)); border-radius: 9px; transform: rotate(1deg)
+        }
         </style><body><script>
-        onload = () => {
-            for (let i = 0; i < 2500; i++) {
-                const box = document.createElement("div");
-                box.className = "many KIND";
-                box.style.setProperty("--i", i % 500);
-                box.textContent = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
-                document.body.append(box);
+        const wait = time => new Promise(done => setTimeout(done, time));
+        onload = async () => {
+            const colors = [...Array(600)].map((_, i) => `rgb(${i % 256} 99 0 / .1)`);
+            document.body.style.setProperty("--colors", colors);
+            let number = 0;
+            for (let step = 0; step < STEPS; step++) {
+                const boxes = [...Array(COUNT)].map(() => {
+                    const box = document.createElement("div");
+                    box.className = "many KIND";
+                    box.style.setProperty("--i", number++ % 500);
+                    box.textContent = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+                    return box;
+                });
+                document.body.prepend(...boxes);
+                await wait(500);
             }
             document.body.insertAdjacentHTML(
-                "beforeend", `<div class="KIND" style="--c: blue">H</div>`);
+                "beforeend", `<div class="OWN" style="--c: blue; width: 150px">H</div>`);
             parent.postMessage("", "*");
         };</script>"#;
-    for kind in ["effect", "letter"] {
-        let [page, frame] =
-            [page, frame].map(|page| &*page.replace("STYLE", STYLE).replace("KIND", kind).leak());
+    for (kind, own, steps, count) in [
+        ("effect", "effect", "1", "2500"),
+        ("letter", "letter", "1", "2500"),
+        // The letters of earlier steps are there already.
+        ("letter", "letter", "8", "15"),
+        // Each color of these is a piece of its own.
+        ("gradient", "effect", "1", "5"),
+    ] {
+        let [page, frame, other] = [page, frame, other].map(|page| {
+            let page = page.replace("STYLE", STYLE).replace("KIND", kind);
+            let page = page.replace("OWN\"", &format!("{own}\""));
+            &*page.replace("STEPS", steps).replace("COUNT", count).leak()
+        });
         let html = "Content-Type: text/html";
-        let pages = vec![("/", html, page), ("/frame", html, frame)].leak();
+        let pages = [("/", page), ("/frame", frame), ("/other", other)];
+        let pages = pages.map(|(path, page)| (path, html, page)).to_vec().leak();
         say_and_look("shared-limit", pages, |browser| {
-            let shows = |x, color| {
-                let (display, root) = browser.1.connect();
-                let window = window_of(&display, root, browser.0.id()).unwrap();
-                let row = display.get_image(ImageFormat::Z_PIXMAP, window, x, 300, 250, 1, !0);
-                let row = row.unwrap().reply().unwrap().data;
-                row.chunks(4).any(|pixel| pixel[..3] == color)
-            };
             let end = Instant::now() + Duration::from_secs(60);
             loop {
-                let shown = (shows(0, [255, 0, 0]), shows(250, RED));
-                if shown == (false, true) {
+                let (display, root) = browser.1.connect();
+                let window = window_of(&display, root, browser.0.id()).unwrap();
+                let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 300, 450, 1, !0);
+                let row = row.unwrap().reply().unwrap().data;
+                let shows = |x: usize, color: [u8; 3]| {
+                    let mut pixels = row[x * 4..][..600].chunks(4);
+                    pixels.any(|pixel| pixel[..3] == color)
+                };
+                // Blue, green and red.
+                let shown = [(0, [255, 0, 0]), (150, [0, 255, 0]), (300, RED)]
+                    .map(|(x, color)| shows(x, color));
+                if shown == [false, true, true] {
                     break;
                 }
-                assert!(Instant::now() < end, "{kind}: {shown:?}");
+                assert!(Instant::now() < end, "{count} {kind}: {shown:?}");
                 std::thread::sleep(Duration::from_millis(100));
             }
         });

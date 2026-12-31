@@ -739,6 +739,12 @@ fn prepare_quad_impl(
         return;
     }
 
+    // One element can have any number of these pieces.
+    let page = frame_state.rg_builder.limit.page;
+    if frame_state.rg_builder.must_skip(page) {
+        return;
+    }
+
     match strategy {
         QuadRenderStrategy::Direct => {}
         QuadRenderStrategy::Indirect => {

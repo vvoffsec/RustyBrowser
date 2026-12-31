@@ -95,7 +95,7 @@
 //! improved as a follow up).
 
 use api::RasterSpace;
-use api::{DebugFlags, ColorF, PrimitiveFlags, SnapshotInfo};
+use api::{DebugFlags, ColorF, PipelineId, PrimitiveFlags, SnapshotInfo};
 use api::units::*;
 use crate::command_buffer::PrimitiveCommand;
 use crate::renderer::GpuBufferBuilderF;
@@ -584,6 +584,9 @@ pub struct PictureInstance {
     /// composited into the parent picture.
     pub spatial_node_index: SpatialNodeIndex,
 
+    /// The spatial node of the element that this picture belongs to, if it isn't the one above.
+    pub element_node_index: Option<SpatialNodeIndex>,
+
     /// Store the state of the previous local rect
     /// for this picture. We need this in order to know when
     /// to invalidate segments / drop-shadow gpu cache handles.
@@ -630,6 +633,12 @@ impl PictureInstance {
         }
 
         pt.end_level();
+    }
+
+    /// The page that this picture belongs to.
+    pub fn page(&self, spatial_tree: &SpatialTree) -> PipelineId {
+        let node = self.element_node_index.unwrap_or(self.spatial_node_index);
+        spatial_tree.get_spatial_node(node).pipeline_id
     }
 
     pub fn resolve_scene_properties(&mut self, properties: &SceneProperties) {
@@ -689,6 +698,7 @@ impl PictureInstance {
             context_3d,
             is_backface_visible: prim_flags.contains(PrimitiveFlags::IS_BACKFACE_VISIBLE),
             spatial_node_index,
+            element_node_index: None,
             prev_local_rect: LayoutRect::zero(),
             segments_are_valid: false,
             raster_space,
@@ -762,8 +772,11 @@ impl PictureInstance {
             pic_bounds,
         );
 
+        let page = self.page(frame_context.spatial_tree);
         match self.raster_config {
             Some(RasterConfig { surface_index, composite_mode: PictureCompositeMode::TileCache { slice_id }, .. }) => {
+                // These belong to all pages.
+                frame_state.rg_builder.limit.page = PipelineId::dummy();
                 prepare_tiled_picture_surface(
                     surface_index,
                     slice_id,
@@ -819,7 +832,6 @@ impl PictureInstance {
                     None => return None,
                 };
 
-                let page = frame_context.spatial_tree.get_spatial_node(self.spatial_node_index).pipeline_id;
                 if frame_state.rg_builder.must_skip(page) {
                     return None;
                 }

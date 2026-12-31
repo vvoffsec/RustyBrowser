@@ -271,7 +271,12 @@ fn prepare_prim_for_render(
             | PrimitiveKind::Image { .. }
             | PrimitiveKind::YuvImage { .. }
         );
-    let page = frame_context.spatial_tree.get_spatial_node(cluster.spatial_node_index).pipeline_id;
+    let page = match prim_instance.kind {
+        PrimitiveKind::Picture { pic_index, .. } => {
+            store.pictures[pic_index.0].page(frame_context.spatial_tree)
+        }
+        _ => frame_context.spatial_tree.get_spatial_node(cluster.spatial_node_index).pipeline_id,
+    };
     frame_state.resource_cache.glyph_limit.page = page;
     if needs_texture && frame_state.rg_builder.must_skip(page) {
         return;

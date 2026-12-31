@@ -3721,6 +3721,8 @@ impl<'a> SceneBuilder<'a> {
         // (which is the common case). It will get resolved later during `finalize_picture`.
         let filter_spatial_node_index = SpatialNodeIndex::UNKNOWN;
 
+        let first_picture = self.prim_store.pictures.len();
+
         self.make_current_slice_atomic_if_required();
 
         // Ensure we create a clip-chain for the capture primitive that matches
@@ -3800,6 +3802,10 @@ impl<'a> SceneBuilder<'a> {
                 PrimitiveKind::Picture { pic_index, .. } => pic_index,
                 _ => panic!("bug: not a picture"),
             };
+
+            for picture in &mut self.prim_store.pictures[first_picture..] {
+                picture.element_node_index = Some(spatial_node_index);
+            }
 
             // Find which stacking context (or root tile cache) to add the
             // backdrop-filter chain to
