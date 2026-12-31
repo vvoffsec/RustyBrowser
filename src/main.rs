@@ -7,6 +7,7 @@ mod app;
 mod asks;
 mod bar;
 mod blocking;
+mod door;
 mod downloads;
 mod drag;
 mod folders;
@@ -87,6 +88,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     // A newer version that has started instead reads it for itself.
     let private = (first.as_deref() == Some(private::FLAG))
         .then(|| private::Start::read(args.next(), io::stdin()));
+    let door = if private.is_some() {
+        None
+    } else {
+        match door::look(first.as_deref()) {
+            door::Found::Somebody => return Ok(()),
+            door::Found::Nobody(door) => door,
+        }
+    };
     sandbox::check()?;
     let wants_less_motion = less_motion::wants_less_motion();
     // SAFETY: Windows allows this at any time. Elsewhere, the browser has no other threads yet, and
@@ -127,7 +136,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     net::blocker::block_with(&blocking::BLOCKING);
 
     let event_loop = EventLoop::with_user_event().build()?;
-    let mut app = app::App::new(&event_loop, first, private, vault, updates);
+    let mut app = app::App::new(&event_loop, first, private, vault, updates, door);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

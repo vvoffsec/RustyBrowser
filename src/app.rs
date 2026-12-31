@@ -47,6 +47,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
+use crate::door::Door;
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
 use crate::folders::Sorted;
@@ -168,6 +169,8 @@ pub struct App {
     waker: Waker,
     vault: &'static Vault,
     updates: Option<&'static Updates>,
+    /// Private windows have none.
+    door: Option<Door>,
     browser: Option<Rc<Browser>>,
 }
 
@@ -298,6 +301,8 @@ struct Browser {
     picking: RefCell<Option<Picking>>,
     /// The person chooses a file with bookmarks, or it's being read.
     importing: RefCell<Option<Receiver<Imported>>>,
+    /// What others have brought that were started while this one runs. See [`Door`].
+    visits: (Sender<Option<String>>, Receiver<Option<String>>),
     /// Whose data gets deleted, as in [`Then::ForgetData`], and whether its saved sign-ins are gone.
     forgotten: (
         Sender<(Option<String>, bool)>,
@@ -400,6 +405,7 @@ impl App {
         private: Option<private::Start>,
         vault: &'static Vault,
         updates: Option<&'static Updates>,
+        door: Option<Door>,
     ) -> Self {
         let (start, settings) = match private {
             Some(private) => (private.address, Some(private.settings)),
@@ -411,6 +417,7 @@ impl App {
             waker: Waker::new(event_loop.create_proxy()),
             vault,
             updates,
+            door,
             browser: None,
         }
     }
@@ -540,6 +547,7 @@ impl Browser {
             picking: RefCell::default(),
             importing: RefCell::default(),
             forgotten: channel(),
+            visits: channel(),
             marks: RefCell::default(),
             drag: RefCell::default(),
             unwanted: RefCell::default(),
@@ -1924,6 +1932,32 @@ impl Browser {
             let _ = sender.send((site, is_gone));
             waker.wake();
         });
+    }
+
+    /// The person has clicked on a link in another program, or started the browser once more.
+    fn look_at_visits(&self) {
+        for text in self.visits.1.try_iter() {
+            let is_empty = {
+                let tabs = self.tabs.borrow();
+                let front = tabs.front();
+                front.page.is_none() && front.opened.is_none()
+            };
+            if !is_empty {
+                self.tabs.borrow_mut().open();
+                self.show_front();
+            }
+            if let Some(text) = text {
+                self.open_text(text, Cause::Page);
+            }
+            self.window.set_minimized(false);
+            self.window.focus_window();
+            // Wayland doesn't let a window do that. It can only ask for the person's attention.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                let kind = winit::window::UserAttentionType::Informational;
+                self.window.request_user_attention(Some(kind));
+            }
+        }
     }
 
     fn look_at_forgotten(&self) {
@@ -3428,6 +3462,7 @@ impl Browser {
         self.look_at_logins();
         self.look_at_passkeys();
         self.look_at_forgotten();
+        self.look_at_visits();
         self.look_at_dates();
         self.look_at_files();
         // Both look, so that neither stays behind.
@@ -3849,20 +3884,31 @@ pub fn log(line: &str) {
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.browser.is_none() {
-            self.browser = Some(Browser::open(
+            let browser = Browser::open(
                 event_loop,
                 self.waker.clone(),
                 self.start.take(),
                 self.private.take(),
                 self.vault,
                 self.updates,
-            ));
+            );
+            if let Some(door) = &self.door {
+                let (sender, waker) = (browser.visits.0.clone(), self.waker.clone());
+                door.open(move |text| {
+                    let _ = sender.send(text);
+                    waker.wake();
+                });
+            }
+            self.browser = Some(browser);
         }
     }
 
     /// Comes when the window has closed, and when macOS ends the browser from its menu, which never
     /// returns to `main`.
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        if let Some(door) = &self.door {
+            door.close();
+        }
         self.vault.close();
         let (vault, updates) = (self.vault, self.updates);
         let finish = move || {

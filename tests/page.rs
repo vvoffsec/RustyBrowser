@@ -2102,6 +2102,60 @@ fn a_long_history_does_not_freeze_the_window() {
     }
 }
 
+/// Like after a click on a link in another program.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_browser_that_runs_gets_the_addresses_of_the_next_ones() {
+    let (port, server) = listen();
+    let (sender, visits) = channel();
+    handle_connections(server, move |mut connection| {
+        let mut line = String::new();
+        let mut reader = BufReader::new(connection.try_clone().unwrap());
+        let _ = reader.read_line(&mut line);
+        let path = line.split(' ').nth(1).unwrap_or_default().to_owned();
+        let page = format!("<title>page {path}</title>");
+        let length = page.len();
+        let _ = write!(
+            connection,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{page}"
+        );
+        if path.len() == 2 {
+            let _ = sender.send(path);
+        }
+    });
+    let temporary = temporary_folder("next");
+    let address = |name| format!("http://localhost:{port}/{name}");
+    let first = Browser::open(&address("1"), &temporary);
+    let titles = Titles::new(&first);
+    let next = || visits.recv_timeout(Duration::from_secs(120)).unwrap();
+    assert_eq!(next(), "/1");
+    titles.wait_for(|title| title.contains("page /1"));
+
+    let ends = |mut browser: Browser| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            if let Some(status) = browser.0.try_wait().unwrap() {
+                return status.success();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    };
+    assert!(ends(Browser::open(&address("2"), &temporary)));
+    assert_eq!(next(), "/2");
+    let seen = titles.wait_for(|title| title.contains("page /2"));
+    assert!(seen.last().is_some_and(|title| title.contains("page /2")));
+
+    // Once the window has closed, the next one stays.
+    close_window(&first);
+    assert!(ends(first));
+    let third = Browser::open(&address("3"), &temporary);
+    assert_eq!(next(), "/3");
+    drop(third);
+    let _ = std::fs::remove_dir_all(&temporary);
+}
+
 /// Does what the window's close button does.
 #[cfg(target_os = "linux")]
 fn close_window(browser: &Browser) {

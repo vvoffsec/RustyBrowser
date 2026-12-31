@@ -1,0 +1,198 @@
+//! Lets a browser that is started again hand its address over to the one that already runs, such as
+//! when the person clicks on a link in another program. Two at once would only disturb each other: one
+//! alone can have the history and the vault.
+//!
+//! The one that runs waits at a connection with a name that nobody can guess, and writes the name into
+//! a folder of the person. Whoever can read that can start programs as them anyway.
+
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ipc_channel::ipc::{self, IpcOneShotServer, IpcSender};
+use rustybrowser_vault::data_folder;
+use serde::{Deserialize, Serialize};
+
+use crate::versions::is_locked;
+
+/// Locked by the browser that runs.
+const LOCK: &str = "lock";
+/// The process and the name of the connection.
+const NAME: &str = "name";
+/// How long a browser that has just started may need to open its door, or to answer.
+const PATIENCE: Duration = Duration::from_secs(3);
+const PAUSE: Duration = Duration::from_millis(50);
+
+#[derive(Deserialize, Serialize)]
+struct Visit {
+    /// An address, or something to search for. Without it, the person only wants to see a window.
+    text: Option<String>,
+    answer: IpcSender<()>,
+}
+
+/// The browser that has this gets the addresses of all that start after it.
+pub struct Door {
+    folder: PathBuf,
+    /// Empty once it's closed.
+    lock: Arc<Mutex<Option<File>>>,
+}
+
+/// What a browser finds when it starts.
+pub enum Found {
+    /// No other one runs. There is no door if that fails, and then everything else still works.
+    Nobody(Option<Door>),
+    /// Another one has taken the address, so this one isn't needed.
+    Somebody,
+}
+
+pub fn look(text: Option<&str>) -> Found {
+    match data_folder::local() {
+        Some(folder) => look_in(&folder.join("RustyBrowser").join("Door"), text, PATIENCE),
+        None => Found::Nobody(None),
+    }
+}
+
+fn look_in(folder: &Path, text: Option<&str>, patience: Duration) -> Found {
+    if let Ok(door) = Door::new(folder) {
+        return Found::Nobody(Some(door));
+    }
+    let start = Instant::now();
+    while is_locked(&folder.join(LOCK)) && start.elapsed() < patience {
+        // The name changes after each visit, so this one may be an old one.
+        if hand_over(folder, text, patience).is_some() {
+            return Found::Somebody;
+        }
+        thread::sleep(PAUSE);
+    }
+    // The other one has just closed, or it hangs.
+    Found::Nobody(Door::new(folder).ok())
+}
+
+fn hand_over(folder: &Path, text: Option<&str>, patience: Duration) -> Option<()> {
+    let file = fs::read_to_string(folder.join(NAME)).ok()?;
+    let (process, name) = file.split_once('\n')?;
+    let (answer, answered) = ipc::channel().ok()?;
+    let door = IpcSender::connect(name.into()).ok()?;
+    // Windows only lets the program that the person has just started bring a window to the front.
+    #[cfg(windows)]
+    // SAFETY: always works.
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+        AllowSetForegroundWindow(process.parse().ok()?);
+    }
+    #[cfg(not(windows))]
+    let _ = process;
+    let text = text.map(str::to_owned);
+    door.send(Visit { text, answer }).ok()?;
+    answered.try_recv_timeout(patience).ok()
+}
+
+impl Door {
+    /// Fails if another browser has it.
+    fn new(folder: &Path) -> io::Result<Self> {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(folder)?;
+        let lock = File::create(folder.join(LOCK))?;
+        lock.try_lock()?;
+        Ok(Self {
+            folder: folder.into(),
+            lock: Arc::new(Mutex::new(Some(lock))),
+        })
+    }
+
+    /// Calls `tell` from another thread with what each visit brings.
+    pub fn open(&self, tell: impl Fn(Option<String>) + Send + 'static) {
+        let (folder, lock) = (self.folder.clone(), self.lock.clone());
+        thread::spawn(move || {
+            loop {
+                let visit = match wait(&folder) {
+                    Ok(visit) => visit,
+                    Err(error) => {
+                        crate::app::log(&format!(
+                            "Another browser can't hand over its address: {error}"
+                        ));
+                        return;
+                    }
+                };
+                // While this is locked, the door can't close.
+                let lock = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if lock.is_none() {
+                    return;
+                }
+                if let Some(visit) = visit {
+                    tell(visit.text);
+                    let _ = visit.answer.send(());
+                }
+            }
+        });
+    }
+
+    /// From now on, others start by themselves.
+    pub fn close(&self) {
+        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if lock.take().is_some() {
+            let _ = fs::remove_file(self.folder.join(NAME));
+        }
+    }
+}
+
+/// Waits for the next visit. Nothing if somebody came and said nothing that makes sense.
+fn wait(folder: &Path) -> io::Result<Option<Visit>> {
+    let (server, name) = IpcOneShotServer::new()?;
+    let new = folder.join("name.new");
+    fs::write(&new, format!("{}\n{name}", std::process::id()))?;
+    fs::rename(&new, folder.join(NAME))?;
+    let visit = server.accept().ok();
+    if visit.is_none() {
+        thread::sleep(PAUSE);
+    }
+    Ok(visit.map(|(_, visit)| visit))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+
+    #[test]
+    fn only_the_first_browser_gets_all_addresses() {
+        let folder = std::env::temp_dir().join(format!("rustybrowser-door-{}", std::process::id()));
+        let long = Duration::from_secs(60);
+        let Found::Nobody(Some(first)) = look_in(&folder, None, long) else {
+            panic!("somebody is there");
+        };
+        // This one comes before the door is open.
+        let early = {
+            let folder = folder.clone();
+            thread::spawn(move || look_in(&folder, Some("early"), long))
+        };
+        thread::sleep(PAUSE);
+        let (sender, visits) = channel();
+        first.open(move |text| sender.send(text).unwrap());
+        let next = || visits.recv_timeout(long).unwrap();
+        assert_eq!(next().as_deref(), Some("early"));
+        assert!(matches!(early.join().unwrap(), Found::Somebody));
+        for text in [Some("https://example.com/"), None, Some("two words")] {
+            assert!(matches!(look_in(&folder, text, long), Found::Somebody));
+            assert_eq!(next().as_deref(), text);
+        }
+
+        // One that hangs or closes doesn't keep others from starting.
+        first.close();
+        let Found::Nobody(Some(second)) = look_in(&folder, None, long) else {
+            panic!("the first one still counts");
+        };
+        let start = Instant::now();
+        let late = look_in(&folder, None, Duration::from_millis(200));
+        assert!(matches!(late, Found::Nobody(None)) && start.elapsed() < long);
+        drop(second);
+        let _ = fs::remove_dir_all(folder);
+    }
+}
