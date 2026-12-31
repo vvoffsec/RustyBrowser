@@ -10852,12 +10852,16 @@ fn a_page_does_not_take_the_keyboard_from_another_window() {
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
-fn the_note_about_the_whole_screen_replaces_any_other() {
+fn the_note_about_the_whole_screen_is_above_all_others() {
     let pages = &[(
         "/",
         "Content-Type: text/html",
-        r#"<style>html { background: #00f; overflow: hidden }</style><script>SAY
-        onclick = () => document.documentElement.requestFullscreen()
+        r#"<style>
+        html { background: #00f; overflow: hidden }
+        select { position: fixed; inset: 0 0 auto; width: 100%; height: 4px; opacity: 0 }
+        </style><select></select><script>SAY
+        document.querySelector("select").append(...Array.from({ length: 12 }, () => new Option("x")));
+        onclick = event => event.clientY > 100 && document.documentElement.requestFullscreen()
             .then(() => document.title = "large");
         onload = () => { document.title = "ready"; say("end"); };</script>"#,
     )];
@@ -10873,29 +10877,100 @@ fn the_note_about_the_whole_screen_replaces_any_other() {
         let window = window_of(&display, root, browser.0.id()).unwrap();
         let size = display.get_geometry(window).unwrap().reply().unwrap();
         let (width, height) = (size.width, size.height);
-        let end = Instant::now() + Duration::from_secs(3);
-        loop {
+        let look = || {
             let format = ImageFormat::Z_PIXMAP;
             let picture = display.get_image(format, window, 0, 0, width, height, !0);
-            let picture = picture.unwrap().reply().unwrap().data;
-            // How much of the most covered row isn't the page.
-            let covered = picture
-                .chunks_exact(4 * usize::from(width))
-                .map(|row| {
-                    row.as_chunks::<4>()
-                        .0
-                        .iter()
-                        .filter(|dot| dot[..3] != [255, 0, 0])
-                })
-                .map(Iterator::count)
-                .max()
-                .unwrap();
-            if (200..usize::from(width)).contains(&covered) {
+            picture.unwrap().reply().unwrap().data
+        };
+        // The dots of a row that aren't the page.
+        let covered = |row: &[u8]| -> Vec<usize> {
+            let dots = row.as_chunks::<4>().0.iter().enumerate();
+            let others = dots.filter(|(_, dot)| dot[..3] != [255, 0, 0]);
+            others.map(|(place, _)| place).collect()
+        };
+        let length = 4 * usize::from(width);
+        let end = Instant::now() + Duration::from_secs(3);
+        let (mut before, mut row, mut places);
+        loop {
+            before = look();
+            let rows = before.chunks_exact(length).map(covered).enumerate();
+            (row, places) = rows.max_by_key(|(_, dots)| dots.len()).unwrap();
+            // It's there once it no longer moves.
+            if (200..usize::from(width)).contains(&places.len()) && look() == before {
                 break;
             }
-            assert!(Instant::now() < end, "only {covered} dots wide");
+            assert!(Instant::now() < end, "only {} dots wide", places.len());
             std::thread::sleep(Duration::from_millis(100));
         }
+        click(browser, 300, 2);
+        let below = length * 200..length * 201;
+        while look()[below.clone()] == before[below.clone()] {
+            assert!(Instant::now() < end, "the list never came");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Its edges are round, so what is behind them can be seen.
+        let inside = 4 * (places[0] + 20)..4 * (places[places.len() - 1] - 20);
+        let of_note = |picture: &[u8]| picture[row * length..][inside.clone()].to_vec();
+        assert_eq!(
+            of_note(&look()),
+            of_note(&before),
+            "the list covers the note"
+        );
+    });
+}
+
+/// The title says who asks.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_note_does_not_cover_a_question() {
+    const KEY_ENTER: u8 = 36;
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>html { background: #00f }</style><script>SAY
+        onclick = () => alert("a");
+        onload = () => { document.title = "ready"; say("end"); };</script>"#,
+    )];
+    say_and_look("note-question", pages, |browser| {
+        Titles::new(browser).wait_for(|title| title.contains("ready"));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let size = display.get_geometry(window).unwrap().reply().unwrap();
+        // The bar has 84 rows. A note and the title are in the next 40, the rest of a question is below.
+        let look = |from: i16, rows: u16| {
+            let (format, left) = (ImageFormat::Z_PIXMAP, size.width as i16 / 2 - 100);
+            let picture = display.get_image(format, window, left, from, 200, rows, !0);
+            picture.unwrap().reply().unwrap().data
+        };
+        let (title, rest) = (|| look(90, 34), || look(140, 20));
+        let wait_for = |is_there: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(5);
+            while !is_there() {
+                assert!(Instant::now() < end, "it never came");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let is_page = || {
+            rest()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|dot| dot[..3] == [255, 0, 0])
+        };
+        wait_for(&is_page);
+        type_keys(browser, &[]);
+        click(browser, 300, 300);
+        wait_for(&|| !is_page());
+        // It moves a little when it comes, and can't be answered at once.
+        std::thread::sleep(Duration::from_secs(1));
+        let (its_title, its_rest) = (title(), rest());
+        type_keys(browser, &[KEY_ENTER]);
+        wait_for(&is_page);
+        press_with_control(browser, KEY_PLUS);
+        click(browser, 300, 300);
+        wait_for(&|| rest() == its_rest);
+        assert!(title() == its_title, "the note covers the title");
     });
 }
 

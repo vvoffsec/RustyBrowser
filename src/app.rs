@@ -2505,9 +2505,13 @@ impl Browser {
         if !self.is_page_full.get() {
             self.bar.borrow_mut().draw(size, is_empty);
         }
-        let mut moves = self.note.borrow_mut().draw(size);
+        // A page decides where its lists open, and could cover the note about the whole screen with one.
+        // Everywhere else, a question matters more, and its title says who asks.
+        let is_note_last = self.is_page_full.get();
+        let mut moves = !is_note_last && self.note.borrow_mut().draw(size);
         let over = self.look_at_ask(|ask| self.over.borrow_mut().draw(size, &ask.what));
         moves |= over.unwrap_or(false);
+        moves |= is_note_last && self.note.borrow_mut().draw(size);
         window.present();
         if moves {
             self.go_on();
