@@ -13,7 +13,7 @@ use rustybrowser_vault::model::{Algorithm, Contents, Item, ItemId};
 use rustybrowser_vault::protocol::{Answer, Origins, Request, decode, encode};
 use rustybrowser_vault::recovery::RecoveryCode;
 use rustybrowser_vault::secret::{SecretBytes, SecretString};
-use rustybrowser_vault::session::{Choice, Limit, Question, Session, Surroundings};
+use rustybrowser_vault::session::{Agreed, Choice, Limit, Question, Session, Surroundings};
 use rustybrowser_vault::setup::{self, Notices, Places};
 use rustybrowser_vault::sites::Shown;
 use rustybrowser_vault::strength::{Strength, judge};
@@ -133,9 +133,9 @@ impl Surroundings for Person {
         Some(self.0.reveal())
     }
 
-    fn agrees(&mut self, _: &Question, _: &Limit) -> bool {
+    fn agrees(&mut self, _: &Question, _: &Limit) -> Agreed {
         std::thread::sleep(rustybrowser_vault::session::TIME_TO_READ);
-        true
+        Agreed::Yes
     }
 
     fn choose(&mut self, _: &Shown, _: &[Choice], _: &Limit) -> Option<usize> {
@@ -269,6 +269,21 @@ fn nothing_is_left_after_locking() {
     let mut session = Session::new(places_of_files, Some(device), person);
     save_login(&mut session, &old);
     let id = save_login(&mut session, &saved);
+    let request = Request::NewLogin {
+        page: page(),
+        longest: 20,
+    };
+    let new = ask(&mut session, request);
+    let Answer::Login { password, .. } = &new else {
+        panic!("no password");
+    };
+    let made_up = Hidden::new(password.reveal().as_bytes());
+    let request = Request::NameLogin {
+        page: page(),
+        username: "someone else".into(),
+        password: password.clone(),
+    };
+    assert!(matches!(ask(&mut session, request), Answer::Saved { .. }));
     let [ml_dsa, es256] = [-49, -7].map(|algorithm| use_passkey(&mut session, algorithm));
     let site = || PAGE.to_owned();
     let cookies = SecretBytes::from(cookie.reveal().reveal().as_bytes());
@@ -319,6 +334,7 @@ fn nothing_is_left_after_locking() {
         ("master password", &master),
         ("replaced password", &old),
         ("saved password", &saved),
+        ("password that the vault made up", &made_up),
         ("items key", &items_key),
         ("ML-DSA passkey", &ml_dsa),
         ("ES256 passkey", &es256),
@@ -332,7 +348,7 @@ fn nothing_is_left_after_locking() {
     for (name, found) in search.places().into_iter().skip(2) {
         assert!(found > 0, "the search doesn't find the {name}");
     }
-    drop((sign_in, login, shown, code, contents, typed));
+    drop((sign_in, login, new, shown, code, contents, typed));
 
     assert_eq!(ask(&mut session, Request::Lock), Answer::Done);
     // The sign-ins stay open until the vault ends, but only their key, and only once.

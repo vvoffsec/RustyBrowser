@@ -66,6 +66,7 @@ pub enum Then {
     Fetch(Url),
     Do(Order),
     FillLogin(LoginField, ItemId),
+    MakeUpPassword(LoginField),
     Print,
     Close {
         updates: bool,
@@ -402,7 +403,12 @@ impl Ask {
         more: bool,
         button: Rect,
     ) -> Self {
-        let lines = logins::lines(&field.origins, offers, more);
+        let lines = logins::lines(
+            &field.origins,
+            offers,
+            more,
+            field.places.longest_new.is_some(),
+        );
         let ids = offers.iter().map(|offer| offer.id).collect();
         Self::own(
             number,
@@ -476,9 +482,11 @@ impl Ask {
             }
             (From::Folder(picker), _, Answer::Yes) => picker.submit(),
             (From::Logins(field, ids), _, Answer::Picked(keys)) => {
-                let id = keys.first().and_then(|key| ids.get(*key));
-                return match id {
+                let key = keys.first().copied();
+                // As in `logins::lines`.
+                return match key.and_then(|key| ids.get(key)) {
                     Some(id) => Then::FillLogin(field, *id),
+                    None if key == Some(ids.len()) => Then::MakeUpPassword(field),
                     None => Then::Do(Order::ShowVault),
                 };
             }

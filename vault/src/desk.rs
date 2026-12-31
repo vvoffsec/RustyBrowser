@@ -137,8 +137,11 @@ impl From<setup::Unfinished> for Reply {
 /// What the window shows first.
 pub struct Overview {
     pub exists: bool,
-    /// All items while the vault is open, in the order of their names.
+    /// All logins and passkeys while the vault is open, in the order of their names.
     pub items: Option<Vec<Summary>>,
+    /// The websites that the person wants no offers for to save a login, while the vault is open. The
+    /// person ends that with [`Command::Delete`].
+    pub never_save: Vec<(ItemId, String)>,
     /// What opens the vault again, besides the master password.
     pub method: Option<Method>,
     /// This computer has a method, but it works only once the master password was typed again, as

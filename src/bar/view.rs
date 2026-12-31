@@ -66,6 +66,8 @@ pub enum Order {
     /// Turn blocking off for the site in front, or on again.
     SwitchBlocking,
     FindLogins,
+    /// Have a new password made up.
+    MakeUpPassword,
     SaveLogin,
     ShowFiles,
     /// The person has typed this, and may want to open a page from before.
@@ -102,8 +104,10 @@ pub struct Shown {
     pub has_update: bool,
     /// The tabs come back when the browser starts again.
     pub keeps_tabs: bool,
-    /// The page has a field for a login.
+    /// The page has a field for a saved login.
     pub can_fill: bool,
+    /// The page has a field for a new password.
+    pub can_make_up: bool,
     /// The person has sent a login that they can save.
     pub can_save: bool,
     /// Whether the person has saved files.
@@ -516,10 +520,13 @@ impl View {
         shown: &Shown,
         orders: &mut Vec<Order>,
     ) {
-        let offers: [(_, _, _, Sign); 2] = [
+        let can_make_up = shown.can_make_up && !shown.can_fill;
+        let offers: [(_, _, _, Sign); 3] = [
             // Stays where it is when a page takes the other one away.
             ("Save login", shown.can_save, Order::SaveLogin, tray),
             ("Fill in login", shown.can_fill, Order::FindLogins, form),
+            // Otherwise the list has it.
+            ("New password", can_make_up, Order::MakeUpPassword, form),
         ];
         let offers = offers.into_iter().filter(|(_, is_there, ..)| *is_there);
         let offers: Vec<_> = offers

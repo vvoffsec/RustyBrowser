@@ -201,6 +201,7 @@ fn ask_yes(ui: &mut Ui, question: &Question) -> Option<Answer> {
             replaces: Some(_), ..
         } => "Replace password",
         Question::SaveLogin { .. } => "Save login",
+        Question::NewLogin(_) => "Make a password",
         Question::CreatePasskey { .. } => "Create passkey",
         Question::SignWithPasskey { .. } => "Sign in",
         Question::FillRelated { .. } => "Fill it in here",
@@ -210,7 +211,16 @@ fn ask_yes(ui: &mut Ui, question: &Question) -> Option<Answer> {
         if button(ui, Kind::Main, yes).clicked() {
             return Some(Answer::Yes);
         }
-        (first_stop(button(ui, Kind::Quiet, "No")).clicked()).then_some(Answer::No)
+        if first_stop(button(ui, Kind::Quiet, "No")).clicked() {
+            return Some(Answer::No);
+        }
+        if !question.can_be_never() {
+            return None;
+        }
+        // On the right, where no question has its yes.
+        let layout = egui::Layout::right_to_left(egui::Align::Center);
+        let never = ui.with_layout(layout, |ui| look::link(ui, "Never for this website"));
+        never.inner.clicked().then_some(Answer::Never)
     })
 }
 
@@ -294,6 +304,11 @@ fn explain(ui: &mut Ui, question: &Question) {
                  website your password.",
             );
             fact(ui, "Login", login);
+        }
+        Question::NewLogin(page) => {
+            look::title(ui, "Make up a password for this website?");
+            site(ui, page);
+            look::quiet(ui, "It's saved in your vault and filled in here.");
         }
         Question::SaveLogin {
             page,

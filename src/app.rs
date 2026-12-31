@@ -723,8 +723,14 @@ impl Browser {
                 // The list that comes gets the keys.
                 self.bar.borrow_mut().leave();
                 if let Some(field) = field_in(page.id()) {
-                    let (tab, origins) = (page.id(), field.origins);
-                    (self.logins.borrow_mut()).find(logins::Page { tab, origins });
+                    let page = logins::Page::new(page.id(), &field);
+                    self.logins.borrow_mut().find(page);
+                }
+            }
+            (Order::MakeUpPassword, Some(page)) => {
+                self.bar.borrow_mut().leave();
+                if let Some(field) = field_in(page.id()) {
+                    self.make_up_password(&page, field);
                 }
             }
             (Order::SaveLogin, Some(page)) => self.logins.borrow_mut().save(page.id()),
@@ -1662,10 +1668,7 @@ impl Browser {
         }
         let front = self.page();
         let front = front.and_then(|page| Some((field_in(page.id())?, page)));
-        let asks = front.as_ref().map(|(field, page)| logins::Page {
-            tab: page.id(),
-            origins: field.origins.clone(),
-        });
+        let asks = (front.as_ref()).map(|(field, page)| logins::Page::new(page.id(), field));
         let then = logins.answered(asks.as_ref());
         if logins.is_waiting() {
             return;
@@ -1682,9 +1685,25 @@ impl Browser {
                 self.ask(Ask::logins(number, page, field, &offers, more, button));
             }
             (Some(logins::Then::Fill(field, login)), Some((_, page))) => {
-                fill(page.id(), &field, login);
+                let is_new = login.is_new;
+                let is_filled = fill(page.id(), &field, login);
+                if is_new {
+                    let text = match is_filled {
+                        true => logins::FILLED_IN,
+                        false => logins::NOT_FILLED_IN,
+                    };
+                    self.tell(text.into(), LONG);
+                }
             }
             _ => {}
+        }
+    }
+
+    /// The person wants a new password for this field.
+    fn make_up_password(&self, page: &WebView, field: LoginField) {
+        if let Some(longest) = field.places.longest_new {
+            let page = logins::Page::new(page.id(), &field);
+            self.logins.borrow_mut().make_up(page, field, longest);
         }
     }
 
@@ -1926,9 +1945,13 @@ impl Browser {
                 Then::Do(order) => self.carry_out(order),
                 Then::FillLogin(field, id) => {
                     if let Some(page) = page {
-                        let (tab, origins) = (page.id(), field.origins.clone());
-                        let page = logins::Page { tab, origins };
+                        let page = logins::Page::new(page.id(), &field);
                         self.logins.borrow_mut().fill(page, field, id);
+                    }
+                }
+                Then::MakeUpPassword(field) => {
+                    if let Some(page) = page {
+                        self.make_up_password(&page, field);
                     }
                 }
                 Then::Print => self.print(),
@@ -2264,6 +2287,9 @@ impl Browser {
         let tabs = self.tabs.borrow();
         let front = tabs.front();
         let page = front.page.as_ref();
+        let field = page.filter(|_| self.vault.is_there());
+        let places = field.and_then(|page| Some(field_in(page.id())?.places));
+        let places = places.unwrap_or_default();
         let downloads = self.downloads.borrow();
         Shown {
             tabs: tabs.iter().map(shown_tab).collect(),
@@ -2276,8 +2302,8 @@ impl Browser {
             has_vault: self.vault.is_there(),
             has_update: self.updates.is_some_and(Updates::is_ready),
             keeps_tabs: self.memory.borrow().works(),
-            can_fill: self.vault.is_there()
-                && page.is_some_and(|page| field_in(page.id()).is_some()),
+            can_fill: places.has_saved,
+            can_make_up: places.longest_new.is_some(),
             can_save: page.is_some_and(|page| self.logins.borrow().can_save(page.id())),
             has_files: downloads.iter().next().is_some(),
             arriving: downloads.part(),

@@ -604,6 +604,7 @@ impl Store {
         let kind = match summary.about {
             About::Login { .. } => 1,
             About::Passkey { .. } => 2,
+            About::NeverSave { .. } => 3,
         };
         let version = self.list.seals[place].version.to_le_bytes();
         [what, &summary.id.0, &[kind], &version].concat()

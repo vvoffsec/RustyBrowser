@@ -21,7 +21,7 @@ use servo::{
     Servo, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate,
     WebViewId,
 };
-use servo_constellation_traits::Login;
+use servo_constellation_traits::{Login, LoginPlaces, LoginToFill};
 use url::Url;
 use winit::dpi::PhysicalSize;
 
@@ -49,14 +49,29 @@ const LOGIN: &str = r#"<form action=/sent>
 
 type Test = fn(&Browser);
 
-const TESTS: [(&str, Test); 15] = [
+const TESTS: [(&str, Test); 18] = [
     ("a_form_is_filled_in_and_read", a_form_is_filled_in_and_read),
     (
         "a_page_can_ask_for_the_name_alone",
         a_page_can_ask_for_the_name_alone,
     ),
     ("fields_need_no_form", fields_need_no_form),
-    ("a_new_password_is_only_read", a_new_password_is_only_read),
+    (
+        "a_sign_up_form_takes_a_new_password",
+        a_sign_up_form_takes_a_new_password,
+    ),
+    (
+        "the_old_password_stays_when_there_is_a_new_one",
+        the_old_password_stays_when_there_is_a_new_one,
+    ),
+    (
+        "a_new_password_only_goes_where_nobody_can_read_it",
+        a_new_password_only_goes_where_nobody_can_read_it,
+    ),
+    (
+        "a_page_can_change_while_it_gets_a_new_password",
+        a_page_can_change_while_it_gets_a_new_password,
+    ),
     (
         "a_password_only_goes_where_nobody_can_read_it",
         a_password_only_goes_where_nobody_can_read_it,
@@ -323,11 +338,19 @@ impl Tab<'_> {
     }
 
     fn fill(&self, field: &Field, username: &str, password: &str) -> bool {
+        self.give(field, username, password, false)
+    }
+
+    fn fill_new(&self, field: &Field, password: &str) -> bool {
+        self.give(field, "", password, true)
+    }
+
+    fn give(&self, field: &Field, username: &str, password: &str, is_new: bool) -> bool {
         let login = Login {
             username: username.into(),
             password: password.into(),
         };
-        logins::fill(self.page.id(), field, login)
+        logins::fill(self.page.id(), field, LoginToFill { login, is_new })
     }
 
     /// Waits until the page is done with everything that was filled in before. For this, it needs a
@@ -343,6 +366,13 @@ impl Tab<'_> {
     }
 }
 
+fn places(has_saved: bool, longest_new: Option<u32>) -> LoginPlaces {
+    LoginPlaces {
+        has_saved,
+        longest_new,
+    }
+}
+
 const LAST: &str = "<form><input name=last type=password></form>";
 
 fn a_form_is_filled_in_and_read(browser: &Browser) {
@@ -350,6 +380,7 @@ fn a_form_is_filled_in_and_read(browser: &Browser) {
     tab.click("pass");
     let field = tab.field();
     assert_eq!(field.origins, [browser.origin("127.0.0.1")]);
+    assert_eq!(field.places, places(true, Some(u32::MAX)));
 
     assert!(tab.fill(&field, "me", "secret"));
     tab.expect(
@@ -379,6 +410,8 @@ fn a_page_can_ask_for_the_name_alone(browser: &Browser) {
     let tab = browser.open("<form action=/sent><input name=user autocomplete='section-a USERNAME'><button name=go>Go</button></form>");
     tab.click("user");
     let field = tab.field();
+    assert_eq!(field.places, places(true, None));
+    assert!(tab.fill_new(&field, "made up"));
     assert!(tab.fill(&field, "me", "secret"));
     tab.expect("log", "input user me true,change user me true");
     tab.click("go");
@@ -404,19 +437,94 @@ fn fields_need_no_form(browser: &Browser) {
     tab.assert_sent("me", "secret");
 }
 
-fn a_new_password_is_only_read(browser: &Browser) {
+fn a_sign_up_form_takes_a_new_password(browser: &Browser) {
     let tab = browser.open(
-        "<form action=/sent><input name=user autocomplete=username>
-        <input name=first type=password autocomplete=new-password>
-        <input name=second type=password autocomplete=new-password><button name=go>Go</button></form>",
+        "<form action=/sent><input name=user autocomplete=username value=me>
+        <input name=first type=password autocomplete=new-password maxlength=30>
+        <input name=second type=password autocomplete=new-password maxlength=20><button name=go>Go</button></form>",
     );
     for name in ["user", "first", "second"] {
         tab.click(name);
-        tab.run(&format!("field('{name}').value = '{name}'"));
+        let field = tab.field();
+        assert_eq!(field.places, places(false, Some(20)));
+        tab.run("log.length = 0");
+        // A saved login doesn't belong here.
+        assert!(tab.fill(&field, "other", "secret"));
+        assert!(tab.fill_new(&field, name));
+        tab.expect(
+            "log",
+            &["first", "second"]
+                .map(|place| format!("input {place} {name} true,change {place} {name} true"))
+                .join(","),
+        );
+        assert_eq!(tab.run("document.activeElement.name"), name);
     }
-    tab.run("field('second').value = 'first'");
+    assert_eq!(tab.run("field('user').value"), "me");
     tab.click("go");
-    tab.assert_sent("user", "first");
+    tab.assert_sent("me", "second");
+    tab.assert_gone();
+
+    // Nobody can write in these.
+    let tab = browser.open(
+        "<form><input name=user><input name=pass type=password autocomplete=current-password>
+        <input type=password autocomplete=new-password readonly>
+        <input type=password autocomplete=new-password disabled></form>",
+    );
+    tab.click("pass");
+    assert_eq!(tab.field().places, places(true, None));
+}
+
+const CHANGE: &str = "<form action=/sent><input name=old type=password>
+    <input name=first type=password><input name=second type=password><button name=go>Go</button></form>";
+
+fn the_old_password_stays_when_there_is_a_new_one(browser: &Browser) {
+    let tab = browser.open(CHANGE);
+    tab.click("first");
+    let field = tab.field();
+    assert_eq!(field.places, places(true, Some(u32::MAX)));
+    assert!(tab.fill(&field, "", "saved"));
+    assert!(tab.fill_new(&field, "new"));
+    let values = "[field('old').value, field('first').value, field('second').value]";
+    tab.expect(values, "saved,new,new");
+    tab.click("go");
+    tab.assert_sent("", "new");
+}
+
+fn a_new_password_only_goes_where_nobody_can_read_it(browser: &Browser) {
+    for name in ["old", "first", "second"] {
+        let tab = browser.open(&format!("{CHANGE}{LAST}"));
+        tab.click("first");
+        let field = tab.field();
+        tab.run(&format!("field('{name}').type = 'text'"));
+        assert!(tab.fill_new(&field, "made up"));
+        tab.finish();
+        // The one that is left mustn't get it either, if it's for the old password.
+        assert_eq!(tab.run("field('old').value"), "", "{name}");
+        assert_eq!(tab.run(&format!("field('{name}').value")), "");
+    }
+}
+
+fn a_page_can_change_while_it_gets_a_new_password(browser: &Browser) {
+    for (change, expected) in [
+        ("field('second').type = 'text'", ",made up,"),
+        ("field('second').readOnly = true", ",made up,"),
+        ("field('first').type = 'text'", ",made up,"),
+        // Many pages are drawn again after each change.
+        (
+            "field('second').replaceWith(field('second').cloneNode())",
+            ",made up,made up",
+        ),
+    ] {
+        let tab = browser.open(&format!(
+            "{CHANGE}{LAST}<script>field('first').oninput = () => {{ {change} }}</script>"
+        ));
+        tab.click("first");
+        let field = tab.field();
+        assert!(tab.fill_new(&field, "made up"));
+        tab.finish();
+        let values = "[field('old').value, field('first').value, field('second').value]";
+        assert_eq!(tab.run(values), expected, "{change}");
+    }
 }
 
 fn a_password_only_goes_where_nobody_can_read_it(browser: &Browser) {

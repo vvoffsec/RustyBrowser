@@ -10,7 +10,7 @@ use winit::event_loop::EventLoopProxy;
 use super::Wake;
 use crate::presence::{self, Method, Sealed};
 use crate::secret::{Key, SecretString};
-use crate::session::{Choice, Limit, Question, Surroundings, Unsealed};
+use crate::session::{Agreed, Choice, Limit, Question, Surroundings, Unsealed};
 use crate::setup::Notices;
 use crate::sites::Shown;
 use crate::{Error, Result};
@@ -67,6 +67,8 @@ pub enum Answer {
     UseMethod(isize),
     UsePassword,
     Yes,
+    /// Not on this website, and don't ask again.
+    Never,
     Choice(usize),
     No,
 }
@@ -200,9 +202,12 @@ impl Surroundings for Person {
         )
     }
 
-    fn agrees(&mut self, question: &Question, limit: &Limit) -> bool {
-        let answer = self.ask(What::Agree(question.clone()), || limit.is_over(self.time()));
-        matches!(answer, Some(Answer::Yes))
+    fn agrees(&mut self, question: &Question, limit: &Limit) -> Agreed {
+        match self.ask(What::Agree(question.clone()), || limit.is_over(self.time())) {
+            Some(Answer::Yes) => Agreed::Yes,
+            Some(Answer::Never) => Agreed::Never,
+            _ => Agreed::No,
+        }
     }
 
     fn choose(&mut self, page: &Shown, choices: &[Choice], limit: &Limit) -> Option<usize> {

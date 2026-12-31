@@ -28,7 +28,9 @@ use script_bindings::domstring::{TracedDOMString, parse_floating_point_number};
 use script_bindings::traits::DomEventTrait;
 use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::text::{RangeAny, Utf16CodeUnits, Utf32CodeUnits};
-use servo_constellation_traits::{Login, ScriptToConstellationMessage};
+use servo_constellation_traits::{
+    Login, LoginPlaces, LoginToFill, ScriptToConstellationMessage,
+};
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
 use style::str::split_commas;
 use stylo_atoms::Atom;
@@ -66,7 +68,7 @@ use crate::dom::html::form_controls::input_type::radio_input_type::perform_radio
 use crate::dom::html::form_controls::input_type::{
     InputActivationType, InputType, ValueChangeEvents,
 };
-use crate::dom::html::form_controls::login_fields::{self, Hint, Input, Kind, LoginFields};
+use crate::dom::html::form_controls::login_fields::{self, Hint, Input, Kind};
 use crate::dom::html::form_controls::text_control::TextControlElement;
 use crate::dom::html::form_controls::text_input::{KeyReaction, Lines, TextInput};
 use crate::dom::html::htmldatalistelement::HTMLDataListElement;
@@ -2569,11 +2571,15 @@ impl HTMLInputElement {
 /// The longest user name or password in bytes. The browser refuses longer ones.
 const LONGEST_LOGIN: usize = 4096;
 
-/// The user name and the password.
-type LoginElements = (
-    Option<DomRoot<HTMLInputElement>>,
-    Option<DomRoot<HTMLInputElement>>,
-);
+/// The fields around one that has the focus.
+struct LoginElements {
+    username: Option<DomRoot<HTMLInputElement>>,
+    password: Option<DomRoot<HTMLInputElement>>,
+    /// For a new password.
+    new: Vec<DomRoot<HTMLInputElement>>,
+    /// How many passwords the person can write around here.
+    passwords: usize,
+}
 
 /// Logins, which the browser can fill in and save. `login_fields.rs` knows which fields they are in.
 impl HTMLInputElement {
@@ -2590,12 +2596,11 @@ impl HTMLInputElement {
             .collect()
     }
 
-    fn login_among(
+    fn describe_for_login(
         inputs: &[DomRoot<HTMLInputElement>],
         is_usable: fn(&HTMLInputElement) -> bool,
-        find: fn(&[Input]) -> LoginFields,
-    ) -> LoginElements {
-        let described: Vec<_> = inputs
+    ) -> Vec<Input> {
+        inputs
             .iter()
             .map(|input| Input {
                 kind: input.login_kind(),
@@ -2605,10 +2610,7 @@ impl HTMLInputElement {
                     .and_then(|list| Hint::in_list(&list)),
                 is_usable: is_usable(input),
             })
-            .collect();
-        let LoginFields { username, password } = find(&described);
-        let element = |place: usize| inputs[place].clone();
-        (username.map(element), password.map(element))
+            .collect()
     }
 
     fn login_kind(&self) -> Kind {
@@ -2619,7 +2621,7 @@ impl HTMLInputElement {
         }
     }
 
-    /// Where to fill in a login, if this is one of the fields for it.
+    /// Where to fill in a login or a new password, if this is one of the fields for it.
     fn login_to_fill_in(&self) -> Option<LoginElements> {
         if self.login_kind() == Kind::Other ||
             !self.is_mutable() ||
@@ -2627,56 +2629,84 @@ impl HTMLInputElement {
         {
             return None;
         }
-        let fields = Self::login_among(
-            &self.inputs_around(),
-            Self::is_mutable,
-            login_fields::to_fill_in,
-        );
-        let is_this = |field: &Option<DomRoot<Self>>| field.as_deref() == Some(self);
-        (is_this(&fields.0) || is_this(&fields.1)).then_some(fields)
+        let inputs = self.inputs_around();
+        let described = Self::describe_for_login(&inputs, Self::is_mutable);
+        let saved = login_fields::to_fill_in(&described);
+        let new = login_fields::for_new_password(&described);
+        let own = inputs.iter().position(|input| **input == *self)?;
+        if ![saved.username, saved.password, new.username].contains(&Some(own)) &&
+            !new.passwords.contains(&own)
+        {
+            return None;
+        }
+        let element = |place: usize| inputs[place].clone();
+        Some(LoginElements {
+            username: saved.username.map(element),
+            password: saved.password.map(element),
+            new: new.passwords.into_iter().map(element).collect(),
+            passwords: described
+                .iter()
+                .filter(|input| input.kind == Kind::Password && input.is_usable)
+                .count(),
+        })
     }
 
-    /// Tells the browser if this field is for a login, so that the person can fill in a saved one.
-    /// The page never hears of that offer.
+    /// Tells the browser if this field is for a login, so that the person can fill in a saved one or
+    /// a new password. The page never hears of that offer.
     fn offer_for_login(&self) {
-        let Some((_, password)) = self.login_to_fill_in() else {
+        let Some(fields) = self.login_to_fill_in() else {
             return;
         };
-        let had_password = password.is_some();
+        let passwords = fields.passwords;
         let this = Trusted::new(self);
         let task_source = self
             .owner_global()
             .task_manager()
             .user_interaction_task_source()
             .to_sendable();
-        let fill = GenericCallback::new(move |login| {
-            let Ok(login) = login else {
+        let fill = GenericCallback::new(move |given: Result<LoginToFill, _>| {
+            let Ok(given) = given else {
                 return;
             };
             let this = this.clone();
             task_source.queue(task!(fill_in_login: move |cx| {
-                this.root().fill_in_login(cx, &login, had_password);
+                this.root().fill_in_login(cx, &given, passwords);
             }));
         })
         .expect("Could not create callback");
+        // It's negative if there's no limit.
+        let longest = |field: &DomRoot<Self>| u32::try_from(field.MaxLength()).unwrap_or(u32::MAX);
+        let places = LoginPlaces {
+            has_saved: fields.username.is_some() || fields.password.is_some(),
+            longest_new: fields.new.iter().map(longest).min(),
+        };
         self.owner_window()
-            .send_to_constellation(ScriptToConstellationMessage::LoginField(fill));
+            .send_to_constellation(ScriptToConstellationMessage::LoginField(fill, places));
     }
 
-    /// The page may have changed since the person saw it, so this looks for the fields again.
-    fn fill_in_login(&self, cx: &mut JSContext, login: &Login, had_password: bool) {
-        let Some((username, password)) = self.login_to_fill_in() else {
-            return;
+    /// The page may have changed since the person saw it, and its own code runs after each field. So
+    /// this looks for the fields again each time.
+    fn fill_in_login(&self, cx: &mut JSContext, given: &LoginToFill, passwords: usize) {
+        // With fewer passwords than before, the type of one may have changed, so that everybody could
+        // read it. Another one could also take its place, such as the one for the old password.
+        let fields = || {
+            self.login_to_fill_in()
+                .filter(|fields| fields.passwords >= passwords)
         };
-        // Its type may have changed, so that everybody could read the password.
-        if had_password && password.is_none() {
+        let LoginToFill { login, is_new } = given;
+        if *is_new {
+            let count = fields().map_or(0, |fields| fields.new.len());
+            for place in 0..count {
+                if let Some(field) = fields().and_then(|fields| fields.new.get(place).cloned()) {
+                    field.fill_in(cx, &login.password);
+                }
+            }
             return;
         }
-        if let Some(username) = username {
+        if let Some(username) = fields().and_then(|fields| fields.username) {
             username.fill_in(cx, &login.username);
         }
-        // The page's own code has just run.
-        if let Some((_, Some(password))) = self.login_to_fill_in() {
+        if let Some(password) = fields().and_then(|fields| fields.password) {
             password.fill_in(cx, &login.password);
         }
     }
@@ -2702,11 +2732,14 @@ impl HTMLInputElement {
         let has_value = |input: &Self| {
             !input.internal_value.borrow().is_empty() && !input.is_form_element_disabled()
         };
-        let (username, password) = Self::login_among(inputs, has_value, login_fields::to_read);
-        let Some(password) = password else {
+        let fields = login_fields::to_read(&Self::describe_for_login(inputs, has_value));
+        let Some(password) = fields.password.map(|place| &inputs[place]) else {
             return false;
         };
-        if pressed.is_some_and(|field| *field != *password && username.as_deref() != Some(field)) {
+        let username = fields.username.map(|place| &inputs[place]);
+        if pressed.is_some_and(|field| {
+            *field != **password && username.is_none_or(|username| **username != *field)
+        }) {
             return false;
         }
         let login = Login {

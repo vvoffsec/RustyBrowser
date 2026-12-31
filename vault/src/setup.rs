@@ -565,6 +565,7 @@ fn secrets(item: &Item, with_note: bool) -> Vec<&[u8]> {
                 .collect()
         }
         Item::Passkey(passkey) => vec![passkey.private_key.reveal()],
+        Item::NeverSave { .. } => Vec::new(),
     }
 }
 
@@ -592,7 +593,10 @@ fn last_copies(
             continue;
         }
         lost.extend(contents.items.into_iter().filter(|entry| {
-            entry.id != gone.id && !going.has_all(entry) && !staying.has_all(entry)
+            entry.id != gone.id
+                && !matches!(entry.item, Item::NeverSave { .. })
+                && !going.has_all(entry)
+                && !staying.has_all(entry)
         }));
     }
     let mut stay: HashSet<_> = remaining.items.iter().map(|it| it.id.family()).collect();
@@ -811,7 +815,7 @@ fn remember_others(
             // those should be gone.
             let is_older_state = done == 0 && place > 0 && earlier.may_remove(&backup);
             let is_missed = if backup.number > chosen.number {
-                other.items != contents.items
+                !(other.logins_and_passkeys()).eq(contents.logins_and_passkeys())
             } else {
                 !is_older_state && has_more(&other, contents)
             };
@@ -843,7 +847,7 @@ fn add_keys(keys: &mut Vec<Key>, more: &[SecretBytes]) {
 /// another computer may have been to something else, such as the note, and clocks can be wrong.
 fn has_more(other: &Contents, chosen: &Contents) -> bool {
     let chosen = by_id(&chosen.items);
-    (other.items.iter())
+    (other.logins_and_passkeys())
         .any(|entry| (chosen.get(&entry.id)).is_none_or(|item| lacks(item, &entry.item)))
 }
 

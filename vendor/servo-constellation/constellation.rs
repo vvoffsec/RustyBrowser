@@ -2330,8 +2330,8 @@ where
                     source_pipeline_id,
                     ScriptToConstellationMessage::GetWebGPUChan(response_sender),
                 ),
-            ScriptToConstellationMessage::LoginField(fill) => {
-                self.handle_login_field(source_pipeline_id, fill);
+            ScriptToConstellationMessage::LoginField(fill, places) => {
+                self.handle_login_field(source_pipeline_id, fill, places);
             },
             ScriptToConstellationMessage::LoginSent(login) => {
                 self.handle_login_sent(source_pipeline_id, login);

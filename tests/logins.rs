@@ -1,5 +1,5 @@
-//! Shows with the real browser and the real vault that a login can be saved and filled in later. The
-//! vault has to be built as `programs` says:
+//! Shows with the real browser and the real vault that a login can be saved, made up and filled in
+//! later. The vault has to be built as `programs` says:
 //!
 //!     cargo test --test logins -- --ignored
 
@@ -14,6 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::Duration;
 
 use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 
@@ -21,6 +22,7 @@ use programs::{Browser, Computer, LONG, Person, has, repeat_until};
 
 const USERNAME: &str = "somebody";
 const SECRET: &str = "madeuponlyfortests";
+const NEW_USERNAME: &str = "newcomer";
 
 /// Says when the person is in the field for the user name, and when it has a password.
 const PAGE: &str = r#"<!DOCTYPE html><style>* { margin: 0 } input, button {
@@ -29,10 +31,17 @@ const PAGE: &str = r#"<!DOCTYPE html><style>* { margin: 0 } input, button {
     style="top: 100px"><button style="top: 200px">Sign in</button></form><script>
 document.querySelector("[type=password]").oninput = event => {
     // Not once for each letter that is typed.
-    if (event.target.value.length === SECRET) fetch("/filled");
+    if (event.target.value.length >= SECRET) fetch("/filled");
 };
 document.querySelector("[name=username]").onfocus = () => fetch("/focused");
 </script>"#;
+
+const OLD_PASSWORD: &str = r#"<input name="password" type="password"
+    style="top: 100px">"#;
+/// The two fields that a page to sign up has instead.
+const NEW_PASSWORD: &str = r#"<input name="password" type="password" style="top: 100px"
+    autocomplete="new-password"><input name="repeated" type="password" style="top: 300px"
+    autocomplete="new-password">"#;
 
 // Where all of that is on the screen. There is no window manager, so the window is in its corner. The
 // bar is 84 high, and the window 800 wide.
@@ -81,10 +90,11 @@ fn answer(mut connection: TcpStream, seen: &Sender<String>) {
     if path != "/favicon.ico" {
         let _ = seen.send(said);
     }
-    let page = if path == "/open" {
-        PAGE.replace("SECRET", &SECRET.len().to_string())
+    let page = PAGE.replace("SECRET", &SECRET.len().to_string());
+    let page = if path == "/new" {
+        page.replace(OLD_PASSWORD, NEW_PASSWORD)
     } else {
-        "<!DOCTYPE html>Welcome".into()
+        page
     };
     let _ = write!(
         connection,
@@ -109,65 +119,162 @@ impl Person {
     }
 }
 
-#[test]
-#[ignore = "opens a browser window"]
-fn a_login_is_saved_and_filled_in() {
-    let computer = Computer::new();
-    let (port, seen) = serve();
-    // Some things are said several times.
-    let wait_for = |wanted: &str| {
-        let mut all = std::iter::repeat_with(|| seen.recv_timeout(LONG).expect("no page works"));
+/// The browser and the person at a page with a login.
+struct Visit {
+    browser: Browser,
+    person: Person,
+}
+
+/// What the pages say. Some things are said several times.
+struct Site {
+    port: u16,
+    seen: Receiver<String>,
+}
+
+impl Site {
+    fn wait_for(&self, wanted: &str) -> String {
+        let mut all =
+            std::iter::repeat_with(|| self.seen.recv_timeout(LONG).expect("no page works"));
         all.find(|said| said.starts_with(wanted)).unwrap()
-    };
-    let open = || {
-        let browser = Browser::open(&computer, &format!("http://localhost:{port}/open"));
-        wait_for("/open");
-        let person = Person::at(&browser);
-        // A click does nothing before the page is drawn.
+    }
+
+    /// Does this until the page says something.
+    fn repeat_until(&self, wanted: &str, act: impl Fn(Duration)) {
         repeat_until(|pause| {
-            person.click(NAME);
-            seen.recv_timeout(pause)
+            act(pause);
+            self.seen
+                .recv_timeout(pause)
                 .ok()
-                .filter(|said| said == "/focused")
+                .filter(|said| said == wanted)
         });
-        (browser, person)
-    };
-    let login = format!("username={USERNAME}&password={SECRET}");
+    }
 
-    let (browser, person) = open();
-    person.write(&format!("{USERNAME}\t{SECRET}"));
-    wait_for("/filled");
-    person.click(SIGN_IN);
-    assert_eq!(wait_for("username="), login);
-    let vault = computer.vault_folder.join("vault");
-    let before = fs::read(&vault).unwrap();
-    repeat_until(|pause| {
-        // Without the button, this is the end of the address.
-        person.click(LOGIN_BUTTON);
-        thread::sleep(pause);
-        (fs::read(&vault).unwrap() != before).then_some(())
-    });
-    let first_log = browser.close();
+    /// The person is in the field for the user name then.
+    fn visit(&self, computer: &Computer, path: &str) -> Visit {
+        let browser = Browser::open(computer, &format!("http://localhost:{}{path}", self.port));
+        self.wait_for(path);
+        let person = Person::at(&browser);
+        self.focus(&person);
+        Visit { browser, person }
+    }
 
-    let (browser, person) = open();
-    repeat_until(|pause| {
-        person.click(LOGIN_BUTTON);
-        thread::sleep(pause);
-        person.click(FIRST_LOGIN);
-        seen.recv_timeout(pause)
-            .ok()
-            .filter(|said| said == "/filled")
-    });
-    person.click(SIGN_IN);
-    assert_eq!(wait_for("username="), login);
-    let second_log = browser.close();
+    fn focus(&self, person: &Person) {
+        // A click does nothing before the page is drawn.
+        self.repeat_until("/focused", |_| person.click(NAME));
+    }
 
-    for log in [first_log, second_log] {
-        assert!(
-            !has(&log, SECRET) && !has(&log, USERNAME),
-            "it's in the log"
+    /// Fills in the first login and sends it. Returns what was sent.
+    fn sign_in_with_the_vault(&self, person: &Person) -> String {
+        self.repeat_until("/filled", |pause| {
+            person.click(LOGIN_BUTTON);
+            thread::sleep(pause);
+            person.click(FIRST_LOGIN);
+        });
+        person.click(SIGN_IN);
+        self.wait_for("username=")
+    }
+
+    fn sign_in_by_hand(&self, person: &Person, username: &str) {
+        person.write(&format!("{username}\t{SECRET}"));
+        self.wait_for("/filled");
+        person.click(SIGN_IN);
+        assert_eq!(
+            self.wait_for("username="),
+            format!("username={username}&password={SECRET}")
         );
     }
-    assert_eq!(computer.files_with(SECRET), <[PathBuf; 0]>::default());
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn logins_are_saved_made_up_and_filled_in() {
+    let computer = Computer::new();
+    let (port, seen) = serve();
+    let site = Site { port, seen };
+    let vault = computer.vault_folder.join("vault");
+    // Presses the button until the vault has written something.
+    let save = |person: &Person| {
+        let before = fs::read(&vault).unwrap();
+        repeat_until(|pause| {
+            // Without the button, this is the end of the address.
+            person.click(LOGIN_BUTTON);
+            thread::sleep(pause);
+            (fs::read(&vault).unwrap() != before).then_some(())
+        });
+    };
+    let mut logs = vec![];
+
+    let Visit { browser, person } = site.visit(&computer, "/open");
+    site.sign_in_by_hand(&person, USERNAME);
+    save(&person);
+    logs.push(browser.close());
+
+    let Visit { browser, person } = site.visit(&computer, "/open");
+    let login = format!("username={USERNAME}&password={SECRET}");
+    assert_eq!(site.sign_in_with_the_vault(&person), login);
+    logs.push(browser.close());
+
+    // The newest login comes first in the list, and has the user name without another click.
+    let Visit { browser, person } = site.visit(&computer, "/new");
+    person.write(NEW_USERNAME);
+    let before = fs::read(&vault).unwrap();
+    site.repeat_until("/filled", |_| {
+        // The vault makes up another one each time, also while the page is still getting this one.
+        if fs::read(&vault).unwrap() == before {
+            person.click(LOGIN_BUTTON);
+        }
+    });
+    let with_password = fs::read(&vault).unwrap();
+    assert!(with_password != before, "nobody would know the password");
+    person.click(SIGN_IN);
+    let sent = site.wait_for("username=");
+    let (login, repeated) = sent.rsplit_once("&repeated=").unwrap();
+    let (username, password) = login.split_once("&password=").unwrap();
+    // As the vault made it up. Forms send some characters in another way.
+    let secret = password.replace("%3A", ":").replace("%21", "!");
+    assert_eq!(secret.len(), 20);
+    assert_eq!(username, format!("username={NEW_USERNAME}"));
+    assert_eq!(password, repeated);
+    repeat_until(|pause| {
+        thread::sleep(pause);
+        (fs::read(&vault).unwrap() != with_password).then_some(())
+    });
+    logs.push(browser.close());
+
+    let Visit { browser, person } = site.visit(&computer, "/open");
+    assert_eq!(site.sign_in_with_the_vault(&person), login);
+
+    let never = computer.vault_folder.join("test-never");
+    fs::write(&never, "").unwrap();
+    site.focus(&person);
+    site.sign_in_by_hand(&person, "unwanted");
+    save(&person);
+    // The vault would say yes to everything now.
+    fs::remove_file(never).unwrap();
+    let before = fs::read(&vault).unwrap();
+    site.focus(&person);
+    site.sign_in_by_hand(&person, "unwanted");
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(300));
+        person.click(LOGIN_BUTTON);
+    }
+    logs.push(browser.close());
+    assert!(fs::read(&vault).unwrap() == before, "it was saved");
+
+    for log in logs {
+        for secret in [
+            SECRET,
+            USERNAME,
+            NEW_USERNAME,
+            "unwanted",
+            &secret,
+            password,
+        ] {
+            assert!(!has(&log, secret), "{secret} is in the log");
+        }
+    }
+    for secret in [SECRET, &secret, password] {
+        assert_eq!(computer.files_with(secret), <[PathBuf; 0]>::default());
+    }
     let _ = fs::remove_dir_all(&computer.folder);
 }

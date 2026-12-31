@@ -16,7 +16,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use log::warn;
 use servo_base::generic_channel::GenericCallback;
 use servo_base::id::{PipelineId, WebViewId};
-use servo_constellation_traits::Login;
+use servo_constellation_traits::{Login, LoginPlaces, LoginToFill};
 
 /// The vault doesn't save anything longer.
 const LONGEST: usize = 4096;
@@ -28,6 +28,8 @@ pub struct Field {
     /// Such as `https://login.example.com`: the main page of the tab, all frames on the way down, and
     /// the page with the field. They are all of one website.
     pub origins: Vec<String>,
+    /// The page says this, so it's only good for what the window shows.
+    pub places: LoginPlaces,
 }
 
 /// A login that the person has sent to a website.
@@ -39,7 +41,7 @@ pub struct Sent {
 
 #[derive(Default)]
 struct Tab {
-    field: Option<(Field, GenericCallback<Login>)>,
+    field: Option<(Field, GenericCallback<LoginToFill>)>,
     sent: Option<Sent>,
 }
 
@@ -79,7 +81,7 @@ pub fn take_sent(tab: WebViewId) -> Option<Sent> {
 
 /// Gives a login to the page with this field, and to no other. It goes to the field that had the focus
 /// last there. False if that page is gone.
-pub fn fill(tab: WebViewId, field: &Field, login: Login) -> bool {
+pub fn fill(tab: WebViewId, field: &Field, login: LoginToFill) -> bool {
     let tabs = tabs();
     let there = tabs.get(&tab).and_then(|tab| tab.field.as_ref());
     let Some((_, fill)) = there.filter(|(there, _)| there.page == field.page) else {
@@ -96,7 +98,7 @@ pub(crate) fn can_be_saved(login: &Login) -> bool {
     !login.password.is_empty() && login.password.len() <= LONGEST && login.username.len() <= LONGEST
 }
 
-pub(crate) fn show(tab: WebViewId, field: Field, fill: GenericCallback<Login>) {
+pub(crate) fn show(tab: WebViewId, field: Field, fill: GenericCallback<LoginToFill>) {
     tabs().entry(tab).or_default().field = Some((field, fill));
     tell(tab);
 }

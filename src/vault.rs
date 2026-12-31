@@ -213,11 +213,12 @@ impl Vault {
         has_room
     }
 
-    /// Asks for something about logins, because the person has clicked on it. The vault may ask them
-    /// too, and has to be done with its last question first. That can take minutes, so this needs a
-    /// thread of its own. Nothing comes back if the vault is gone or the browser closes.
-    pub fn ask(&'static self, request: &Request) -> Option<Answer> {
-        self.turn_after(true)?.ask_person(request, true)
+    /// Asks for something about logins. `asks` is whether the person has clicked on it, so that the
+    /// vault may ask them too. It has to be done with its last question first then. That can take
+    /// minutes, so this needs a thread of its own. Nothing comes back if the vault is gone, if the
+    /// browser closes, or without `asks` if the vault waits for the person.
+    pub fn ask(&'static self, request: &Request, asks: bool) -> Option<Answer> {
+        self.turn_after(asks)?.ask_person(request, asks)
     }
 
     /// Whether its program is there, or may still start.

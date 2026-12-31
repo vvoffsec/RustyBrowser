@@ -60,11 +60,33 @@ pub enum Request {
         id: ItemId,
     },
     /// Always asks the person. Replaces the password of a login with this user name, if there is
-    /// one for exactly this host. Any other login stays as it is, and this makes a new one.
+    /// one for exactly this host. If `NewLogin` has made up this password there, and that login has no
+    /// user name yet, it gets this one. Any other login stays as it is, and this makes a new one.
     SaveLogin {
         page: Origins,
         username: String,
         password: SecretString,
+    },
+    /// Makes up a password for a new login on this page, saves it, and answers with it. Always asks
+    /// the person. The login has no user name, because the page may not have one yet. If the page takes
+    /// fewer than 12 characters, the answer is `Invalid`.
+    NewLogin {
+        page: Origins,
+        /// How many characters the page takes.
+        longest: u32,
+    },
+    /// Gives a login its user name that `NewLogin` has made up for exactly this host since the vault
+    /// started, if it has this password and no user name yet. That works once for each. Otherwise the
+    /// answer is `NotFound`. Never asks the person anything.
+    NameLogin {
+        page: Origins,
+        username: String,
+        password: SecretString,
+    },
+    /// Whether to offer to save a login of this page. The person can say "never" when the vault asks
+    /// whether to save one. Never asks the person anything.
+    MaySaveLogin {
+        page: Origins,
     },
     /// Always asks the person. An older passkey with the same `rp_id` and `user_handle` stays until
     /// the person removes it.
@@ -140,6 +162,7 @@ pub enum Answer {
         username: String,
         password: SecretString,
     },
+    MaySaveLogin(bool),
     Saved {
         id: ItemId,
         /// Whether the automatic backup worked too.
@@ -191,6 +214,8 @@ pub enum Reason {
     Locked,
     /// The person said no, or didn't prove who they are.
     Declined,
+    /// The person said no, and that they never want to be asked that on this website.
+    Never,
     /// The person said no several times, or it failed, so they aren't asked again for a while. If
     /// they want to go on, they can unlock the vault in its own window, which ends all pauses. Only
     /// sign-ins that don't fit the vault wait until the person has decided about them there.

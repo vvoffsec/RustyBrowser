@@ -925,9 +925,10 @@ pub enum ScriptToConstellationMessage {
     ReleaseWakeLock(WakeLockType),
     /// Add tuple to upgrade insecure navigations set to keep in sync with global scope.
     AddTupleToUpgradeInsecureNavigationsSet(UpgradeInsecureNavigations),
-    /// The focus is in a field for a login now. If the person chooses a saved login for it, the page
-    /// gets it with this. It may be called several times, each time instead of the last login.
-    LoginField(GenericCallback<Login>),
+    /// The focus is in a field for a login now. If the person chooses a saved login for it, or has a
+    /// new password made up, the page gets it with this. It may be called several times, each time
+    /// instead of the last login.
+    LoginField(GenericCallback<LoginToFill>, LoginPlaces),
     /// The person sends this login to the server. They may want to save it.
     LoginSent(Login),
 }
@@ -937,6 +938,24 @@ pub enum ScriptToConstellationMessage {
 pub struct Login {
     pub username: String,
     pub password: String,
+}
+
+/// What the browser gives a page.
+#[derive(Deserialize, Serialize)]
+pub struct LoginToFill {
+    pub login: Login,
+    /// The password was made up just now, for a login that the website doesn't know yet. There is no
+    /// user name then.
+    pub is_new: bool,
+}
+
+/// What can be filled in around a field.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct LoginPlaces {
+    /// There is a place for a saved login.
+    pub has_saved: bool,
+    /// There is a place for a new password, which can have this many characters.
+    pub longest_new: Option<u32>,
 }
 
 impl Drop for Login {

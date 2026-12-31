@@ -53,6 +53,13 @@ pub(crate) struct LoginFields {
     pub(crate) password: Option<usize>,
 }
 
+/// The places of the fields for a new password, and of the user name that belongs to them.
+#[derive(Debug, PartialEq)]
+pub(crate) struct NewPasswordFields {
+    pub(crate) username: Option<usize>,
+    pub(crate) passwords: Vec<usize>,
+}
+
 /// Where to fill in a login, in the inputs of one form in their order.
 pub(crate) fn to_fill_in(inputs: &[Input]) -> LoginFields {
     let known = || passwords(inputs).filter(|(_, hint)| *hint != Some(Hint::NewPassword));
@@ -69,13 +76,32 @@ pub(crate) fn to_fill_in(inputs: &[Input]) -> LoginFields {
     LoginFields { username, password }
 }
 
+/// Where a new password goes. Pages often want it twice, and before that sometimes the old one.
+pub(crate) fn for_new_password(inputs: &[Input]) -> NewPasswordFields {
+    let with = |wanted| {
+        let places = passwords(inputs).filter(move |(_, hint)| *hint == wanted);
+        places.map(|(place, _)| place).collect::<Vec<_>>()
+    };
+    let mut passwords = with(Some(Hint::NewPassword));
+    if passwords.is_empty() {
+        passwords = with(None);
+        let knows_old = (inputs.iter())
+            .any(|input| input.kind == Kind::Password && input.hint == Some(Hint::CurrentPassword));
+        if !knows_old {
+            passwords.drain(..passwords.len().saturating_sub(2));
+        }
+    }
+    NewPasswordFields {
+        username: (passwords.first()).and_then(|first| username(inputs, *first)),
+        passwords,
+    }
+}
+
 /// The login that is sent with a form. If the person changes the password, it's the new one, which
 /// comes last.
 pub(crate) fn to_read(inputs: &[Input]) -> LoginFields {
-    let password = passwords(inputs)
-        .find(|(_, hint)| *hint == Some(Hint::NewPassword))
-        .or_else(|| passwords(inputs).last())
-        .map(|(place, _)| place);
+    let password = (for_new_password(inputs).passwords.pop())
+        .or_else(|| passwords(inputs).last().map(|(place, _)| place));
     LoginFields {
         username: password.and_then(|password| username(inputs, password)),
         password,
@@ -182,6 +208,81 @@ mod tests {
                 ("text password:one-time-code", None, None),
             ],
         );
+    }
+
+    #[test]
+    fn a_new_password_goes_into_all_fields_for_it() {
+        for (form, username, passwords) in [
+            ("text:username password:new-password", Some(0), &[1][..]),
+            (
+                "text password:new-password password:new-password",
+                Some(0),
+                &[1, 2],
+            ),
+            (
+                "password:current-password password:new-password password:new-password",
+                None,
+                &[1, 2],
+            ),
+            // The page says exactly which one it is.
+            ("password:new-password password", None, &[0]),
+            ("password password password:new-password", None, &[2]),
+            // Without that, their number says it.
+            ("text password", Some(0), &[1]),
+            ("text password password", Some(0), &[1, 2]),
+            ("text password password password", Some(0), &[2, 3]),
+            ("password password password password", None, &[2, 3]),
+            ("password:current-password password password", None, &[1, 2]),
+            ("password password password:current-password", None, &[0, 1]),
+            (
+                "password:current-password password password password",
+                None,
+                &[1, 2, 3],
+            ),
+            (
+                "(password:current-password) password password password",
+                None,
+                &[1, 2, 3],
+            ),
+            ("password password:one-time-code", None, &[0]),
+            // Nobody can write in these.
+            ("text (password:new-password) password", Some(0), &[2]),
+            ("(password) password password", None, &[1, 2]),
+            ("(text:username) password:new-password", Some(0), &[1]),
+            // No new password belongs here.
+            ("text password:current-password", None, &[]),
+            ("text password:one-time-code", None, &[]),
+            ("text (password)", None, &[]),
+            ("text:username", None, &[]),
+        ] {
+            let expected = NewPasswordFields {
+                username,
+                passwords: passwords.to_vec(),
+            };
+            assert_eq!(for_new_password(&inputs(form)), expected, "{form}");
+        }
+    }
+
+    /// Otherwise nobody would ever know a password that the browser made up.
+    #[test]
+    fn a_new_password_is_read_again() {
+        for form in [
+            "text password",
+            "text password password",
+            "text password password password",
+            "text password password password:current-password",
+            "text password:new-password",
+            "text password:new-password password:new-password",
+            "text password:current-password password password",
+            "text password password:new-password password:current-password",
+        ] {
+            let inputs = inputs(form);
+            let new = for_new_password(&inputs);
+            let read = to_read(&inputs);
+            let is_new = |password| new.passwords.contains(&password);
+            assert!(read.password.is_some_and(is_new), "{form}");
+            assert_eq!(read.username, new.username, "{form}");
+        }
     }
 
     #[test]

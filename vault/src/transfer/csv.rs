@@ -64,9 +64,13 @@ pub fn export_csv(contents: &Contents) -> Export {
         formulas: 0,
     };
     for Entry { item, .. } in &contents.items {
-        let Item::Login(login) = item else {
-            export.passkeys_left_out += 1;
-            continue;
+        let login = match item {
+            Item::Login(login) => login,
+            Item::Passkey(_) => {
+                export.passkeys_left_out += 1;
+                continue;
+            }
+            Item::NeverSave { .. } => continue,
         };
         export.previous_passwords_left_out += login.previous.len();
         export.approved_sites_left_out += login.approved_sites.len();
@@ -675,7 +679,7 @@ pub fn check_stored(import: &Import, stored: &Contents) -> Result<()> {
     }
     let there = stored.items.iter().filter_map(|entry| match &entry.item {
         Item::Login(login) => Some(fingerprint(login)),
-        Item::Passkey(_) => None,
+        _ => None,
     });
     let wanted = import.logins.iter().map(fingerprint).collect();
     if all_there(Zeroizing::new(wanted), Zeroizing::new(there.collect())) {
@@ -749,6 +753,10 @@ mod tests {
             algorithm: Algorithm::MlDsa44,
             private_key: (&[1; 32][..]).into(),
         })));
+        // No other program knows this, and nobody misses it.
+        contents.items.push(Entry::new(Item::NeverSave {
+            site: "c.test".into(),
+        }));
         let export = export_csv(&contents);
         assert_eq!(export.passkeys_left_out, 1);
         assert_eq!(export.previous_passwords_left_out, 0);

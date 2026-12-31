@@ -33,7 +33,7 @@ use servo_base::id::{
 };
 use servo_config::pref;
 use servo_constellation_traits::{
-    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, NavigationHistoryBehavior,
+    AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -864,7 +864,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::NavigatedToFragment(..)
             | ScriptToConstellationMessage::FocusRemoteBrowsingContext(..)
             | ScriptToConstellationMessage::ForwardKeyboardScroll(..)
-            | ScriptToConstellationMessage::LoginField(_)
+            | ScriptToConstellationMessage::LoginField(..)
             | ScriptToConstellationMessage::LoginSent(_) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
             _ => None,
@@ -1169,9 +1169,19 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     }
 
     /// The page only says that it has a field. Whose it is comes from here.
-    pub(super) fn handle_login_field(&mut self, page: PipelineId, fill: GenericCallback<Login>) {
+    pub(super) fn handle_login_field(
+        &mut self,
+        page: PipelineId,
+        fill: GenericCallback<LoginToFill>,
+        places: LoginPlaces,
+    ) {
         if let Some((tab, origins)) = self.origins_for_login(page) {
-            logins::show(tab, Field { page, origins }, fill);
+            let field = Field {
+                page,
+                origins,
+                places,
+            };
+            logins::show(tab, field, fill);
         }
     }
 

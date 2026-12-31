@@ -9,6 +9,8 @@ use crate::session::{OPEN_FOR, OPEN_FOR_WITH_METHOD};
 use crate::window::app::{self, Desk, Effect, For, Next};
 use crate::window::date::date;
 use crate::window::look::{self, Kind, Tone, button};
+use crate::window::question;
+use crate::window::screens::items::site_of;
 
 pub fn show(ui: &mut Ui, desk: &mut Desk, overview: &Overview) -> Option<Next> {
     look::page(ui, "settings", 640.0, |ui| {
@@ -91,9 +93,45 @@ pub fn show(ui: &mut Ui, desk: &mut Desk, overview: &Overview) -> Option<Next> {
             });
             ui.add_space(look::APART);
         }
+        never_save(ui, desk, overview);
         safety(ui, desk, overview);
         next
     })
+}
+
+/// The websites where the person wants no offers to save a login.
+fn never_save(ui: &mut Ui, desk: &mut Desk, overview: &Overview) {
+    if overview.never_save.is_empty() {
+        return;
+    }
+    look::title(ui, "Never save a login");
+    look::card(ui, |ui| {
+        look::quiet(
+            ui,
+            "You don't want to be asked about saving a login on these websites.",
+        );
+        for (id, site) in &overview.never_save {
+            look::divide(ui);
+            let site = site_of(site);
+            ui.horizontal_top(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                    let name = format!("Ask again: {}", site.text);
+                    if look::link(ui, "Ask again").accessible_name(name).clicked() {
+                        let command = Command::Delete {
+                            id: *id,
+                            also_from_backups: false,
+                            although_last_copies: false,
+                        };
+                        desk.start(command, For::Deleting, "One moment…");
+                    }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        question::address(ui, &site, 15.0);
+                    });
+                });
+            });
+        }
+    });
+    ui.add_space(look::APART);
 }
 
 fn safety(ui: &mut Ui, desk: &mut Desk, overview: &Overview) {

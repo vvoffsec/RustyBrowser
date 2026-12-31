@@ -1,5 +1,7 @@
 //! What the vault keeps.
 
+use std::mem::{Discriminant, discriminant};
+
 use serde::{Deserialize, Serialize};
 
 pub use crate::protocol::ItemId;
@@ -113,6 +115,10 @@ pub struct Passkey {
 pub enum Item {
     Login(Login),
     Passkey(Passkey),
+    /// The person wants no offers to save a login on this website: see [`crate::sites::site`].
+    NeverSave {
+        site: String,
+    },
 }
 
 /// What is known about an item without decrypting it.
@@ -138,6 +144,9 @@ pub enum About {
         credential_id: Vec<u8>,
         algorithm: Algorithm,
     },
+    NeverSave {
+        site: String,
+    },
 }
 
 impl Item {
@@ -155,19 +164,22 @@ impl Item {
                 credential_id: passkey.credential_id.clone(),
                 algorithm: passkey.algorithm,
             },
+            Self::NeverSave { site } => About::NeverSave { site: site.clone() },
         }
     }
 }
 
 impl About {
-    /// What it looks like in a list: whether it's a passkey, and its two names. Addresses don't count.
-    pub fn look(&self) -> (bool, &str, &str) {
-        match self {
-            Self::Login { name, username, .. } => (false, name, username),
+    /// What it looks like in a list: its kind and its two names. Addresses don't count.
+    pub fn look(&self) -> (Discriminant<Self>, &str, &str) {
+        let (name, user_name) = match self {
+            Self::Login { name, username, .. } => (name, username.as_str()),
             Self::Passkey {
                 rp_id, user_name, ..
-            } => (true, rp_id, user_name),
-        }
+            } => (rp_id, user_name.as_str()),
+            Self::NeverSave { site } => (site, ""),
+        };
+        (discriminant(self), name, user_name)
     }
 }
 
@@ -182,6 +194,13 @@ pub struct Contents {
     /// backups should be gone.
     pub replaced_backup_keys: Vec<SecretBytes>,
     pub history: History,
+}
+
+impl Contents {
+    /// All that the person could miss, so without [`Item::NeverSave`].
+    pub fn logins_and_passkeys(&self) -> impl Iterator<Item = &Entry> {
+        (self.items.iter()).filter(|entry| !matches!(entry.item, Item::NeverSave { .. }))
+    }
 }
 
 /// Tells which backups are older states of a vault. Others may have something that exists nowhere

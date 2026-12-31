@@ -3,7 +3,9 @@
 use std::process::ExitCode;
 
 #[cfg(feature = "test-prompts")]
-use rustybrowser_vault::session::{Choice, Limit, Question, Surroundings, TIME_TO_READ, Time};
+use rustybrowser_vault::session::{
+    Agreed, Choice, Limit, Question, Surroundings, TIME_TO_READ, Time,
+};
 use rustybrowser_vault::setup::Places;
 use rustybrowser_vault::{Result, device, harden, launch, session::Session};
 #[cfg(feature = "test-prompts")]
@@ -111,11 +113,12 @@ fn make_vault(places: &Places) -> Result<()> {
     Ok(())
 }
 
-/// Types what the attack tests wrote to a file, and says yes to everything. Without the file, the
-/// question stays open.
+/// Types what the attack tests wrote to a file, and says yes to everything, or "never" while the file
+/// `test-never` is there. Without the first file, the question stays open.
 #[cfg(feature = "test-prompts")]
 struct Window {
     password: std::path::PathBuf,
+    never: std::path::PathBuf,
     /// Added to the clock, so that no test has to wait until a person would have read a question.
     read_for: std::time::Duration,
 }
@@ -125,6 +128,7 @@ impl Window {
     fn new(places: &Places) -> Self {
         Self {
             password: places.folder.join("test-password"),
+            never: places.folder.join("test-never"),
             read_for: std::time::Duration::ZERO,
         }
     }
@@ -145,9 +149,13 @@ impl Surroundings for Window {
         None
     }
 
-    fn agrees(&mut self, _: &Question, _: &Limit) -> bool {
+    fn agrees(&mut self, _: &Question, _: &Limit) -> Agreed {
         self.read_for += TIME_TO_READ;
-        true
+        if self.never.exists() {
+            Agreed::Never
+        } else {
+            Agreed::Yes
+        }
     }
 
     fn choose(&mut self, _: &Shown, _: &[Choice], _: &Limit) -> Option<usize> {

@@ -19,7 +19,7 @@ use crate::device::Protection;
 use crate::model::{About, Address, ItemId, Login, Matching, Previous, Summary};
 use crate::presence::Method;
 use crate::secret::SecretString;
-use crate::session::{Choice, Question, TIME_TO_READ};
+use crate::session::{Choice, Question, Replaced, TIME_TO_READ};
 use crate::setup::LastCopy;
 use crate::sites::{Name, Shown};
 use crate::transfer::import_csv;
@@ -43,6 +43,7 @@ pub fn overview(items: Option<Vec<Summary>>) -> Overview {
     Overview {
         exists: true,
         items,
+        never_save: Vec::new(),
         method: Some(Method::WindowsHello),
         method_needs_password: false,
         protection: Some(Protection::Chip),
@@ -57,6 +58,7 @@ pub fn overview(items: Option<Vec<Summary>>) -> Overview {
 fn same(overview: &Overview) -> Overview {
     Overview {
         items: overview.items.clone(),
+        never_save: overview.never_save.clone(),
         backups: overview.backups.clone(),
         ..*overview
     }
@@ -907,7 +909,9 @@ fn the_tab_key_comes_to_the_no_first() {
         tab_and_enter(&mut stage, count);
         answers.try_recv().unwrap()
     };
-    for what in [sign_in(), choose(), unseal()] {
+    assert!(matches!(answer(save(None), 2), Answer::Never));
+    assert!(matches!(answer(save(None), 3), Answer::Yes));
+    for what in [sign_in(), choose(), unseal(), save(None)] {
         assert!(matches!(answer(what, 1), Answer::No));
     }
     // And then to everything else.
@@ -944,6 +948,87 @@ fn the_tab_key_comes_to_the_no_first_in_the_main_window() {
     stage.pass(ABOVE_TIME_TO_READ);
     tab_and_enter(&mut stage, 1);
     assert!(!stage.shows("Keep it") && !stage.has_command());
+}
+
+const NEVER: &str = "Never for this website";
+
+fn save(replaces: Option<Replaced>) -> What {
+    What::Agree(Question::SaveLogin {
+        page: shown("example.com"),
+        username: Name::new("someone"),
+        replaces,
+    })
+}
+
+#[test]
+fn never_is_an_answer_only_to_a_new_login() {
+    let mut stage = Stage::new(overview(None));
+    let answers = stage.ask(save(None));
+    // As for every other answer.
+    stage.click(NEVER);
+    stage.pass(400);
+    stage.click(NEVER);
+    assert!(answers.try_recv().is_err());
+    stage.pass(ABOVE_TIME_TO_READ);
+    let place = stage.place(NEVER);
+    stage.click(NEVER);
+    assert!(matches!(answers.try_recv(), Ok(Answer::Never)));
+
+    let replaced = Replaced {
+        login: Name::new("example.com"),
+        address: shown("example.com"),
+        also_for: Vec::new(),
+    };
+    let new = What::Agree(Question::NewLogin(shown("example.com")));
+    let related = What::Agree(Question::FillRelated {
+        page: shown("example.com"),
+        login: Name::new("someone"),
+    });
+    let passkey = What::Agree(Question::CreatePasskey {
+        page: shown("example.com"),
+        user_name: Name::new("someone"),
+        replaces: None,
+    });
+    for (what, yes) in [
+        (save(Some(replaced)), "Replace password"),
+        (new, "Make a password"),
+        (related, "Fill it in here"),
+        (passkey, "Create passkey"),
+        (sign_in(), "Sign in"),
+    ] {
+        let mut stage = Stage::new(overview(None));
+        let _answers = stage.ask(what);
+        assert!(!stage.shows(NEVER));
+        // A click for the one is never a yes to another one.
+        assert!(stage.place(yes).right() < place.left(), "{yes}");
+    }
+}
+
+#[test]
+fn the_person_can_take_a_never_back() {
+    let mut stage = Stage::opened(overview(Some(Vec::new())));
+    stage.activate("Settings");
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(!stage.shows("Never save a login"));
+    let id = ItemId::random();
+    let all = vec![
+        (id, "example.com".into()),
+        (ItemId::random(), "a.test".into()),
+    ];
+    let mut stage = Stage::opened(Overview {
+        never_save: all,
+        ..overview(Some(Vec::new()))
+    });
+    stage.activate("Settings");
+    stage.pass(ABOVE_TIME_TO_READ);
+    assert!(stage.shows("a.test"));
+    stage.activate("Ask again: example.com");
+    stage.overview.borrow_mut().never_save.remove(0);
+    let command = stage.reply(Reply::Done);
+    assert!(
+        matches!(command, Command::Delete { id: which, also_from_backups: false, .. } if which == id)
+    );
+    assert!(!stage.shows("example.com") && stage.shows("a.test"));
 }
 
 #[test]

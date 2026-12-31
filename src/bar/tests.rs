@@ -589,22 +589,29 @@ fn beside_the_address(stage: &mut Stage) -> Vec<Order> {
 
 #[test]
 fn logins_have_buttons_while_there_is_something_to_do() {
-    use Order::{FindLogins, SaveLogin};
+    use Order::{FindLogins, MakeUpPassword, SaveLogin};
     let mut stage = Stage::new("https://example.com/");
     for width in [400.0, 1000.0] {
         stage.width = width;
-        for (can_fill, can_save, expected) in [
-            (false, false, &[][..]),
-            (true, false, &[FindLogins]),
-            (false, true, &[SaveLogin]),
-            (true, true, &[FindLogins, SaveLogin]),
+        for (can_fill, can_make_up, can_save, expected) in [
+            (false, false, false, &[][..]),
+            (true, false, false, &[FindLogins]),
+            (false, false, true, &[SaveLogin]),
+            (true, false, true, &[FindLogins, SaveLogin]),
+            (false, true, false, &[MakeUpPassword]),
+            (false, true, true, &[MakeUpPassword, SaveLogin]),
+            // The list has that then.
+            (true, true, false, &[FindLogins]),
         ] {
-            (stage.shown.can_fill, stage.shown.can_save) = (can_fill, can_save);
+            stage.shown.can_fill = can_fill;
+            stage.shown.can_make_up = can_make_up;
+            stage.shown.can_save = can_save;
             let texts = stage.settle();
             assert_eq!(beside_the_address(&mut stage), expected);
             let has = |name| texts.iter().any(|text| text.text == name);
             let has_words = width > 500.0;
             assert_eq!(has("Fill in login"), can_fill && has_words);
+            assert_eq!(has("New password"), can_make_up && !can_fill && has_words);
             assert_eq!(has("Save login"), can_save && has_words);
             if can_fill {
                 let center = stage.view.login_button.center();

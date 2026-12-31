@@ -4,7 +4,6 @@ use std::time::{Duration, Instant};
 
 use egui::{Align, Event, Id, RichText, Sense, TextEdit, Ui, pos2, vec2};
 
-use crate::crypto;
 use crate::desk::{Command, Reply};
 use crate::model::{About, Address, Algorithm, ItemId, Login, Matching, Summary};
 use crate::secret::SecretString;
@@ -16,7 +15,7 @@ use crate::window::field::{self, SecretField, Typed};
 use crate::window::look::{self, Icon, Kind, Look, Tone, button, first_stop};
 use crate::window::motion;
 use crate::window::question;
-use crate::{Error, sites};
+use crate::{Error, passwords, sites};
 
 /// The secrets of a login stay here this long after the person has asked for one of them. The vault
 /// asks who is there before it gives them out.
@@ -26,6 +25,9 @@ const ROW: f32 = 54.0;
 const ROW_GAP: f32 = 2.0;
 /// How long a secret takes to appear, in seconds.
 const APPEAR: f32 = 0.42;
+
+/// The person can leave them out if a website doesn't take one.
+const SYMBOLS: &[u8] = b"!#$%&*+-=?@_";
 
 const MATCHING: [(Matching, &str); 3] = [
     (Matching::WholeSite, "Whole website"),
@@ -546,6 +548,8 @@ impl Items {
                 algorithm,
                 ..
             } => passkey(ui, desk, rp_id, user_name, &user, *algorithm),
+            // Those are in the settings.
+            About::NeverSave { .. } => {}
             About::Login {
                 username,
                 addresses,
@@ -829,19 +833,20 @@ fn titles(ui: &Ui, about: &About) -> (String, String, bool) {
         text => text.to_owned(),
     };
     let (name, user, is_passkey) = match about {
-        About::Login { name, username, .. } => (or(name, "(no name)"), username, false),
+        About::Login { name, username, .. } => (or(name, "(no name)"), username.as_str(), false),
         About::Passkey {
             rp_id, user_name, ..
         } => {
             let site = question::address_text(ui, &site_of(rp_id));
-            (site, user_name, true)
+            (site, user_name.as_str(), true)
         }
+        About::NeverSave { site } => (site.clone(), "", false),
     };
     (name, or(user, "(no user name)"), is_passkey)
 }
 
-/// The website of a passkey, or one that the person allowed.
-fn site_of(host: &str) -> sites::Shown {
+/// The website of a passkey, or one that the person allowed or never wants to save on.
+pub fn site_of(host: &str) -> sites::Shown {
     sites::display_address(&format!("https://{host}"))
 }
 
@@ -857,6 +862,7 @@ fn fits(about: &About, wanted: &str) -> bool {
         About::Passkey {
             rp_id, user_name, ..
         } => has(rp_id) || has(user_name),
+        About::NeverSave { site } => has(site),
     }
 }
 
@@ -1023,7 +1029,8 @@ fn secret(
 fn generator(ui: &mut Ui, edit: &mut Edit) {
     ui.horizontal(|ui| {
         if look::link(ui, "Make a random one").clicked() {
-            let password = random_password(edit.length, edit.with_symbols);
+            let symbols: &[u8] = if edit.with_symbols { SYMBOLS } else { b"" };
+            let password = passwords::random(edit.length, symbols);
             edit.password.set(password.reveal());
         }
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -1033,55 +1040,15 @@ fn generator(ui: &mut Ui, edit: &mut Edit) {
             }
             ui.label(RichText::new(format!("{} characters", edit.length)).size(14.0));
             if look::link(ui, "–").accessible_name("Shorter").clicked() {
-                edit.length = (edit.length - 1).max(12);
+                edit.length = (edit.length - 1).max(passwords::SHORTEST);
             }
         });
     });
 }
 
-/// Every character is as likely as every other one. Those that look like others are left out.
-fn random_password(length: usize, with_symbols: bool) -> SecretString {
-    const LETTERS: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-    const ALL: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!#$%&*+-=?@_";
-    let from = if with_symbols { ALL } else { LETTERS };
-    let has = |password: &str, kind: fn(char) -> bool| password.contains(kind);
-    loop {
-        let mut password = Text::new(String::with_capacity(length));
-        while password.len() < length {
-            // Bytes above the last multiple would make the first characters more likely.
-            let byte = usize::from(crypto::random_array::<1>()[0]);
-            if byte < 256 / from.len() * from.len() {
-                password.push(char::from(from[byte % from.len()]));
-            }
-        }
-        // Many websites want one of each kind.
-        if has(&password, |letter| letter.is_ascii_lowercase())
-            && has(&password, |letter| letter.is_ascii_uppercase())
-            && has(&password, |letter| letter.is_ascii_digit())
-            && (!with_symbols || has(&password, |letter| letter.is_ascii_punctuation()))
-        {
-            return SecretString::from(password.as_str());
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn random_passwords_have_what_websites_want() {
-        for (length, with_symbols) in [(12, true), (20, true), (64, false)] {
-            for _ in 0..50 {
-                let password = random_password(length, with_symbols);
-                let password = password.reveal();
-                assert_eq!(password.len(), length);
-                assert!(!password.contains(['l', 'I', 'O', '0', '1']));
-                let symbols = password.contains(|letter: char| letter.is_ascii_punctuation());
-                assert_eq!(symbols, with_symbols);
-            }
-        }
-    }
 
     #[test]
     fn saves_only_real_addresses() {

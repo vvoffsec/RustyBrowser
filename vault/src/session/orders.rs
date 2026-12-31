@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 use super::{Event, Known, No, Question, Refusals, Session, Surroundings};
 use crate::crypto::PasswordCost;
 use crate::desk::{Command, Overview, Reply};
-use crate::model::{About, Contents, Entry, History, Item, ItemId, Login, Summary};
+use crate::model::{About, Contents, Entry, History, Item, ItemId, Login};
 use crate::recovery::TransferCode;
 use crate::secret::SecretString;
 use crate::setup::{Deletion, Notices};
@@ -363,11 +363,16 @@ impl<S: Surroundings> Session<S> {
     fn overview(&self) -> Overview {
         let method = self.surroundings.method();
         let open = self.items.as_ref();
+        let mut never_save = Vec::new();
         let items = open.map(|open| {
             let mut items = open.store.list().to_vec();
-            items.sort_by_cached_key(|Summary { about, .. }| match about {
-                About::Login { name, .. } => name.to_lowercase(),
-                About::Passkey { rp_id, .. } => rp_id.to_lowercase(),
+            items.sort_by_cached_key(|it| it.about.look().1.to_lowercase());
+            items.retain(|it| match &it.about {
+                About::NeverSave { site } => {
+                    never_save.push((it.id, site.clone()));
+                    false
+                }
+                _ => true,
             });
             items
         });
@@ -378,6 +383,7 @@ impl<S: Surroundings> Session<S> {
             method_needs_password: method.is_some() && self.sealed.is_none(),
             protection: self.device.as_ref().map(|device| device.protection),
             keys_may_be_swapped: harden::keys_may_be_swapped(),
+            never_save,
             restore_not_confirmed: open.is_some_and(|open| {
                 // In doubt, the person looks once more.
                 !setup::is_confirmed(&self.places, &open.store).unwrap_or(false)
@@ -424,7 +430,7 @@ impl<S: Surroundings> Session<S> {
         let open = self.opened()?;
         match open.store.get(id, &open.key)? {
             Item::Login(login) => Ok(login),
-            Item::Passkey(_) => Err(Error::NotFound.into()),
+            _ => Err(Error::NotFound.into()),
         }
     }
 
@@ -452,6 +458,8 @@ impl<S: Surroundings> Session<S> {
             login.previous = old.previous;
         }
         open.store.put(id, &Item::Login(login), &open.key)?;
+        // The browser doesn't know this password: see [`Session::name_login`].
+        self.made_up.retain(|it| Some(*it) != id);
         Ok(())
     }
 

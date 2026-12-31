@@ -12,7 +12,7 @@ use crate::store::Keys;
 const NEW: &str = "violin dust harbor nine";
 
 impl Setup {
-    fn done(&mut self, command: Command) {
+    pub(super) fn done(&mut self, command: Command) {
         match self.session.obey(command) {
             Reply::Done => {}
             Reply::Failed(error) | Reply::Unfinished(error) => panic!("{error}"),
@@ -54,7 +54,7 @@ impl Setup {
         Ok((contents.items, keys))
     }
 
-    fn backups(&self) -> Vec<Named> {
+    pub(super) fn backups(&self) -> Vec<Named> {
         backup::list(&self.places.backups).unwrap()
     }
 
@@ -80,7 +80,7 @@ impl Setup {
         }
     }
 
-    fn restore(&self, backup: PathBuf, may_replace_device: bool) -> Command {
+    pub(super) fn restore(&self, backup: PathBuf, may_replace_device: bool) -> Command {
         Command::Restore {
             backup,
             code: RecoveryCode::parse(self.code.words().reveal()).unwrap(),
@@ -116,7 +116,7 @@ fn save_new(name: &str) -> Command {
     }
 }
 
-fn delete(id: ItemId, also_from_backups: bool) -> Command {
+pub(super) fn delete(id: ItemId, also_from_backups: bool) -> Command {
     Command::Delete {
         id,
         also_from_backups,
@@ -348,7 +348,7 @@ fn a_locked_vault_does_nothing_but_unlock() {
     let names: Vec<_> = (items.iter())
         .map(|item| match &item.about {
             About::Login { name, .. } => name.as_str(),
-            About::Passkey { .. } => panic!("a passkey"),
+            _ => panic!("not a login"),
         })
         .collect();
     assert_eq!(names, ["Alps", "bank", "example.com"]);
@@ -1658,6 +1658,7 @@ fn a_computer_with_a_wrong_clock_changes_no_order() {
         match &mut entry.item {
             Item::Login(login) => login.password = "older".into(),
             Item::Passkey(passkey) => passkey.user_name = "older".into(),
+            Item::NeverSave { .. } => {}
         }
     }
     setup.read_transfer(entries);
@@ -1849,7 +1850,7 @@ impl Setup {
                 login.password.reveal() == password
                     || previous.any(|it| it.password.reveal() == password)
             }
-            Item::Passkey(_) => false,
+            _ => false,
         };
         let backups = self.backups().into_iter();
         let contents = backups.map(|it| backup::open(&it.path, &self.code).unwrap());
@@ -1862,7 +1863,7 @@ impl Setup {
         };
         let name = |about: &About| match about {
             About::Login { name, username, .. } => format!("{name} {username}"),
-            About::Passkey { rp_id, .. } => rp_id.clone(),
+            other => other.look().1.to_owned(),
         };
         let version = |it: &setup::LastCopy| if it.other_stays { ", a version" } else { "" };
         let all = lost.into_iter();

@@ -73,6 +73,7 @@ pub fn read_sealed(
 /// What arrived in the new vault.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
+    /// Logins and passkeys.
     pub items: usize,
     /// The vault has another version of these too.
     pub two_versions: usize,
@@ -114,7 +115,7 @@ pub fn verify(sealed: &Contents, stored: &Contents) -> Result<Report> {
         return Err(Error::Damaged("not every item arrived"));
     }
     Ok(Report {
-        items: sealed.items.len(),
+        items: sealed.logins_and_passkeys().count(),
         two_versions,
         unreadable_addresses: 0,
     })

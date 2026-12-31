@@ -16,6 +16,7 @@ use crate::device::{self, DeviceSecret};
 use crate::launch::Connection;
 use crate::model::{About, Address, Item, ItemId, Login, Matching, Summary, now};
 use crate::passkeys;
+use crate::passwords;
 use crate::presence::{Method, Sealed};
 use crate::protocol::{Answer, Offer, Origins, Reason, Request, decode, encode};
 use crate::secret::{Key, SecretString};
@@ -82,6 +83,8 @@ const SHOW_WINDOW_EVERY: Duration = Duration::from_secs(1);
 pub const TIME_TO_READ: Duration = Duration::from_millis(500);
 
 const MOST_IN_TEXT: usize = 4096;
+/// The length of a password that the vault makes up, if the website takes that many characters.
+const NEW_PASSWORD: usize = 20;
 /// So many offers always fit in a message, and nobody reads more.
 const MOST_OFFERS: usize = 100;
 
@@ -113,6 +116,8 @@ pub enum Question {
         page: Shown,
         login: Name,
     },
+    /// Make up a password for a new login.
+    NewLogin(Shown),
     SaveLogin {
         page: Shown,
         username: Name,
@@ -130,6 +135,13 @@ pub enum Question {
         page: Shown,
         user_name: Name,
     },
+}
+
+impl Question {
+    /// Whether the person can also say "never for this website".
+    pub fn can_be_never(&self) -> bool {
+        matches!(self, Self::SaveLogin { replaces: None, .. })
+    }
 }
 
 /// A login whose password will be replaced.
@@ -202,7 +214,7 @@ pub trait Surroundings {
     fn unseal(&mut self, _question: &Question, _sealed: &Sealed, _limit: &Limit) -> Unsealed {
         Unsealed::UsePassword
     }
-    fn agrees(&mut self, question: &Question, limit: &Limit) -> bool;
+    fn agrees(&mut self, question: &Question, limit: &Limit) -> Agreed;
     /// Lets the person pick one of several passkeys. The newest comes first.
     fn choose(&mut self, page: &Shown, choices: &[Choice], limit: &Limit) -> Option<usize>;
     /// What the check at an unlock, or a backup after a change, has found, and what is wrong with the
@@ -217,6 +229,15 @@ pub trait Surroundings {
     fn time(&self) -> Time {
         Time::now()
     }
+}
+
+/// How the person answered [`Surroundings::agrees`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Agreed {
+    Yes,
+    No,
+    /// Only counts if [`Question::can_be_never`].
+    Never,
 }
 
 /// How the person answered [`Surroundings::unseal`].
@@ -453,6 +474,8 @@ pub struct Session<S> {
     /// The login that was shown since then, or came back while it was being edited. Any other one
     /// needs a check of its own.
     shown: Option<ItemId>,
+    /// The logins that the vault has made up since the start, and that the person hasn't changed.
+    made_up: Vec<ItemId>,
     /// When the window was last brought to the front, or a question ended.
     window_used: Option<Instant>,
     /// Files whose contents are all stored, so that they may be deleted.
@@ -504,6 +527,7 @@ impl<S: Surroundings> Session<S> {
             sign_ins_wait: false,
             checked: None,
             shown: None,
+            made_up: Vec::new(),
             window_used: None,
             stored_files: Vec::new(),
             browser_gone: Arc::default(),
@@ -641,6 +665,17 @@ impl<S: Surroundings> Session<S> {
                 username,
                 password,
             } => self.save_login(&page, username, password),
+            Request::NewLogin { page, longest } => self.new_login(&page, longest),
+            Request::NameLogin {
+                page,
+                username,
+                password,
+            } => self.name_login(&page, username, &password),
+            Request::MaySaveLogin { page } => {
+                let page = parse(&page)?;
+                self.search(&page, false)?;
+                Ok(Answer::MaySaveLogin(self.never_save(&page)?.is_none()))
+            }
             request @ Request::CreatePasskey { .. } => self.create_passkey(request),
             Request::SignWithPasskey {
                 page,
@@ -866,6 +901,8 @@ impl<S: Surroundings> Session<S> {
             return Err(Reason::Invalid);
         }
         self.search(&page, true)?;
+        // It has the password already, and only its user name is missing.
+        let made_up = self.made_up_login(&page, &password)?;
         // Only a login of exactly this host gets the new password. Anyone who can put a page on
         // another host of the website could destroy it otherwise, and the person would take the
         // question for one about that page. A second login does no harm.
@@ -891,7 +928,10 @@ impl<S: Surroundings> Session<S> {
                 Some((summary.id, replaced))
             })
             .min_by_key(|(_, replaced)| replaced.also_for.len());
-        let (id, replaces) = there.unzip();
+        let (id, replaces) = match &made_up {
+            Some((id, _)) => (Some(*id), None),
+            None => there.unzip(),
+        };
         let question = Question::SaveLogin {
             page: sites::display(&page),
             username: Name::new(&username),
@@ -902,27 +942,108 @@ impl<S: Surroundings> Session<S> {
         let open = self.opened()?;
         let mut login = match id.map(|id| open.store.get(id, &open.key)).transpose()? {
             Some(Item::Login(login)) => login,
-            _ => Login {
-                name: sites::readable_host(&page).0,
-                addresses: vec![Address {
-                    url: page.origin(),
-                    matching: Matching::WholeSite,
-                }],
-                username,
-                ..Login::default()
-            },
+            _ => login_for(&page),
         };
+        login.username = username;
         login.replace_password(password);
         if sites::is_https(&page) {
             sites::upgrade(&mut login.addresses);
         }
+        self.store_login(&page, id, login)
+    }
+
+    /// Saves a login that the person wants on this website, which ends a "never" about it.
+    fn store_login(&mut self, page: &Page, id: Option<ItemId>, login: Login) -> Outcome<Answer> {
+        let never = self.never_save(page)?;
+        let open = self.opened()?;
         // Whatever the reason is, neither the website nor the person is to blame.
         let id =
             (open.store.put(id, &Item::Login(login), &open.key)).map_err(|_| Reason::Failed)?;
+        if let Some(never) = never {
+            // If this fails, the login is saved all the same.
+            let _ = open.store.remove(never, &open.key);
+        }
         Ok(Answer::Saved {
             id,
             backed_up: self.back_up(),
         })
+    }
+
+    fn new_login(&mut self, page: &Origins, longest: u32) -> Outcome<Answer> {
+        let page = parse(page)?;
+        let length = NEW_PASSWORD.min(longest as usize);
+        if length < passwords::SHORTEST {
+            return Err(Reason::Invalid);
+        }
+        self.search(&page, true)?;
+        self.ask(&page, &Question::NewLogin(sites::display(&page)))?;
+        let password = passwords::random(length, passwords::FOR_WEBSITES);
+        let login = Login {
+            password: password.clone(),
+            ..login_for(&page)
+        };
+        if let Answer::Saved { id, .. } = self.store_login(&page, None, login)? {
+            self.made_up.push(id);
+        }
+        Ok(Answer::Login {
+            username: String::new(),
+            password,
+        })
+    }
+
+    /// Nobody is asked, so this says nothing that the browser doesn't know already: it got these
+    /// passwords from [`Session::new_login`].
+    fn name_login(
+        &mut self,
+        page: &Origins,
+        username: String,
+        password: &SecretString,
+    ) -> Outcome<Answer> {
+        let page = parse(page)?;
+        if username.is_empty() || username.len() > MOST_IN_TEXT {
+            return Err(Reason::Invalid);
+        }
+        self.search(&page, false)?;
+        let made_up = self.made_up_login(&page, password)?;
+        let (id, mut login) = made_up.ok_or(Reason::NotFound)?;
+        login.username = username;
+        let open = self.opened()?;
+        let item = Item::Login(login);
+        (open.store.put(Some(id), &item, &open.key)).map_err(|_| Reason::Failed)?;
+        Ok(Answer::Saved {
+            id,
+            backed_up: self.back_up(),
+        })
+    }
+
+    /// A login for exactly this host that has this password from [`Session::new_login`], and no user
+    /// name yet. So each gets one once. More often would lose the name from before, and each time
+    /// makes a backup, which can take the place of an older one.
+    fn made_up_login(
+        &mut self,
+        page: &Page,
+        password: &SecretString,
+    ) -> Outcome<Option<(ItemId, Login)>> {
+        let made_up = self.made_up.clone();
+        let open = self.opened()?;
+        Ok(made_up.into_iter().find_map(|id| {
+            // The person may have deleted it.
+            let Ok(Item::Login(login)) = open.store.get(id, &open.key) else {
+                return None;
+            };
+            let fits = login.password == *password
+                && login.username.is_empty()
+                && sites::address_here(page, &login.addresses).is_some();
+            fits.then_some((id, login))
+        }))
+    }
+
+    /// What says that the person wants no offers to save a login on this website.
+    fn never_save(&mut self, page: &Page) -> Outcome<Option<ItemId>> {
+        let is_it =
+            |about: &About| matches!(about, About::NeverSave { site } if site == sites::site(page));
+        let mut all = self.summaries()?.iter();
+        Ok(all.find(|it| is_it(&it.about)).map(|it| it.id))
     }
 
     fn create_passkey(&mut self, request: Request) -> Outcome<Answer> {
@@ -1476,13 +1597,27 @@ impl<S: Surroundings> Session<S> {
     }
 
     /// Asks for a yes. The items are open afterwards, even if they had to be locked while the
-    /// person was thinking.
+    /// person was thinking. A "never" is saved here, and then it's a no.
     fn ask(&mut self, page: &Page, question: &Question) -> Outcome<()> {
         self.may_ask(page)?;
-        self.clicked(|person, limit| person.agrees(question, limit).then_some(()))
-            .ok_or(Reason::Declined)?;
+        let agreed = self.clicked(|person, limit| Some(person.agrees(question, limit)));
+        let is_never = agreed == Some(Agreed::Never) && question.can_be_never();
+        if agreed != Some(Agreed::Yes) && !is_never {
+            return Err(Reason::Declined);
+        }
         self.open_items(page)?;
-        Ok(())
+        if !is_never {
+            return Ok(());
+        }
+        if self.never_save(page)?.is_none() {
+            let site = sites::site(page).to_owned();
+            let open = self.opened()?;
+            (open.store)
+                .put(None, &Item::NeverSave { site }, &open.key)
+                .map_err(|_| Reason::Failed)?;
+            self.back_up();
+        }
+        Err(Reason::Never)
     }
 
     /// Asks for something that takes only a click. One that comes at once doesn't count.
@@ -1642,6 +1777,18 @@ struct StoredPasskey {
     credential_id: Vec<u8>,
     user_handle: Vec<u8>,
     user_name: Name,
+}
+
+/// A new login for this page.
+fn login_for(page: &Page) -> Login {
+    Login {
+        name: sites::readable_host(page).0,
+        addresses: vec![Address {
+            url: page.origin(),
+            matching: Matching::WholeSite,
+        }],
+        ..Login::default()
+    }
 }
 
 fn parse(page: &Origins) -> Outcome<Page> {

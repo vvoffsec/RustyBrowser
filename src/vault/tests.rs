@@ -594,7 +594,7 @@ fn find() -> Request {
 
 /// A click on the button for logins.
 fn finding(vault: &'static Vault) -> JoinHandle<Option<Answer>> {
-    thread::spawn(move || vault.ask(&find()))
+    thread::spawn(move || vault.ask(&find(), true))
 }
 
 #[test]
@@ -603,6 +603,7 @@ fn nobody_waits_for_the_question_about_a_login() {
     let asking = finding(vault);
     other_end.gets(&find());
     assert_eq!(text(&vault.load("example.com", true)), "locked");
+    assert!(vault.ask(&Request::Status, false).is_none());
     vault.save(|| panic!("nobody can save them"), |_| ());
     vault.close();
     vault.finish();
@@ -616,7 +617,7 @@ fn nobody_waits_for_the_question_about_a_login() {
     let request = save(&[("example.com", b"new")]);
     other_end.plays(&[status(true, true), (request, saved(&[]))]);
     assert!(saving.join().unwrap().is_empty());
-    assert!(vault.ask(&find()).is_none());
+    assert!(vault.ask(&find(), true).is_none());
     other_end.got_nothing_else();
 }
 
@@ -636,5 +637,5 @@ fn a_login_waits_for_the_question_before_it() {
     other_end.gets(&find());
     drop(other_end);
     assert!(asking.join().unwrap().is_none());
-    assert!(vault.ask(&find()).is_none());
+    assert!(vault.ask(&find(), true).is_none());
 }

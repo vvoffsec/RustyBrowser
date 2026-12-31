@@ -2,7 +2,7 @@
 
 A separate program that keeps RustyBrowser's passwords, passkeys and saved sign-ins. The browser starts it and gets one item at a time, only after the person has unlocked the vault.
 
-It is **not ready for real passwords**, and still needs a review by people outside the project. The browser starts the vault, loads sign-ins when the person opens a website, and saves them when they change. It fills in and saves [logins](../../docs/logins.md) when the person clicks on that. It doesn't use passkeys yet.
+It is **not ready for real passwords**, and still needs a review by people outside the project. The browser starts the vault, loads sign-ins when the person opens a website, and saves them when they change. It fills in, makes up and saves [logins](../../docs/logins.md) when the person clicks on that. Only the user name for a password that the vault has made up comes without another click. It doesn't use passkeys yet.
 
 ## What it protects against
 
@@ -19,7 +19,7 @@ It is **not ready for real passwords**, and still needs a review by people outsi
 
 A browser has to ask whether there is something for a website, so a hacked one can try names from a list. The vault counts the websites, whatever is asked about them:
 
-- **Logins and passkeys**: 30 websites in 5 minutes, and only while the vault is open. For more, the person has to prove who they are.
+- **Logins, passkeys and where the person never wants to save a login**: 30 websites in 5 minutes, and only while the vault is open. For more, the person has to prove who they are.
 - **Sign-ins**: 300 websites in 5 minutes, also while the vault is locked, because the browser has to know whether unlocking is worth it. That's enough to open all tabs of last time. For more, the person has to prove who they are.
 - After a no to the question about sign-ins, or a wrong password there, the answer is the same for every website until the vault is unlocked in another way, or the person proves for something else who they are. As long as the saved sign-ins don't fit the vault, neither ends it, only the person's decision about them.
 - After 10 refusals in 15 minutes, everything is paused and the answer is the same for every website, until some of that time has passed or the person proves who they are.
@@ -42,6 +42,14 @@ With the master password and the vault's files, it can read everything. The vaul
 ### New passwords
 
 A saved password is replaced only in a login for exactly the same host. On another host of the website, the vault makes a second login, so that a page on `blog.example.com` can't destroy the password of `example.com`. The question names the login, its address and every other website that gets the new password too. If there are more than 5, or one of them is without https, the vault makes a new login instead. The same goes for a login with an address that the vault can't read. Imports leave such addresses out and say how many there were.
+
+The vault can also make up a password for a new login (`passwords.rs`). It always asks first, with a question of its own, and saves the login before the browser gets the password. It never replaces another one. The password has 20 characters, or fewer if the website doesn't take that many, but never fewer than 12. That's about 118 bits, or 70 for the shortest. The login has no user name at first, and once the person has sent the page's form, the browser may add it without a question. That only works for a login that the vault has made up since it started, on exactly the same host, with the right password, once, and not after the person has changed the login in the vault's window. If the vault was locked then, the browser can still save the login with its user name, and the vault asks about that as always. So a hacked browser can only give a name to a login whose password it got from the vault itself, and can't try passwords this way.
+
+### Never for this website
+
+When the vault asks whether to save a new login, the person can also say "Never for this website". That counts for the whole website with all its subdomains, with or without https. The browser asks the vault before it offers to save a login. That counts like every other question about a website, and while the vault is locked there is no answer. If the person saves a login there anyway or lets the vault make one up, the "never" is gone. They can also take it back in the settings.
+
+Each such website is an encrypted item in the vault. So it's in backups and in files for another RustyBrowser, but not in a CSV file, and it isn't in the list of logins. It's nothing that could be missing: if only a backup has it, the vault doesn't say anything about that. An older RustyBrowser from before this can't read a vault, a backup or a file with such a website in it.
 
 ## Keys
 
@@ -179,6 +187,7 @@ The browser uses this crate as a library without the feature `program`. Then onl
 | `desk.rs`, `session/orders.rs` | What the person can do in the vault's own window |
 | `window.rs`, `window/` | The vault's own window |
 | `setup.rs` | New vault, new password, recovery, deleting for good |
+| `passwords.rs` | Making up passwords |
 | `strength.rs` | Which master passwords are too weak, and suggestions |
 | `store.rs`, `sign_ins.rs` | The two files |
 | `recovery.rs`, `backup.rs` | The recovery code and automatic backups |

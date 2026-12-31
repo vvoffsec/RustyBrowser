@@ -252,9 +252,12 @@ fn settings(album: &mut Album) {
         restore_not_confirmed: true,
         sign_ins_do_not_fit: true,
         device_does_not_fit: true,
+        never_save: ["bank.example", "xn--pypal-4ve.example"]
+            .map(|site| (ItemId::random(), site.into()))
+            .into(),
         ..overview(Some(items()))
     });
-    stage.size[1] = 1600;
+    stage.size[1] = 1800;
     stage.view.resize(stage.size, 1.0, stage.now);
     stage.step("Settings");
     album.add("settings-warnings", &mut stage);
@@ -442,7 +445,16 @@ fn questions(album: &mut Album) {
     let page = || shown("bank.example");
     let user_name = || Name::new("sam");
     for (name, question) in [
+        (
+            "save-new",
+            Question::SaveLogin {
+                page: page(),
+                username: user_name(),
+                replaces: None,
+            },
+        ),
         ("save", save_question()),
+        ("new-password", Question::NewLogin(page())),
         (
             "create-passkey",
             Question::CreatePasskey {

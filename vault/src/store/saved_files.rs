@@ -117,7 +117,7 @@ fn files_of_earlier_builds_open() {
     let expected = contents();
 
     let keys = unlock(&vault, &PASSWORD.into(), &device()).unwrap();
-    let store = Store::load(&vault, &keys.items).unwrap();
+    let mut store = Store::load(&vault, &keys.items).unwrap();
     let found = Contents {
         made: expected.made,
         ..store.contents(&keys.items).unwrap()
@@ -129,6 +129,15 @@ fn files_of_earlier_builds_open() {
             .map(|entry| entry.item.about())
             .collect::<Vec<_>>())
     );
+    // What only later builds save has a place in it too, and keeps its form as well.
+    let site = "example.com".into();
+    let later = Item::NeverSave { site };
+    assert_eq!(encode(&later, 100).unwrap()[..], *b"\x02\x0bexample.com");
+    let about = encode(&later.about(), 100).unwrap();
+    assert_eq!(about[..], *b"\x02\x0bexample.com");
+    let id = store.put(None, &later, &keys.items).unwrap();
+    let store = Store::load(&vault, &keys.items).unwrap();
+    assert_eq!(store.get(id, &keys.items).unwrap(), later);
     assert_eq!(store.backup_key(&keys.items).unwrap(), code().backup_key());
     assert_eq!((store.made(), store.old_vaults_must_go()), (4, true));
 

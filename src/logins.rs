@@ -3,7 +3,7 @@
 //!
 //! No page hears about any of this. It only gets a login that the person has picked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +15,7 @@ use constellation::logins::{self, Field, Sent};
 use rustybrowser_vault::protocol::{Answer, ItemId, Offer, Origins, Reason, Request};
 use rustybrowser_vault::secret::SecretString;
 use servo::WebViewId;
-use servo_constellation_traits::Login;
+use servo_constellation_traits::{Login, LoginToFill};
 use url::Url;
 
 use crate::over::Line;
@@ -26,8 +26,18 @@ use crate::vault::Vault;
 const OFFER: Duration = Duration::from_secs(2 * 60);
 const LONGEST_NAME: usize = 200;
 
+/// The page can still refuse the password, so the person hears where it is.
+pub const FILLED_IN: &str = "The new password is saved in the vault.";
+/// The person hears this if they have left the page that a new password was made up for. Otherwise
+/// nobody would tell them that it's there.
+pub const NOT_FILLED_IN: &str =
+    "You left the page, so the new password wasn't filled in. It's saved in the vault.";
+
 /// Calls the window's thread.
 type Wake = Arc<dyn Fn() + Send + Sync>;
+
+/// What the vault works on, and where its answer comes. Nothing comes if it didn't give one.
+type Asked<T> = Option<(T, Receiver<Option<Answer>>)>;
 
 /// `Field` leads back to the page that gets a login. Only the tests have another one.
 pub struct Logins<Field> {
@@ -35,11 +45,17 @@ pub struct Logins<Field> {
     wake: Wake,
     /// Something has changed in a page.
     has_news: Arc<AtomicBool>,
-    /// What the vault works on. That can take minutes, because it may ask the person. There is one at
-    /// a time.
-    waiting: Option<(Wanted<Field>, Receiver<Option<Answer>>)>,
+    /// What the person waits for. That can take minutes, because the vault may ask them. There is one
+    /// at a time.
+    waiting: Asked<Wanted<Field>>,
+    /// The tab and the number of a login that was sent, which the vault is asked about without the
+    /// person. There is one at a time too, because pages can send as many as they like.
+    checking: Asked<(WebViewId, u64)>,
     tabs: HashMap<WebViewId, Tab>,
-    /// Makes the numbers for [`Tab::filled`].
+    /// Numbers for the websites where the person never wants to save a login, as far as the vault has
+    /// said so. It can't say it while it's locked.
+    never: HashSet<u64>,
+    /// Makes the numbers for [`Tab::filled`] and `never`.
     numbers: RandomState,
 }
 
@@ -53,26 +69,55 @@ pub struct Page {
 
 enum Wanted<Field> {
     List(Page),
-    Fill(Page, Field),
+    Fill {
+        page: Page,
+        field: Field,
+        /// The vault makes up the password.
+        is_new: bool,
+    },
     /// The person can try again with this if it fails.
-    Save(WebViewId, Sent),
+    Save(WebViewId, Unsaved),
+}
+
+/// A login that the person has sent.
+struct Unsaved {
+    sent: Sent,
+    /// As in [`Tab::filled`].
+    number: u64,
+    /// As in [`Logins::never`].
+    website: u64,
+    /// It's wiped then.
+    end: Instant,
+    next: Next,
+}
+
+/// What happens next with a login that was sent.
+#[derive(Clone, Copy, PartialEq)]
+enum Next {
+    /// The vault has made up its password, and gets the user name.
+    Name,
+    /// The vault says whether the person never wants to save it.
+    Check,
+    /// The person can save it.
+    Offer,
 }
 
 #[derive(Default)]
 struct Tab {
-    /// The person can save this login until then.
-    offer: Option<(Sent, Instant)>,
+    unsaved: Option<Unsaved>,
     /// Numbers for the login that was filled in last, without its user name and with it. They are enough
     /// to know that login again, but don't say what it is. Many websites ask for the user name on a
     /// page of its own, and then only the password is sent.
     filled: [u64; 2],
+    /// The vault has made up its password, and doesn't know the user name.
+    is_made_up: bool,
 }
 
 /// What the window does with an answer.
 pub enum Then<Field> {
     /// The logins to choose from, and whether the vault has more.
     Show(Vec<Offer>, bool),
-    Fill(Field, Login),
+    Fill(Field, LoginToFill),
     Tell(&'static str),
 }
 
@@ -86,7 +131,7 @@ impl Logins<Field> {
         });
     }
 
-    /// Takes what was sent in these tabs. False if nothing has changed in any page.
+    /// Takes what was sent in these tabs. False if nothing has changed for the buttons.
     pub fn look(&mut self, tabs: impl Iterator<Item = WebViewId>) -> bool {
         let has_news = self.has_news.swap(false, Ordering::Relaxed);
         if has_news {
@@ -96,7 +141,42 @@ impl Logins<Field> {
                 }
             }
         }
-        has_news
+        self.check() || has_news
+    }
+}
+
+impl Page {
+    pub fn new(tab: WebViewId, field: &Field) -> Self {
+        let origins = field.origins.clone();
+        Self { tab, origins }
+    }
+
+    fn origins(&self) -> Origins {
+        let from_the_tab = self.origins.clone();
+        Origins { from_the_tab }
+    }
+}
+
+impl Unsaved {
+    fn request(&self) -> Request {
+        let page = Origins {
+            from_the_tab: self.sent.origins.clone(),
+        };
+        let Login { username, password } = &self.sent.login;
+        let (username, password) = (username.clone(), SecretString::new(password.clone()));
+        match self.next {
+            Next::Name => Request::NameLogin {
+                page,
+                username,
+                password,
+            },
+            Next::Check => Request::MaySaveLogin { page },
+            Next::Offer => Request::SaveLogin {
+                page,
+                username,
+                password,
+            },
+        }
     }
 }
 
@@ -107,16 +187,17 @@ impl<Field> Logins<Field> {
             wake: Arc::new(wake),
             has_news: Arc::default(),
             waiting: None,
+            checking: None,
             tabs: HashMap::new(),
+            never: HashSet::new(),
             numbers: RandomState::new(),
         }
     }
 
     /// Looks for the logins of a page, because the person has clicked on the button for that.
     pub fn find(&mut self, page: Page) {
-        let from_the_tab = page.origins.clone();
         let request = Request::FindLogins {
-            page: Origins { from_the_tab },
+            page: page.origins(),
             ask: true,
         };
         self.ask(Wanted::List(page), request);
@@ -124,12 +205,36 @@ impl<Field> Logins<Field> {
 
     /// Gets the login that the person has picked.
     pub fn fill(&mut self, page: Page, field: Field, id: ItemId) {
-        let from_the_tab = page.origins.clone();
         let request = Request::FillLogin {
-            page: Origins { from_the_tab },
+            page: page.origins(),
             id,
         };
-        self.ask(Wanted::Fill(page, field), request);
+        let is_new = false;
+        self.ask(
+            Wanted::Fill {
+                page,
+                field,
+                is_new,
+            },
+            request,
+        );
+    }
+
+    /// Has a new password made up that the page takes, with at most `longest` characters.
+    pub fn make_up(&mut self, page: Page, field: Field, longest: u32) {
+        let request = Request::NewLogin {
+            page: page.origins(),
+            longest,
+        };
+        let is_new = true;
+        self.ask(
+            Wanted::Fill {
+                page,
+                field,
+                is_new,
+            },
+            request,
+        );
     }
 
     /// Saves what was sent in a tab. The vault asks the person about it.
@@ -137,31 +242,67 @@ impl<Field> Logins<Field> {
         if self.is_waiting() {
             return;
         }
-        let offer = self.tabs.get_mut(&tab).and_then(|tab| tab.offer.take());
-        let Some((sent, _)) = offer else {
+        let unsaved = self.tabs.get_mut(&tab).map(|tab| &mut tab.unsaved);
+        let Some(unsaved) = unsaved.and_then(|it| it.take_if(|it| it.next == Next::Offer)) else {
             return;
         };
-        let request = Request::SaveLogin {
-            page: Origins {
-                from_the_tab: sent.origins.clone(),
-            },
-            username: sent.login.username.clone(),
-            password: SecretString::new(sent.login.password.clone()),
-        };
-        self.ask(Wanted::Save(tab, sent), request);
+        let request = unsaved.request();
+        self.ask(Wanted::Save(tab, unsaved), request);
     }
 
     fn ask(&mut self, wanted: Wanted<Field>, request: Request) {
-        if self.is_waiting() {
-            return;
+        if !self.is_waiting() {
+            self.waiting = Some((wanted, self.send(request, true)));
         }
+    }
+
+    /// `asks` is as for [`Vault::ask`].
+    fn send(&self, request: Request, asks: bool) -> Receiver<Option<Answer>> {
         let (sender, answer) = channel();
         let (vault, wake) = (self.vault, self.wake.clone());
         thread::spawn(move || {
-            let _ = sender.send(vault.ask(&request));
+            let _ = sender.send(vault.ask(&request, asks));
             wake();
         });
-        self.waiting = Some((wanted, answer));
+        answer
+    }
+
+    /// Goes on with the logins that were sent, one after the other, without the person. Returns
+    /// whether that may have changed a button.
+    fn check(&mut self) -> bool {
+        let answered = answer_to(&mut self.checking);
+        let has_changed = answered.is_some();
+        // The tab may be closed by now, or have a newer login.
+        if let Some(((id, number), answer)) = answered
+            && let Some(tab) = self.tabs.get_mut(&id)
+            && let Some(unsaved) = tab.unsaved.take_if(|it| it.number == number)
+        {
+            let website = unsaved.website;
+            if let Some(Answer::MaySaveLogin(may_save)) = answer {
+                if may_save {
+                    self.never.remove(&website);
+                } else {
+                    self.never.insert(website);
+                }
+            }
+            let next = match (unsaved.next, answer) {
+                (Next::Name, Some(Answer::Saved { .. })) => {
+                    tab.filled[1] = number;
+                    None
+                }
+                (Next::Name, _) => Some(Next::Check),
+                _ if self.never.contains(&website) => None,
+                _ => Some(Next::Offer),
+            };
+            tab.unsaved = next.map(|next| Unsaved { next, ..unsaved });
+        }
+        if self.checking.is_none() {
+            let all = (self.tabs.iter()).filter_map(|(id, tab)| Some((*id, tab.unsaved.as_ref()?)));
+            // The oldest one, so that no tab holds up the others.
+            let first = (all.filter(|(_, it)| it.next != Next::Offer)).min_by_key(|(_, it)| it.end);
+            self.checking = first.map(|(id, it)| ((id, it.number), self.send(it.request(), false)));
+        }
+        has_changed
     }
 
     pub fn is_waiting(&self) -> bool {
@@ -172,28 +313,45 @@ impl<Field> Logins<Field> {
     /// in front. Any other page may have been left while the vault asked the person, so nothing comes
     /// of an answer for that.
     pub fn answered(&mut self, front: Option<&Page>) -> Option<Then<Field>> {
-        let (_, answer) = self.waiting.as_ref()?;
-        let answer = match answer.try_recv() {
-            Err(TryRecvError::Empty) => return None,
-            answer => answer.ok().flatten(),
-        };
-        let (wanted, _) = self.waiting.take()?;
-        if let Wanted::List(page) | Wanted::Fill(page, _) = &wanted
+        let (wanted, answer) = answer_to(&mut self.waiting)?;
+        // The vault takes a "never" back when it makes up a password there.
+        if let Wanted::Fill {
+            page, is_new: true, ..
+        } = &wanted
+            && matches!(answer, Some(Answer::Login { .. }))
+        {
+            self.never.remove(&self.website(&page.origins));
+        }
+        if let Wanted::List(page) | Wanted::Fill { page, .. } = &wanted
             && front != Some(page)
         {
-            return None;
+            let is_lost = matches!(wanted, Wanted::Fill { is_new: true, .. })
+                && matches!(answer, Some(Answer::Login { .. }));
+            return is_lost.then_some(Then::Tell(NOT_FILLED_IN));
         }
         match (wanted, answer) {
             (Wanted::List(_), Some(Answer::Logins { offers, more })) => {
                 Some(Then::Show(offers, more))
             }
-            (Wanted::Fill(page, field), Some(Answer::Login { username, password })) => {
+            (
+                Wanted::Fill {
+                    page,
+                    field,
+                    is_new,
+                },
+                Some(Answer::Login { username, password }),
+            ) => {
                 let password = password.reveal().to_owned();
                 let login = Login { username, password };
                 let filled = ["", &login.username]
                     .map(|username| self.number(&page.origins, username, &login.password));
-                self.tabs.entry(page.tab).or_default().filled = filled;
-                Some(Then::Fill(field, login))
+                let tab = self.tabs.entry(page.tab).or_default();
+                (tab.filled, tab.is_made_up) = (filled, is_new);
+                Some(Then::Fill(field, LoginToFill { login, is_new }))
+            }
+            (Wanted::Save(_, unsaved), Some(Answer::Refused(Reason::Never))) => {
+                self.never.insert(unsaved.website);
+                None
             }
             (Wanted::Save(..), Some(Answer::Saved { .. } | Answer::Refused(Reason::Declined))) => {
                 None
@@ -201,11 +359,12 @@ impl<Field> Logins<Field> {
             (wanted, answer) => {
                 let text = refusal(&wanted, answer);
                 // The person may do what the note says, such as unlocking the vault.
-                if let Wanted::Save(tab, sent) = wanted
+                if let Wanted::Save(tab, unsaved) = wanted
                     && let Some(tab) = self.tabs.get_mut(&tab)
-                    && tab.offer.is_none()
+                    && tab.unsaved.is_none()
                 {
-                    tab.offer = Some((sent, Instant::now() + OFFER));
+                    let end = Instant::now() + OFFER;
+                    tab.unsaved = Some(Unsaved { end, ..unsaved });
                 }
                 text.map(Then::Tell)
             }
@@ -213,21 +372,42 @@ impl<Field> Logins<Field> {
     }
 
     /// The person has sent this login. It takes the place of the last one, and isn't offered if the
-    /// vault has just filled it in.
+    /// vault has just filled it in. A password that was made up can still get its user name.
     fn sent(&mut self, tab: WebViewId, sent: Sent, now: Instant) {
         let Login { username, password } = &sent.login;
-        let number = self.number(&sent.origins, username, password);
+        let [without_name, number] =
+            ["", username].map(|username| self.number(&sent.origins, username, password));
+        let website = self.website(&sent.origins);
         let tab = self.tabs.entry(tab).or_default();
         let is_new = !tab.filled.contains(&number);
-        tab.offer = (is_new && self.vault.is_there()).then_some((sent, now + OFFER));
+        let next = if tab.is_made_up && tab.filled[0] == without_name {
+            Next::Name
+        } else {
+            Next::Check
+        };
+        tab.unsaved = (is_new && self.vault.is_there()).then_some(Unsaved {
+            sent,
+            number,
+            website,
+            end: now + OFFER,
+            next,
+        });
     }
 
     fn number(&self, origins: &[String], username: &str, password: &str) -> u64 {
         self.numbers.hash_one((origins, username, password))
     }
 
+    /// The same for all pages of a website, as a "never" is. Only on unusual ports and in home networks
+    /// can the vault see it another way, and its answer counts as soon as it's open.
+    fn website(&self, origins: &[String]) -> u64 {
+        self.numbers.hash_one(site(origins))
+    }
+
     pub fn can_save(&self, tab: WebViewId) -> bool {
-        self.vault.is_there() && self.tabs.get(&tab).is_some_and(|tab| tab.offer.is_some())
+        let unsaved = self.tabs.get(&tab).and_then(|tab| tab.unsaved.as_ref());
+        let can_save = |it: &Unsaved| it.next == Next::Offer && !self.never.contains(&it.website);
+        self.vault.is_there() && unsaved.is_some_and(can_save)
     }
 
     /// Wipes the logins that weren't saved in time. Returns whether there were any, and when the next
@@ -235,16 +415,25 @@ impl<Field> Logins<Field> {
     pub fn end_offers(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let mut has_ended = false;
         for tab in self.tabs.values_mut() {
-            has_ended |= tab.offer.take_if(|(_, end)| now >= *end).is_some();
+            has_ended |= tab.unsaved.take_if(|it| now >= it.end).is_some();
         }
-        let ends = self.tabs.values().filter_map(|tab| tab.offer.as_ref());
-        (has_ended, ends.map(|(_, end)| *end).min())
+        let all = self.tabs.values().filter_map(|tab| tab.unsaved.as_ref());
+        (has_ended, all.map(|it| it.end).min())
     }
 
     /// The tab was closed.
     pub fn forget(&mut self, tab: WebViewId) {
         self.tabs.remove(&tab);
     }
+}
+
+/// Takes out what was asked once the vault has answered.
+fn answer_to<T>(asked: &mut Asked<T>) -> Option<(T, Option<Answer>)> {
+    let answer = match asked.as_ref()?.1.try_recv() {
+        Err(TryRecvError::Empty) => return None,
+        answer => answer.ok().flatten(),
+    };
+    asked.take().map(|(asked, _)| (asked, answer))
 }
 
 /// What the person hears if there is no login. They know it already if they said no themselves.
@@ -257,16 +446,30 @@ fn refusal<Field>(wanted: &Wanted<Field>, answer: Option<Answer>) -> Option<&'st
         Some(Answer::Refused(Reason::NotFound)) => {
             "There is no vault yet. The key at the right end of the bar shows where to make one."
         }
+        Some(Answer::Refused(Reason::Invalid))
+            if matches!(wanted, Wanted::Fill { is_new: true, .. }) =>
+        {
+            "This website only takes short passwords, so you have to choose one yourself."
+        }
         _ if matches!(wanted, Wanted::Save(..)) => "The login wasn't saved.",
+        _ if matches!(wanted, Wanted::Fill { is_new: true, .. }) => {
+            "The vault couldn't make up a password."
+        }
         _ => "The vault couldn't fill in a login.",
     })
 }
 
-/// The list to choose from. The key of a login is its place in `offers`, and the last line has the
-/// key after those.
-pub fn lines(origins: &[String], offers: &[Offer], more: bool) -> Vec<Line> {
+/// The website that these are of. It's the same for all of them, or there is no field.
+fn site(origins: &[String]) -> Option<String> {
     let own = origins.last().and_then(|origin| Url::parse(origin).ok());
-    let site = (own.as_ref()).map_or("this page".into(), |url| Address::of(url).site);
+    own.map(|url| Address::of(&url).site)
+}
+
+/// The list to choose from. The key of a login is its place in `offers`. The next key is for making up
+/// a password, if `can_make_up`, and the one after that for opening the vault.
+pub fn lines(origins: &[String], offers: &[Offer], more: bool, can_make_up: bool) -> Vec<Line> {
+    let own = origins.last().and_then(|origin| Url::parse(origin).ok());
+    let site = site(origins).unwrap_or("this page".into());
     let host = own.as_ref().and_then(Url::host_str).unwrap_or_default();
 
     let mut lines = vec![Line::Heading(format!("Logins for {site}"))];
@@ -301,12 +504,20 @@ pub fn lines(origins: &[String], offers: &[Offer], more: bool) -> Vec<Line> {
         lines.push(Line::Heading("There are more in the vault".into()));
     }
     lines.push(Line::Gap);
-    lines.push(Line::Choice {
-        key: offers.len(),
-        text: "Open the vault".into(),
-        is_enabled: true,
-        is_inset: false,
-    });
+    let last = [
+        ("Make up a new password", can_make_up),
+        ("Open the vault", true),
+    ];
+    for (key, (text, is_there)) in (offers.len()..).zip(last) {
+        if is_there {
+            lines.push(Line::Choice {
+                key,
+                text: text.into(),
+                is_enabled: true,
+                is_inset: false,
+            });
+        }
+    }
     lines
 }
 

@@ -95,7 +95,7 @@ cargo build --manifest-path vault/Cargo.toml --target-dir target
 
 If you have set `CARGO_TARGET_DIR`, leave out `--target-dir target`, so that both programs land in the same folder.
 
-The key at the right end of the bar shows its window, where you make a vault first. The bar also has a button to fill in a saved login, and one to save a new one. [How people stay signed in](docs/sign-ins.md), [how logins are filled in](docs/logins.md) and [what the vault protects against](vault/docs/vault.md) have more.
+The key at the right end of the bar shows its window, where you make a vault first. The bar also has a button to fill in a saved login, and one to save a new one. Where you sign up, the vault can make up a password. [How people stay signed in](docs/sign-ins.md), [how logins are filled in](docs/logins.md) and [what the vault protects against](vault/docs/vault.md) have more.
 
 ## License
 

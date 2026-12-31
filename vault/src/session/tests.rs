@@ -9,6 +9,7 @@ use crate::desk::{Command, Reply};
 use crate::device::{self, DeviceSecret};
 use crate::{files, recovery::RecoveryCode};
 
+mod new_logins;
 mod orders;
 
 const PASSWORD: &str = "correct horse";
@@ -17,7 +18,7 @@ const COST: PasswordCost = PasswordCost::FOR_TESTS;
 /// What the imitated person does, and what they were asked.
 struct Person {
     password: RefCell<Option<&'static str>>,
-    agrees: Cell<bool>,
+    agrees: Cell<Agreed>,
     choice: Cell<Option<usize>>,
     asked: RefCell<Vec<Question>>,
     /// The passkeys that they could choose from last.
@@ -79,7 +80,7 @@ impl Surroundings for Rc<Person> {
         self.password.borrow().map(SecretString::from)
     }
 
-    fn agrees(&mut self, question: &Question, _: &Limit) -> bool {
+    fn agrees(&mut self, question: &Question, _: &Limit) -> Agreed {
         self.hear(question);
         self.agrees.get()
     }
@@ -159,7 +160,7 @@ fn setup() -> Setup {
     setup::create(&places, &PASSWORD.into(), &device, COST, &code).unwrap();
     let person = Rc::new(Person {
         password: RefCell::new(Some(PASSWORD)),
-        agrees: Cell::new(true),
+        agrees: Cell::new(Agreed::Yes),
         choice: Cell::new(Some(0)),
         asked: RefCell::default(),
         choices: RefCell::default(),
@@ -350,7 +351,7 @@ fn saving_again_replaces_the_password() {
     assert_eq!(setup.fill(SITE, id).unwrap(), "new");
     assert_eq!(setup.found(SITE).len(), 2);
 
-    setup.person.agrees.set(false);
+    setup.person.agrees.set(Agreed::No);
     let answer = setup.session.handle(Request::SaveLogin {
         page: page(SITE),
         username: "someone".into(),
@@ -368,10 +369,10 @@ fn related_sites_need_a_yes_once() {
     assert!(offers.iter().all(|offer| offer.from_related_site));
     assert_eq!(offers.len(), 1);
 
-    setup.person.agrees.set(false);
+    setup.person.agrees.set(Agreed::No);
     let result = setup.fill("https://youtube.com", id);
     assert_eq!(result, Err(Reason::Declined));
-    setup.person.agrees.set(true);
+    setup.person.agrees.set(Agreed::Yes);
     setup.questions();
     for questions in [1, 0] {
         let password = setup.fill("https://youtube.com", id).unwrap();
@@ -1499,6 +1500,16 @@ fn lookups(host: &str) -> Vec<Request> {
             username: "someone".into(),
             password: "new".into(),
         },
+        Request::NewLogin {
+            page: page(&url),
+            longest: 20,
+        },
+        Request::NameLogin {
+            page: page(&url),
+            username: "someone".into(),
+            password: "new".into(),
+        },
+        Request::MaySaveLogin { page: page(&url) },
         Request::SignWithPasskey {
             page: page(&url),
             rp_id: host.into(),
@@ -1524,7 +1535,7 @@ fn lookups(host: &str) -> Vec<Request> {
 fn a_paused_vault_says_nothing_about_any_site() {
     let mut setup = setup();
     have_everything(&mut setup);
-    setup.person.agrees.set(false);
+    setup.person.agrees.set(Agreed::No);
     for number in 0..10 {
         let answer = setup.session.handle(Request::SaveLogin {
             page: page(&format!("https://site{number}.com")),
@@ -1562,8 +1573,22 @@ fn all_requests_share_the_limit_of_sites() {
     for host in ["example.net", "google.com"] {
         let answer = setup.sign(&format!("https://{host}"), host);
         assert_eq!(answer, Answer::Refused(Reason::Declined));
-        let answer = setup.look(&format!("https://{host}"), false);
-        assert_eq!(answer, Answer::Refused(Reason::Locked));
+        let page = || page(&format!("https://{host}"));
+        for request in [
+            Request::FindLogins {
+                page: page(),
+                ask: false,
+            },
+            Request::MaySaveLogin { page: page() },
+            Request::NameLogin {
+                page: page(),
+                username: "someone".into(),
+                password: "old".into(),
+            },
+        ] {
+            let answer = setup.session.handle(request);
+            assert_eq!(answer, Answer::Refused(Reason::Locked));
+        }
     }
     assert_eq!(setup.questions(), 2);
     // Those that were asked for already say nothing new.
@@ -1778,8 +1803,8 @@ impl Surroundings for Remote {
             .then(|| PASSWORD.into())
     }
 
-    fn agrees(&mut self, _: &Question, _: &Limit) -> bool {
-        false
+    fn agrees(&mut self, _: &Question, _: &Limit) -> Agreed {
+        Agreed::No
     }
 
     fn choose(&mut self, _: &Shown, _: &[Choice], _: &Limit) -> Option<usize> {
@@ -2480,7 +2505,7 @@ fn a_moment_without_the_file_of_sign_ins_is_not_a_no() {
 fn a_paused_site_does_not_learn_whether_it_has_a_passkey() {
     let mut setup = setup();
     setup.create_passkey(SITE, "example.com", vec![]);
-    setup.person.agrees.set(false);
+    setup.person.agrees.set(Agreed::No);
     for host in ["example.com", "example.net"] {
         let url = format!("https://{host}");
         for _ in 0..MOST_REFUSALS {

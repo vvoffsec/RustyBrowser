@@ -36,6 +36,7 @@ mod program {
     pub mod files;
     pub mod model;
     pub mod passkeys;
+    pub mod passwords;
     pub mod presence;
     pub mod session;
     pub mod setup;
