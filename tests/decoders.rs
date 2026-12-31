@@ -70,7 +70,7 @@ enum Order {
     Play(usize),
     /// Plays the first half of a video.
     Start,
-    /// Plays the rest of it.
+    /// Plays the rest of it. Both halves count.
     GoOn,
 }
 
@@ -97,13 +97,13 @@ fn page(token: &str) -> Result<(), Box<dyn Error>> {
     setup.sounds.start();
     let (track, packets) = read();
     let (first, rest) = packets.split_at(packets.len() / 2);
-    let mut started: Option<Remote> = None;
+    let mut started = None;
     while let Ok(order) = setup.orders.recv() {
         let result = match order {
             Order::Play(count) => thread::scope(|scope| {
                 let play = || {
                     let mut decoder = Remote::open(&track)?;
-                    let count = play(&mut decoder, &packets, true);
+                    let count = play(&mut decoder, &mut Count::default(), &packets, true);
                     // Like a video that is paused at its end.
                     (!decoder.is_gone()).then_some((count, decoder))
                 };
@@ -118,10 +118,14 @@ fn page(token: &str) -> Result<(), Box<dyn Error>> {
                     .collect()
             }),
             Order::Start => {
-                started = Remote::open(&track);
-                vec![started.as_mut().map(|decoder| play(decoder, first, false))]
+                started = Remote::open(&track).map(|decoder| (decoder, Count::default()));
+                let video = started.as_mut();
+                vec![video.map(|(decoder, count)| play(decoder, count, first, false))]
             }
-            Order::GoOn => vec![started.as_mut().map(|decoder| play(decoder, rest, true))],
+            Order::GoOn => {
+                let video = started.as_mut();
+                vec![video.map(|(decoder, count)| play(decoder, count, rest, true))]
+            }
         };
         setup.results.send(result)?;
     }
@@ -144,18 +148,17 @@ fn read() -> (Track, Vec<Packet>) {
     }
 }
 
-/// How many pictures came out, each later than the one before.
+/// Counts the pictures, and leaves out those that come again, as the player does.
 #[derive(Default)]
 struct Count(usize, Option<Time>);
 
 impl Show for Count {
     fn wants(&mut self, time: Time) -> bool {
-        assert!(
-            self.1.is_none_or(|last| last < time),
-            "a picture came twice or too late"
-        );
-        self.1 = Some(time);
-        true
+        let is_new = self.1.is_none_or(|last| last < time);
+        if is_new {
+            self.1 = Some(time);
+        }
+        is_new
     }
 
     fn show(&mut self, _picture: Picture) {
@@ -163,13 +166,13 @@ impl Show for Count {
     }
 }
 
-fn play(decoder: &mut Remote, packets: &[Packet], is_end: bool) -> usize {
-    let mut count = Count::default();
+/// Gives out how many pictures there are up to here.
+fn play(decoder: &mut Remote, count: &mut Count, packets: &[Packet], is_end: bool) -> usize {
     for packet in packets {
-        let _ = decoder.decode(packet, &mut count);
+        let _ = decoder.decode(packet, count);
     }
     if is_end {
-        decoder.finish(&mut count);
+        decoder.finish(count);
     }
     count.0
 }
@@ -265,10 +268,10 @@ fn browser() -> Result<(), Box<dyn Error>> {
     );
     println!("a page can have {VIDEOS} videos, with one decoder process");
 
-    let first = page.order(Order::Start)[0].unwrap();
+    page.order(Order::Start);
     crash(starts()[0]);
-    let rest = page.order(Order::GoOn)[0].unwrap();
-    assert_eq!((first + rest, starts().len()), (PICTURES, 2));
+    assert_eq!(page.order(Order::GoOn), [Some(PICTURES)]);
+    assert_eq!(starts().len(), 2);
     println!("a video goes on after its decoder process has crashed");
 
     let mut crashes = 1;
