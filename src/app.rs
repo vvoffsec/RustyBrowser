@@ -288,6 +288,8 @@ enum Start {
     /// Tabs that were in another window. They load once the person looks at them. False if the window
     /// stays behind the others.
     Tabs(Session, bool),
+    /// A tab from another window, and whether it's muted.
+    Moved(Session, bool),
 }
 
 impl Start {
@@ -576,6 +578,13 @@ impl Common {
         self.windows().into_iter().find(has_it)
     }
 
+    /// Something is different that every window shows.
+    fn show_changes(&self) {
+        for window in self.windows() {
+            window.is_changed.set(true);
+        }
+    }
+
     fn open_window(&self, start: Start) {
         self.wanted.borrow_mut().push(start);
         self.waker.wake();
@@ -593,7 +602,7 @@ impl Common {
         if have_moved.count() > 0 {
             self.servo.spin_event_loop();
         }
-        self.look_at_changes(&windows);
+        self.look_at_changes();
         self.look_at_files(&windows);
         // What the person has to see comes up where they are.
         if let Some(last) = windows.last() {
@@ -611,20 +620,18 @@ impl Common {
     }
 
     /// Looks for what every window shows.
-    fn look_at_changes(&self, windows: &[Rc<Browser>]) {
+    fn look_at_changes(&self) {
         let has_update = self.updates.is_some_and(Updates::has_news);
         // A test can't press the button on every system.
         #[cfg(feature = "test-updates")]
-        if has_update && let Some(window) = windows.last() {
+        if has_update && let Some(window) = self.windows().pop() {
             window.update();
         }
         // All look, so that nothing stays behind.
         let has_icon = icons::CHANGED.take().is_some();
         let has_sound = sounds::CHANGED.take().is_some();
         if has_update || has_icon || has_sound {
-            windows
-                .iter()
-                .for_each(|window| window.is_changed.set(true));
+            self.show_changes();
         }
     }
 
@@ -654,9 +661,7 @@ impl Common {
                 window.tell(text, LONG);
             }
         }
-        windows
-            .iter()
-            .for_each(|window| window.is_changed.set(true));
+        self.show_changes();
     }
 }
 
@@ -764,6 +769,11 @@ impl Browser {
             Start::Text(text) => browser.open_text(text, Cause::Page),
             Start::Page(url) => browser.load(url),
             Start::Tabs(tabs, _) => browser.restore(&tabs, true),
+            Start::Moved(tab, is_muted) => {
+                browser.restore(&tab, true);
+                let number = browser.tabs.borrow().front().number;
+                browser.mute(number, is_muted);
+            }
         }
         if browser.page().is_none() {
             browser.show_front();
@@ -951,10 +961,17 @@ impl Browser {
             self.drop_all_asks(page);
         }
         drop(self.asks.take());
+        self.release();
         // They remember without this one's tabs.
         for window in self.all.windows() {
             window.has_moved.set(true);
         }
+    }
+
+    /// The pages and the window refer to each other, so neither would ever end.
+    fn release(&self) {
+        drop(self.tabs.replace(Tabs::new()));
+        drop((self.searched.take(), self.printing.take(), self.drag.take()));
     }
 
     /// Returns when this window has something to do again.
@@ -1102,14 +1119,19 @@ impl Browser {
                 }
             }
             (Order::MoveToWindow(number), _) => {
-                if let Some(address) = self.address_in(number).filter(policy::may_open)
+                let signs = (self.tabs.borrow().iter())
+                    .find(|tab| tab.number == number)
+                    .map(|tab| (tab.is_pinned, tab.is_muted));
+                if let Some((is_pinned, is_muted)) = signs
+                    && let Some(address) = self.address_in(number).filter(policy::may_open)
                     && self.drop_tab(number)
                 {
-                    let tabs = Session {
+                    let tab = Session {
                         addresses: vec![address.into()],
+                        pinned: usize::from(is_pinned),
                         ..Session::default()
                     };
-                    self.all.open_window(Start::Tabs(tabs, true));
+                    self.all.open_window(Start::Moved(tab, is_muted));
                 }
             }
             (Order::CloseOthers(number, only_after), _) => {
@@ -1182,7 +1204,7 @@ impl Browser {
                 let mut memory = self.all.memory.borrow_mut();
                 memory.bookmarks.remove(&address);
                 memory.has_changed();
-                self.is_changed.set(true);
+                self.all.show_changes();
             }
             (Order::ShowMarkMenu(address, left), page) => {
                 let lines = vec![
@@ -1463,6 +1485,10 @@ impl Browser {
     /// Without this, nobody would know why the pages do nothing. The vault's window can be behind this
     /// one, and some systems don't let it come to the front.
     fn say_vault_asks(&self) {
+        if !self.waits_for_vault() {
+            let text = "Another window says something about a passkey. Close that first.";
+            return self.tell(text.into(), LONG);
+        }
         let passkeys = self.all.passkeys.borrow();
         let about = passkeys
             .site()
@@ -1629,7 +1655,11 @@ impl Browser {
     /// of the vault, or that there is no passkey. The one that asked can have led to another, or have
     /// closed its tab.
     fn is_page_held(&self) -> bool {
-        self.waits_for_vault() || self.asks.borrow().iter().any(Ask::is_about_passkey)
+        self.waits_for_vault() || self.all.windows().iter().any(|it| it.tells_of_passkey())
+    }
+
+    fn tells_of_passkey(&self) -> bool {
+        self.asks.borrow().iter().any(Ask::is_about_passkey)
     }
 
     /// Which one is over the page now.
@@ -1960,7 +1990,7 @@ impl Browser {
             memory.bookmarks.rename(address, &name);
             memory.folders.put(address, &folder);
             memory.has_changed();
-            self.is_changed.set(true);
+            self.all.show_changes();
         }
     }
 
@@ -2214,7 +2244,7 @@ impl Browser {
     fn look_at_default(&self) {
         for (is_default, news) in self.all.defaults.1.try_iter() {
             self.all.is_default.set(is_default);
-            self.is_changed.set(true);
+            self.all.show_changes();
             if let Some(news) = news {
                 self.tell(news, LONG);
             }
@@ -2294,6 +2324,7 @@ impl Browser {
                 let mut memory = self.all.memory.borrow_mut();
                 let added = memory.add_bookmarks(&found.places);
                 let is_full = memory.bookmarks.is_full();
+                self.all.show_changes();
                 import::result(&found, added, is_full)
             }
             Err(error) => {
@@ -2354,6 +2385,7 @@ impl Browser {
                 memory.bookmarks.visit(&url, &title, now(), Cause::Person);
                 memory.folders.put(&address, "");
                 memory.has_changed();
+                self.all.show_changes();
             }
             is_new
         };
@@ -2601,9 +2633,7 @@ impl Browser {
         let windows = self.all.windows();
         let pages = windows.iter().flat_map(|window| window.pages());
         if logins.look(pages) {
-            windows
-                .iter()
-                .for_each(|window| window.is_changed.set(true));
+            self.all.show_changes();
         }
         if !logins.is_waiting() {
             return;
@@ -4246,14 +4276,8 @@ impl ApplicationHandler<Wake> for App {
             updates.works();
         }
         for window in self.windows.drain(..) {
-            // The pages and the window refer to each other, so release the pages first. Otherwise
-            // Servo never gets to shut down.
-            drop(window.tabs.replace(Tabs::new()));
-            drop((
-                window.searched.take(),
-                window.printing.take(),
-                window.drag.take(),
-            ));
+            // Otherwise Servo never gets to shut down.
+            window.release();
         }
         self.all = None;
         // Servo has shut down now, so no more cookies come.

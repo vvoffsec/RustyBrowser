@@ -11640,6 +11640,10 @@ fn several_windows_work_side_by_side() {
         wait_until("no page in the empty one", &|| {
             title(third).contains("Error")
         });
+        // It has marked the words that the person looks for.
+        write_in_front(browser, CONTROL, "f");
+        write_in_front(browser, &[], "e");
+        std::thread::sleep(WAIT);
         close(&display, third);
         wait_until("the third one stays", &|| windows().len() == 2);
 
