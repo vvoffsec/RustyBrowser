@@ -16,7 +16,12 @@ pub struct Bare {
 
 impl Bare {
     pub fn new(is_mp3: bool) -> Self {
-        Self { is_mp3, position: 0, track: None, time: 0 }
+        Self {
+            is_mp3,
+            position: 0,
+            track: None,
+            time: 0,
+        }
     }
 
     pub fn position(&self) -> u64 {
@@ -34,14 +39,22 @@ impl Bare {
         let skipped = match &input.read(self.position, 3)?[..] {
             b"ID3" => {
                 let size = input.read(self.position + 6, 4)?;
-                10 + size.iter().fold(0, |size, byte| size << 7 | u64::from(byte & 0x7F))
-            },
+                10 + size
+                    .iter()
+                    .fold(0, |size, byte| size << 7 | u64::from(byte & 0x7F))
+            }
             b"TAG" => 128,
             _ => {
                 let header = input.read(self.position, 7)?;
-                let packet = if self.is_mp3 { mp3(&header) } else { adts(&header) };
-                return packet.ok_or(Stop::Broken("this isn't the start of a packet")).map(Some);
-            },
+                let packet = if self.is_mp3 {
+                    mp3(&header)
+                } else {
+                    adts(&header)
+                };
+                return packet
+                    .ok_or(Stop::Broken("this isn't the start of a packet"))
+                    .map(Some);
+            }
         };
         self.position += skipped;
         Ok(None)
@@ -62,7 +75,10 @@ impl Demuxer for Bare {
         };
         if self.track.as_ref() != Some(&track) {
             self.track = Some(track.clone());
-            return Ok(Event::Header(Header { tracks: vec![track], duration: None }));
+            return Ok(Event::Header(Header {
+                tracks: vec![track],
+                duration: None,
+            }));
         }
         let data = input.read(self.position + header_size, size)?;
         let time = self.time;
@@ -93,7 +109,15 @@ impl Demuxer for Bare {
 }
 
 fn track(codec: Codec, setup: Vec<u8>, rate: u32, channels: u32) -> Track {
-    Track { id: 1, codec, setup, width: 0, height: 0, rate, channels }
+    Track {
+        id: 1,
+        codec,
+        setup,
+        width: 0,
+        height: 0,
+        rate,
+        channels,
+    }
 }
 
 /// The track, the sizes of the header and of the rest, and how many samples there are. The decoder
@@ -114,7 +138,9 @@ fn mp3(header: &[u8]) -> Option<(Track, u64, usize, i64)> {
         _ => return None,
     };
     let kilobits: [u32; 14] = if divisor == 1 {
-        [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+        [
+            32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+        ]
     } else {
         [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160]
     };
@@ -122,7 +148,12 @@ fn mp3(header: &[u8]) -> Option<(Track, u64, usize, i64)> {
     let rate = RATES.get(usize::from(third >> 2 & 3))? / divisor;
     let size = samples / 8 * kilobits * 1000 / rate + u32::from(third >> 1 & 1);
     let channels = if fourth >> 6 == 3 { 1 } else { 2 };
-    Some((track(Codec::Mp3, vec![], rate, channels), 0, size as usize, samples.into()))
+    Some((
+        track(Codec::Mp3, vec![], rate, channels),
+        0,
+        size as usize,
+        samples.into(),
+    ))
 }
 
 /// The same for AAC, whose decoder gets what the header says as its setup.
@@ -142,9 +173,17 @@ fn adts(header: &[u8]) -> Option<(Track, u64, usize, i64)> {
     let rate = *RATES.get(usize::from(rate_index))?;
     let channels = (third & 1) << 2 | fourth >> 6;
     let profile = (third >> 6) + 1;
-    let setup = vec![profile << 3 | rate_index >> 1, rate_index << 7 | channels << 3];
+    let setup = vec![
+        profile << 3 | rate_index >> 1,
+        rate_index << 7 | channels << 3,
+    ];
     let size = usize::from(fourth & 3) << 11 | usize::from(fifth) << 3 | usize::from(sixth >> 5);
     let header_size = if second & 1 == 1 { 7 } else { 9 };
     let rest = size.checked_sub(header_size).filter(|&rest| rest > 0)?;
-    Some((track(Codec::Aac, setup, rate, channels.into()), header_size as u64, rest, 1024))
+    Some((
+        track(Codec::Aac, setup, rate, channels.into()),
+        header_size as u64,
+        rest,
+        1024,
+    ))
 }

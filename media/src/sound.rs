@@ -1,10 +1,8 @@
 //! Turns the packets of a sound track into samples: stereo, at the rate of the speakers.
 
-use serde::{Deserialize, Serialize};
 use opus_pure::{MAX_PACKET_SAMPLES, OpusDecoder};
-use symphonia::core::codecs::audio::well_known::{
-    CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS,
-};
+use serde::{Deserialize, Serialize};
+use symphonia::core::codecs::audio::well_known::{CODEC_ID_FLAC, CODEC_ID_MP3, CODEC_ID_VORBIS};
 use symphonia::core::codecs::audio::{AudioCodecParameters, AudioDecoder, AudioDecoderOptions};
 use symphonia::core::errors::Error;
 use symphonia::core::packet::PacketRef;
@@ -56,7 +54,7 @@ impl Decoder {
             Codec::Aac => {
                 use symphonia::core::codecs::audio::well_known::CODEC_ID_AAC;
                 (CODEC_ID_AAC, track.setup.clone())
-            },
+            }
             #[cfg(not(target_os = "linux"))]
             Codec::Aac => return Remote::open(track).map(Self::Remote),
             _ => return None,
@@ -81,7 +79,19 @@ impl Decoder {
 
     pub fn opus(head: &[u8]) -> Option<Self> {
         let head: &[u8; 11] = head.strip_prefix(b"OpusHead")?.first_chunk()?;
-        let &[_, channels, early, more_early, _, _, _, _, gain, more_gain, _] = head;
+        let &[
+            _,
+            channels,
+            early,
+            more_early,
+            _,
+            _,
+            _,
+            _,
+            gain,
+            more_gain,
+            _,
+        ] = head;
         let channels = usize::from(channels);
         // More channels are divided into several streams.
         if !(1..=2).contains(&channels) {
@@ -108,13 +118,22 @@ impl Decoder {
     pub fn decode(&mut self, data: &[u8]) -> Option<Samples> {
         match self {
             Self::Remote(remote) => remote.decode_sound(data),
-            Self::Opus { decoder, channels, gain, .. } => {
+            Self::Opus {
+                decoder,
+                channels,
+                gain,
+                ..
+            } => {
                 let mut values = vec![0.; MAX_PACKET_SAMPLES * *channels];
                 let frames = decoder.decode(data, MAX_PACKET_SAMPLES, &mut values).ok()?;
                 values.truncate(frames * *channels);
                 values.iter_mut().for_each(|value| *value *= *gain);
-                Some(Samples { values, channels: *channels, rate: OPUS_RATE })
-            },
+                Some(Samples {
+                    values,
+                    channels: *channels,
+                    rate: OPUS_RATE,
+                })
+            }
             Self::Symphonia(decoder) => {
                 let packet = PacketRef::new(0, Timestamp::new(0), Duration::new(0), data);
                 let decoded = match decoder.decode_ref(&packet) {
@@ -122,7 +141,7 @@ impl Decoder {
                     Err(Error::ResetRequired) => {
                         decoder.reset();
                         return None;
-                    },
+                    }
                     Err(_) => return None,
                 };
                 let mut samples = Samples {
@@ -135,7 +154,7 @@ impl Decoder {
                 }
                 decoded.copy_to_vec_interleaved(&mut samples.values);
                 Some(samples)
-            },
+            }
         }
     }
 
@@ -144,7 +163,7 @@ impl Decoder {
             Self::Remote(remote) => remote.reset(),
             Self::Opus { decoder, .. } => {
                 let _ = decoder.reset_state();
-            },
+            }
             Self::Symphonia(decoder) => decoder.reset(),
         }
     }
@@ -160,7 +179,7 @@ fn stereo(samples: &Samples) -> Vec<[f32; 2]> {
         [left, right, middle] => [left + HALF * middle, right + HALF * middle],
         [left, right, back_left, back_right] => {
             [left + HALF * back_left, right + HALF * back_right]
-        },
+        }
         // The fourth of six or more is only for the deepest sounds.
         [left, right, middle, _, back_left, back_right, ..] => [
             (left + HALF * (middle + back_left)) / 2.,
@@ -172,7 +191,11 @@ fn stereo(samples: &Samples) -> Vec<[f32; 2]> {
         ],
         [] => [0.; 2],
     };
-    samples.values.chunks_exact(samples.channels.max(1)).map(sum).collect()
+    samples
+        .values
+        .chunks_exact(samples.channels.max(1))
+        .map(sum)
+        .collect()
 }
 
 /// Changes the rate of samples, with a filter that keeps out tones which the new rate can't have.
@@ -214,16 +237,25 @@ impl Resampler {
                 weights
             })
             .collect();
-        Self { from, to, weights, history: vec![[0.; 2]; TAPS / 2 - 1], position: 0 }
+        Self {
+            from,
+            to,
+            weights,
+            history: vec![[0.; 2]; TAPS / 2 - 1],
+            position: 0,
+        }
     }
 
     fn convert(&mut self, samples: &[[f32; 2]]) -> Vec<[f32; 2]> {
         self.history.extend_from_slice(samples);
         let (from, to) = (u64::from(self.from), u64::from(self.to));
-        let mut converted = Vec::with_capacity(samples.len() * self.to as usize / self.from as usize + 1);
+        let mut converted =
+            Vec::with_capacity(samples.len() * self.to as usize / self.from as usize + 1);
         loop {
             let start = (self.position / to) as usize;
-            let Some(window) = self.history.get(start..start + TAPS) else { break };
+            let Some(window) = self.history.get(start..start + TAPS) else {
+                break;
+            };
             let phase = (self.position % to) as f32 / to as f32 * PHASES as f32;
             let (low, share) = (phase as usize, phase.fract());
             let (first, second) = (&self.weights[low], &self.weights[(low + 1).min(PHASES)]);
@@ -247,7 +279,9 @@ impl Resampler {
 pub fn channels_at(samples: &Samples, rate: u32) -> Vec<Vec<f32>> {
     let channel = |index: usize| samples.values.iter().skip(index).step_by(samples.channels);
     if samples.rate == rate {
-        return (0..samples.channels).map(|index| channel(index).copied().collect()).collect();
+        return (0..samples.channels)
+            .map(|index| channel(index).copied().collect())
+            .collect();
     }
     let frames = samples.values.len() / samples.channels;
     let length = (frames as u64 * u64::from(rate)).div_ceil(u64::from(samples.rate)) as usize;
@@ -275,7 +309,10 @@ pub struct Converter {
 
 impl Converter {
     pub fn new(to: u32) -> Self {
-        Self { to, resampler: None }
+        Self {
+            to,
+            resampler: None,
+        }
     }
 
     pub fn convert(&mut self, samples: &Samples) -> Vec<[f32; 2]> {
@@ -284,10 +321,16 @@ impl Converter {
             self.resampler = None;
             return stereo;
         }
-        if self.resampler.as_ref().is_none_or(|resampler| resampler.from != samples.rate) {
+        if self
+            .resampler
+            .as_ref()
+            .is_none_or(|resampler| resampler.from != samples.rate)
+        {
             self.resampler = Some(Resampler::new(samples.rate, self.to));
         }
-        self.resampler.as_mut().map_or(stereo.clone(), |resampler| resampler.convert(&stereo))
+        self.resampler
+            .as_mut()
+            .map_or(stereo.clone(), |resampler| resampler.convert(&stereo))
     }
 }
 
@@ -335,7 +378,8 @@ impl Stretcher {
             }
             output.append(&mut chunk);
             self.tail.clear();
-            self.tail.extend_from_slice(&self.input[start + piece..start + piece + self.overlap]);
+            self.tail
+                .extend_from_slice(&self.input[start + piece..start + piece + self.overlap]);
             self.position += piece as f64 * speed;
         }
         let used = (self.position as usize).min(self.input.len());

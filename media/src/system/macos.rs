@@ -54,7 +54,8 @@ use crate::sound::Samples;
 /// Decodes a black picture and a moment of silence. The system loads its decoders when they're
 /// first used, which needs files and services that the sandbox keeps away.
 pub fn prepare() {
-    const PICTURE_SETUP: &[u8] = b"\x01\x4d\x40\x0a\xff\xe1\x00\x16\x67\x4d\x40\x0a\xdc\x42\x6c\x04\
+    const PICTURE_SETUP: &[u8] =
+        b"\x01\x4d\x40\x0a\xff\xe1\x00\x16\x67\x4d\x40\x0a\xdc\x42\x6c\x04\
         \x40\x00\x00\x03\x00\x40\x00\x00\x03\x00\x83\xc4\x89\xe0\x01\x00\x05\x68\xee\x0f\x2c\x80";
     const PICTURE: &[u8] = b"\x00\x00\x00\x20\x65\x88\x84\x04\xbf\xfe\xf7\xad\xdf\x81\x4d\xc3\x2b\
         \x35\x6b\xba\x57\x38\xb4\x95\xad\xe4\x03\x93\x2d\xb0\x44\xd4\x56\x9e\x2e\xf7";
@@ -126,7 +127,13 @@ impl Parameters {
                 })
                 .collect()
         };
-        Ok((Self { sequence: list(0x1F)?, picture: list(0xFF)? }, length_size))
+        Ok((
+            Self {
+                sequence: list(0x1F)?,
+                picture: list(0xFF)?,
+            },
+            length_size,
+        ))
     }
 
     /// Finds those that some files repeat in packets, or only have there.
@@ -135,12 +142,14 @@ impl Parameters {
         let mut fields = Fields(data);
         while !fields.is_empty() {
             let length = fields.take(length_size)?;
-            let length = length.iter().fold(0, |sum, &byte| (sum << 8) | usize::from(byte));
+            let length = length
+                .iter()
+                .fold(0, |sum, &byte| (sum << 8) | usize::from(byte));
             let unit = fields.take(length)?;
             match unit.first().ok_or(Stop::Broken("a unit is empty"))? & 0x1F {
                 SEQUENCE_PARAMETERS => found.sequence.push(unit.to_vec()),
                 PICTURE_PARAMETERS => found.picture.push(unit.to_vec()),
-                _ => {},
+                _ => {}
             }
         }
         Ok(found)
@@ -191,7 +200,12 @@ impl H264 {
         } else {
             None
         };
-        Some(Self { length_size, parameters, session, waiting: vec![] })
+        Some(Self {
+            length_size,
+            parameters,
+            session,
+            waiting: vec![],
+        })
     }
 }
 
@@ -205,12 +219,21 @@ impl Pictures for H264 {
         if data.is_empty() {
             return Ok(vec![]);
         }
-        self.waiting.extend(self.session.as_ref().ok_or(Broken)?.decode(data, time)?);
+        self.waiting
+            .extend(self.session.as_ref().ok_or(Broken)?.decode(data, time)?);
         self.waiting.sort_by_key(|frame| frame.time);
         // The simplest profile has no pictures that are shown before those they're made from.
         const BASELINE: u8 = 66;
-        let profile = self.parameters.sequence.first().and_then(|unit| unit.get(1));
-        let most = if profile == Some(&BASELINE) { 0 } else { REORDERED };
+        let profile = self
+            .parameters
+            .sequence
+            .first()
+            .and_then(|unit| unit.get(1));
+        let most = if profile == Some(&BASELINE) {
+            0
+        } else {
+            REORDERED
+        };
         let ready = self.waiting.len().saturating_sub(most);
         Ok(self.waiting.drain(..ready).collect())
     }
@@ -278,24 +301,32 @@ impl Session {
         // SAFETY: these are constants of the system, and values are only read as their own type.
         let (colors, is_full_range) = unsafe {
             let matrix = format.extension(kCMFormatDescriptionExtension_YCbCrMatrix);
-            let matrix = matrix.as_deref().and_then(|matrix| matrix.downcast_ref::<CFString>());
+            let matrix = matrix
+                .as_deref()
+                .and_then(|matrix| matrix.downcast_ref::<CFString>());
             let colors = match matrix {
                 Some(matrix) if *matrix == *kCMFormatDescriptionYCbCrMatrix_ITU_R_601_4 => {
                     Colors::Bt601
-                },
+                }
                 Some(matrix) if *matrix == *kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2 => {
                     Colors::Bt709
-                },
+                }
                 Some(matrix) if *matrix == *kCMFormatDescriptionYCbCrMatrix_ITU_R_2020 => {
                     Colors::Bt2020
-                },
+                }
                 _ => Colors::Unknown,
             };
             let range = format.extension(kCMFormatDescriptionExtension_FullRangeVideo);
-            let range = range.as_deref().and_then(|range| range.downcast_ref::<CFBoolean>());
+            let range = range
+                .as_deref()
+                .and_then(|range| range.downcast_ref::<CFBoolean>());
             (colors, range.is_some_and(CFBoolean::as_bool))
         };
-        let output = Arc::new(Output { crop, colors, frames: Mutex::default() });
+        let output = Arc::new(Output {
+            crop,
+            colors,
+            frames: Mutex::default(),
+        });
 
         // Asking for the range that the video has saves the system from converting it.
         let pixels = CFNumber::new_i32(if is_full_range {
@@ -329,7 +360,11 @@ impl Session {
             );
             owned(status, session)?
         };
-        Some(Self { session, format, output })
+        Some(Self {
+            session,
+            format,
+            output,
+        })
     }
 
     /// Returns the picture of this packet, or none if the decoder left it out.
@@ -536,7 +571,9 @@ const UNKNOWN_FORMAT: AudioStreamBasicDescription = AudioStreamBasicDescription 
 /// them. See `mp4::elementary_stream`, which takes them off.
 fn with_lists(setup: &[u8]) -> Option<Vec<u8>> {
     // Every length has to fit into the last byte of its field.
-    let length = u8::try_from(setup.len()).ok().filter(|length| (2..=90).contains(length))?;
+    let length = u8::try_from(setup.len())
+        .ok()
+        .filter(|length| (2..=90).contains(length))?;
     let mut lists = vec![3, 0x80, 0x80, 0x80, 3 + 5 + 13 + 5 + length, 0, 0, 0];
     // MPEG-4 sound, without anything about the bit rate.
     lists.extend([4, 0x80, 0x80, 0x80, 13 + 5 + length, 0x40, 0x15]);
@@ -551,12 +588,17 @@ fn with_lists(setup: &[u8]) -> Option<Vec<u8>> {
 fn best_format(cookie: &[u8]) -> Option<AudioStreamBasicDescription> {
     const MOST_FORMATS: usize = 16;
     let info = AudioFormatInfo {
-        mASBD: AudioStreamBasicDescription { mFormatID: kAudioFormatMPEG4AAC, ..UNKNOWN_FORMAT },
+        mASBD: AudioStreamBasicDescription {
+            mFormatID: kAudioFormatMPEG4AAC,
+            ..UNKNOWN_FORMAT
+        },
         mMagicCookie: NonNull::from(cookie).cast(),
         mMagicCookieSize: cookie.len() as u32,
     };
-    let mut formats =
-        [AudioFormatListItem { mASBD: UNKNOWN_FORMAT, mChannelLayoutTag: 0 }; MOST_FORMATS];
+    let mut formats = [AudioFormatListItem {
+        mASBD: UNKNOWN_FORMAT,
+        mChannelLayoutTag: 0,
+    }; MOST_FORMATS];
     let mut size = size_of_val(&formats) as u32;
     let mut best = 0_u32;
     let mut best_size = size_of::<u32>() as u32;
@@ -623,7 +665,11 @@ impl Aac {
             return None;
         }
         // From here on, it's disposed of if something fails.
-        let this = Self { converter, channels: shape.channels, rate: shape.rate };
+        let this = Self {
+            converter,
+            channels: shape.channels,
+            rate: shape.rate,
+        };
         // SAFETY: the size is that of the cookie, which the system copies.
         let status = unsafe {
             AudioConverterSetProperty(
@@ -744,7 +790,11 @@ impl Sound for Aac {
             };
             values.truncate(start + FRAMES.min(frames as usize) * self.channels);
             if status == NO_MORE {
-                return Some(Samples { values, channels: self.channels, rate: self.rate });
+                return Some(Samples {
+                    values,
+                    channels: self.channels,
+                    rate: self.rate,
+                });
             }
             if status != 0 || frames == 0 {
                 self.reset();
@@ -788,7 +838,7 @@ mod tests {
                 Event::Header(header) => track = header.tracks.first().cloned(),
                 Event::Packet(packet) => packets.push(packet),
                 Event::End => return (track.unwrap(), packets),
-                _ => {},
+                _ => {}
             }
         }
     }
@@ -804,14 +854,25 @@ mod tests {
         let half = width.div_ceil(2);
         let u = width * height + y / 2 * half + x / 2;
         let v = u + half * height.div_ceil(2);
-        [frame.planes[y * width + x], frame.planes[u], frame.planes[v]]
+        [
+            frame.planes[y * width + x],
+            frame.planes[u],
+            frame.planes[v],
+        ]
     }
 
     #[track_caller]
     fn assert_color(frame: &Frame, (x, y): (usize, usize), expected: [u8; 3]) {
         let found = color(frame, x, y);
-        let is_near = found.iter().zip(expected).all(|(&found, value)| found.abs_diff(value) <= 4);
-        assert!(is_near, "{found:?} instead of {expected:?} at {x}, {y} of {} ns", frame.time);
+        let is_near = found
+            .iter()
+            .zip(expected)
+            .all(|(&found, value)| found.abs_diff(value) <= 4);
+        assert!(
+            is_near,
+            "{found:?} instead of {expected:?} at {x}, {y} of {} ns",
+            frame.time
+        );
     }
 
     /// The frames have to be those of the video from `first` on.
@@ -888,7 +949,10 @@ mod tests {
             let frames = decoder.decode(&packet.data, packet.time).unwrap();
             assert_eq!(frames.len(), 1);
             let frame = &frames[0];
-            assert_eq!((frame.time, frame.width, frame.height), (packet.time, 64, 36));
+            assert_eq!(
+                (frame.time, frame.width, frame.height),
+                (packet.time, 64, 36)
+            );
             assert_eq!(frame.colors, Colors::Bt601);
             assert!(frame.is_full_range);
             assert_color(frame, (16, 18), [250, 128, 128]);
@@ -914,7 +978,10 @@ mod tests {
     #[test]
     fn broken_data_does_no_harm() {
         let (track, packets) = read(VIDEO);
-        let with_setup = |setup: &[u8]| Track { setup: setup.to_vec(), ..track.clone() };
+        let with_setup = |setup: &[u8]| Track {
+            setup: setup.to_vec(),
+            ..track.clone()
+        };
         with_mistakes(&track.setup, |setup| {
             if let Some(mut decoder) = pictures(&with_setup(setup)) {
                 let _ = decoder.decode(&packets[0].data, 0);
@@ -928,7 +995,10 @@ mod tests {
         assert!(decoder.decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x65], 0).is_err());
 
         let (track, packets) = read(SOUND);
-        let with_setup = |setup: &[u8]| Track { setup: setup.to_vec(), ..track.clone() };
+        let with_setup = |setup: &[u8]| Track {
+            setup: setup.to_vec(),
+            ..track.clone()
+        };
         with_mistakes(&track.setup, |setup| {
             if let Some(mut decoder) = sound(&with_setup(setup)) {
                 let samples = decoder.decode(&packets[4].data);
@@ -939,7 +1009,11 @@ mod tests {
         with_mistakes(&packets[4].data, |data| drop(decoder.decode(data)));
         // Afterwards, it still works.
         decoder.reset();
-        assert!(packets.iter().all(|packet| decoder.decode(&packet.data).is_some()));
+        assert!(
+            packets
+                .iter()
+                .all(|packet| decoder.decode(&packet.data).is_some())
+        );
     }
 
     fn hear(track: &Track, packets: &[Packet]) -> Samples {
@@ -955,7 +1029,11 @@ mod tests {
 
     /// Which of these tones is the loudest in a channel, without the start and the end.
     fn loudest(samples: &Samples, channel: usize, tones: &[u32]) -> u32 {
-        let values = samples.values.iter().skip(channel).step_by(samples.channels);
+        let values = samples
+            .values
+            .iter()
+            .skip(channel)
+            .step_by(samples.channels);
         let length = samples.values.len() / samples.channels;
         let values: Vec<f32> = values.copied().take(length - 1024).skip(3072).collect();
         let loudness = |tone: u32| {
@@ -968,7 +1046,10 @@ mod tests {
             }
             a * a + b * b
         };
-        let loudest = tones.iter().copied().max_by(|&a, &b| loudness(a).total_cmp(&loudness(b)));
+        let loudest = tones
+            .iter()
+            .copied()
+            .max_by(|&a, &b| loudness(a).total_cmp(&loudness(b)));
         loudest.unwrap()
     }
 
@@ -980,10 +1061,19 @@ mod tests {
         assert_eq!((samples.channels, samples.rate), (2, 44_100));
         // The decoder may keep the last packets.
         let length = samples.values.len() / 2 / 1024;
-        assert!((packets.len() - 2..=packets.len()).contains(&length), "{length} packets");
+        assert!(
+            (packets.len() - 2..=packets.len()).contains(&length),
+            "{length} packets"
+        );
         let tones = [220, 440, 660, 880, 1760];
-        assert_eq!([0, 1].map(|channel| loudest(&samples, channel, &tones)), [440, 880]);
-        let loudness = samples.values.iter().fold(0_f32, |most, value| most.max(value.abs()));
+        assert_eq!(
+            [0, 1].map(|channel| loudest(&samples, channel, &tones)),
+            [440, 880]
+        );
+        let loudness = samples
+            .values
+            .iter()
+            .fold(0_f32, |most, value| most.max(value.abs()));
         assert!((0.3..0.9).contains(&loudness), "{loudness}");
     }
 
@@ -993,7 +1083,9 @@ mod tests {
         let samples = hear(&track, &packets);
         assert_eq!((samples.channels, samples.rate), (6, 48_000));
         let tones = [500, 700, 900, 60, 1100, 1300];
-        let found: Vec<_> = (0..6).map(|channel| loudest(&samples, channel, &tones)).collect();
+        let found: Vec<_> = (0..6)
+            .map(|channel| loudest(&samples, channel, &tones))
+            .collect();
         assert_eq!(found, tones);
     }
 
@@ -1007,7 +1099,10 @@ mod tests {
         let samples = hear(&track, &packets);
         assert_eq!((samples.channels, samples.rate), (2, 44_100));
         let length = samples.values.len() / 2 / 2048;
-        assert!((packets.len() - 2..=packets.len()).contains(&length), "{length} packets");
+        assert!(
+            (packets.len() - 2..=packets.len()).contains(&length),
+            "{length} packets"
+        );
         assert_eq!(loudest(&samples, 0, &[220, 440, 880]), 440);
     }
 }

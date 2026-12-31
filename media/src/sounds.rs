@@ -93,12 +93,21 @@ impl Sounds {
         let (reports, for_page) = generic_channel::channel()?;
         let process = PROCESSES.fetch_add(1, Ordering::Relaxed);
         let has_ended = Arc::<AtomicBool>::default();
-        let ending = Ending { has_ended: has_ended.clone(), requests: requests.clone() };
+        let ending = Ending {
+            has_ended: has_ended.clone(),
+            requests: requests.clone(),
+        };
         thread::Builder::new()
             .name("PageSounds".to_owned())
             .spawn(move || serve(process, &for_browser, &reports, &has_ended))
             .ok()?;
-        Some((Self { requests, reports: RefCell::new(Some(for_page)) }, ending))
+        Some((
+            Self {
+                requests,
+                reports: RefCell::new(Some(for_page)),
+            },
+            ending,
+        ))
     }
 
     /// Only for the page process.
@@ -133,7 +142,7 @@ fn serve(
         };
         match request {
             // These can wait for long, and only a hacked page sends large ones.
-            Ok(Request::Decode(request)) if !request.is_small() => {},
+            Ok(Request::Decode(request)) if !request.is_small() => {}
             Ok(Request::Decode(request)) => {
                 if decoders.is_none() {
                     decoders = open_decoders();
@@ -143,14 +152,14 @@ fn serve(
                 if let Some(Err(TrySendError::Disconnected(_))) = result {
                     decoders = None;
                 }
-            },
+            }
             // The rest wouldn't be kept, and all sounds would wait while it's let go.
             Ok(Request::Samples(id, samples)) if samples.len() > 2 * MOST_WAITING => {
                 let samples = samples[..2 * MOST_WAITING].to_vec();
                 speakers::mixer().apply(process, Request::Samples(id, samples));
-            },
+            }
             Ok(request) => speakers::mixer().apply(process, request),
-            Err(TryReceiveError::Empty) => {},
+            Err(TryReceiveError::Empty) => {}
             Err(TryReceiveError::ReceiveError(_)) => break,
         }
         let report = speakers::mixer().report(process);
@@ -185,7 +194,7 @@ fn open_decoders() -> Option<SyncSender<Open>> {
                         warn!("The system's decoders can't be used: {error}");
                         // Without the library, there was no process.
                         crashes += usize::from(error.kind() != ErrorKind::NotFound);
-                    },
+                    }
                 }
             }
             if let Some(decoders) = &decoders {
@@ -193,7 +202,10 @@ fn open_decoders() -> Option<SyncSender<Open>> {
             }
         }
     };
-    thread::Builder::new().name("PageDecoders".to_owned()).spawn(run).ok()?;
+    thread::Builder::new()
+        .name("PageDecoders".to_owned())
+        .spawn(run)
+        .ok()?;
     Some(sender)
 }
 
@@ -219,7 +231,9 @@ struct Sound {
 impl Sound {
     /// How many samples were already heard, and not only given to the system.
     fn heard(&self) -> u64 {
-        let Some((taken_at, delay)) = self.since else { return self.taken };
+        let Some((taken_at, delay)) = self.since else {
+            return self.taken;
+        };
         let missing = delay.saturating_sub(taken_at.elapsed()).as_secs_f64() * f64::from(RATE);
         self.taken.saturating_sub(missing as u64)
     }
@@ -243,26 +257,35 @@ impl Mixer {
             self.sounds.remove(&key);
             return;
         }
-        let sound = self.sounds.entry(key).or_insert_with(|| Sound { volume: 1., ..Sound::default() });
+        let sound = self.sounds.entry(key).or_insert_with(|| Sound {
+            volume: 1.,
+            ..Sound::default()
+        });
         match request {
             Request::Samples(_, samples) => {
                 let space = MOST_WAITING.saturating_sub(sound.waiting.len());
-                sound.waiting.extend(samples.as_chunks().0.iter().take(space));
-            },
+                sound
+                    .waiting
+                    .extend(samples.as_chunks().0.iter().take(space));
+            }
             Request::Play(_, is_playing) => {
                 sound.is_playing = is_playing;
                 if is_playing {
                     speakers::wake();
                 }
-            },
+            }
             Request::Clear(_, round) => {
                 sound.waiting.clear();
                 (sound.round, sound.taken, sound.since) = (round, 0, None);
-            },
+            }
             Request::Volume(_, volume) => {
-                sound.volume = if volume.is_finite() { volume.clamp(0., 1.) } else { 0. };
-            },
-            Request::Close(_) | Request::Decode(_) | Request::Wake => {},
+                sound.volume = if volume.is_finite() {
+                    volume.clamp(0., 1.)
+                } else {
+                    0.
+                };
+            }
+            Request::Close(_) | Request::Decode(_) | Request::Wake => {}
         }
     }
 
@@ -295,7 +318,13 @@ impl Mixer {
     pub fn fill(&mut self, output: &mut [f32], delay: Duration) {
         output.fill(0.);
         // Numbers from a page can be anything, and must only change its own sound.
-        let limit = |value: f32| if value.is_finite() { value.clamp(-1., 1.) } else { 0. };
+        let limit = |value: f32| {
+            if value.is_finite() {
+                value.clamp(-1., 1.)
+            } else {
+                0.
+            }
+        };
         let (frames, _) = output.as_chunks_mut::<2>();
         for sound in self.sounds.values_mut().filter(|sound| sound.is_playing) {
             let count = frames.len().min(sound.waiting.len());
@@ -339,7 +368,9 @@ impl Page {
     }
 
     fn listen(&self) {
-        let Some(reports) = lock(&self.reports).take() else { return };
+        let Some(reports) = lock(&self.reports).take() else {
+            return;
+        };
         let heard = self.heard.clone();
         thread::spawn(move || {
             while let Ok(report) = reports.recv() {
@@ -380,8 +411,18 @@ pub fn open() -> Option<Box<dyn Voice>> {
     let page = PAGE.get()?;
     page.listen();
     let id = IDS.fetch_add(1, Ordering::Relaxed);
-    let state = PageState { is_open: false, round: 0, pushed: 0, is_playing: false, volume: 1. };
-    Some(Box::new(PageSound { page, id, state: Mutex::new(state) }))
+    let state = PageState {
+        is_open: false,
+        round: 0,
+        pushed: 0,
+        is_playing: false,
+        volume: 1.,
+    };
+    Some(Box::new(PageSound {
+        page,
+        id,
+        state: Mutex::new(state),
+    }))
 }
 
 impl PageSound {
@@ -396,7 +437,11 @@ impl PageSound {
         }
         // Not if the speakers didn't start yet or the browser stopped sending reports.
         let is_moving = state.is_playing && count(&progress) > 0;
-        let passed = if is_moving { since.elapsed().min(2 * REPORT) } else { Duration::ZERO };
+        let passed = if is_moving {
+            since.elapsed().min(2 * REPORT)
+        } else {
+            Duration::ZERO
+        };
         let passed = (passed.as_secs_f64() * f64::from(RATE)) as u64;
         (count(&progress) + passed).min(state.pushed)
     }
@@ -415,7 +460,8 @@ impl Voice for PageSound {
             self.page.send(Request::Volume(self.id, state.volume));
             self.page.send(Request::Play(self.id, state.is_playing));
         }
-        self.page.send(Request::Samples(self.id, samples.into_flattened()));
+        self.page
+            .send(Request::Samples(self.id, samples.into_flattened()));
     }
 
     fn play(&self, is_playing: bool) {
@@ -460,7 +506,9 @@ impl Voice for PageSound {
     }
 
     fn missed(&self) -> u64 {
-        lock(&self.page.heard).get(&self.id).map_or(0, |(progress, _)| progress.missed)
+        lock(&self.page.heard)
+            .get(&self.id)
+            .map_or(0, |(progress, _)| progress.missed)
     }
 }
 

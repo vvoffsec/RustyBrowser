@@ -231,14 +231,14 @@ mod tests {
                 Event::Packet(packet) => match decoder.as_mut().expect("there is no decoder") {
                     Decoder::Pictures(decoder) => {
                         count += decoder.decode(&packet.data, packet.time).unwrap().len();
-                    },
+                    }
                     Decoder::Sound(decoder) => {
                         let samples = decoder.decode(&packet.data).unwrap();
                         count += usize::from(!samples.values.is_empty());
-                    },
+                    }
                 },
                 Event::End => break,
-                _ => {},
+                _ => {}
             }
         }
         if let Some(Decoder::Pictures(decoder)) = &mut decoder {
@@ -265,7 +265,11 @@ mod tests {
     fn the_sandbox_lets_decoders_work() {
         let name = module_path!().split_once("::").unwrap().1;
         let output = Command::new(std::env::current_exe().unwrap())
-            .args([&format!("{name}::sandboxed_decoding"), "--exact", "--ignored"])
+            .args([
+                &format!("{name}::sandboxed_decoding"),
+                "--exact",
+                "--ignored",
+            ])
             .output()
             .unwrap();
         let output = String::from_utf8_lossy(&output.stdout);

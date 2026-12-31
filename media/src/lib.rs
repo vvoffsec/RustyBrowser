@@ -54,7 +54,9 @@ impl RustBackend {
     fn for_running_contexts(&self, page: &ClientContextId, action: impl Fn(&dyn MediaInstance)) {
         let contexts = self.contexts().clone();
         for (_, context) in contexts.iter().filter(|(owner, _)| owner == page) {
-            let Some(context) = context.upgrade() else { continue };
+            let Some(context) = context.upgrade() else {
+                continue;
+            };
             let context = context.lock().unwrap_or_else(PoisonError::into_inner);
             if context.state() == ProcessingState::Running {
                 action(&*context);
@@ -81,7 +83,9 @@ impl Backend for RustBackend {
         _: Option<Arc<Mutex<dyn AudioRenderer>>>,
         _: Box<dyn PlayerGLContext>,
     ) -> Arc<Mutex<dyn Player>> {
-        Arc::new(Mutex::new(player::Player::new(*page, events, renderer, None, None)))
+        Arc::new(Mutex::new(player::Player::new(
+            *page, events, renderer, None, None,
+        )))
     }
 
     fn can_play_type(&self, kind: &str) -> SupportsMediaType {

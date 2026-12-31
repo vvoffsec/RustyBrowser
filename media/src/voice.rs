@@ -29,7 +29,10 @@ pub fn set_speakers(open: Open) {
 }
 
 pub fn open() -> Box<dyn Voice> {
-    SPEAKERS.get().and_then(|open| open()).unwrap_or_else(|| Box::new(Silence::default()))
+    SPEAKERS
+        .get()
+        .and_then(|open| open())
+        .unwrap_or_else(|| Box::new(Silence::default()))
 }
 
 /// Takes as long as real speakers.

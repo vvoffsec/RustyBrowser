@@ -56,7 +56,11 @@ impl Planes<'_> {
         if width == 0 || height == 0 || width.checked_mul(height)? > MOST_PIXELS {
             return None;
         }
-        let [(y_plane, y_stride), (u_plane, u_stride), (v_plane, v_stride)] = self.planes;
+        let [
+            (y_plane, y_stride),
+            (u_plane, u_stride),
+            (v_plane, v_stride),
+        ] = self.planes;
         let image = YuvPlanarImage {
             y_plane,
             y_stride: y_stride as u32,
@@ -67,7 +71,11 @@ impl Planes<'_> {
             width,
             height,
         };
-        let range = if self.is_full_range { YuvRange::Full } else { YuvRange::Limited };
+        let range = if self.is_full_range {
+            YuvRange::Full
+        } else {
+            YuvRange::Limited
+        };
         let matrix = match self.colors {
             Colors::Unknown if height < 720 => YuvStandardMatrix::Bt601,
             Colors::Bt601 => YuvStandardMatrix::Bt601,
@@ -82,7 +90,12 @@ impl Planes<'_> {
             Sharing::None => yuv::yuv444_to_bgra,
         };
         convert(&image, &mut pixels, row, range, matrix).ok()?;
-        Some(Picture { time, width, height, pixels })
+        Some(Picture {
+            time,
+            width,
+            height,
+            pixels,
+        })
     }
 }
 
@@ -237,7 +250,10 @@ impl Vp9 {
             read(3)?;
         }
         let (width, height) = (read(16)? + 1, read(16)? + 1);
-        if width.checked_mul(height).is_none_or(|pixels| pixels > MOST_PIXELS) {
+        if width
+            .checked_mul(height)
+            .is_none_or(|pixels| pixels > MOST_PIXELS)
+        {
             return Err(Broken);
         }
         Ok(())
@@ -253,13 +269,21 @@ impl Vp9 {
             if !show.wants(packet.time) {
                 continue;
             }
-            let [y, u, v] = &frame.planes[..] else { return Err(Broken) };
-            let [y_stride, u_stride, v_stride] = frame.strides[..] else { return Err(Broken) };
+            let [y, u, v] = &frame.planes[..] else {
+                return Err(Broken);
+            };
+            let [y_stride, u_stride, v_stride] = frame.strides[..] else {
+                return Err(Broken);
+            };
             let short;
             let planes = if frame.bit_depth > 8 {
                 short = [y, u, v].map(|plane| shorten(plane, frame.bit_depth));
                 let [y, u, v] = &short;
-                [(&y[..], y_stride / 2), (&u[..], u_stride / 2), (&v[..], v_stride / 2)]
+                [
+                    (&y[..], y_stride / 2),
+                    (&u[..], u_stride / 2),
+                    (&v[..], v_stride / 2),
+                ]
             } else {
                 [(&y[..], y_stride), (&u[..], u_stride), (&v[..], v_stride)]
             };
@@ -351,13 +375,17 @@ impl Av1 {
             let mut settings = settings.assume_init();
             // At least two, to work on two pictures at the same time.
             settings.n_threads = std::thread::available_parallelism()
-                .map_or(2, |count| count.get().clamp(2, MOST_THREADS)) as i32;
+                .map_or(2, |count| count.get().clamp(2, MOST_THREADS))
+                as i32;
             // Each picture more that is worked on at the same time takes memory and time to start.
             settings.max_frame_delay = 2;
             settings.frame_size_limit = MOST_PIXELS;
             settings.all_layers = 0;
             settings.logger = std::mem::zeroed();
-            dav1d_open(Some(NonNull::from(&mut context)), Some(NonNull::from(&mut settings)))
+            dav1d_open(
+                Some(NonNull::from(&mut context)),
+                Some(NonNull::from(&mut settings)),
+            )
         };
         if result.0 == 0 { context } else { None }
     }
@@ -403,7 +431,7 @@ impl Av1 {
             let mut picture = Dav1dPicture::default();
             // SAFETY: the context is open, and the picture is valid and empty.
             match unsafe { dav1d_get_picture(self.context, Some(NonNull::from(&mut picture))) }.0 {
-                0 => {},
+                0 => {}
                 AGAIN => return Ok(()),
                 _ => return Err(Broken),
             }
@@ -422,16 +450,26 @@ impl Av1 {
 const MOST_THREADS: usize = 8;
 
 fn draw_av1(picture: &Dav1dPicture, time: Time) -> Option<Picture> {
-    let (width, height) = (usize::try_from(picture.p.w).ok()?, usize::try_from(picture.p.h).ok()?);
+    let (width, height) = (
+        usize::try_from(picture.p.w).ok()?,
+        usize::try_from(picture.p.h).ok()?,
+    );
     let bits = u32::try_from(picture.p.bpc).ok()?;
     let sharing = match picture.p.layout {
         DAV1D_PIXEL_LAYOUT_I400 | DAV1D_PIXEL_LAYOUT_I420 => Sharing::Quarter,
         DAV1D_PIXEL_LAYOUT_I422 => Sharing::Half,
         _ => Sharing::None,
     };
-    let color_width = if matches!(sharing, Sharing::None) { width } else { width.div_ceil(2) };
-    let color_height =
-        if matches!(sharing, Sharing::Quarter) { height.div_ceil(2) } else { height };
+    let color_width = if matches!(sharing, Sharing::None) {
+        width
+    } else {
+        width.div_ceil(2)
+    };
+    let color_height = if matches!(sharing, Sharing::Quarter) {
+        height.div_ceil(2)
+    } else {
+        height
+    };
     let bytes = if bits > 8 { 2 } else { 1 };
     let plane = |index: usize, width: usize, height: usize| {
         let Some(start) = picture.data[index] else {
@@ -448,7 +486,11 @@ fn draw_av1(picture: &Dav1dPicture, time: Time) -> Option<Picture> {
                 std::slice::from_raw_parts(start, width * bytes)
             });
         }
-        if bits > 8 { shorten(&plane, bits) } else { plane }
+        if bits > 8 {
+            shorten(&plane, bits)
+        } else {
+            plane
+        }
     };
     let y = plane(0, width, height);
     let u = plane(1, color_width, color_height);

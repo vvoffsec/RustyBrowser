@@ -41,7 +41,12 @@ fn element(id: &[u8], content: &[u8]) -> Vec<u8> {
 /// The start of a file with these tracks. The sound says that this many samples only prepare the
 /// decoder.
 fn webm(tracks: &[u8], early: u16) -> Vec<u8> {
-    let head = [&b"OpusHead\x01\x01"[..], &early.to_le_bytes(), &[0x80, 0xBB, 0, 0, 0, 0, 0]].concat();
+    let head = [
+        &b"OpusHead\x01\x01"[..],
+        &early.to_le_bytes(),
+        &[0x80, 0xBB, 0, 0, 0, 0, 0],
+    ]
+    .concat();
     let entry = |&number: &u8| {
         let kind = if number == VIDEO {
             element(&[0x86], b"V_VP8")
@@ -50,21 +55,39 @@ fn webm(tracks: &[u8], early: u16) -> Vec<u8> {
         };
         element(&[0xAE], &[element(&[0xD7], &[number]), kind].concat())
     };
-    let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &tracks.iter().flat_map(entry).collect::<Vec<_>>());
-    [element(&[0x1A, 0x45, 0xDF, 0xA3], &[]), vec![0x18, 0x53, 0x80, 0x67, 0xFF], tracks].concat()
+    let tracks = element(
+        &[0x16, 0x54, 0xAE, 0x6B],
+        &tracks.iter().flat_map(entry).collect::<Vec<_>>(),
+    );
+    [
+        element(&[0x1A, 0x45, 0xDF, 0xA3], &[]),
+        vec![0x18, 0x53, 0x80, 0x67, 0xFF],
+        tracks,
+    ]
+    .concat()
 }
 
 fn block(track: u8, lacing: u8, content: &[u8]) -> Vec<u8> {
-    element(&[0xA3], &[&[0x80 | track, 0, 0, 0x80 | lacing], content].concat())
+    element(
+        &[0xA3],
+        &[&[0x80 | track, 0, 0, 0x80 | lacing], content].concat(),
+    )
 }
 
 /// Packets at these times in milliseconds, each in its own cluster.
 fn packets(mut packets: Vec<(u64, u8)>) -> Vec<u8> {
     packets.sort_unstable();
     let cluster = |(time, track): (u64, u8)| {
-        let content = if track == VIDEO { &PICTURE[..] } else { &SILENCE };
+        let content = if track == VIDEO {
+            &PICTURE[..]
+        } else {
+            &SILENCE
+        };
         let time = element(&[0xE7], &time.to_be_bytes());
-        element(&[0x1F, 0x43, 0xB6, 0x75], &[time, block(track, 0, content)].concat())
+        element(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &[time, block(track, 0, content)].concat(),
+        )
     };
     packets.into_iter().flat_map(cluster).collect()
 }
@@ -74,21 +97,34 @@ fn pictures(seconds: u64) -> impl Iterator<Item = (u64, u8)> {
 }
 
 fn sound(seconds: std::ops::Range<u64>) -> impl Iterator<Item = (u64, u8)> {
-    (seconds.start * 1000..seconds.end * 1000).step_by(20).map(|time| (time, SOUND))
+    (seconds.start * 1000..seconds.end * 1000)
+        .step_by(20)
+        .map(|time| (time, SOUND))
 }
 
 fn boxed(kind: &[u8; 4], content: &[u8]) -> Vec<u8> {
-    [&(content.len() as u32 + 8).to_be_bytes(), &kind[..], content].concat()
+    [
+        &(content.len() as u32 + 8).to_be_bytes(),
+        &kind[..],
+        content,
+    ]
+    .concat()
 }
 
 fn numbers(numbers: &[u32]) -> Vec<u8> {
-    numbers.iter().flat_map(|number| number.to_be_bytes()).collect()
+    numbers
+        .iter()
+        .flat_map(|number| number.to_be_bytes())
+        .collect()
 }
 
 /// The header of an MP4 file. Each track has this many samples of one byte.
 fn movie(tracks: u32, samples: u32, is_fragmented: bool) -> Vec<u8> {
     let table = [
-        boxed(b"stsd", &[numbers(&[0, 1]), boxed(b"vp09", &[0; 78])].concat()),
+        boxed(
+            b"stsd",
+            &[numbers(&[0, 1]), boxed(b"vp09", &[0; 78])].concat(),
+        ),
         boxed(b"stsz", &numbers(&[0, 1, samples])),
         boxed(b"stco", &numbers(&[0, 1, 8])),
         boxed(b"stsc", &numbers(&[0, 1, 1, samples, 1])),
@@ -99,7 +135,12 @@ fn movie(tracks: u32, samples: u32, is_fragmented: bool) -> Vec<u8> {
         boxed(b"minf", &boxed(b"stbl", &table.concat())),
     ];
     let media = boxed(b"mdia", &media.concat());
-    let track = |id| boxed(b"trak", &[boxed(b"tkhd", &numbers(&[0, 0, 0, id])), media.clone()].concat());
+    let track = |id| {
+        boxed(
+            b"trak",
+            &[boxed(b"tkhd", &numbers(&[0, 0, 0, id])), media.clone()].concat(),
+        )
+    };
     let mut movie = boxed(b"mvhd", &numbers(&[0, 0, 0, 1000, 0]));
     movie.extend((1..=tracks).flat_map(track));
     if is_fragmented {
@@ -130,7 +171,7 @@ fn read(demuxer: &mut dyn Demuxer, input: &mut dyn Input) -> (Vec<Packet>, Optio
         match demuxer.next(input) {
             Ok(Event::Packet(packet)) => packets.push(packet),
             Ok(Event::End) => return (packets, None),
-            Ok(_) => {},
+            Ok(_) => {}
             Err(stop) => return (packets, Some(stop)),
         }
     }
@@ -165,19 +206,24 @@ fn player(wire: Option<Wire>) -> (Player, Receiver<PlayerEvent>, Arc<Mutex<u32>>
     let count = Arc::new(Mutex::new(0));
     let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = Arc::new(Mutex::new(Counter(count.clone())));
     let page = ClientContextId::build(1, 1);
-    (Player::new(page, callback.unwrap(), Some(renderer), None, wire), events, count)
+    (
+        Player::new(page, callback.unwrap(), Some(renderer), None, wire),
+        events,
+        count,
+    )
 }
 
 /// Where the player is until it reaches this time or the end. In seconds.
 fn positions(events: &Receiver<PlayerEvent>, until: f64) -> Vec<f64> {
     let start = Instant::now();
     let mut positions = vec![0.];
-    while start.elapsed() < Duration::from_secs(6) && positions.last().is_some_and(|&at| at < until) {
+    while start.elapsed() < Duration::from_secs(6) && positions.last().is_some_and(|&at| at < until)
+    {
         match events.recv_timeout(Duration::from_secs(1)) {
             Ok(PlayerEvent::PositionChanged(position)) => positions.push(position),
             Ok(PlayerEvent::EndOfStream) => break,
             Ok(PlayerEvent::Error(message)) => panic!("{message}"),
-            _ => {},
+            _ => {}
         }
     }
     positions
@@ -186,7 +232,11 @@ fn positions(events: &Receiver<PlayerEvent>, until: f64) -> Vec<f64> {
 /// Each header arrives in two halves at some point.
 #[test]
 fn a_file_that_arrives_slowly_is_read_to_its_end() {
-    let webm = [webm(&[VIDEO, SOUND], 0), packets(pictures(2).chain(sound(0..1)).collect())].concat();
+    let webm = [
+        webm(&[VIDEO, SOUND], 0),
+        packets(pictures(2).chain(sound(0..1)).collect()),
+    ]
+    .concat();
     for file in [&webm[..], include_bytes!("macos-video.mp4")] {
         let loading = Loading::new(Box::new(|_| {}));
         let mut input = loading.clone();
@@ -213,7 +263,9 @@ fn a_file_that_arrives_slowly_is_read_to_its_end() {
 fn pictures_go_on_after_a_short_sound() {
     let (player, events, count) = player(None);
     let file = packets(pictures(40).chain(sound(0..1)).collect());
-    player.push_data([webm(&[VIDEO, SOUND], 0), file].concat()).unwrap();
+    player
+        .push_data([webm(&[VIDEO, SOUND], 0), file].concat())
+        .unwrap();
     // More could follow.
     player.set_playback_rate(8.).unwrap();
     player.play().unwrap();
@@ -226,17 +278,37 @@ fn a_hole_in_the_sound_is_silent() {
     for pictures in [None, Some(pictures(28))] {
         let has_pictures = pictures.is_some();
         let (player, events, _) = player(None);
-        let file = pictures.into_iter().flatten().chain(sound(0..1)).chain(sound(26..28)).collect();
-        let tracks = if has_pictures { &[VIDEO, SOUND][..] } else { &[SOUND] };
-        player.push_data([webm(tracks, 0), packets(file)].concat()).unwrap();
+        let file = pictures
+            .into_iter()
+            .flatten()
+            .chain(sound(0..1))
+            .chain(sound(26..28))
+            .collect();
+        let tracks = if has_pictures {
+            &[VIDEO, SOUND][..]
+        } else {
+            &[SOUND]
+        };
+        player
+            .push_data([webm(tracks, 0), packets(file)].concat())
+            .unwrap();
         player.end_of_stream().unwrap();
         player.set_playback_rate(16.).unwrap();
         player.play().unwrap();
         let positions = positions(&events, f64::INFINITY);
         // At this speed, two seconds are only a moment.
-        assert!(positions.last().is_some_and(|&at| (at - 28.).abs() < 2.), "{positions:?}");
-        let step = positions.windows(2).map(|pair| pair[1] - pair[0]).fold(0., f64::max);
-        assert!(step < 4., "jumped by {step} s with pictures: {has_pictures}");
+        assert!(
+            positions.last().is_some_and(|&at| (at - 28.).abs() < 2.),
+            "{positions:?}"
+        );
+        let step = positions
+            .windows(2)
+            .map(|pair| pair[1] - pair[0])
+            .fold(0., f64::max);
+        assert!(
+            step < 4.,
+            "jumped by {step} s with pictures: {has_pictures}"
+        );
     }
 }
 
@@ -245,12 +317,20 @@ fn a_hole_in_the_sound_is_silent() {
 fn a_late_start_isnt_waited_for() {
     for tracks in [&[SOUND][..], &[VIDEO, SOUND]] {
         let (player, events, _) = player(None);
-        let file = pictures(1003).chain(sound(1000..1003)).filter(|(time, _)| *time >= 1_000_000);
+        let file = pictures(1003)
+            .chain(sound(1000..1003))
+            .filter(|(time, _)| *time >= 1_000_000);
         let file = file.filter(|(_, track)| tracks.contains(track)).collect();
-        player.push_data([webm(tracks, 0), packets(file)].concat()).unwrap();
+        player
+            .push_data([webm(tracks, 0), packets(file)].concat())
+            .unwrap();
         player.play().unwrap();
         let start = Instant::now();
-        assert!(positions(&events, 1001.).last().is_some_and(|&at| at >= 1001.));
+        assert!(
+            positions(&events, 1001.)
+                .last()
+                .is_some_and(|&at| at >= 1001.)
+        );
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 }
@@ -274,7 +354,10 @@ fn pull(wire: &Wire) -> f32 {
     for _ in 0..40 {
         let block = wire.pull();
         if !block.is_empty() {
-            loudest = block.data_chan(0).iter().fold(loudest, |most, value| most.max(value.abs()));
+            loudest = block
+                .data_chan(0)
+                .iter()
+                .fold(loudest, |most, value| most.max(value.abs()));
         }
         thread::sleep(Duration::from_micros(2500));
     }
@@ -307,7 +390,10 @@ fn a_wire_only_carries_the_last_player() {
         }
         drop(first);
         // It has its own count, and nobody else stops it.
-        let position = positions(&events, 0.3).into_iter().find(|&at| at > 0.).unwrap();
+        let position = positions(&events, 0.3)
+            .into_iter()
+            .find(|&at| at > 0.)
+            .unwrap();
         assert!(position < 0.2, "starts at {position}");
         pull(&wire);
         assert!(!second.paused());
@@ -326,27 +412,40 @@ fn a_jump_in_fragments_starts_at_a_key() {
     for (target, expected) in [(0, 0), (2, 0), (3, 0), (4, 4), (7, 4)] {
         mp4.seek(target * SECOND, &mut input).unwrap();
         let packets = read(&mut mp4, &mut input).0;
-        assert_eq!((packets[0].time, packets[0].is_key), (expected * SECOND, true));
+        assert_eq!(
+            (packets[0].time, packets[0].is_key),
+            (expected * SECOND, true)
+        );
     }
 }
 
 /// The list at the start says at which parts decoding can start.
 #[test]
 fn an_index_of_fragments_only_leads_to_keys() {
-    let fragments: Vec<_> = (0..8).map(|second| fragment(second, second % 4 == 0)).collect();
+    let fragments: Vec<_> = (0..8)
+        .map(|second| fragment(second, second % 4 == 0))
+        .collect();
     let mut index = numbers(&[0, 1, 1000, 0, 0, 8]);
     for (second, fragment) in fragments.iter().enumerate() {
         let kind = if second % 4 == 0 { 0x9000_0000 } else { 0 };
         index.extend(numbers(&[fragment.len() as u32, 1000, kind]));
     }
-    let file = [movie(1, 0, true), boxed(b"sidx", &index), fragments.concat()].concat();
+    let file = [
+        movie(1, 0, true),
+        boxed(b"sidx", &index),
+        fragments.concat(),
+    ]
+    .concat();
     let mut input = whole(&file);
     let mut mp4 = Mp4::new();
     while !matches!(mp4.next(&mut input), Ok(Event::Packet(_))) {}
     for (target, expected) in [(6, 4), (3, 0)] {
         mp4.seek(target * SECOND, &mut input).unwrap();
         let packets = read(&mut mp4, &mut input).0;
-        assert_eq!((packets[0].time, packets[0].is_key), (expected * SECOND, true));
+        assert_eq!(
+            (packets[0].time, packets[0].is_key),
+            (expected * SECOND, true)
+        );
     }
 }
 
@@ -354,7 +453,10 @@ fn an_index_of_fragments_only_leads_to_keys() {
 fn a_long_preparation_isnt_heard() {
     for early in [0, 312, 960, 3840] {
         let file = [webm(&[SOUND], early), packets(sound(0..1).collect())].concat();
-        assert_eq!(decode(file, 48_000).unwrap()[0].len(), 48_000 - usize::from(early));
+        assert_eq!(
+            decode(file, 48_000).unwrap()[0].len(),
+            48_000 - usize::from(early)
+        );
     }
 }
 
@@ -364,11 +466,17 @@ fn odd_files_do_no_harm() {
     let mut sizes = vec![0xFF, 0xFF];
     (0..254).for_each(|_| sizes.extend([1, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE]));
     let file = [webm(&[VIDEO], 0), block(VIDEO, 6, &sizes)].concat();
-    assert!(matches!(read(&mut Webm::new(), &mut whole(&file)).1, Some(Stop::Broken(_))));
+    assert!(matches!(
+        read(&mut Webm::new(), &mut whole(&file)).1,
+        Some(Stop::Broken(_))
+    ));
 
     // All tracks together have a limit.
     let mut mp4 = Mp4::new();
-    assert!(matches!(mp4.next(&mut whole(&movie(3, 1_500_000, false))), Err(Stop::Broken(_))));
+    assert!(matches!(
+        mp4.next(&mut whole(&movie(3, 1_500_000, false))),
+        Err(Stop::Broken(_))
+    ));
     assert!(mp4.next(&mut whole(&movie(2, 1_500_000, false))).is_ok());
 
     // One sample in a second, and more channels than there can be.
@@ -416,7 +524,11 @@ fn a_read_doesnt_look_at_all_that_waits() {
     for index in 0..2000 {
         assert_eq!(loading.read(index * 100, 12).unwrap().len(), 12);
     }
-    assert!(start.elapsed() < Duration::from_secs(1), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 /// A file can say that something is at any place, and a server can answer anything.
@@ -453,13 +565,13 @@ fn a_pause_comes_before_the_next_request() {
             // Whoever reads has time to ask for something else.
             thread::sleep(Duration::from_millis(100));
             list.lock().unwrap().push("pause");
-        },
+        }
         Need::From(_, answer) => {
             list.lock().unwrap().push("load");
             let (done, _) = servo_base::generic_channel::channel().unwrap();
             let _ = answer.send((false, done));
-        },
-        Need::Data => {},
+        }
+        Need::Data => {}
     }));
     loading.set_can_jump(true);
     let mut input = loading.clone();
@@ -487,7 +599,8 @@ fn a_broken_picture_is_passed() {
     let mut rest = &include_bytes!("av1.ivf")[32..];
     let mut packets = vec![];
     while let Some((head, after)) = rest.split_first_chunk::<12>() {
-        let (data, after) = after.split_at(u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize);
+        let (data, after) =
+            after.split_at(u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize);
         packets.push(data.to_vec());
         rest = after;
     }
@@ -522,7 +635,18 @@ fn a_broken_picture_is_passed() {
         }
         decoder.finish(&mut times);
         let first = broken.unwrap_or(0) as Time;
-        assert!(times.0.iter().all(|&time| time < first || time >= 8 || broken.is_none()), "{broken:?} {:?}", times.0);
-        assert_eq!(times.0.iter().filter(|&&time| time >= 8).count(), 8, "{broken:?}");
+        assert!(
+            times
+                .0
+                .iter()
+                .all(|&time| time < first || time >= 8 || broken.is_none()),
+            "{broken:?} {:?}",
+            times.0
+        );
+        assert_eq!(
+            times.0.iter().filter(|&&time| time >= 8).count(),
+            8,
+            "{broken:?}"
+        );
     }
 }

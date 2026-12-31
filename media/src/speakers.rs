@@ -20,7 +20,10 @@ const SILENT_STEP: Duration = Duration::from_millis(10);
 
 pub fn mixer() -> MutexGuard<'static, Mixer> {
     static MIXER: OnceLock<Mutex<Mixer>> = OnceLock::new();
-    MIXER.get_or_init(Mutex::default).lock().unwrap_or_else(PoisonError::into_inner)
+    MIXER
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
 }
 
 enum Event {
@@ -37,11 +40,13 @@ pub fn wake() {
     let events = EVENTS.get_or_init(|| {
         let (sender, events) = mpsc::channel();
         let for_stream = sender.clone();
-        let result = thread::Builder::new().name("Speakers".to_owned()).spawn(move || {
-            while events.recv().is_ok() {
-                play(&events, &for_stream);
-            }
-        });
+        let result = thread::Builder::new()
+            .name("Speakers".to_owned())
+            .spawn(move || {
+                while events.recv().is_ok() {
+                    play(&events, &for_stream);
+                }
+            });
         if let Err(error) = result {
             warn!("There's no sound: {error}");
         }
@@ -66,14 +71,18 @@ fn play(events: &mpsc::Receiver<Event>, sender: &Sender<Event>) {
                 .ok();
             dropped = Instant::now();
         }
-        let pause = if stream.is_some() { LINGER / 5 } else { SILENT_STEP };
+        let pause = if stream.is_some() {
+            LINGER / 5
+        } else {
+            SILENT_STEP
+        };
         match events.recv_timeout(pause) {
             Ok(Event::Lost(lost)) if lost == number => {
                 // If they worked for a while, others are opened at once.
                 stream = None;
                 dropped = Instant::now();
-            },
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {},
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
         let mut mixer = mixer();
@@ -107,7 +116,11 @@ fn open(sender: Sender<Event>, number: u32) -> Result<Stream, cpal::Error> {
     let device = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| cpal::Error::from(ErrorKind::DeviceNotAvailable))?;
-    let config = StreamConfig { channels: 2, sample_rate: RATE, buffer_size: BufferSize::Default };
+    let config = StreamConfig {
+        channels: 2,
+        sample_rate: RATE,
+        buffer_size: BufferSize::Default,
+    };
     let stream = device.build_output_stream(
         config,
         |output: &mut [f32], info: &OutputCallbackInfo| {
@@ -116,10 +129,10 @@ fn open(sender: Sender<Event>, number: u32) -> Result<Stream, cpal::Error> {
         },
         move |error| match error.kind() {
             // It goes on by itself.
-            ErrorKind::Xrun | ErrorKind::RealtimeDenied => {},
+            ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
             _ => {
                 let _ = sender.send(Event::Lost(number));
-            },
+            }
         },
         None,
     )?;

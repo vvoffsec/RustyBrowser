@@ -18,14 +18,28 @@ const SOUND: u8 = 2;
 fn header(tracks: &[u8], width: u16) -> Vec<u8> {
     let entry = |&number: &u8| {
         let kind = if number == VIDEO {
-            [element(&[0x86], b"V_VP9"), element(&[0xE0], &element(&[0xB0], &width.to_be_bytes()))]
+            [
+                element(&[0x86], b"V_VP9"),
+                element(&[0xE0], &element(&[0xB0], &width.to_be_bytes())),
+            ]
         } else {
             [element(&[0x86], b"A_OPUS"), element(&[0xE1], &[])]
         };
-        element(&[0xAE], &[element(&[0xD7], &[number]), kind.concat()].concat())
+        element(
+            &[0xAE],
+            &[element(&[0xD7], &[number]), kind.concat()].concat(),
+        )
     };
-    let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &tracks.iter().flat_map(entry).collect::<Vec<_>>());
-    [element(&[0x1A, 0x45, 0xDF, 0xA3], &[]), vec![0x18, 0x53, 0x80, 0x67, 0xFF], tracks].concat()
+    let tracks = element(
+        &[0x16, 0x54, 0xAE, 0x6B],
+        &tracks.iter().flat_map(entry).collect::<Vec<_>>(),
+    );
+    [
+        element(&[0x1A, 0x45, 0xDF, 0xA3], &[]),
+        vec![0x18, 0x53, 0x80, 0x67, 0xFF],
+        tracks,
+    ]
+    .concat()
 }
 
 /// Blocks of 100 ms from a time in ms. The first one is a key picture, and all have this content.
@@ -33,8 +47,15 @@ fn cluster(track: u8, start: u64, count: u8, content: &[u8]) -> Vec<u8> {
     let mut data = element(&[0xE7], &start.to_be_bytes());
     for index in 0..count {
         let [high, low] = (i16::from(index) * 100).to_be_bytes();
-        let flags = if index == 0 || track == SOUND { 0x80 } else { 0 };
-        data.extend(element(&[0xA3], &[&[0x80 | track, high, low, flags], content].concat()));
+        let flags = if index == 0 || track == SOUND {
+            0x80
+        } else {
+            0
+        };
+        data.extend(element(
+            &[0xA3],
+            &[&[0x80 | track, high, low, flags], content].concat(),
+        ));
     }
     element(&[0x1F, 0x43, 0xB6, 0x75], &data)
 }
@@ -63,7 +84,7 @@ fn read(buffers: &mut Buffers) -> Vec<Packet> {
         match next(buffers) {
             Ok(Event::Packet(packet)) => packets.push(packet),
             Ok(Event::End) | Err(_) => break,
-            Ok(_) => {},
+            Ok(_) => {}
         }
     }
     stopper.join().unwrap();
@@ -72,13 +93,19 @@ fn read(buffers: &mut Buffers) -> Vec<Packet> {
 }
 
 fn times(packets: &[Packet]) -> Vec<i64> {
-    packets.iter().map(|packet| packet.time / (SECOND / 1000)).collect()
+    packets
+        .iter()
+        .map(|packet| packet.time / (SECOND / 1000))
+        .collect()
 }
 
 /// Rounded, because the last block is only guessed to be as long as the one before.
 fn spans(spans: &[std::ops::Range<f64>]) -> Vec<(i64, i64)> {
     let round = |time: f64| (time * 10.).round() as i64;
-    spans.iter().map(|span| (round(span.start), round(span.end))).collect()
+    spans
+        .iter()
+        .map(|span| (round(span.start), round(span.end)))
+        .collect()
 }
 
 #[test]
@@ -108,18 +135,26 @@ fn says_what_it_supports() {
 
 #[test]
 fn small_pieces_give_the_same() {
-    let data = [header(&[VIDEO], 320), cluster(VIDEO, 0, 10, b"a"), cluster(VIDEO, 1000, 10, b"b")];
+    let data = [
+        header(&[VIDEO], 320),
+        cluster(VIDEO, 0, 10, b"a"),
+        cluster(VIDEO, 1000, 10, b"b"),
+    ];
     let data = data.concat();
     let read_with = |size: usize| {
         let mut buffers = Buffers::default();
         let id = buffers.add_source("video/webm").unwrap();
-        data.chunks(size).for_each(|piece| buffers.append(id, piece).unwrap());
+        data.chunks(size)
+            .for_each(|piece| buffers.append(id, piece).unwrap());
         assert_eq!(buffers.take_header().unwrap().tracks.len(), 1);
         assert_eq!(spans(&buffers.buffered()), [(0, 20)]);
         read(&mut buffers)
     };
     let whole = read_with(usize::MAX);
-    assert_eq!(times(&whole), (0..20).map(|index| index * 100).collect::<Vec<_>>());
+    assert_eq!(
+        times(&whole),
+        (0..20).map(|index| index * 100).collect::<Vec<_>>()
+    );
     for size in [1, 7, 100] {
         assert_eq!(read_with(size), whole);
     }
@@ -130,7 +165,9 @@ fn gaps_are_waited_for() {
     let (mut buffers, id) = video();
     // One of 50 ms, and one of a second.
     for start in [0, 1050, 3050] {
-        buffers.append(id, &cluster(VIDEO, start, 10, b"a")).unwrap();
+        buffers
+            .append(id, &cluster(VIDEO, start, 10, b"a"))
+            .unwrap();
     }
     assert_eq!(spans(&buffers.buffered()), [(0, 21), (31, 41)]);
     assert_eq!(read(&mut buffers).len(), 20);
@@ -161,15 +198,25 @@ fn a_replaced_part_is_read_from_its_next_key() {
     let (mut buffers, id) = video();
     buffers.take_header().unwrap();
     buffers.append(id, &cluster(VIDEO, 0, 30, b"old")).unwrap();
-    assert_eq!(next(&mut buffers).map(|event| matches!(event, Event::Header(_))), Ok(true));
+    assert_eq!(
+        next(&mut buffers).map(|event| matches!(event, Event::Header(_))),
+        Ok(true)
+    );
     for _ in 0..12 {
         assert!(matches!(next(&mut buffers), Ok(Event::Packet(_))));
     }
     buffers.append(id, &header(&[VIDEO], 640)).unwrap();
-    buffers.append(id, &cluster(VIDEO, 1000, 10, b"new")).unwrap();
-    buffers.append(id, &cluster(VIDEO, 2000, 10, b"new")).unwrap();
+    buffers
+        .append(id, &cluster(VIDEO, 1000, 10, b"new"))
+        .unwrap();
+    buffers
+        .append(id, &cluster(VIDEO, 2000, 10, b"new"))
+        .unwrap();
     let packets = read(&mut buffers);
-    assert_eq!(times(&packets), (12..30).map(|index| index * 100).collect::<Vec<_>>());
+    assert_eq!(
+        times(&packets),
+        (12..30).map(|index| index * 100).collect::<Vec<_>>()
+    );
     let (old, new) = packets.split_at(8);
     assert!(old.iter().all(|packet| packet.data == b"old"));
     assert!(new.iter().all(|packet| packet.data == b"new"));
@@ -198,15 +245,24 @@ fn a_shorter_track_only_counts_until_the_end() {
     let video = buffers.add_source("video/webm").unwrap();
     let sound = buffers.add_source("audio/webm").unwrap();
     buffers.append(video, &header(&[VIDEO], 320)).unwrap();
-    assert!(buffers.take_header().is_none(), "the other one has no header yet");
+    assert!(
+        buffers.take_header().is_none(),
+        "the other one has no header yet"
+    );
     buffers.append(sound, &header(&[SOUND], 0)).unwrap();
     assert_eq!(buffers.take_header().unwrap().tracks.len(), 2);
     assert!(buffers.add_source("video/webm").is_none());
-    buffers.append(video, &cluster(VIDEO, 0, 100, b"a")).unwrap();
+    buffers
+        .append(video, &cluster(VIDEO, 0, 100, b"a"))
+        .unwrap();
     assert_eq!(spans(&buffers.buffered()), []);
     // The other track isn't read far ahead.
     let packets = read(&mut buffers);
-    assert!(packets.len() > 30 && packets.len() < 50, "{}", packets.len());
+    assert!(
+        packets.len() > 30 && packets.len() < 50,
+        "{}",
+        packets.len()
+    );
     buffers.append(sound, &cluster(SOUND, 0, 50, b"b")).unwrap();
     assert_eq!(spans(&buffers.buffered()), [(0, 50)]);
     buffers.set_ended(true);
@@ -215,8 +271,12 @@ fn a_shorter_track_only_counts_until_the_end() {
     // The page adds something after the end.
     buffers.set_ended(false);
     assert_eq!(next(&mut buffers), Ok(Event::More));
-    buffers.append(video, &cluster(VIDEO, 10_000, 10, b"a")).unwrap();
-    buffers.append(sound, &cluster(SOUND, 5000, 60, b"a")).unwrap();
+    buffers
+        .append(video, &cluster(VIDEO, 10_000, 10, b"a"))
+        .unwrap();
+    buffers
+        .append(sound, &cluster(SOUND, 5000, 60, b"a"))
+        .unwrap();
     assert_eq!(read(&mut buffers).len(), 70);
     buffers.remove_source(sound);
     assert!(matches!(next(&mut buffers), Ok(Event::Gone(_))));
@@ -238,7 +298,9 @@ fn an_offset_and_a_window_apply() {
     buffers.set_offset(id, 10.);
     buffers.set_window(id, 10.5..12.5);
     for start in [0, 1000, 2000] {
-        buffers.append(id, &cluster(VIDEO, start, 10, b"a")).unwrap();
+        buffers
+            .append(id, &cluster(VIDEO, start, 10, b"a"))
+            .unwrap();
     }
     // The first cluster has no key inside of the window.
     let buffered = buffers.buffered();
@@ -264,7 +326,9 @@ fn room_is_made_around_the_position() {
     let content = vec![0; 1 << 20];
     for start in 0..14 {
         assert!(buffers.make_room(id, 5.5, 10 << 20));
-        buffers.append(id, &cluster(VIDEO, start * 1000, 10, &content)).unwrap();
+        buffers
+            .append(id, &cluster(VIDEO, start * 1000, 10, &content))
+            .unwrap();
     }
     assert!(buffers.make_room(id, 5.5, 39 << 20));
     assert_eq!(spans(&buffers.buffered()), [(30, 140)]);
@@ -276,12 +340,21 @@ fn room_is_made_around_the_position() {
 fn wrong_data_is_an_error() {
     let buffers = Buffers::default();
     let id = buffers.add_source("video/webm").unwrap();
-    assert!(buffers.append(id, &cluster(VIDEO, 0, 1, b"a")).is_err(), "no header");
+    assert!(
+        buffers.append(id, &cluster(VIDEO, 0, 1, b"a")).is_err(),
+        "no header"
+    );
     let (buffers, id) = video();
-    assert!(buffers.append(id, &header(&[SOUND], 0)).is_err(), "another codec");
+    assert!(
+        buffers.append(id, &header(&[SOUND], 0)).is_err(),
+        "another codec"
+    );
     let (buffers, id) = video();
     buffers.change_kind(id, "video/webm");
-    assert!(buffers.append(id, &cluster(VIDEO, 0, 1, b"a")).is_err(), "still the old header");
+    assert!(
+        buffers.append(id, &cluster(VIDEO, 0, 1, b"a")).is_err(),
+        "still the old header"
+    );
     assert!(buffers.append(id, &[0; 100]).is_err());
     let elsewhere = Buffers::default();
     assert!(elsewhere.append(id, b"").is_err());
@@ -320,7 +393,12 @@ fn odd_data_does_no_harm() {
             buffers.set_sequence(id, random(2) == 0);
             buffers.remove(id, random(3) as f64..3.);
         }
-        let _ = (buffers.buffered(), buffers.ahead(0.), buffers.last_times(), buffers.make_room(id, 1., 1 << 20));
+        let _ = (
+            buffers.buffered(),
+            buffers.ahead(0.),
+            buffers.last_times(),
+            buffers.make_room(id, 1., 1 << 20),
+        );
         assert!(buffers.kept() < 100_000);
         buffers.set_ended(true);
         if buffers.take_header().is_some() {
@@ -363,7 +441,10 @@ fn sound_without_times_follows_itself() {
         let packets = read(&mut buffers);
         assert_eq!(packets.len(), 8, "{kind}");
         for (packet, index) in packets.iter().zip(0..) {
-            assert!((packet.time - index * length).abs() < 1000, "{kind} {packet:?}");
+            assert!(
+                (packet.time - index * length).abs() < 1000,
+                "{kind} {packet:?}"
+            );
         }
         assert!(buffers.append(id, b"something else").is_err());
     }
@@ -376,7 +457,9 @@ fn a_jump_to_any_time_does_no_harm() {
     buffers.append(id, &cluster(VIDEO, 0, 10, b"a")).unwrap();
     buffers.take_header();
     for target in [f64::MAX, f64::INFINITY, -1e300, f64::NAN] {
-        buffers.seek(from_seconds(target), &mut Pieces::default()).unwrap();
+        buffers
+            .seek(from_seconds(target), &mut Pieces::default())
+            .unwrap();
         read(&mut buffers);
     }
 }
@@ -399,6 +482,10 @@ fn many_pictures_after_one_key_are_added_quickly() {
     let data: Vec<_> = (0..60_000).flat_map(block).collect();
     let start = Instant::now();
     buffers.append(id, &data).unwrap();
-    assert!(start.elapsed() < Duration::from_secs(3), "{:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
     assert_eq!(spans(&buffers.buffered()), [(0, 600)]);
 }

@@ -108,7 +108,11 @@ impl State {
                 start += known;
                 continue;
             }
-            let next = self.chunks.range(start..).next().map(|(&next, _)| next - start);
+            let next = self
+                .chunks
+                .range(start..)
+                .next()
+                .map(|(&next, _)| next - start);
             let rest = match next {
                 Some(next) if next < data.len() as u64 => data.split_off(next as usize),
                 _ => vec![],
@@ -116,7 +120,14 @@ impl State {
             self.kept += data.len();
             self.uses += 1;
             let length = data.len() as u64;
-            self.chunks.insert(start, Chunk { data, used: self.uses, was_read: false });
+            self.chunks.insert(
+                start,
+                Chunk {
+                    data,
+                    used: self.uses,
+                    was_read: false,
+                },
+            );
             start += length;
             data = rest;
         }
@@ -133,7 +144,11 @@ impl State {
         if self.can_jump || self.kept <= MOST_KEPT_WHOLE {
             return;
         }
-        let mut read: Vec<_> = self.chunks.iter().filter(|(_, chunk)| chunk.was_read).collect();
+        let mut read: Vec<_> = self
+            .chunks
+            .iter()
+            .filter(|(_, chunk)| chunk.was_read)
+            .collect();
         read.sort_unstable_by_key(|(_, chunk)| chunk.used);
         let mut rest = self.kept;
         let old = read.into_iter().take_while(|(_, chunk)| {
@@ -165,11 +180,17 @@ impl State {
         let mut copy = Vec::with_capacity(length);
         while copy.len() < length {
             let position = start + copy.len() as u64;
-            let Some((&at, _)) = self.chunks.range(..=position).next_back() else { break };
+            let Some((&at, _)) = self.chunks.range(..=position).next_back() else {
+                break;
+            };
             self.uses += 1;
             let uses = self.uses;
-            let Some(chunk) = self.chunks.get_mut(&at) else { break };
-            let Some(data) = chunk.data.get((position - at) as usize..) else { break };
+            let Some(chunk) = self.chunks.get_mut(&at) else {
+                break;
+            };
+            let Some(data) = chunk.data.get((position - at) as usize..) else {
+                break;
+            };
             if data.is_empty() {
                 break;
             }
@@ -184,13 +205,25 @@ impl State {
 
 impl Loading {
     pub fn new(ask: Ask) -> Self {
-        let state = State { is_arriving: true, ..State::default() };
-        let shared = Shared { state: Mutex::new(state), changed: Condvar::new(), ask };
-        Self { shared: Arc::new(shared) }
+        let state = State {
+            is_arriving: true,
+            ..State::default()
+        };
+        let shared = Shared {
+            state: Mutex::new(state),
+            changed: Condvar::new(),
+            ask,
+        };
+        Self {
+            shared: Arc::new(shared),
+        }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.shared.state.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Returns whether there's a use for more.
@@ -263,7 +296,9 @@ impl Loading {
     /// The parts of the file that are there, as shares of its size.
     pub fn loaded(&self) -> Vec<(f64, f64)> {
         let state = self.state();
-        let Some(size) = state.size.filter(|&size| size > 0) else { return vec![] };
+        let Some(size) = state.size.filter(|&size| size > 0) else {
+            return vec![];
+        };
         let mut parts = vec![];
         let mut next = state.chunks.keys().next().copied();
         while let Some(start) = next {
@@ -317,7 +352,10 @@ impl Loading {
     }
 
     fn wait<'a>(&'a self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.shared.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
+        self.shared
+            .changed
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Asks for the file from this place, and waits until that has replaced the last request.
@@ -346,7 +384,7 @@ impl Loading {
         loop {
             match receiver.try_recv_timeout(Duration::from_secs(1)) {
                 Ok(answer) => return Ok(answer),
-                Err(generic_channel::TryReceiveError::Empty) if !self.state().is_closed => {},
+                Err(generic_channel::TryReceiveError::Empty) if !self.state().is_closed => {}
                 Err(_) => return Err(Stop::Interrupted),
             }
         }

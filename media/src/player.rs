@@ -83,7 +83,10 @@ impl Line {
     }
 
     fn clear(&mut self) {
-        *self = Self { exists: self.exists, ..Self::default() };
+        *self = Self {
+            exists: self.exists,
+            ..Self::default()
+        };
     }
 }
 
@@ -170,13 +173,19 @@ impl State {
             self.position + (passed.as_nanos() as f64 * self.speed) as Time
         } else {
             let played = voice.played();
-            while self.marks.get(1).is_some_and(|&(first, ..)| first <= played) {
+            while self
+                .marks
+                .get(1)
+                .is_some_and(|&(first, ..)| first <= played)
+            {
                 self.marks.pop_front();
             }
-            self.marks.front().map_or(self.position, |&(first, time, speed)| {
-                let samples = played.saturating_sub(first) as f64;
-                time + (samples / f64::from(voice.rate()) * speed * SECOND as f64) as Time
-            })
+            self.marks
+                .front()
+                .map_or(self.position, |&(first, time, speed)| {
+                    let samples = played.saturating_sub(first) as f64;
+                    time + (samples / f64::from(voice.rate()) * speed * SECOND as f64) as Time
+                })
         };
         // The speakers only say from time to time how far they are.
         self.position = self.position.max(now);
@@ -184,7 +193,9 @@ impl State {
     }
 
     fn lines(&self) -> impl Iterator<Item = &Line> {
-        [&self.video, &self.sound].into_iter().filter(|line| line.exists)
+        [&self.video, &self.sound]
+            .into_iter()
+            .filter(|line| line.exists)
     }
 
     /// The reader can wait.
@@ -192,7 +203,9 @@ impl State {
         let bytes: usize = self.lines().map(|line| line.bytes).sum();
         let is_filled = |line: &Line| line.is_over() || !line.packets.is_empty();
         self.is_read
-            || self.lines().all(|line| line.is_over() || line.length() >= AHEAD)
+            || self
+                .lines()
+                .all(|line| line.is_over() || line.length() >= AHEAD)
             || (bytes >= MOST_BYTES_AHEAD && self.lines().all(is_filled))
             || bytes >= MOST_BYTES
     }
@@ -200,7 +213,9 @@ impl State {
     /// Nothing more comes for a track that has no packets left, or not for long.
     fn has_ended(&self) -> bool {
         self.is_read
-            || self.lines().any(|line| line.length() >= LONG || line.bytes >= MOST_BYTES)
+            || self
+                .lines()
+                .any(|line| line.length() >= LONG || line.bytes >= MOST_BYTES)
     }
 
     fn is_filled(&self, voice: &dyn Voice, is_from_page: bool) -> bool {
@@ -215,7 +230,9 @@ impl State {
             && (self.phase == Phase::Filling
                 || is_from_page
                 || self.has_enough()
-                || self.lines().all(|line| line.is_over() || line.length() >= AFTER_STALL))
+                || self
+                    .lines()
+                    .all(|line| line.is_over() || line.length() >= AFTER_STALL))
     }
 
     /// Playing can't go on, because the file isn't loaded fast enough.
@@ -225,8 +242,8 @@ impl State {
         }
         let is_empty = |line: &Line| line.exists && line.packets.is_empty() && !line.is_done;
         let lacks_pictures = is_empty(&self.video) && self.pictures.is_empty();
-        let lacks_sound = is_empty(&self.sound)
-            && voice.played() + u64::from(voice.rate()) / 50 >= self.pushed;
+        let lacks_sound =
+            is_empty(&self.sound) && voice.played() + u64::from(voice.rate()) / 50 >= self.pushed;
         lacks_pictures || lacks_sound
     }
 }
@@ -237,15 +254,16 @@ impl Shared {
     }
 
     fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        self.changed.wait(state).unwrap_or_else(PoisonError::into_inner)
+        self.changed
+            .wait(state)
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn wait_for<'a>(
-        &self,
-        state: MutexGuard<'a, State>,
-        time: Duration,
-    ) -> MutexGuard<'a, State> {
-        self.changed.wait_timeout(state, time).unwrap_or_else(PoisonError::into_inner).0
+    fn wait_for<'a>(&self, state: MutexGuard<'a, State>, time: Duration) -> MutexGuard<'a, State> {
+        self.changed
+            .wait_timeout(state, time)
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
     }
 
     fn send(&self, event: PlayerEvent) {
@@ -262,7 +280,8 @@ impl Shared {
         action(&mut state);
         self.voice.play(state.is_running());
         let is_silent = state.is_muted || state.is_silenced;
-        self.voice.set_volume(if is_silent { 0. } else { state.volume as f32 });
+        self.voice
+            .set_volume(if is_silent { 0. } else { state.volume as f32 });
         drop(state);
         self.changed.notify_all();
     }
@@ -271,7 +290,7 @@ impl Shared {
         self.go_to(|state| {
             state.reports_jump = true;
             match state.phase {
-                Phase::Filling => {},
+                Phase::Filling => {}
                 Phase::Ended => state.before = None,
                 _ => state.before = Some(state.position),
             }
@@ -286,7 +305,9 @@ impl Shared {
                 state.duration = buffers.end();
             }
             // The last picture ends a bit before the end.
-            let last = state.duration.map_or(target, |duration| duration - SECOND / 20);
+            let last = state
+                .duration
+                .map_or(target, |duration| duration - SECOND / 20);
             state.jump += 1;
             state.target = target.min(last).max(0);
             state.position = state.target;
@@ -313,7 +334,10 @@ impl Shared {
 
     fn read_all(self: &Arc<Self>) -> Result<(), &'static str> {
         let mut loading = self.loading.clone();
-        let mut demuxer = self.buffers.clone().map(|buffers| Box::new(buffers) as Box<dyn Demuxer>);
+        let mut demuxer = self
+            .buffers
+            .clone()
+            .map(|buffers| Box::new(buffers) as Box<dyn Demuxer>);
         let mut ids = None;
         let mut done_jump = 0;
         loop {
@@ -353,11 +377,11 @@ impl Shared {
                 }
             }
             match step {
-                Ok(Event::Header(_)) if ids.is_some() => {},
+                Ok(Event::Header(_)) if ids.is_some() => {}
                 Ok(Event::Header(header)) => {
                     let Some(demuxer) = &demuxer else { continue };
                     ids = Some(self.start(&header, &**demuxer)?);
-                },
+                }
                 Ok(Event::Packet(packet)) => {
                     let Some((video, sound)) = ids else { continue };
                     state = self.state();
@@ -377,7 +401,7 @@ impl Shared {
                     line.packets.push_back(packet);
                     drop(state);
                     self.changed.notify_all();
-                },
+                }
                 Ok(Event::Gone(id)) => {
                     let Some((video, sound)) = ids else { continue };
                     self.change(|state| {
@@ -387,7 +411,7 @@ impl Shared {
                             state.sound = Line::default();
                         }
                     });
-                },
+                }
                 Ok(Event::More) => self.change(|state| {
                     state.duration = None;
                     state.is_read = false;
@@ -397,20 +421,29 @@ impl Shared {
                         state.phase = Phase::Stalled;
                     }
                 }),
-                Ok(Event::Nothing | Event::Unknown | Event::Segment) | Err(Stop::Interrupted) => {},
+                Ok(Event::Nothing | Event::Unknown | Event::Segment) | Err(Stop::Interrupted) => {}
                 Err(Stop::Broken(message)) if ids.is_none() => return Err(message),
                 Err(Stop::TooShort | Stop::NeedMore) | Ok(Event::End) if ids.is_none() => {
                     return Err("the file ends too early");
-                },
+                }
                 Err(Stop::LetGo) => {
                     let mut state = self.state();
                     if state.jump != jump {
                         continue;
                     }
-                    let before = state.before.take().ok_or("this part can't be loaded again")?;
+                    let before = state
+                        .before
+                        .take()
+                        .ok_or("this part can't be loaded again")?;
                     drop(state);
-                    self.go_to(|state| if state.jump == jump { before } else { state.target });
-                },
+                    self.go_to(|state| {
+                        if state.jump == jump {
+                            before
+                        } else {
+                            state.target
+                        }
+                    });
+                }
                 // What came before a broken part still gets played.
                 Ok(Event::End) | Err(_) => {
                     done_jump = jump;
@@ -423,7 +456,7 @@ impl Shared {
                     }
                     drop(state);
                     self.changed.notify_all();
-                },
+                }
             }
         }
     }
@@ -435,9 +468,11 @@ impl Shared {
         demuxer: &dyn Demuxer,
     ) -> Result<(Option<u32>, Option<u32>), &'static str> {
         const NO_THREAD: &str = "there can't be more threads";
-        let video = header.tracks.iter().filter(|_| self.renderer.is_some()).find_map(|track| {
-            Some((track, pictures::decoder(track)?))
-        });
+        let video = header
+            .tracks
+            .iter()
+            .filter(|_| self.renderer.is_some())
+            .find_map(|track| Some((track, pictures::decoder(track)?)));
         let sound = header
             .tracks
             .iter()
@@ -453,7 +488,9 @@ impl Shared {
         drop(state);
         let name = |is_there: bool, name: &str| is_there.then(|| name.to_owned());
         self.send(PlayerEvent::MetadataUpdated(Metadata {
-            duration: header.duration.map(|time| Duration::from_nanos(time.unsigned_abs())),
+            duration: header
+                .duration
+                .map(|time| Duration::from_nanos(time.unsigned_abs())),
             width: video.as_ref().map_or(0, |(track, _)| track.width),
             height: video.as_ref().map_or(0, |(track, _)| track.height),
             format: String::new(),
@@ -463,7 +500,10 @@ impl Shared {
             is_live: false,
             title: None,
         }));
-        let ids = (video.as_ref().map(|(track, _)| track.id), sound.as_ref().map(|(track, _)| track.id));
+        let ids = (
+            video.as_ref().map(|(track, _)| track.id),
+            sound.as_ref().map(|(track, _)| track.id),
+        );
         if let Some((track, decoder)) = video {
             let (shared, track) = (self.clone(), track.clone());
             spawn(move || shared.draw(decoder, track)).ok_or(NO_THREAD)?;
@@ -479,7 +519,13 @@ impl Shared {
 
     fn draw(&self, mut decoder: Box<dyn pictures::Decoder>, mut track: Track) {
         let mut jump = 0;
-        let mut drawing = Drawing { shared: self, jump, target: 0, gap: 0, last: None };
+        let mut drawing = Drawing {
+            shared: self,
+            jump,
+            target: 0,
+            gap: 0,
+            last: None,
+        };
         let (mut broken, mut has_worked) = (0, false);
         loop {
             let mut state = self.state();
@@ -488,7 +534,13 @@ impl Shared {
             }
             if state.jump != jump {
                 jump = state.jump;
-                drawing = Drawing { shared: self, jump, target: state.target, gap: 0, last: None };
+                drawing = Drawing {
+                    shared: self,
+                    jump,
+                    target: state.target,
+                    gap: 0,
+                    last: None,
+                };
                 drop(state);
                 decoder.reset();
                 continue;
@@ -499,7 +551,11 @@ impl Shared {
             }
             // If this computer is too slow, go on at the next picture that needs none before it.
             let now = state.now(&self.voice);
-            if state.video.packets.front().is_some_and(|packet| packet.time < now - SECOND / 2)
+            if state
+                .video
+                .packets
+                .front()
+                .is_some_and(|packet| packet.time < now - SECOND / 2)
                 && state.phase == Phase::Running
                 && let Some(key) = state
                     .video
@@ -617,7 +673,9 @@ impl Shared {
                 decoded = vec![[0.; 2]; samples(SECOND)];
                 end += SECOND;
             } else {
-                let Some(packet) = state.sound.pop() else { continue };
+                let Some(packet) = state.sound.pop() else {
+                    continue;
+                };
                 drop(state);
                 self.changed.notify_all();
                 if let Some(new) = packet.setup.as_deref()
@@ -629,7 +687,9 @@ impl Shared {
                     decoder = new_decoder;
                     track = new.clone();
                 }
-                let Some(sound) = decoder.decode(&packet.data) else { continue };
+                let Some(sound) = decoder.decode(&packet.data) else {
+                    continue;
+                };
                 decoded = converter.convert(&sound);
                 let length = (decoded.len() as f64 / f64::from(rate) * SECOND as f64) as Time;
                 // Keeps the sound with the pictures, but small differences are only rounding.
@@ -707,7 +767,11 @@ impl Shared {
                 }
             }
             let now = state.now(&self.voice);
-            while state.pictures.front().is_some_and(|picture| picture.time <= now) {
+            while state
+                .pictures
+                .front()
+                .is_some_and(|picture| picture.time <= now)
+            {
                 if mem::replace(&mut picture, state.pictures.pop_front()).is_some() {
                     self.counts.leave_out(1);
                 }
@@ -870,7 +934,10 @@ pub fn suspend_all(page: ClientContextId, is_suspended: bool) {
 pub fn connect(id: usize, wire: Wire) {
     let players = players().clone();
     let player = players.iter().filter_map(|(_, player)| player.upgrade());
-    if let Some(player) = player.into_iter().find(|player| Arc::as_ptr(player).addr() == id) {
+    if let Some(player) = player
+        .into_iter()
+        .find(|player| Arc::as_ptr(player).addr() == id)
+    {
         // What waits at the speakers has to be made again, for the other end.
         player.go_to(|state| {
             player.voice.change(Box::new(wire.take_over()));
@@ -895,7 +962,7 @@ impl Player {
                 Need::Data => PlayerEvent::NeedData,
                 Need::From(position, lock_channel) => {
                     PlayerEvent::SeekData(position, SeekLock { lock_channel })
-                },
+                }
             });
         }));
         let state = State {
@@ -985,7 +1052,11 @@ impl MallocSizeOf for Player {
     fn size_of(&self, _: &mut MallocSizeOfOps) -> usize {
         let state = self.0.state();
         let packets: usize = state.lines().map(|line| line.bytes).sum();
-        let pictures: usize = state.pictures.iter().map(|picture| picture.pixels.len()).sum();
+        let pictures: usize = state
+            .pictures
+            .iter()
+            .map(|picture| picture.pixels.len())
+            .sum();
         let buffers = self.0.buffers.as_ref().map_or(0, Buffers::kept);
         packets + pictures + self.0.loading.kept() + buffers
     }
@@ -1082,7 +1153,8 @@ impl servo_media::player::Player for Player {
 
     fn set_playback_rate(&self, speed: f64) -> Result<(), PlayerError> {
         // Like other browsers. Playing backwards isn't supported.
-        self.0.change(|state| state.speed = speed.clamp(1. / 16., 16.));
+        self.0
+            .change(|state| state.speed = speed.clamp(1. / 16., 16.));
         Ok(())
     }
 
@@ -1092,7 +1164,11 @@ impl servo_media::player::Player for Player {
 
     fn push_data(&self, data: Vec<u8>) -> Result<(), PlayerError> {
         // Otherwise the page's code stops the request.
-        if self.0.loading.push(data) { Ok(()) } else { Err(PlayerError::EnoughData) }
+        if self.0.loading.push(data) {
+            Ok(())
+        } else {
+            Err(PlayerError::EnoughData)
+        }
     }
 
     fn end_of_stream(&self) -> Result<(), PlayerError> {
@@ -1104,9 +1180,14 @@ impl servo_media::player::Player for Player {
         if let Some(buffers) = &self.0.buffers {
             return buffers.buffered();
         }
-        let Some(duration) = self.0.state().duration.map(seconds) else { return vec![] };
+        let Some(duration) = self.0.state().duration.map(seconds) else {
+            return vec![];
+        };
         let parts = self.0.loading.loaded();
-        parts.into_iter().map(|(start, end)| start * duration..end * duration).collect()
+        parts
+            .into_iter()
+            .map(|(start, end)| start * duration..end * duration)
+            .collect()
     }
 
     fn set_stream(&self, _: &MediaStreamId, _: bool) -> Result<(), PlayerError> {

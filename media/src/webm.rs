@@ -45,8 +45,17 @@ const CUE_TRACK_POSITIONS: u32 = 0xB7;
 const CUE_CLUSTER_POSITION: u32 = 0xF1;
 /// Tags, chapters, attachments, padding, checksums, and in clusters the silent tracks, the position,
 /// the size of the last cluster and encrypted blocks.
-const PASSED: [u32; 9] =
-    [0x1254_C367, 0x1043_A770, 0x1941_A469, 0xEC, 0xBF, 0x5854, 0xA7, 0xAB, 0xAF];
+const PASSED: [u32; 9] = [
+    0x1254_C367,
+    0x1043_A770,
+    0x1941_A469,
+    0xEC,
+    0xBF,
+    0x5854,
+    0xA7,
+    0xAB,
+    0xAF,
+];
 
 /// In bytes. Nothing that is read as a whole gets near this in real files.
 const LARGEST: u64 = 64 << 20;
@@ -84,7 +93,10 @@ struct Element {
 
 impl Webm {
     pub fn new() -> Self {
-        Self { scale: 1_000_000, ..Self::default() }
+        Self {
+            scale: 1_000_000,
+            ..Self::default()
+        }
     }
 
     fn element(&self, input: &mut dyn Input) -> Step<Option<Element>> {
@@ -100,7 +112,7 @@ impl Webm {
             Err(Stop::Broken(CUT)) if data.len() < 12 => {
                 input.read(self.position, data.len() + 1)?;
                 return self.element(input);
-            },
+            }
             Err(stop) => return Err(stop),
         };
         let start = self.position + (data.len() - rest.len()) as u64;
@@ -123,9 +135,9 @@ impl Webm {
             match child? {
                 (TIMESTAMP_SCALE, value) => {
                     self.scale = i64::try_from(unsigned(value)).unwrap_or(0).max(1);
-                },
+                }
                 (DURATION, value) => ticks = Some(float(value)),
-                _ => {},
+                _ => {}
             }
         }
         self.duration = ticks
@@ -151,7 +163,7 @@ impl Webm {
                 (TRACK_NUMBER, value) => {
                     track.id = u32::try_from(unsigned(value))
                         .map_err(|_| Stop::Broken("a track has a very large number"))?;
-                },
+                }
                 (CODEC_ID, value) => {
                     codec = match value.split(|&byte| byte == 0).next().unwrap_or(&[]) {
                         b"V_VP8" => Some(Codec::Vp8),
@@ -165,13 +177,13 @@ impl Webm {
                         id if id.starts_with(b"A_AAC") => Some(Codec::Aac),
                         _ => None,
                     }
-                },
+                }
                 (CODEC_PRIVATE, value) => track.setup = value.to_vec(),
                 (DEFAULT_DURATION, value) => {
                     frame_duration = i64::try_from(unsigned(value))
                         .ok()
                         .filter(|&duration| duration > 0 && duration < 10 * SECOND);
-                },
+                }
                 // Packed or encrypted.
                 (CONTENT_ENCODINGS, _) => return Ok(None),
                 (VIDEO, value) => {
@@ -179,10 +191,10 @@ impl Webm {
                         match child? {
                             (PIXEL_WIDTH, value) => track.width = small(value),
                             (PIXEL_HEIGHT, value) => track.height = small(value),
-                            _ => {},
+                            _ => {}
                         }
                     }
-                },
+                }
                 (AUDIO, value) => {
                     track.rate = 8000;
                     track.channels = 1;
@@ -190,11 +202,11 @@ impl Webm {
                         match child? {
                             (SAMPLING_FREQUENCY, value) => track.rate = float(value) as u32,
                             (CHANNELS, value) => track.channels = small(value),
-                            _ => {},
+                            _ => {}
                         }
                     }
-                },
-                _ => {},
+                }
+                _ => {}
             }
         }
         let Some(codec) = codec else { return Ok(None) };
@@ -232,7 +244,7 @@ impl Webm {
                 match child? {
                     (SEEK_ID, value) => id = unsigned(value),
                     (SEEK_POSITION, value) => position = unsigned(value),
-                    _ => {},
+                    _ => {}
                 }
             }
             if id == u64::from(CUES) {
@@ -256,8 +268,8 @@ impl Webm {
                                 position = self.segment.checked_add(unsigned(value));
                             }
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
             if let Some(position) = position
@@ -285,12 +297,16 @@ impl Webm {
         let Some((&[high, low, flags], data)) = rest.split_first_chunk() else {
             return Err(Stop::Broken(CUT));
         };
-        let Some((track, frame_duration)) =
-            self.tracks.iter().find(|(track, _)| u64::from(track.id) == number)
+        let Some((track, frame_duration)) = self
+            .tracks
+            .iter()
+            .find(|(track, _)| u64::from(track.id) == number)
         else {
             return Ok(Event::Nothing);
         };
-        let ticks = self.cluster_time.saturating_add(i16::from_be_bytes([high, low]).into());
+        let ticks = self
+            .cluster_time
+            .saturating_add(i16::from_be_bytes([high, low]).into());
         let start = self.time(ticks);
         let frames = laced(data, (flags >> 1) & 3)?;
         let duration = duration
@@ -298,7 +314,11 @@ impl Webm {
             .or(*frame_duration);
         let is_key = is_key.unwrap_or(flags & 0x80 != 0) || !track.codec.is_video();
         for (index, data) in frames.into_iter().enumerate() {
-            let time = start + duration.unwrap_or(0).saturating_mul(index as i64).min(LONGEST);
+            let time = start
+                + duration
+                    .unwrap_or(0)
+                    .saturating_mul(index as i64)
+                    .min(LONGEST);
             self.waiting.push_back(Packet {
                 track: track.id,
                 time,
@@ -309,7 +329,10 @@ impl Webm {
                 setup: None,
             });
         }
-        Ok(self.waiting.pop_front().map_or(Event::Nothing, Event::Packet))
+        Ok(self
+            .waiting
+            .pop_front()
+            .map_or(Event::Nothing, Event::Packet))
     }
 
     fn block_group(&mut self, content: &[u8]) -> Step<Event> {
@@ -319,7 +342,7 @@ impl Webm {
                 (BLOCK, value) => block = Some(value),
                 (BLOCK_DURATION, value) => duration = i64::try_from(unsigned(value)).ok(),
                 (REFERENCE_BLOCK, _) => is_key = false,
-                _ => {},
+                _ => {}
             }
         }
         match block {
@@ -351,20 +374,24 @@ impl Demuxer for Webm {
         if let Some(packet) = self.waiting.pop_front() {
             return Ok(Event::Packet(packet));
         }
-        let Some(element) = self.element(input)? else { return Ok(Event::End) };
-        let mut end = element.size.and_then(|size| element.start.checked_add(size));
+        let Some(element) = self.element(input)? else {
+            return Ok(Event::End);
+        };
+        let mut end = element
+            .size
+            .and_then(|size| element.start.checked_add(size));
         let mut event = Event::Nothing;
         match element.id {
             SEGMENT => {
                 self.segment = element.start;
                 end = Some(element.start);
-            },
+            }
             CLUSTER => {
                 self.cluster_time = 0;
                 self.cluster_end = end.unwrap_or(u64::MAX);
                 end = Some(element.start);
                 event = Event::Segment;
-            },
+            }
             INFO => self.info(&self.content(&element, input)?)?,
             TRACKS => event = self.header(&self.content(&element, input)?)?,
             SEEK_HEAD => self.seek_head(&self.content(&element, input)?)?,
@@ -379,7 +406,7 @@ impl Demuxer for Webm {
                 {
                     self.places.push(place);
                 }
-            },
+            }
             SIMPLE_BLOCK => event = self.block(&self.content(&element, input)?, None, None)?,
             BLOCK_GROUP => event = self.block_group(&self.content(&element, input)?)?,
             EBML => {
@@ -387,8 +414,8 @@ impl Demuxer for Webm {
                 self.places.clear();
                 self.has_cues = false;
                 self.cluster_end = 0;
-            },
-            id if PASSED.contains(&id) => {},
+            }
+            id if PASSED.contains(&id) => {}
             _ => event = Event::Unknown,
         }
         self.position = end.ok_or(Stop::Broken("an element without a size"))?;
@@ -405,7 +432,7 @@ impl Demuxer for Webm {
                 Some(element) if element.id == CUES => {
                     let content = self.content(&element, input)?;
                     self.read_cues(&content)
-                },
+                }
                 _ => Ok(()),
             });
             self.position = before;
@@ -416,7 +443,11 @@ impl Demuxer for Webm {
             self.cues = None;
         }
         let place = self.places.partition_point(|(place, _)| *place <= time);
-        self.position = match place.checked_sub(1).or(Some(0)).and_then(|at| self.places.get(at)) {
+        self.position = match place
+            .checked_sub(1)
+            .or(Some(0))
+            .and_then(|at| self.places.get(at))
+        {
             Some((_, position)) => *position,
             None => self.segment,
         };
@@ -448,7 +479,10 @@ fn size(data: &mut &[u8]) -> Step<Option<u64>> {
     let (number, rest) = data.split_at_checked(length).ok_or(Stop::Broken(CUT))?;
     *data = rest;
     let largest = (1 << (7 * length)) - 1;
-    let number = number.iter().fold(0, |number, &byte| (number << 8) | u64::from(byte)) & largest;
+    let number = number
+        .iter()
+        .fold(0, |number, &byte| (number << 8) | u64::from(byte))
+        & largest;
     Ok((number != largest).then_some(number))
 }
 
@@ -479,7 +513,9 @@ impl<'a> Iterator for Children<'a> {
 }
 
 fn unsigned(value: &[u8]) -> u64 {
-    value.iter().fold(0, |number, &byte| (number << 8) | u64::from(byte))
+    value
+        .iter()
+        .fold(0, |number, &byte| (number << 8) | u64::from(byte))
 }
 
 fn small(value: &[u8]) -> u32 {
@@ -517,7 +553,7 @@ fn laced(data: &[u8], lacing: u8) -> Step<Vec<&[u8]>> {
                 }
                 sizes.push(size);
             }
-        },
+        }
         // EBML: the first size, and then the differences.
         3 => {
             let mut last = 0_i64;
@@ -527,11 +563,15 @@ fn laced(data: &[u8], lacing: u8) -> Step<Vec<&[u8]>> {
                 let middle = (1 << (7 * (before - rest.len()) - 1)) - 1;
                 // Neither of these two is negative, so only the sum can be too large.
                 let change = number - middle;
-                last = if index == 1 { Some(number) } else { last.checked_add(change) }
-                    .ok_or(Stop::Broken(CUT))?;
+                last = if index == 1 {
+                    Some(number)
+                } else {
+                    last.checked_add(change)
+                }
+                .ok_or(Stop::Broken(CUT))?;
                 sizes.push(usize::try_from(last).map_err(|_| Stop::Broken(CUT))?);
             }
-        },
+        }
         _ => sizes = vec![rest.len() / count; count - 1],
     }
     let mut frames = Vec::with_capacity(count);
@@ -561,7 +601,9 @@ fn vorbis_headers(setup: &[u8]) -> Option<Vec<u8>> {
         }
         sizes.push(size);
     }
-    let [first, second] = sizes[..] else { return None };
+    let [first, second] = sizes[..] else {
+        return None;
+    };
     let (first, rest) = rest.split_at_checked(first)?;
     let (_, third) = rest.split_at_checked(second)?;
     Some([first, third].concat())

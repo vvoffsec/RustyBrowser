@@ -36,18 +36,30 @@ fn loudness(samples: &[f32]) -> f32 {
 
 /// How often a tone goes up through the middle in a second.
 fn pitch(samples: &[f32], rate: f32) -> f32 {
-    let ups = samples.windows(2).filter(|pair| pair[0] < 0. && pair[1] >= 0.).count();
+    let ups = samples
+        .windows(2)
+        .filter(|pair| pair[0] < 0. && pair[1] >= 0.)
+        .count();
     ups as f32 * rate / samples.len() as f32
 }
 
 #[test]
 fn channels_stay_apart_at_any_rate() {
     for channels in [1, 2, 3, 6, 8] {
-        for (from, to) in [(48_000, 48_000), (44_100, 48_000), (8_000, 96_000), (96_000, 22_050)] {
+        for (from, to) in [
+            (48_000, 48_000),
+            (44_100, 48_000),
+            (8_000, 96_000),
+            (96_000, 22_050),
+        ] {
             let decoded = decode(wave(channels, from, from), to).unwrap();
             assert_eq!(decoded.len(), usize::from(channels));
             for (index, samples) in decoded.iter().enumerate() {
-                assert_eq!(samples.len(), to as usize, "{channels} channels, {from} to {to}");
+                assert_eq!(
+                    samples.len(),
+                    to as usize,
+                    "{channels} channels, {from} to {to}"
+                );
                 let expected = (index + 1) as f32 / f32::from(channels) * 0.69;
                 assert!((loudness(samples) - expected).abs() < 0.01);
                 assert!((pitch(samples, to as f32) - 440.).abs() < 2.);
@@ -59,7 +71,10 @@ fn channels_stay_apart_at_any_rate() {
 /// Otherwise there would be a gap each time that music starts again.
 #[test]
 fn nothing_is_added_to_the_ends() {
-    let mut files = vec![include_bytes!("sound.ogg").to_vec(), include_bytes!("sound.mp3").to_vec()];
+    let mut files = vec![
+        include_bytes!("sound.ogg").to_vec(),
+        include_bytes!("sound.mp3").to_vec(),
+    ];
     // The others need the decoder process for it.
     if cfg!(target_os = "linux") {
         files.push(include_bytes!("sound.m4a").to_vec());
@@ -67,7 +82,11 @@ fn nothing_is_added_to_the_ends() {
     for file in files {
         let decoded = decode(file, 48_000).unwrap();
         assert_eq!(decoded.len(), 1);
-        assert!(decoded[0].len().abs_diff(24_000) <= 1, "{} samples", decoded[0].len());
+        assert!(
+            decoded[0].len().abs_diff(24_000) <= 1,
+            "{} samples",
+            decoded[0].len()
+        );
         assert!((pitch(&decoded[0], 48_000.) - 440.).abs() < 4.);
         assert!(loudness(&decoded[0][..480]) > 0.05);
         assert!(loudness(&decoded[0][23_520..]) > 0.05);
@@ -79,10 +98,18 @@ fn broken_files_do_no_harm() {
     let file = wave(2, 48_000, 4800);
     for size in 0..60 {
         // An empty sound isn't one either.
-        assert!(matches!(decode(file[..size.min(44)].to_vec(), 48_000), Err(Stop::Broken(_) | Stop::TooShort)));
+        assert!(matches!(
+            decode(file[..size.min(44)].to_vec(), 48_000),
+            Err(Stop::Broken(_) | Stop::TooShort)
+        ));
     }
     assert_eq!(decode(file[..2444].to_vec(), 48_000).unwrap()[0].len(), 600);
-    for file in [&include_bytes!("sound.ogg")[..], include_bytes!("sound.mp3"), include_bytes!("sound.m4a"), &file[..500]] {
+    for file in [
+        &include_bytes!("sound.ogg")[..],
+        include_bytes!("sound.mp3"),
+        include_bytes!("sound.m4a"),
+        &file[..500],
+    ] {
         for at in (0..file.len()).step_by(31) {
             let mut broken = file.to_vec();
             broken[at] ^= 0xFF;
@@ -93,7 +120,11 @@ fn broken_files_do_no_harm() {
 
 fn pull(wire: &Wire) -> f32 {
     let block = wire.pull();
-    if block.is_empty() { 0. } else { block.data_chan_frame(0, 1) }
+    if block.is_empty() {
+        0.
+    } else {
+        block.data_chan_frame(0, 1)
+    }
 }
 
 fn playing(count: usize) -> Wire {

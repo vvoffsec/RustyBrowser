@@ -104,12 +104,22 @@ impl Mp4 {
             Some(size) => Some(self.position.checked_add(size).ok_or(Stop::TooShort)?),
             None => None,
         };
-        Ok(Some(Atom { kind, start: self.position + header, end }))
+        Ok(Some(Atom {
+            kind,
+            start: self.position + header,
+            end,
+        }))
     }
 
     fn content(atom: &Atom, input: &mut dyn Input) -> Step<Vec<u8>> {
-        let size = atom.end.map(|end| end - atom.start).filter(|&size| size <= LARGEST);
-        input.read(atom.start, size.ok_or(Stop::Broken("a box is too large"))? as usize)
+        let size = atom
+            .end
+            .map(|end| end - atom.start)
+            .filter(|&size| size <= LARGEST);
+        input.read(
+            atom.start,
+            size.ok_or(Stop::Broken("a box is too large"))? as usize,
+        )
     }
 
     fn header(&mut self, content: &[u8]) -> Step<Event> {
@@ -130,34 +140,45 @@ impl Mp4 {
                         let ticks = i64::try_from(ticks).unwrap_or(i64::MAX);
                         duration = duration.max(from_ticks(ticks, movie_ticks_per_second));
                     }
-                },
+                }
                 b"trak" if self.tracks.len() < MOST_TRACKS => {
                     let most = MOST_SAMPLES - self.count_samples();
                     if let Some(track) = track(content, movie_ticks_per_second, most)? {
                         self.tracks.push(track);
                     }
-                },
+                }
                 b"mvex" => self.is_fragmented = true,
-                _ => {},
+                _ => {}
             }
         }
         // The defaults can come before the tracks.
         for child in Atoms(content) {
-            let (b"mvex", content) = as_pair(&child?) else { continue };
+            let (b"mvex", content) = as_pair(&child?) else {
+                continue;
+            };
             for child in Atoms(content) {
-                let (b"trex", content) = as_pair(&child?) else { continue };
+                let (b"trex", content) = as_pair(&child?) else {
+                    continue;
+                };
                 let (_, mut fields) = versioned(content)?;
                 let id = fields.u32()?;
                 fields.u32()?;
-                let defaults =
-                    Defaults { duration: fields.u32()?, size: fields.u32()?, flags: fields.u32()? };
+                let defaults = Defaults {
+                    duration: fields.u32()?,
+                    size: fields.u32()?,
+                    flags: fields.u32()?,
+                };
                 if let Some(track) = self.tracks.iter_mut().find(|track| track.track.id == id) {
                     track.defaults = defaults;
                 }
             }
         }
         Ok(Event::Header(Header {
-            tracks: self.tracks.iter().map(|track| track.track.clone()).collect(),
+            tracks: self
+                .tracks
+                .iter()
+                .map(|track| track.track.clone())
+                .collect(),
             duration: (duration > 0).then_some(duration),
         }))
     }
@@ -172,7 +193,9 @@ impl Mp4 {
         // Whether the first picture is a key. If there's none, only sound starts anywhere.
         let mut is_key = None;
         for child in Atoms(content) {
-            let (b"traf", content) = as_pair(&child?) else { continue };
+            let (b"traf", content) = as_pair(&child?) else {
+                continue;
+            };
             let mut current = None;
             let mut defaults = Defaults::default();
             let mut base = start;
@@ -205,14 +228,14 @@ impl Mp4 {
                         if flags & 0x20 != 0 {
                             defaults.flags = fields.u32()?;
                         }
-                    },
+                    }
                     b"tfdt" => {
                         let (is_long, mut fields) = versioned(content)?;
                         let time = fields.u32_or_u64(is_long)?;
                         if let Some(track) = current {
                             self.tracks[track].end = i64::try_from(time).unwrap_or(i64::MAX);
                         }
-                    },
+                    }
                     b"trun" => {
                         let Some(track) = current else { continue };
                         let most = MOST_SAMPLES - self.count_samples();
@@ -223,8 +246,8 @@ impl Mp4 {
                         if track.track.codec.is_video() && is_key.is_none() {
                             is_key = track.samples.get(first).map(|sample| sample.is_key);
                         }
-                    },
-                    _ => {},
+                    }
+                    _ => {}
                 }
             }
         }
@@ -263,7 +286,8 @@ impl Mp4 {
         // Some files don't say it for any of them.
         let says_keys = places.iter().any(|(is_key, _)| *is_key);
         places.retain(|(is_key, _)| *is_key || !says_keys);
-        self.places.extend(places.into_iter().map(|(_, place)| place));
+        self.places
+            .extend(places.into_iter().map(|(_, place)| place));
         self.places.sort_unstable();
         self.places.dedup();
         self.places.truncate(MOST_PLACES);
@@ -275,25 +299,31 @@ impl Mp4 {
     fn upcoming(&self) -> Option<usize> {
         let upcoming = |index: &usize| {
             let track = &self.tracks[*index];
-            track.upcoming().map(|sample| (track.time(sample.decode_time), sample.position))
+            track
+                .upcoming()
+                .map(|sample| (track.time(sample.decode_time), sample.position))
         };
-        (0..self.tracks.len()).filter(|index| upcoming(index).is_some()).reduce(|best, index| {
-            let (Some(first), Some(second)) = (upcoming(&best), upcoming(&index)) else {
-                return best;
-            };
-            let is_better = if first.0.abs_diff(second.0) < SECOND as u64 {
-                second.1 < first.1
-            } else {
-                second.0 < first.0
-            };
-            if is_better { index } else { best }
-        })
+        (0..self.tracks.len())
+            .filter(|index| upcoming(index).is_some())
+            .reduce(|best, index| {
+                let (Some(first), Some(second)) = (upcoming(&best), upcoming(&index)) else {
+                    return best;
+                };
+                let is_better = if first.0.abs_diff(second.0) < SECOND as u64 {
+                    second.1 < first.1
+                } else {
+                    second.0 < first.0
+                };
+                if is_better { index } else { best }
+            })
     }
 
     /// Nothing before this is needed any more, except to seek.
     pub fn position(&self) -> u64 {
         let samples = self.tracks.iter().filter_map(Mp4Track::upcoming);
-        samples.map(|sample| sample.position).fold(self.position, u64::min)
+        samples
+            .map(|sample| sample.position)
+            .fold(self.position, u64::min)
     }
 
     /// Whether samples of a fragment are still missing.
@@ -341,7 +371,9 @@ impl Demuxer for Mp4 {
             }
             return Ok(Event::Packet(packet));
         }
-        let Some(atom) = self.atom(input)? else { return Ok(Event::End) };
+        let Some(atom) = self.atom(input)? else {
+            return Ok(Event::End);
+        };
         let mut event = Event::Nothing;
         match &atom.kind {
             b"moov" => event = self.header(&Self::content(&atom, input)?)?,
@@ -349,12 +381,12 @@ impl Demuxer for Mp4 {
                 let content = Self::content(&atom, input)?;
                 self.fragment(self.position, &content)?;
                 event = Event::Segment;
-            },
+            }
             b"sidx" => {
                 let content = Self::content(&atom, input)?;
                 self.index(atom.end.unwrap_or(atom.start), &content)?;
-            },
-            _ => {},
+            }
+            _ => {}
         }
         match atom.end {
             Some(end) => self.position = end,
@@ -379,10 +411,12 @@ impl Demuxer for Mp4 {
                 if track.track.codec.is_video() != is_video {
                     continue;
                 }
-                let is_before =
-                    |sample: &Sample| track.time(sample.decode_time) <= start;
+                let is_before = |sample: &Sample| track.time(sample.decode_time) <= start;
                 let end = track.samples.partition_point(is_before);
-                track.next = (0..end).rev().find(|&at| track.samples[at].is_key).unwrap_or(0);
+                track.next = (0..end)
+                    .rev()
+                    .find(|&at| track.samples[at].is_key)
+                    .unwrap_or(0);
                 if is_video && let Some(sample) = track.samples.get(track.next) {
                     start = start.min(track.time(sample.decode_time));
                 }
@@ -407,14 +441,26 @@ fn run(
     let count = fields.u32()? as usize;
     if flags & 1 != 0 {
         let offset = fields.u32()?.cast_signed();
-        position = base.checked_add_signed(offset.into()).ok_or(Stop::Broken("a bad position"))?;
+        position = base
+            .checked_add_signed(offset.into())
+            .ok_or(Stop::Broken("a bad position"))?;
     }
-    let first_flags = if flags & 4 != 0 { Some(fields.u32()?) } else { None };
+    let first_flags = if flags & 4 != 0 {
+        Some(fields.u32()?)
+    } else {
+        None
+    };
     if count > most {
         return Err(Stop::Broken("too many samples"));
     }
     for index in 0..count {
-        let mut field = |flag, default| if flags & flag != 0 { fields.u32() } else { Ok(default) };
+        let mut field = |flag, default| {
+            if flags & flag != 0 {
+                fields.u32()
+            } else {
+                Ok(default)
+            }
+        };
         let duration = field(0x100, defaults.duration)?;
         let size = field(0x200, defaults.size)?;
         let sample_flags = field(0x400, defaults.flags)?;
@@ -431,18 +477,16 @@ fn run(
             duration,
             is_key: sample_flags & 0x1_0000 == 0,
         });
-        position = position.checked_add(size.into()).ok_or(Stop::Broken("a bad position"))?;
+        position = position
+            .checked_add(size.into())
+            .ok_or(Stop::Broken("a bad position"))?;
         track.end = track.end.saturating_add(duration.into());
     }
     Ok(position)
 }
 
 /// Everything about a track. `None` if it's of a kind that isn't known here.
-fn track(
-    content: &[u8],
-    movie_ticks_per_second: u64,
-    most: usize,
-) -> Step<Option<Mp4Track>> {
+fn track(content: &[u8], movie_ticks_per_second: u64, most: usize) -> Step<Option<Mp4Track>> {
     let (mut id, mut ticks_per_second, mut table) = (0, 0, None);
     let mut edits = None;
     let mut handler = [0; 4];
@@ -453,7 +497,7 @@ fn track(
                 let (is_long, mut fields) = versioned(content)?;
                 fields.take(if is_long { 16 } else { 8 })?;
                 id = fields.u32()?;
-            },
+            }
             b"edts" => edits = find(content, b"elst")?,
             b"mdia" => {
                 if let Some(content) = find(content, b"mdhd")? {
@@ -470,16 +514,20 @@ fn track(
                     Some(content) => find(content, b"stbl")?,
                     None => None,
                 };
-            },
-            _ => {},
+            }
+            _ => {}
         }
     }
     let Some(table) = table else { return Ok(None) };
     if ticks_per_second == 0 || !matches!(&handler, b"vide" | b"soun") {
         return Ok(None);
     }
-    let Some(description) = find(table, b"stsd")? else { return Ok(None) };
-    let Some(track) = describe(id, &handler == b"vide", description)? else { return Ok(None) };
+    let Some(description) = find(table, b"stsd")? else {
+        return Ok(None);
+    };
+    let Some(track) = describe(id, &handler == b"vide", description)? else {
+        return Ok(None);
+    };
     let samples = samples(table, most)?;
     let (shift, wait) = edits.map_or(Ok((0, 0)), shift)?;
     Ok(Some(Mp4Track {
@@ -516,7 +564,9 @@ fn shift(content: &[u8]) -> Step<(i64, i64)> {
 }
 
 fn describe(id: u32, is_video: bool, content: &[u8]) -> Step<Option<Track>> {
-    let Some(entry) = Atoms(content.get(8..).unwrap_or(&[])).next() else { return Ok(None) };
+    let Some(entry) = Atoms(content.get(8..).unwrap_or(&[])).next() else {
+        return Ok(None);
+    };
     let (kind, content) = entry?;
     let mut fields = Fields(content);
     fields.take(8)?;
@@ -551,8 +601,14 @@ fn describe(id: u32, is_video: bool, content: &[u8]) -> Step<Option<Track>> {
         b"vp08" => (Codec::Vp8, Some(vec![])),
         b"vp09" => (Codec::Vp9, Some(vec![])),
         b"av01" => (Codec::Av1, setup(b"av1C")?),
-        b"Opus" => (Codec::Opus, setup(b"dOps")?.and_then(|setup| opus_head(&setup))),
-        b"fLaC" => (Codec::Flac, setup(b"dfLa")?.and_then(|setup| Some(setup.get(8..42)?.to_vec()))),
+        b"Opus" => (
+            Codec::Opus,
+            setup(b"dOps")?.and_then(|setup| opus_head(&setup)),
+        ),
+        b"fLaC" => (
+            Codec::Flac,
+            setup(b"dfLa")?.and_then(|setup| Some(setup.get(8..42)?.to_vec())),
+        ),
         b".mp3" => (Codec::Mp3, Some(vec![])),
         b"mp4a" => match find(fields.0, b"esds")? {
             Some(content) => match elementary_stream(content.get(4..).unwrap_or(&[]))? {
@@ -571,13 +627,26 @@ fn describe(id: u32, is_video: bool, content: &[u8]) -> Step<Option<Track>> {
 
 /// The same data as in WebM and Ogg files.
 fn opus_head(setup: &[u8]) -> Option<Vec<u8>> {
-    let &[_, channels, skip_high, skip_low, a, b, c, d, gain_high, gain_low, ref mapping @ ..] =
-        setup
+    let &[
+        _,
+        channels,
+        skip_high,
+        skip_low,
+        a,
+        b,
+        c,
+        d,
+        gain_high,
+        gain_low,
+        ref mapping @ ..,
+    ] = setup
     else {
         return None;
     };
     let mut head = b"OpusHead\x01".to_vec();
-    head.extend([channels, skip_low, skip_high, d, c, b, a, gain_low, gain_high]);
+    head.extend([
+        channels, skip_low, skip_high, d, c, b, a, gain_low, gain_high,
+    ]);
     head.extend(mapping);
     Some(head)
 }
@@ -611,7 +680,7 @@ fn elementary_stream(mut content: &[u8]) -> Step<Option<(Codec, Vec<u8>)>> {
                 if flags & 0x20 != 0 {
                     fields.u16()?;
                 }
-            },
+            }
             4 => {
                 codec = match fields.u8()? {
                     0x40 | 0x66..=0x68 => Some(Codec::Aac),
@@ -619,24 +688,28 @@ fn elementary_stream(mut content: &[u8]) -> Step<Option<(Codec, Vec<u8>)>> {
                     _ => return Ok(None),
                 };
                 fields.take(12)?;
-            },
+            }
             5 => {
                 let setup = fields.take(length)?.to_vec();
                 return Ok(codec.map(|codec| (codec, setup)));
-            },
+            }
             _ => {
                 fields.take(length)?;
-            },
+            }
         }
         content = fields.0;
     }
-    Ok(codec.filter(|codec| *codec == Codec::Mp3).map(|codec| (codec, vec![])))
+    Ok(codec
+        .filter(|codec| *codec == Codec::Mp3)
+        .map(|codec| (codec, vec![])))
 }
 
 /// The samples of a file without fragments, which may not be more than `most`.
 fn samples(table: &[u8], most: usize) -> Step<Vec<Sample>> {
     let entries = |kind| -> Step<Option<(u32, Fields<'_>)>> {
-        let Some(content) = find(table, kind)? else { return Ok(None) };
+        let Some(content) = find(table, kind)? else {
+            return Ok(None);
+        };
         let (_, mut fields) = versioned(content)?;
         Ok(Some((fields.u32()?, fields)))
     };
@@ -648,7 +721,11 @@ fn samples(table: &[u8], most: usize) -> Step<Vec<Sample>> {
             return Err(Stop::Broken("too many samples"));
         }
         for _ in 0..count {
-            let size = if same_size > 0 { same_size } else { fields.u32()? };
+            let size = if same_size > 0 {
+                same_size
+            } else {
+                fields.u32()?
+            };
             if size > LARGEST_SAMPLE {
                 return Err(Stop::Broken("a sample is too large"));
             }
@@ -679,12 +756,17 @@ fn samples(table: &[u8], most: usize) -> Step<Vec<Sample>> {
     let mut sizes = sizes.into_iter();
     let mut group = 0;
     'chunks: for (index, &start) in chunks.iter().enumerate() {
-        while groups.get(group + 1).is_some_and(|(first, _)| *first <= index + 1) {
+        while groups
+            .get(group + 1)
+            .is_some_and(|(first, _)| *first <= index + 1)
+        {
             group += 1;
         }
         let mut position = start;
         for _ in 0..groups.get(group).map_or(0, |(_, per_chunk)| *per_chunk) {
-            let Some(size) = sizes.next() else { break 'chunks };
+            let Some(size) = sizes.next() else {
+                break 'chunks;
+            };
             samples.push(Sample {
                 position,
                 size,
@@ -714,7 +796,9 @@ fn samples(table: &[u8], most: usize) -> Step<Vec<Sample>> {
     if let Some((count, mut fields)) = entries(b"ctts")? {
         for _ in 0..count {
             let (same, delay) = (fields.u32()?, fields.u32()?.cast_signed());
-            rest.by_ref().take(same as usize).for_each(|sample| sample.delay = delay);
+            rest.by_ref()
+                .take(same as usize)
+                .for_each(|sample| sample.delay = delay);
         }
     }
     if let Some((count, mut fields)) = entries(b"stss")? {

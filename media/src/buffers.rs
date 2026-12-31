@@ -102,7 +102,11 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { is_sequence: false, offset: 0., window: 0. ..f64::INFINITY }
+        Self {
+            is_sequence: false,
+            offset: 0.,
+            window: 0. ..f64::INFINITY,
+        }
     }
 }
 
@@ -215,16 +219,23 @@ fn end(packet: &Packet) -> Time {
 /// hold them up.
 fn common(mut all: Vec<Vec<Span>>, is_ended: bool) -> Vec<Span> {
     let last = |spans: &Vec<Span>| spans.last().map(|span| span.end);
-    let Some(end) = all.iter().filter_map(last).max() else { return vec![] };
+    let Some(end) = all.iter().filter_map(last).max() else {
+        return vec![];
+    };
     if is_ended {
-        all.iter_mut().filter_map(|spans| spans.last_mut()).for_each(|span| span.end = end);
+        all.iter_mut()
+            .filter_map(|spans| spans.last_mut())
+            .for_each(|span| span.end = end);
     }
-    all.iter().fold(iter::once(0..end).collect(), |common: Vec<Span>, spans| {
-        let overlaps = common.iter().flat_map(|one| {
-            spans.iter().map(|other| one.start.max(other.start)..one.end.min(other.end))
-        });
-        overlaps.filter(|span| !span.is_empty()).collect()
-    })
+    all.iter()
+        .fold(iter::once(0..end).collect(), |common: Vec<Span>, spans| {
+            let overlaps = common.iter().flat_map(|one| {
+                spans
+                    .iter()
+                    .map(|other| one.start.max(other.start)..one.end.min(other.end))
+            });
+            overlaps.filter(|span| !span.is_empty()).collect()
+        })
 }
 
 impl Format {
@@ -280,7 +291,10 @@ impl Stream {
     fn new(id: u32, track: &Track, is_active: bool) -> Self {
         let is_video = track.codec.is_video();
         Self {
-            track: Arc::new(Track { id, ..track.clone() }),
+            track: Arc::new(Track {
+                id,
+                ..track.clone()
+            }),
             number: track.id,
             is_active,
             groups: BTreeMap::new(),
@@ -341,7 +355,11 @@ impl Stream {
             let start = packet.time;
             self.adding = Some(start);
             self.last_id += 1;
-            let group = Group { id: self.last_id, packets: vec![packet], end };
+            let group = Group {
+                id: self.last_id,
+                packets: vec![packet],
+                end,
+            };
             // Everything at this time was removed before, unless the times are out of order.
             if let Some(old) = self.groups.insert(start, group) {
                 self.forget(&old.packets);
@@ -356,7 +374,10 @@ impl Stream {
     }
 
     fn forget(&mut self, packets: &[Packet]) {
-        self.bytes -= packets.iter().map(|packet| packet.data.len() + PACKET).sum::<usize>();
+        self.bytes -= packets
+            .iter()
+            .map(|packet| packet.data.len() + PACKET)
+            .sum::<usize>();
     }
 
     /// Removes the packets that are shown in this time, and those that need them.
@@ -367,21 +388,32 @@ impl Stream {
             // Most packets are added right after the others of their group, which can be many.
             .filter(|(_, group)| group.end > span.start)
             .filter_map(|(&start, group)| {
-                let first = group.packets.iter().position(|packet| span.contains(&packet.time))?;
+                let first = group
+                    .packets
+                    .iter()
+                    .position(|packet| span.contains(&packet.time))?;
                 Some((start, first))
             })
             .collect();
         for (start, first) in hits {
             self.cut(start, first, is_replaced);
         }
-        if !is_replaced && self.reading.rest.iter().any(|packet| span.contains(&packet.time)) {
+        if !is_replaced
+            && self
+                .reading
+                .rest
+                .iter()
+                .any(|packet| span.contains(&packet.time))
+        {
             self.reading.rest.clear();
         }
     }
 
     /// Removes the packets of a group from this one on.
     fn cut(&mut self, start: Time, first: usize, is_replaced: bool) {
-        let Some(group) = self.groups.get_mut(&start) else { return };
+        let Some(group) = self.groups.get_mut(&start) else {
+            return;
+        };
         let mut cut = group.packets.split_off(first);
         let id = group.id;
         group.end = group.packets.iter().map(end).max().unwrap_or(start);
@@ -393,7 +425,10 @@ impl Stream {
             self.adding = None;
             self.needs_key = true;
         }
-        if is_replaced && let Some((_, reading, count)) = self.reading.group && reading == id {
+        if is_replaced
+            && let Some((_, reading, count)) = self.reading.group
+            && reading == id
+        {
             let read = count.saturating_sub(first).min(cut.len());
             self.reading.rest = cut.split_off(read).into();
         }
@@ -402,7 +437,10 @@ impl Stream {
     /// The packet that the player needs next.
     fn upcoming(&self) -> Option<(Place, &Packet)> {
         let group = |start: Time, index: usize| {
-            Some((Place::Group(start, index), self.groups.get(&start)?.packets.get(index)?))
+            Some((
+                Place::Group(start, index),
+                self.groups.get(&start)?.packets.get(index)?,
+            ))
         };
         let reading = &self.reading;
         let was_read = |group: &Group| reading.group.is_some_and(|(_, id, _)| id == group.id);
@@ -426,8 +464,15 @@ impl Stream {
         {
             return group(start, 0);
         }
-        let (&start, _) = self.groups.range(reading.until..).find(|(_, group)| !was_read(group))?;
-        if start - reading.until <= GAP { group(start, 0) } else { None }
+        let (&start, _) = self
+            .groups
+            .range(reading.until..)
+            .find(|(_, group)| !was_read(group))?;
+        if start - reading.until <= GAP {
+            group(start, 0)
+        } else {
+            None
+        }
     }
 
     fn read(&mut self) -> Option<Packet> {
@@ -439,7 +484,7 @@ impl Stream {
                 let id = self.groups.get(&start)?.id;
                 self.reading.group = Some((start, id, index + 1));
                 self.reading.rest.clear();
-            },
+            }
         }
         self.reading.until = self.reading.until.max(end(&packet));
         Some(packet)
@@ -454,10 +499,19 @@ impl Stream {
 impl Source {
     /// The most bytes, and how many there are.
     fn size(&self) -> (usize, usize) {
-        let most = |stream: &Stream| if stream.is_video() { MOST_VIDEO } else { MOST_SOUND };
+        let most = |stream: &Stream| {
+            if stream.is_video() {
+                MOST_VIDEO
+            } else {
+                MOST_SOUND
+            }
+        };
         let most = self.streams.iter().map(most).sum();
         let bytes: usize = self.streams.iter().map(|stream| stream.bytes).sum();
-        (if most == 0 { MOST_VIDEO } else { most }, bytes + self.pieces.len())
+        (
+            if most == 0 { MOST_VIDEO } else { most },
+            bytes + self.pieces.len(),
+        )
     }
 
     /// Reads what the page added. What came before something broken is kept.
@@ -476,15 +530,15 @@ impl Source {
                         *duration = header.duration.map_or(f64::INFINITY, seconds);
                     }
                     self.take_header(&header, last_id, others)
-                },
+                }
                 Ok(Event::Segment) if self.needs_header => Err("a segment before its header"),
                 Ok(Event::Segment) => {
                     self.segment += 1;
                     Ok(())
-                },
-                Ok(Event::Packet(packet)) => {
-                    self.add(packet).map(|end| *duration = duration.max(seconds(end)))
-                },
+                }
+                Ok(Event::Packet(packet)) => self
+                    .add(packet)
+                    .map(|end| *duration = duration.max(seconds(end))),
                 Ok(Event::Unknown) if self.format.is_in_segment() => Err("this isn't a packet"),
                 Ok(Event::End) => Err("something without a size"),
                 Ok(_) => Ok(()),
@@ -492,7 +546,7 @@ impl Source {
                 Err(Stop::Broken(message)) => Err(message),
                 Err(Stop::Interrupted | Stop::TooShort | Stop::LetGo) => {
                     Err("something is cut off")
-                },
+                }
             };
             if result.is_err() {
                 break result;
@@ -517,7 +571,12 @@ impl Source {
         if matches!(&self.format, Format::Mp4(mp4) if !mp4.is_fragmented()) {
             return Err("this file isn't made of fragments");
         }
-        let find = |is_video| header.tracks.iter().find(|track| track.codec.is_video() == is_video);
+        let find = |is_video| {
+            header
+                .tracks
+                .iter()
+                .find(|track| track.codec.is_video() == is_video)
+        };
         let tracks: Vec<_> = [true, false].into_iter().filter_map(find).collect();
         if tracks.is_empty() {
             return Err("nothing in this data can be played");
@@ -530,16 +589,20 @@ impl Source {
             }
         } else {
             let is_same = tracks.len() == self.streams.len()
-                && tracks.iter().zip(&self.streams).all(|(track, stream)| {
-                    track.codec.is_video() == stream.is_video()
-                });
+                && tracks
+                    .iter()
+                    .zip(&self.streams)
+                    .all(|(track, stream)| track.codec.is_video() == stream.is_video());
             if !is_same {
                 return Err("the tracks have changed");
             }
             for (track, stream) in tracks.into_iter().zip(&mut self.streams) {
                 stream.number = track.id;
                 stream.needs_key = true;
-                let track = Track { id: stream.track.id, ..track.clone() };
+                let track = Track {
+                    id: stream.track.id,
+                    ..track.clone()
+                };
                 // The decoder is only made anew if something has changed.
                 if *stream.track != track {
                     stream.track = Arc::new(track);
@@ -553,20 +616,30 @@ impl Source {
     /// Returns the end of the packet, or zero if it isn't kept.
     /// <https://www.w3.org/TR/media-source-2/#sourcebuffer-coded-frame-processing>
     fn add(&mut self, mut packet: Packet) -> Result<Time, &'static str> {
-        let Some(at) = self.streams.iter().position(|stream| stream.number == packet.track) else {
+        let Some(at) = self
+            .streams
+            .iter()
+            .position(|stream| stream.number == packet.track)
+        else {
             return Ok(0);
         };
         let (time, decode_time) = loop {
-            if self.settings.is_sequence && let Some(start) = self.group_start.take() {
+            if self.settings.is_sequence
+                && let Some(start) = self.group_start.take()
+            {
                 self.settings.offset = seconds(start - packet.time);
                 self.group_end = start;
-                self.streams.iter_mut().for_each(|stream| stream.needs_key = true);
+                self.streams
+                    .iter_mut()
+                    .for_each(|stream| stream.needs_key = true);
             }
             let offset = self::time(self.settings.offset);
             let time = limit(packet.time + offset);
             let decode_time = limit(packet.decode_time + offset);
             let stream = &mut self.streams[at];
-            let Some(last) = &stream.last else { break (time, decode_time) };
+            let Some(last) = &stream.last else {
+                break (time, decode_time);
+            };
             let passed = decode_time - last.decode_time;
             // WebM only says when a block starts, and often nothing about how long it is.
             let is_guessed = matches!(self.format, Format::Webm(_));
@@ -587,7 +660,10 @@ impl Source {
             break (time, decode_time);
         };
         let stream = &mut self.streams[at];
-        let duration = packet.duration.filter(|&duration| duration > 0).unwrap_or(stream.usual);
+        let duration = packet
+            .duration
+            .filter(|&duration| duration > 0)
+            .unwrap_or(stream.usual);
         let duration = duration.min(LONGEST);
         let end = time + duration;
         let window = &self.settings.window;
@@ -601,7 +677,7 @@ impl Source {
         match stream.added_until {
             None => stream.remove(time - ROUNDING..end, true),
             Some(until) if until <= time => stream.remove(until..end, true),
-            Some(_) => {},
+            Some(_) => {}
         }
         stream.needs_key = false;
         packet.track = stream.track.id;
@@ -610,12 +686,20 @@ impl Source {
         packet.duration = Some(duration);
         packet.setup = Some(stream.track.clone());
         stream.add(packet);
-        stream.last = Some(Last { decode_time, duration, segment: self.segment });
+        stream.last = Some(Last {
+            decode_time,
+            duration,
+            segment: self.segment,
+        });
         stream.added_until = Some(stream.added_until.map_or(end, |until| until.max(end)));
         self.group_end = self.group_end.max(end);
         // Hostile data can have many packets in a few bytes.
         let (most, bytes) = self.size();
-        if bytes > 2 * most { Err("too many packets") } else { Ok(end) }
+        if bytes > 2 * most {
+            Err("too many packets")
+        } else {
+            Ok(end)
+        }
     }
 
     /// <https://www.w3.org/TR/media-source-2/#sourcebuffer-reset-parser-state>
@@ -635,14 +719,18 @@ impl Source {
         let (most, bytes) = self.size();
         let mut missing = (bytes + length).saturating_sub(most);
         for stream in &mut self.streams {
-            let current = stream.groups.range(..=position).next_back().map(|(&start, _)| start);
+            let current = stream
+                .groups
+                .range(..=position)
+                .next_back()
+                .map(|(&start, _)| start);
             while missing > 0 {
                 let first = stream.groups.keys().next().copied();
                 let last = stream.groups.keys().next_back().copied();
                 let start = match (first, last) {
                     (Some(first), _) if Some(first) < current && Some(first) != stream.adding => {
                         first
-                    },
+                    }
                     // The page may be about to add what comes before this.
                     (_, Some(last)) if last > position && Some(last) > stream.adding => last,
                     _ => break,
@@ -656,7 +744,13 @@ impl Source {
     }
 
     fn spans(&self, is_ended: bool) -> Vec<Span> {
-        common(self.streams.iter().map(|stream| stream.spans(SMALL_GAP)).collect(), is_ended)
+        common(
+            self.streams
+                .iter()
+                .map(|stream| stream.spans(SMALL_GAP))
+                .collect(),
+            is_ended,
+        )
     }
 }
 
@@ -666,11 +760,17 @@ impl State {
     }
 
     fn active(&self) -> impl Iterator<Item = &Stream> {
-        self.sources.iter().flat_map(|source| &source.streams).filter(|stream| stream.is_active)
+        self.sources
+            .iter()
+            .flat_map(|source| &source.streams)
+            .filter(|stream| stream.is_active)
     }
 
     fn active_mut(&mut self) -> impl Iterator<Item = &mut Stream> {
-        let streams = self.sources.iter_mut().flat_map(|source| &mut source.streams);
+        let streams = self
+            .sources
+            .iter_mut()
+            .flat_map(|source| &mut source.streams);
         streams.filter(|stream| stream.is_active)
     }
 
@@ -700,19 +800,30 @@ impl State {
             self.was_read = true;
             return Some(Event::End);
         };
-        let ready = self.active_mut().filter(|stream| stream.reading.until <= slowest.saturating_add(AHEAD));
+        let ready = self
+            .active_mut()
+            .filter(|stream| stream.reading.until <= slowest.saturating_add(AHEAD));
         let ready = ready.filter_map(|stream| Some((stream.upcoming()?.1.decode_time, stream)));
         let (_, first) = ready.min_by_key(|(decode_time, _)| *decode_time)?;
         first.read().map(Event::Packet)
     }
 
     fn header(&self) -> Header {
-        Header { tracks: self.active().map(|stream| (*stream.track).clone()).collect(), duration: None }
+        Header {
+            tracks: self
+                .active()
+                .map(|stream| (*stream.track).clone())
+                .collect(),
+            duration: None,
+        }
     }
 }
 
 fn in_seconds(spans: Vec<Span>) -> Vec<Range<f64>> {
-    spans.into_iter().map(|span| seconds(span.start)..seconds(span.end)).collect()
+    spans
+        .into_iter()
+        .map(|span| seconds(span.start)..seconds(span.end))
+        .collect()
 }
 
 /// For the page's code.
@@ -730,7 +841,10 @@ impl Buffers {
     /// Makes a source, and returns its id. `None` if there can't be more of them.
     pub fn add_source(&self, kind: &str) -> Option<u32> {
         let format = Format::new(kind)?;
-        let settings = Settings { is_sequence: format.has_no_times(), ..Settings::default() };
+        let settings = Settings {
+            is_sequence: format.has_no_times(),
+            ..Settings::default()
+        };
         self.change(|state| {
             if state.is_complete || state.sources.len() >= MOST_SOURCES {
                 return None;
@@ -753,7 +867,9 @@ impl Buffers {
 
     pub fn remove_source(&self, id: u32) {
         self.change(|state| {
-            let Some(at) = state.sources.iter().position(|source| source.id == id) else { return };
+            let Some(at) = state.sources.iter().position(|source| source.id == id) else {
+                return;
+            };
             let source = state.sources.remove(at);
             let active = source.streams.iter().filter(|stream| stream.is_active);
             state.gone.extend(active.map(|stream| stream.track.id));
@@ -777,7 +893,9 @@ impl Buffers {
     pub fn append(&self, id: u32, data: &[u8]) -> Result<(), &'static str> {
         self.change(|state| {
             let others = state.sources.iter().filter(|source| source.id != id);
-            let others = others.flat_map(|source| &source.streams).filter(|stream| stream.is_active);
+            let others = others
+                .flat_map(|source| &source.streams)
+                .filter(|stream| stream.is_active);
             let others: Vec<_> = others.map(Stream::is_video).collect();
             let source = state.sources.iter_mut().find(|source| source.id == id);
             let source = source.ok_or("this was removed")?;
@@ -788,7 +906,9 @@ impl Buffers {
     /// Whether this many bytes can be added, after removing what isn't needed.
     pub fn make_room(&self, id: u32, position: f64, length: usize) -> bool {
         self.change(|state| {
-            state.source(id).is_none_or(|source| source.make_room(time(position), length))
+            state
+                .source(id)
+                .is_none_or(|source| source.make_room(time(position), length))
         })
     }
 
@@ -800,7 +920,11 @@ impl Buffers {
     /// Removes everything from the first of these times up to the second.
     pub fn remove(&self, id: u32, span: Range<f64>) {
         self.change(|state| {
-            for stream in state.source(id).into_iter().flat_map(|source| &mut source.streams) {
+            for stream in state
+                .source(id)
+                .into_iter()
+                .flat_map(|source| &mut source.streams)
+            {
                 let next = stream.groups.range(time(span.end)..).next();
                 let end = next.map_or(LONGEST, |(&start, _)| start);
                 stream.remove(time(span.start)..end, false);
@@ -809,12 +933,17 @@ impl Buffers {
     }
 
     pub fn settings(&self, id: u32) -> Settings {
-        self.state().source(id).map(|source| source.settings.clone()).unwrap_or_default()
+        self.state()
+            .source(id)
+            .map(|source| source.settings.clone())
+            .unwrap_or_default()
     }
 
     /// Whether the packets can only follow each other.
     pub fn has_no_times(&self, id: u32) -> bool {
-        self.state().source(id).is_some_and(|source| source.format.has_no_times())
+        self.state()
+            .source(id)
+            .is_some_and(|source| source.format.has_no_times())
     }
 
     pub fn set_window(&self, id: u32, window: Range<f64>) {
@@ -849,7 +978,9 @@ impl Buffers {
 
     /// Whether a cluster or fragment isn't complete yet.
     pub fn is_in_segment(&self, id: u32) -> bool {
-        self.state().source(id).is_some_and(|source| source.format.is_in_segment())
+        self.state()
+            .source(id)
+            .is_some_and(|source| source.format.is_in_segment())
     }
 
     /// Whether the player uses this.
@@ -876,12 +1007,19 @@ impl Buffers {
     pub fn source_buffered(&self, id: u32) -> Vec<Range<f64>> {
         let mut state = self.state();
         let is_ended = state.is_ended;
-        in_seconds(state.source(id).map_or(vec![], |source| source.spans(is_ended)))
+        in_seconds(
+            state
+                .source(id)
+                .map_or(vec![], |source| source.spans(is_ended)),
+        )
     }
 
     pub fn buffered(&self) -> Vec<Range<f64>> {
         let state = self.state();
-        let spans = state.active().map(|stream| stream.spans(SMALL_GAP)).collect();
+        let spans = state
+            .active()
+            .map(|stream| stream.spans(SMALL_GAP))
+            .collect();
         in_seconds(common(spans, state.is_ended))
     }
 
@@ -892,7 +1030,9 @@ impl Buffers {
         let position = time(position);
         let spans = state.active().map(|stream| stream.spans(GAP)).collect();
         let spans = common(spans, state.is_ended);
-        let span = spans.iter().find(|span| span.start - GAP <= position && position <= span.end)?;
+        let span = spans
+            .iter()
+            .find(|span| span.start - GAP <= position && position <= span.end)?;
         Some(seconds(span.end - position))
     }
 
@@ -909,10 +1049,19 @@ impl Buffers {
         }
         let buffered = self.buffered();
         let start = live.as_ref().map_or(0., |live| {
-            buffered.first().map_or(live.start, |first| first.start.min(live.start))
+            buffered
+                .first()
+                .map_or(live.start, |first| first.start.min(live.start))
         });
-        let ends = buffered.last().into_iter().chain(&live).map(|span| span.end);
-        ends.reduce(f64::max).map(|end| start..end).into_iter().collect()
+        let ends = buffered
+            .last()
+            .into_iter()
+            .chain(&live)
+            .map(|span| span.end);
+        ends.reduce(f64::max)
+            .map(|end| start..end)
+            .into_iter()
+            .collect()
     }
 
     pub fn set_live(&self, live: Option<Range<f64>>) {
@@ -932,8 +1081,12 @@ impl Buffers {
         let state = self.state();
         let streams = || state.sources.iter().flat_map(|source| &source.streams);
         let last_groups = streams().filter_map(|stream| stream.groups.values().next_back());
-        let last = last_groups.flat_map(|group| &group.packets).map(|packet| packet.time).max();
-        let ends = streams().filter_map(|stream| stream.spans(SMALL_GAP).last().map(|span| span.end));
+        let last = last_groups
+            .flat_map(|group| &group.packets)
+            .map(|packet| packet.time)
+            .max();
+        let ends =
+            streams().filter_map(|stream| stream.spans(SMALL_GAP).last().map(|span| span.end));
         (last.map_or(0., seconds), ends.max().map_or(0., seconds))
     }
 
@@ -966,7 +1119,11 @@ impl Buffers {
 
     /// How many bytes are kept in memory.
     pub fn kept(&self) -> usize {
-        self.state().sources.iter().map(|source| source.size().1).sum()
+        self.state()
+            .sources
+            .iter()
+            .map(|source| source.size().1)
+            .sum()
     }
 }
 
@@ -980,7 +1137,11 @@ impl Demuxer for Buffers {
             if let Some(event) = state.next() {
                 return Ok(event);
             }
-            state = self.0.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
+            state = self
+                .0
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -989,7 +1150,10 @@ impl Demuxer for Buffers {
         let mut state = self.state();
         state.was_read = false;
         for stream in state.active_mut() {
-            stream.reading = Reading { until: time, ..Reading::default() };
+            stream.reading = Reading {
+                until: time,
+                ..Reading::default()
+            };
         }
         Ok(())
     }

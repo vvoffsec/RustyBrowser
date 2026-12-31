@@ -8,7 +8,9 @@ pub fn support(kind: &str) -> SupportsMediaType {
     let codecs = parameters.split(';').find_map(|parameter| {
         // The value itself can't have a semicolon.
         let (name, value) = parameter.split_once('=')?;
-        name.trim().eq_ignore_ascii_case("codecs").then(|| value.trim().trim_matches('"'))
+        name.trim()
+            .eq_ignore_ascii_case("codecs")
+            .then(|| value.trim().trim_matches('"'))
     });
     let can_play: fn(&str) -> bool = match container.trim().to_ascii_lowercase().as_str() {
         "video/webm" => |codec| is_webm_video(codec) || is_webm_sound(codec),
@@ -26,7 +28,7 @@ pub fn support(kind: &str) -> SupportsMediaType {
         None | Some("") => SupportsMediaType::Maybe,
         Some(codecs) if codecs.split(',').all(|codec| can_play(codec.trim())) => {
             SupportsMediaType::Probably
-        },
+        }
         Some(_) => SupportsMediaType::No,
     }
 }
@@ -42,7 +44,9 @@ fn is_webm_sound(codec: &str) -> bool {
 
 /// Those with parameters, such as `vp09.00.10.08` and `av01.0.04M.08`.
 fn is_free(codec: &str) -> bool {
-    ["vp09.", "av01."].iter().any(|start| codec.starts_with(start))
+    ["vp09.", "av01."]
+        .iter()
+        .any(|start| codec.starts_with(start))
 }
 
 fn is_mp4_video(codec: &str) -> bool {
@@ -56,9 +60,13 @@ fn is_h264(codec: &str) -> bool {
     if !crate::openh264::IS_THERE {
         return false;
     }
-    let profile = codec.strip_prefix("avc1.").or_else(|| codec.strip_prefix("avc3."));
+    let profile = codec
+        .strip_prefix("avc1.")
+        .or_else(|| codec.strip_prefix("avc3."));
     let profile = profile.and_then(|rest| rest.get(..2)).unwrap_or_default();
-    ["42", "4d", "64"].iter().any(|known| profile.eq_ignore_ascii_case(known))
+    ["42", "4d", "64"]
+        .iter()
+        .any(|known| profile.eq_ignore_ascii_case(known))
 }
 
 fn is_mp4_sound(codec: &str) -> bool {

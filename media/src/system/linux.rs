@@ -150,7 +150,14 @@ impl H264 {
         let mut looks = UNKNOWN;
         let (setup, length_size) = read_setup(setup, &mut looks).ok()?;
         let decoder = open(library)?;
-        let mut this = Self { library, decoder, setup, length_size, looks, first: None };
+        let mut this = Self {
+            library,
+            decoder,
+            setup,
+            length_size,
+            looks,
+            first: None,
+        };
         // This fails for the kinds of H.264 that the library can't decode.
         this.send_setup().then_some(this)
     }
@@ -166,8 +173,14 @@ impl H264 {
     /// Gives units to the decoder, or tells it with none that the picture is complete. Returns the
     /// decoder's error, or zero.
     fn send(&mut self, units: &[u8], time: Time, frames: &mut Vec<Frame>) -> c_int {
-        let Ok(length) = c_int::try_from(units.len()) else { return HAS_RESTARTED };
-        let start = if units.is_empty() { ptr::null() } else { units.as_ptr() };
+        let Ok(length) = c_int::try_from(units.len()) else {
+            return HAS_RESTARTED;
+        };
+        let start = if units.is_empty() {
+            ptr::null()
+        } else {
+            units.as_ptr()
+        };
         self.take(time, frames, |decoder, functions, planes, output| {
             // SAFETY: the decoder is open, reads `length` bytes, and writes only to the last two.
             unsafe { (functions.decode_frame_2)(decoder, start, length, planes, output) }
@@ -244,9 +257,14 @@ fn close(library: &OpenH264, decoder: NonNull<Object>) {
 ///
 /// The planes have to be as large as the rest says.
 unsafe fn copy(output: &Output, looks: &Looks) -> Option<Frame> {
-    let (width, height) = (usize::try_from(output.width).ok()?, usize::try_from(output.height).ok()?);
+    let (width, height) = (
+        usize::try_from(output.width).ok()?,
+        usize::try_from(output.height).ok()?,
+    );
     let (half_width, half_height) = (width.div_ceil(2), height.div_ceil(2));
-    let [stride, color_stride] = output.strides.map(|stride| usize::try_from(stride).unwrap_or(0));
+    let [stride, color_stride] = output
+        .strides
+        .map(|stride| usize::try_from(stride).unwrap_or(0));
     if width == 0 || height == 0 || stride < width || color_stride < half_width {
         return None;
     }
@@ -262,7 +280,9 @@ unsafe fn copy(output: &Output, looks: &Looks) -> Option<Frame> {
         }
         for row in 0..height {
             // SAFETY: the plane has this many rows of this width, `stride` bytes apart.
-            planes.extend_from_slice(unsafe { slice::from_raw_parts(start.add(row * stride), width) });
+            planes.extend_from_slice(unsafe {
+                slice::from_raw_parts(start.add(row * stride), width)
+            });
         }
     }
     Some(Frame {
@@ -297,7 +317,11 @@ impl Pictures for H264 {
             self.reset();
         }
         // What is missing in a picture was replaced as well as possible.
-        if error != 0 && frames.is_empty() { Err(Broken) } else { Ok(frames) }
+        if error != 0 && frames.is_empty() {
+            Err(Broken)
+        } else {
+            Ok(frames)
+        }
     }
 
     fn finish(&mut self) -> Vec<Frame> {
@@ -349,9 +373,12 @@ fn with_starts(data: &[u8], length_size: usize, looks: &mut Looks) -> Step<Vec<u
     let mut fields = Fields(data);
     let mut units = Vec::with_capacity(data.len() + 64);
     while !fields.is_empty() {
-        let length = fields.take(length_size)?.iter().try_fold(0_usize, |length, &byte| {
-            length.checked_mul(256)?.checked_add(byte.into())
-        });
+        let length = fields
+            .take(length_size)?
+            .iter()
+            .try_fold(0_usize, |length, &byte| {
+                length.checked_mul(256)?.checked_add(byte.into())
+            });
         let unit = fields.take(length.ok_or(Stop::Broken("a unit is too long"))?)?;
         add_unit(&mut units, unit, looks);
     }
@@ -360,7 +387,9 @@ fn with_starts(data: &[u8], length_size: usize, looks: &mut Looks) -> Step<Vec<u
 
 fn add_unit(units: &mut Vec<u8>, unit: &[u8], looks: &mut Looks) {
     const DESCRIBES_VIDEO: u8 = 7;
-    let Some(kind) = unit.first().map(|byte| byte & 0x1f) else { return };
+    let Some(kind) = unit.first().map(|byte| byte & 0x1f) else {
+        return;
+    };
     units.extend(START);
     if kind != DESCRIBES_VIDEO {
         units.extend(unit);
@@ -395,13 +424,19 @@ struct Looks {
     is_full_range: bool,
 }
 
-const UNKNOWN: Looks = Looks { colors: Colors::Unknown, is_full_range: false };
+const UNKNOWN: Looks = Looks {
+    colors: Colors::Unknown,
+    is_full_range: false,
+};
 
 /// Reads a sequence parameter set, the unit that describes the whole video, and allows gaps between
 /// the numbers of its pictures. There are some after a jump to a place that needs no pictures from
 /// before but doesn't forget them either. The library would never trust a picture again then.
 fn change_description(unit: &mut [u8]) -> Option<Looks> {
-    let mut bits = Bits { data: unit, position: 8 };
+    let mut bits = Bits {
+        data: unit,
+        position: 8,
+    };
     let profile = bits.read(8)?;
     bits.read(16)?;
     number(&mut bits)?;
@@ -476,7 +511,10 @@ fn read_looks(bits: &mut Bits) -> Option<Looks> {
         9 | 10 => Colors::Bt2020,
         _ => Colors::Unknown,
     };
-    Some(Looks { colors, is_full_range })
+    Some(Looks {
+        colors,
+        is_full_range,
+    })
 }
 
 /// Reads a number that takes more bits the larger it is.
@@ -485,14 +523,22 @@ fn number(bits: &mut Bits) -> Option<u32> {
     while bits.read(1)? == 0 {
         length += 1;
     }
-    if length < 32 { Some((1 << length) - 1 + bits.read(length)?) } else { None }
+    if length < 32 {
+        Some((1 << length) - 1 + bits.read(length)?)
+    } else {
+        None
+    }
 }
 
 fn skip_scaling(bits: &mut Bits, size: usize) -> Option<()> {
     let mut last: i64 = 8;
     for _ in 0..size {
         let step = i64::from(number(bits)?);
-        let step = if step % 2 == 1 { (step + 1) / 2 } else { -step / 2 };
+        let step = if step % 2 == 1 {
+            (step + 1) / 2
+        } else {
+            -step / 2
+        };
         last = (last + step).rem_euclid(256);
         // From here on, the values repeat.
         if last == 0 {
@@ -525,9 +571,14 @@ mod tests {
             return true;
         }
         let named = std::env::var("TEST_OPENH264").ok();
-        let names = [named.as_deref().unwrap_or("libopenh264.so.8"), "libopenh264.so.7"];
+        let names = [
+            named.as_deref().unwrap_or("libopenh264.so.8"),
+            "libopenh264.so.7",
+        ];
         // SAFETY: the functions that are used are the same in all of these versions.
-        let library = names.iter().find_map(|name| unsafe { OpenH264::load(name) }.ok());
+        let library = names
+            .iter()
+            .find_map(|name| unsafe { OpenH264::load(name) }.ok());
         let Some(library) = library else {
             eprintln!("H.264 wasn't tested, because OpenH264 isn't installed");
             return false;
@@ -546,13 +597,17 @@ mod tests {
                 Event::Header(header) => tracks = header.tracks,
                 Event::Packet(packet) => packets.push(packet),
                 Event::End => return (tracks.remove(0), packets),
-                _ => {},
+                _ => {}
             }
         }
     }
 
     fn decode(decoder: &mut dyn Pictures, packets: &[Packet]) -> Vec<Frame> {
-        let decode = |packet: &Packet| decoder.decode(&packet.data, packet.time).unwrap_or_default();
+        let decode = |packet: &Packet| {
+            decoder
+                .decode(&packet.data, packet.time)
+                .unwrap_or_default()
+        };
         let mut frames: Vec<Frame> = packets.iter().flat_map(decode).collect();
         frames.extend(decoder.finish());
         frames
@@ -560,7 +615,10 @@ mod tests {
 
     /// In thirtieths of a second.
     fn times(frames: &[Frame]) -> Vec<i64> {
-        frames.iter().map(|frame| (frame.time * 30 + SECOND / 2) / SECOND).collect()
+        frames
+            .iter()
+            .map(|frame| (frame.time * 30 + SECOND / 2) / SECOND)
+            .collect()
     }
 
     #[test]
@@ -572,13 +630,27 @@ mod tests {
         let mut decoder = pictures(&track).unwrap();
         let frames = decode(&mut *decoder, &packets);
         assert_eq!(times(&frames), Vec::from_iter(0..30));
-        assert!(frames.iter().all(|frame| (frame.width, frame.height) == (320, 180)));
-        assert!(frames.iter().all(|frame| frame.colors == Colors::Unknown && !frame.is_full_range));
+        assert!(
+            frames
+                .iter()
+                .all(|frame| (frame.width, frame.height) == (320, 180))
+        );
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.colors == Colors::Unknown && !frame.is_full_range)
+        );
         let all: Vec<u8> = frames.into_iter().flat_map(|frame| frame.planes).collect();
-        let hash: String =
-            digest(&SHA256, &all).as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        let hash: String = digest(&SHA256, &all)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
         // From `ffmpeg -i linux-exact.mp4 -f rawvideo -pix_fmt yuv420p - | sha256sum`.
-        assert_eq!(hash, "f36d09c92c57dccdbe6933d01b74ac814929b01bb6036eb75786ecd1ce1b2b5c");
+        assert_eq!(
+            hash,
+            "f36d09c92c57dccdbe6933d01b74ac814929b01bb6036eb75786ecd1ce1b2b5c"
+        );
     }
 
     #[test]
@@ -593,7 +665,9 @@ mod tests {
             assert_eq!(times(&all), Vec::from_iter(0..30));
             // Some pictures still wait when the reset comes.
             decoder.reset();
-            packets[..7].iter().for_each(|it| drop(decoder.decode(&it.data, it.time)));
+            packets[..7]
+                .iter()
+                .for_each(|it| drop(decoder.decode(&it.data, it.time)));
             decoder.reset();
             let key = packets.iter().rposition(|packet| packet.is_key).unwrap();
             let half = decode(&mut *decoder, &packets[key..]);
@@ -611,7 +685,11 @@ mod tests {
         }
         let (track, packets) = read(OPEN);
         let frames = decode(&mut *pictures(&track).unwrap(), &packets);
-        assert!(frames.iter().all(|frame| frame.colors == Colors::Bt709 && frame.is_full_range));
+        assert!(
+            frames
+                .iter()
+                .all(|frame| frame.colors == Colors::Bt709 && frame.is_full_range)
+        );
     }
 
     #[test]
@@ -642,13 +720,18 @@ mod tests {
             let (track, packets) = read(file);
             for length in 0..track.setup.len() {
                 let setup = track.setup[..length].to_vec();
-                let _ = pictures(&Track { setup, ..track.clone() });
+                let _ = pictures(&Track {
+                    setup,
+                    ..track.clone()
+                });
             }
             for _ in 0..20 {
                 let mut track = track.clone();
                 let place = random(track.setup.len());
                 track.setup[place] ^= 1 << random(8);
-                let Some(mut decoder) = pictures(&track) else { continue };
+                let Some(mut decoder) = pictures(&track) else {
+                    continue;
+                };
                 for packet in &packets {
                     let mut data = packet.data.clone();
                     let place = random(data.len());

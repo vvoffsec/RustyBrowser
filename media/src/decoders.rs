@@ -105,7 +105,10 @@ impl DecoderProcess {
         let (server, token) = IpcOneShotServer::<Connection>::new()?;
         let (requests, for_process) = ipc::channel()?;
         let mut command = process::Command::new(std::env::current_exe()?);
-        command.args([ARGUMENT, &token]).stdin(Stdio::null()).stdout(Stdio::null());
+        command
+            .args([ARGUMENT, &token])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null());
         // The process can only take what it already has into its sandbox.
         #[cfg(target_os = "linux")]
         command.stdin(library()?);
@@ -116,14 +119,20 @@ impl DecoderProcess {
             end.is_some_and(|status| !cfg!(windows) || !status.success())
         };
         let connection = server
-            .accept_from(process.id(), || !has_failed(&mut process) && Instant::now() < end)
+            .accept_from(process.id(), || {
+                !has_failed(&mut process) && Instant::now() < end
+            })
             .and_then(|(_, (connect, goodbye))| connect.send(for_process).map(|()| goodbye));
         match connection {
-            Ok(goodbye) => Ok(Self { process, requests, goodbye }),
+            Ok(goodbye) => Ok(Self {
+                process,
+                requests,
+                goodbye,
+            }),
             Err(error) => {
                 stop(&mut process);
                 Err(other(error))
-            },
+            }
         }
     }
 
@@ -173,15 +182,15 @@ pub fn run(token: String) -> Result<(), Box<dyn std::error::Error>> {
         match request {
             Ok(request) if threads.len() < MOST_DECODERS => {
                 threads.push(thread::spawn(move || serve(&request)));
-            },
+            }
             Ok(request) => {
                 let _ = request.answers.send(Answer::Busy);
-            },
+            }
             Err(TryRecvError::Empty) if threads.is_empty() => {
                 goodbye.send(())?;
                 return Ok(());
-            },
-            Err(TryRecvError::Empty) => {},
+            }
+            Err(TryRecvError::Empty) => {}
             Err(_) => return Ok(()),
         }
     }
@@ -198,24 +207,26 @@ fn serve(request: &Open) {
             return;
         }
         answer = loop {
-            let Ok(command) = request.commands.try_recv_timeout(IDLE) else { return };
+            let Ok(command) = request.commands.try_recv_timeout(IDLE) else {
+                return;
+            };
             break match (command, &mut decoder) {
                 (Command::Decode(time, data), system::Decoder::Pictures(decoder)) => {
                     decoder.decode(&data, time).map_or(Answer::Broken, share)
-                },
+                }
                 (Command::Decode(_, data), system::Decoder::Sound(decoder)) => {
                     decoder.decode(&data).map_or(Answer::Broken, Answer::Sound)
-                },
+                }
                 (Command::Finish, system::Decoder::Pictures(decoder)) => share(decoder.finish()),
                 (Command::Finish, system::Decoder::Sound(_)) => Answer::Broken,
                 (Command::Reset, system::Decoder::Pictures(decoder)) => {
                     decoder.reset();
                     continue;
-                },
+                }
                 (Command::Reset, system::Decoder::Sound(decoder)) => {
                     decoder.reset();
                     continue;
-                },
+                }
             };
         };
     }
@@ -275,7 +286,11 @@ const RESTS: Duration = Duration::from_secs(1);
 /// How long to wait for one that others use.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// The browser process may only notice after a moment that the decoder process has ended.
-const TRIES: [Duration; 3] = [Duration::ZERO, Duration::from_millis(50), Duration::from_millis(500)];
+const TRIES: [Duration; 3] = [
+    Duration::ZERO,
+    Duration::from_millis(50),
+    Duration::from_millis(500),
+];
 
 /// The caller holds the lock of the link that it wants to connect, so that one counts as used.
 fn make_room() -> bool {
@@ -291,7 +306,9 @@ fn make_room() -> bool {
             used += 1;
             continue;
         };
-        let Some(last_used) = link.as_ref().map(|link| link.last_used) else { continue };
+        let Some(last_used) = link.as_ref().map(|link| link.last_used) else {
+            continue;
+        };
         used += 1;
         if last_used.elapsed() >= RESTS
             && idlest.as_ref().is_none_or(|(other, _)| last_used < *other)
@@ -300,7 +317,9 @@ fn make_room() -> bool {
         }
     }
     if used > MOST_DECODERS {
-        let Some((_, mut link)) = idlest else { return false };
+        let Some((_, mut link)) = idlest else {
+            return false;
+        };
         *link = None;
     }
     true
@@ -319,10 +338,20 @@ fn connect(track: &Track) -> Result<Link, Missing> {
         }
         let (commands, for_process) = generic_channel::channel().ok_or(Missing::Gone)?;
         let (for_page, answers) = generic_channel::channel().ok_or(Missing::Gone)?;
-        let request = Open { track: track.clone(), commands: for_process, answers: for_page };
+        let request = Open {
+            track: track.clone(),
+            commands: for_process,
+            answers: for_page,
+        };
         crate::sounds::open_decoder(request).ok_or(Missing::Gone)?;
         missing = match answers.recv() {
-            Ok(Answer::Ready) => return Ok(Link { commands, answers, last_used: Instant::now() }),
+            Ok(Answer::Ready) => {
+                return Ok(Link {
+                    commands,
+                    answers,
+                    last_used: Instant::now(),
+                });
+            }
             Ok(Answer::Busy) => Missing::Busy,
             Ok(_) => return Err(Missing::Unsupported),
             Err(_) => Missing::Gone,
@@ -358,7 +387,7 @@ impl Remote {
             let mut link = lock(&link);
             match connect(track) {
                 Ok(new) => *link = Some(new),
-                Err(Missing::Busy) => {},
+                Err(Missing::Busy) => {}
                 Err(_) => return None,
             }
         }
@@ -392,7 +421,10 @@ impl Remote {
 
     pub fn reset(&self) {
         let mut link = lock(&self.link);
-        if link.as_ref().is_some_and(|link| link.commands.send(Command::Reset).is_err()) {
+        if link
+            .as_ref()
+            .is_some_and(|link| link.commands.send(Command::Reset).is_err())
+        {
             *link = None;
         }
     }
@@ -406,7 +438,10 @@ impl Remote {
     fn work(&mut self, then: Option<Command>, show: &mut dyn Show) -> Result<(), Broken> {
         let shared = self.link.clone();
         let mut link = lock(&shared);
-        let last = then.clone().or_else(|| self.kept.last().cloned()).ok_or(Broken)?;
+        let last = then
+            .clone()
+            .or_else(|| self.kept.last().cloned())
+            .ok_or(Broken)?;
         if let Some(open) = &mut *link
             && let Some(answer) = open.ask(last)
         {
@@ -424,7 +459,7 @@ impl Remote {
             Err(_) => {
                 self.is_gone = true;
                 return Err(Broken);
-            },
+            }
         };
         let shown = self.shown;
         let mut result = Ok(());
@@ -450,7 +485,9 @@ impl Remote {
 
     /// Leaves out what was shown before.
     fn show(&mut self, answer: Answer, show: &mut dyn Show, after: Time) -> Result<(), Broken> {
-        let Answer::Pictures(frames) = answer else { return Err(Broken) };
+        let Answer::Pictures(frames) = answer else {
+            return Err(Broken);
+        };
         for frame in frames.into_iter().filter(|frame| frame.time > after) {
             self.shown = frame.time;
             if show.wants(frame.time) {
@@ -480,7 +517,8 @@ impl pictures::Decoder for Remote {
             self.is_complete = true;
         }
         self.kept_size += packet.data.len();
-        self.kept.push(Command::Decode(packet.time, packet.data.clone()));
+        self.kept
+            .push(Command::Decode(packet.time, packet.data.clone()));
         let result = self.work(None, show);
         // Only now, because some pictures before this one may have come out just now.
         if packet.is_key {

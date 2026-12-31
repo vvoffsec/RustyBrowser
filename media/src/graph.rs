@@ -7,8 +7,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError, Weak};
-use std::{io, thread};
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use malloc_size_of::{MallocSizeOf, MallocSizeOfOps};
 use servo_media::audio::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
@@ -51,7 +51,11 @@ impl AudioBackend for Graph {
     ) -> Result<Box<dyn AudioStreamReader + Send>, AudioSinkError> {
         let wire = lock(&WIRES).remove(&id).and_then(|wire| wire.upgrade());
         let wire = wire.ok_or_else(|| AudioSinkError::Backend("there's no such stream".into()))?;
-        Ok(Box::new(Wire { id, ends: wire, turn: 0 }))
+        Ok(Box::new(Wire {
+            id,
+            ends: wire,
+            turn: 0,
+        }))
     }
 }
 
@@ -128,7 +132,11 @@ impl Speaking {
         let rate = u64::from(self.voice.rate());
         let unheard = all.saturating_sub(self.voice.played());
         DELAY.set(Duration::from_secs_f64(unheard as f64 / rate as f64));
-        let ahead = if self.is_starting { self.ahead.max(FIRST_AHEAD) } else { self.ahead };
+        let ahead = if self.is_starting {
+            self.ahead.max(FIRST_AHEAD)
+        } else {
+            self.ahead
+        };
         if all.saturating_sub(self.voice.taken()) < rate * ahead / 1000 {
             return false;
         }
@@ -147,7 +155,11 @@ impl Speaking {
 
     fn push(&mut self, chunk: Chunk) {
         // An empty block means silence.
-        let block = chunk.blocks.into_iter().next().filter(|block| !block.is_empty());
+        let block = chunk
+            .blocks
+            .into_iter()
+            .next()
+            .filter(|block| !block.is_empty());
         let mut samples = match block {
             Some(mut block) => Samples {
                 channels: block.chan_count().into(),
@@ -169,11 +181,7 @@ impl Speaking {
 }
 
 impl AudioSink for Output {
-    fn init(
-        &self,
-        rate: f32,
-        wakes: Sender<AudioRenderThreadMsg>,
-    ) -> Result<(), AudioSinkError> {
+    fn init(&self, rate: f32, wakes: Sender<AudioRenderThreadMsg>) -> Result<(), AudioSinkError> {
         let speaking = Speaking::new(rate, wakes);
         let speaking = speaking.map_err(|error| AudioSinkError::Backend(error.to_string()))?;
         *self.0.borrow_mut() = Some(speaking);
@@ -200,7 +208,10 @@ impl AudioSink for Output {
     }
 
     fn has_enough_data(&self) -> bool {
-        self.0.borrow_mut().as_mut().is_none_or(Speaking::has_enough)
+        self.0
+            .borrow_mut()
+            .as_mut()
+            .is_none_or(Speaking::has_enough)
     }
 
     fn push_data(&self, chunk: Chunk) -> Result<(), AudioSinkError> {
@@ -236,7 +247,7 @@ impl AudioDecoder for FileDecoder {
                     callbacks.progress(Box::new(channel), 1 << index);
                 }
                 callbacks.eos();
-            },
+            }
             Err(_) => callbacks.error(AudioDecoderError::InvalidMediaFormat),
         }
     }
@@ -290,13 +301,17 @@ pub fn decode(data: Vec<u8>, rate: u32) -> Step<Vec<Vec<f32>>> {
                 if track.is_none() {
                     return Err(Broken("nothing in this file can be heard"));
                 }
-            },
+            }
             Ok(Event::Packet(packet)) => {
-                let Some((id, decoder)) = &mut track else { continue };
+                let Some((id, decoder)) = &mut track else {
+                    continue;
+                };
                 if packet.track != *id {
                     continue;
                 }
-                let Some(mut decoded) = decoder.decode(&packet.data) else { continue };
+                let Some(mut decoded) = decoder.decode(&packet.data) else {
+                    continue;
+                };
                 if all.values.is_empty() {
                     (all.channels, all.rate) = (decoded.channels, decoded.rate);
                 }
@@ -309,25 +324,32 @@ pub fn decode(data: Vec<u8>, rate: u32) -> Step<Vec<Vec<f32>>> {
                 let is_marked = packet.time < 0;
                 let early =
                     early.get_or_insert_with(|| if is_marked { 0 } else { decoder.early() });
-                let skipped =
-                    if is_marked { count(packet.time.saturating_neg()) } else { *early };
+                let skipped = if is_marked {
+                    count(packet.time.saturating_neg())
+                } else {
+                    *early
+                };
                 let skipped = skipped.min(frames);
                 *early = early.saturating_sub(skipped);
                 // And the last packet can have more than belongs to the sound.
-                let left = end.map(|end| end.saturating_sub(packet.time)).filter(|&left| left > 0);
+                let left = end
+                    .map(|end| end.saturating_sub(packet.time))
+                    .filter(|&left| left > 0);
                 let length = packet.duration.into_iter().chain(left).min();
                 late = length.map_or(0, |length| frames.saturating_sub(count(length)));
-                all.values.extend(decoded.values.drain(skipped * all.channels..));
+                all.values
+                    .extend(decoded.values.drain(skipped * all.channels..));
                 if all.values.len() > MOST_VALUES {
                     return Err(Broken("the sound is too long"));
                 }
-            },
+            }
             // What came before a broken part still counts.
             Ok(Event::End) | Err(_) => break,
-            Ok(_) => {},
+            Ok(_) => {}
         }
     }
-    all.values.truncate(all.values.len().saturating_sub(late * all.channels));
+    all.values
+        .truncate(all.values.len().saturating_sub(late * all.channels));
     if all.values.is_empty() {
         return Err(Broken("there's no sound in this file"));
     }
@@ -412,7 +434,10 @@ impl Wire {
     /// The end for a new player. All others are cut off.
     pub fn take_over(&self) -> Self {
         let turn = lock(&self.ends).start_turn();
-        Self { turn, ..self.clone() }
+        Self {
+            turn,
+            ..self.clone()
+        }
     }
 
     /// Nothing if another player has taken over.
@@ -516,13 +541,16 @@ impl Voice for Wire {
     }
 
     fn played(&self) -> u64 {
-        let Some(mut ends) = self.ends() else { return 0 };
+        let Some(mut ends) = self.ends() else {
+            return 0;
+        };
         ends.update();
         if !ends.is_pulled {
             return ends.pulled;
         }
         let missing = ends.delay.saturating_sub(ends.left.elapsed()).as_secs_f64();
-        ends.pulled.saturating_sub((missing * f64::from(ends.rate)) as u64)
+        ends.pulled
+            .saturating_sub((missing * f64::from(ends.rate)) as u64)
     }
 
     fn taken(&self) -> u64 {

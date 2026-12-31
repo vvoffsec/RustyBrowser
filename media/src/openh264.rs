@@ -66,7 +66,10 @@ pub fn library() -> Result<File> {
 
 impl State {
     const fn new() -> Self {
-        Self { library: None, last_download: None }
+        Self {
+            library: None,
+            last_download: None,
+        }
     }
 
     fn library(
@@ -84,7 +87,10 @@ impl State {
             Ok(data) if has_hash(&data, hash) => data,
             // It isn't there yet, or it's damaged or from an older version of the browser.
             _ => {
-                if self.last_download.is_some_and(|time| time.elapsed() < TRY_AGAIN) {
+                if self
+                    .last_download
+                    .is_some_and(|time| time.elapsed() < TRY_AGAIN)
+                {
                     return Err("the last download failed not long ago".into());
                 }
                 self.last_download = Some(Instant::now());
@@ -97,7 +103,7 @@ impl State {
                     warn!("OpenH264 has to be downloaded again next time: {error}");
                 }
                 data
-            },
+            }
         };
         let library = seal(&data)?;
         Ok(self.library.insert(library).try_clone()?)
@@ -106,7 +112,12 @@ impl State {
 
 fn has_hash(data: &[u8], hash: &str) -> bool {
     let bytes = digest(&SHA256, data);
-    bytes.as_ref().iter().map(|byte| format!("{byte:02x}")).collect::<String>() == hash
+    bytes
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+        == hash
 }
 
 /// Fails if there is more than `most`.
@@ -120,19 +131,32 @@ fn read(input: impl Read, most: u64) -> io::Result<Vec<u8>> {
 
 /// The person's local data folder has a part for the browser. The vault's backups are there too.
 fn folder() -> Result<PathBuf> {
-    let from = |name| env::var_os(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let from = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
     let data = from("XDG_DATA_HOME").or_else(|| Some(from("HOME")?.join(".local/share")));
-    Ok(data.ok_or("there's no folder for the person's data")?.join("RustyBrowser/OpenH264"))
+    Ok(data
+        .ok_or("there's no folder for the person's data")?
+        .join("RustyBrowser/OpenH264"))
 }
 
 /// Another browser can do the same at the same time, so each writes a file of its own first.
 fn save(folder: &Path, path: &Path, data: &[u8]) -> io::Result<()> {
-    DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(folder)?;
     fs::set_permissions(folder, Permissions::from_mode(0o700))?;
     let new_path = folder.join(format!("new-{}", std::process::id()));
     // A browser with the same number may have crashed here.
     let _ = fs::remove_file(&new_path);
-    let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&new_path)?;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&new_path)?;
     let result = file
         .write_all(data)
         .and_then(|()| file.sync_all())
@@ -157,7 +181,9 @@ fn seal(data: &[u8]) -> io::Result<File> {
 /// The request has nothing in it that tells about the browser, the person or the page.
 fn download(name: &str) -> Result<Vec<u8>> {
     let address = format!("https://ciscobinary.openh264.org/{name}.bz2").parse()?;
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
     runtime.block_on(async {
         let connector = HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(default_provider())?
@@ -170,7 +196,11 @@ fn download(name: &str) -> Result<Vec<u8>> {
             if response.status() != 200 {
                 return Err(format!("the server answered with {}", response.status()).into());
             }
-            Ok(Limited::new(response.into_body(), MOST_PACKED).collect().await?.to_bytes().into())
+            Ok(Limited::new(response.into_body(), MOST_PACKED)
+                .collect()
+                .await?
+                .to_bytes()
+                .into())
         };
         tokio::time::timeout(LONGEST_DOWNLOAD, load).await?
     })
@@ -247,11 +277,19 @@ mod tests {
         let folder = Folder::new("openh264-refused");
         let mut state = State::new();
         let wrong_hash = HASH.replace('7', "8");
-        assert!(state.library(&folder.0, &wrong_hash, || Ok(PACKED.to_vec())).is_err());
+        assert!(
+            state
+                .library(&folder.0, &wrong_hash, || Ok(PACKED.to_vec()))
+                .is_err()
+        );
         assert!(!folder.0.exists());
         assert!(state.library(&folder.0, HASH, || unreachable!()).is_err());
         for broken in [&PACKED[..20], b"", b"<html>"] {
-            assert!(State::new().library(&folder.0, HASH, || Ok(broken.to_vec())).is_err());
+            assert!(
+                State::new()
+                    .library(&folder.0, HASH, || Ok(broken.to_vec()))
+                    .is_err()
+            );
         }
     }
 

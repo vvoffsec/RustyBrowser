@@ -61,7 +61,8 @@ impl Source {
     }
 
     fn failure(&self, message: &'static str) -> Stop {
-        self.with(|position| position.stop.take()).unwrap_or(Stop::Broken(message))
+        self.with(|position| position.stop.take())
+            .unwrap_or(Stop::Broken(message))
     }
 }
 
@@ -74,13 +75,13 @@ impl Read for Source {
                     used.copy_from_slice(&data);
                     position.at += data.len() as u64;
                     Ok(data.len())
-                },
+                }
                 Err(Stop::TooShort) => Ok(0),
                 Err(stop) => {
                     position.stop = Some(stop);
                     // Symphonia would try again after `Interrupted`.
                     Err(io::ErrorKind::ConnectionAborted.into())
-                },
+                }
             }
         })
     }
@@ -92,9 +93,10 @@ impl Seek for Source {
             let at = match to {
                 SeekFrom::Start(at) => Some(at),
                 SeekFrom::Current(change) => position.at.checked_add_signed(change),
-                SeekFrom::End(change) => {
-                    position.loading.size().and_then(|size| size.checked_add_signed(change))
-                },
+                SeekFrom::End(change) => position
+                    .loading
+                    .size()
+                    .and_then(|size| size.checked_add_signed(change)),
             };
             position.at = at.ok_or(io::ErrorKind::InvalidInput)?;
             Ok(position.at)
@@ -120,14 +122,20 @@ fn guard<T>(action: impl FnOnce() -> T) -> Step<T> {
 impl SoundFile {
     fn open(loading: &Loading) -> Step<Self> {
         const UNKNOWN: &str = "this kind of file isn't known";
-        let position = Position { loading: loading.clone(), at: 0, stop: None };
+        let position = Position {
+            loading: loading.clone(),
+            at: 0,
+            stop: None,
+        };
         let source = Source(Arc::new(Mutex::new(position)));
         let stream = MediaSourceStream::new(Box::new(source.clone()), Default::default());
         let probe = symphonia::default::get_probe();
         let (format, meta) = (FormatOptions::default(), MetadataOptions::default());
         let reader = guard(|| probe.probe(&Hint::new(), stream, format, meta))?
             .map_err(|_| source.failure(UNKNOWN))?;
-        let track = reader.first_track_known_codec(TrackType::Audio).ok_or(Stop::Broken(UNKNOWN))?;
+        let track = reader
+            .first_track_known_codec(TrackType::Audio)
+            .ok_or(Stop::Broken(UNKNOWN))?;
         let Some(CodecParameters::Audio(parameters)) = track.codec_params.clone() else {
             return Err(Stop::Broken(UNKNOWN));
         };
@@ -150,7 +158,13 @@ impl SoundFile {
             }],
             duration,
         };
-        Ok(Self { reader, track, parameters, header: Some(header), source })
+        Ok(Self {
+            reader,
+            track,
+            parameters,
+            header: Some(header),
+            source,
+        })
     }
 }
 
@@ -172,7 +186,11 @@ impl Demuxer for SoundFile {
         if packet.track_id != self.track {
             return Ok(Event::Nothing);
         }
-        let base = self.reader.tracks().iter().find(|track| track.id == self.track);
+        let base = self
+            .reader
+            .tracks()
+            .iter()
+            .find(|track| track.id == self.track);
         let base = base.and_then(|track| track.time_base);
         let base = base.ok_or(Stop::Broken("the sound has no times"))?;
         let start = time(base.calc_time_saturating(packet.pts));
@@ -190,7 +208,10 @@ impl Demuxer for SoundFile {
     fn seek(&mut self, target: Time, _: &mut dyn Input) -> Step<()> {
         let time = units::Time::try_from_nanos_i128(target.max(0).into());
         let time = time.ok_or(Stop::Broken("this time can't be reached"))?;
-        let to = SeekTo::Time { time, track_id: Some(self.track) };
+        let to = SeekTo::Time {
+            time,
+            track_id: Some(self.track),
+        };
         match guard(|| self.reader.seek(SeekMode::Accurate, to))? {
             Ok(_) => Ok(()),
             Err(_) => Err(self.source.failure("this time can't be reached")),

@@ -225,7 +225,9 @@ impl Pieces {
 
     /// Nothing before this is needed any more.
     pub fn forget_before(&mut self, position: u64) {
-        let unused = position.saturating_sub(self.start).min(self.data.len() as u64);
+        let unused = position
+            .saturating_sub(self.start)
+            .min(self.data.len() as u64);
         self.data.drain(..unused as usize);
         self.start += unused;
     }
@@ -247,7 +249,11 @@ impl Pieces {
     }
 
     fn missing(&self) -> Stop {
-        if self.is_complete { Stop::TooShort } else { Stop::NeedMore }
+        if self.is_complete {
+            Stop::TooShort
+        } else {
+            Stop::NeedMore
+        }
     }
 }
 

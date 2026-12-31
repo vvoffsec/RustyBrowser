@@ -180,7 +180,10 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
     let report = path
         .starts_with("/report?")
         .then(|| Url::parse("http://127.0.0.1").unwrap().join(path));
-    if let Some(name) = path.strip_prefix("/mixed/").or(path.strip_prefix("/moved/")) {
+    if let Some(name) = path
+        .strip_prefix("/mixed/")
+        .or(path.strip_prefix("/moved/"))
+    {
         let start = header("range: bytes=")?.strip_suffix('-')?.parse().ok()?;
         let host = header("host: ")?;
         answer_part(&mut connection, path, name, start, host);
@@ -214,7 +217,10 @@ fn answer_part(connection: &mut TcpStream, path: &str, name: &str, start: usize,
     let is_other_site = host.starts_with("localhost");
     let (status, body) = if !is_other_site && (start > 0 || path.starts_with("/moved/")) {
         let host = host.replace("127.0.0.1", "localhost");
-        (format!("302 Found\r\nLocation: http://{host}{path}"), &[][..])
+        (
+            format!("302 Found\r\nLocation: http://{host}{path}"),
+            &[][..],
+        )
     } else if name == "whole" && is_other_site {
         ("200 OK".to_owned(), &video[..])
     } else {
