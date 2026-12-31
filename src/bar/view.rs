@@ -96,6 +96,8 @@ pub struct Shown {
     pub has_vault: bool,
     /// A newer version is ready to start.
     pub has_update: bool,
+    /// The tabs come back when the browser starts again.
+    pub keeps_tabs: bool,
     /// The page has a field for a login.
     pub can_fill: bool,
     /// The person has sent a login that they can save.
@@ -460,7 +462,12 @@ impl View {
         place.x -= (BUTTON + 2.0) * come;
         let mut right = place.x - BUTTON / 2.0 - 6.0;
         if shown.has_update {
-            let update = update_button(ui, pos2(right, place.y), right - left > ROOM_FOR_TEXT);
+            let update = update_button(
+                ui,
+                pos2(right, place.y),
+                right - left > ROOM_FOR_TEXT,
+                shown.keeps_tabs,
+            );
             right = update.rect.left() - 6.0;
             if update.clicked() {
                 orders.push(Order::Update);
@@ -1332,10 +1339,14 @@ fn small_sign_button(
 }
 
 /// Its right end is at `right`. In a narrow window it's only a sign, because the address matters more.
-fn update_button(ui: &Ui, right: Pos2, has_text: bool) -> Response {
+fn update_button(ui: &Ui, right: Pos2, has_text: bool, keeps_tabs: bool) -> Response {
     let look = Look::of(ui);
-    // Pages don't come back after a restart, so nobody should be surprised by that.
-    let name = "Restart to update";
+    // Nobody should be surprised by that.
+    let name = if keeps_tabs {
+        "Restart to update"
+    } else {
+        "Update (closes all tabs)"
+    };
     let (font, ink) = (FontId::proportional(13.0), Color32::WHITE);
     let galley = ui.painter().layout_no_wrap(name.into(), font, ink);
     let width = if has_text {

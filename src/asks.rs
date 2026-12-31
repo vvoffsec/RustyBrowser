@@ -274,14 +274,7 @@ impl Ask {
                 ..Question::default()
             }
         };
-        Self {
-            number,
-            page,
-            id: None,
-            asker: None,
-            what: What::Question(question),
-            from: From::File(keep),
-        }
+        Self::own(number, page, What::Question(question), From::File(keep))
     }
 
     /// A page wants to be printed, and nobody has clicked on anything for that.
@@ -293,38 +286,34 @@ impl Ask {
             no: Some("Cancel"),
             ..Question::default()
         };
-        Self {
-            number,
-            page: Some(page),
-            id: None,
-            asker: None,
-            what: What::Question(question),
-            from: From::Print,
-        }
+        Self::own(number, Some(page), What::Question(question), From::Print)
     }
 
     /// The list of saved files, below its button.
     pub fn files(number: u64, page: Option<WebView>, rows: Vec<Row>, beside: Rect) -> Self {
+        Self::own(
+            number,
+            page,
+            What::Files(Files { rows, beside }),
+            From::Files,
+        )
+    }
+
+    /// Something that the browser itself asks or lists, and no page.
+    fn own(number: u64, page: Option<WebView>, what: What, from: From) -> Self {
         Self {
             number,
             page,
             id: None,
             asker: None,
-            what: What::Files(Files { rows, beside }),
-            from: From::Files,
+            what,
+            from,
         }
     }
 
     /// The history or the bookmarks.
     pub fn places(number: u64, page: Option<WebView>, places: Places) -> Self {
-        Self {
-            number,
-            page,
-            id: None,
-            asker: None,
-            what: What::Places(places),
-            from: From::Places,
-        }
+        Self::own(number, page, What::Places(places), From::Places)
     }
 
     /// The browser's own menu, below its button.
@@ -350,14 +339,7 @@ impl Ask {
             }
         });
         let what = What::List(List::new(lines.collect(), Vec::new(), false, beside));
-        Self {
-            number,
-            page,
-            id: None,
-            asker: None,
-            what,
-            from: From::Browser,
-        }
+        Self::own(number, page, what, From::Browser)
     }
 
     pub fn is_browser_menu(&self) -> bool {
@@ -378,14 +360,12 @@ impl Ask {
             no: Some("Go back"),
             ..Question::default()
         };
-        Self {
+        Self::own(
             number,
-            page: None,
-            id: None,
-            asker: None,
-            what: What::Question(question),
-            from: From::Close { updates },
-        }
+            None,
+            What::Question(question),
+            From::Close { updates },
+        )
     }
 
     pub fn is_about_file(&self) -> bool {
@@ -420,14 +400,12 @@ impl Ask {
     ) -> Self {
         let lines = logins::lines(&field.origins, offers, more);
         let ids = offers.iter().map(|offer| offer.id).collect();
-        Self {
+        Self::own(
             number,
-            page: Some(page),
-            id: None,
-            asker: None,
-            what: What::List(List::new(lines, Vec::new(), false, button)),
-            from: From::Logins(field, ids),
-        }
+            Some(page),
+            What::List(List::new(lines, Vec::new(), false, button)),
+            From::Logins(field, ids),
+        )
     }
 
     /// Whether the page waits for the answer, so that nothing else can be done in it.

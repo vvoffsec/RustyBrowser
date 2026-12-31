@@ -2176,6 +2176,7 @@ impl Browser {
             can_go_forward: page.is_some_and(WebView::can_go_forward),
             has_vault: self.vault.is_there(),
             has_update: self.updates.is_some_and(Updates::is_ready),
+            keeps_tabs: self.memory.borrow().works(),
             can_fill: self.vault.is_there()
                 && page.is_some_and(|page| field_in(page.id()).is_some()),
             can_save: page.is_some_and(|page| self.logins.borrow().can_save(page.id())),

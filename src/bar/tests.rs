@@ -514,15 +514,18 @@ fn an_update_can_be_started_and_leaves_room_for_the_address() {
     assert_eq!(stage.click(place, PointerButton::Primary), []);
     stage.view.leave();
     stage.shown.has_update = true;
-    let name = "Restart to update";
-    let texts = stage.settle();
-    let button = find(&texts, name).rect;
-    assert!(button.contains(place));
-    assert!(find(&texts, "example.com").clip.right() < button.left());
-    assert_eq!(stage.click(place, PointerButton::Primary), [Order::Update]);
+    let names = ["Update (closes all tabs)", "Restart to update"];
+    for (keeps_tabs, name) in [false, true].into_iter().zip(names) {
+        stage.shown.keeps_tabs = keeps_tabs;
+        let texts = stage.settle();
+        let button = find(&texts, name).rect;
+        assert!(button.contains(place));
+        assert!(find(&texts, "example.com").clip.right() < button.left());
+        assert_eq!(stage.click(place, PointerButton::Primary), [Order::Update]);
+    }
     stage.width = 400.0;
     let texts = stage.settle();
-    assert!(texts.iter().all(|it| it.text != name));
+    assert!(texts.iter().all(|it| !names.contains(&&*it.text)));
     assert!(find(&texts, "example.com").clip.width() > 150.0);
     let place = pos2(340.0, 60.0);
     assert_eq!(stage.click(place, PointerButton::Primary), [Order::Update]);

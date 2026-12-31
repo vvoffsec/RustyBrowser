@@ -4,7 +4,7 @@ The goal: a fix reaches people within hours, and nobody but us can send them a n
 
 ## For people
 
-RustyBrowser looks for a new version ten seconds after it starts, and then every hour. It downloads, checks and installs one by itself, without administrator rights. The new version runs from the next start. Until then, the bar has a button, "Restart to update", that does this at once. The tabs come back then, unless the system can't keep a key for the browser's own files (see `src/keep.rs`).
+RustyBrowser looks for a new version ten seconds after it starts, and then every hour. It downloads, checks and installs one by itself, without administrator rights. The new version runs from the next start. Until then, the bar has a button, "Restart to update", that does this at once. The tabs come back then. If the system can't keep a key for the browser's own files (see `src/keep.rs`), they don't, and the button says "Update (closes all tabs)".
 
 The browser asks GitHub for this. GitHub sees the address of the computer, as every website does, and nothing else about the person. It isn't told which version they have.
 

@@ -109,6 +109,11 @@ impl Memory {
         }
     }
 
+    /// Whether what is here outlives the browser.
+    pub fn works(&self) -> bool {
+        matches!(self.disk, Disk::Works)
+    }
+
     /// The person was on another page, or has marked one.
     pub fn has_changed(&mut self) {
         self.has_news = true;
@@ -147,7 +152,7 @@ impl Memory {
         self.history.forget_since(time);
         self.closed.clear();
         self.kept_tabs = self.tabs.clone();
-        if matches!(self.disk, Disk::Works) {
+        if self.works() {
             self.write_tabs();
         }
         self.has_news = true;
@@ -155,7 +160,7 @@ impl Memory {
 
     /// Writes what is new, if it's time for that. Returns when it's time next.
     pub fn follow(&mut self) -> Option<Instant> {
-        if !self.has_news || !matches!(self.disk, Disk::Works) {
+        if !self.has_news || !self.works() {
             return None;
         }
         if Instant::now() < self.next {
@@ -184,7 +189,7 @@ impl Memory {
 
     /// The browser ends. If it only starts again, the tabs come back then.
     pub fn finish(&mut self, goes_on: bool) {
-        if matches!(self.disk, Disk::Works) {
+        if self.works() {
             self.tabs.goes_on = goes_on;
             self.write();
             self.keeper.finish();
