@@ -5,10 +5,7 @@ use std::cell::Cell;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dom_struct::dom_struct;
-use embedder_traits::{
-    AllowOrDeny, EmbedderMsg, GeolocationError, GeolocationRequestOptions, GeolocationResult,
-    GeolocationWatchId,
-};
+use embedder_traits::{GeolocationError, GeolocationResult};
 use js::context::JSContext;
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::callback::{ExceptionHandling, OwnerWindow, RootedCallback, TracedCallback};
@@ -28,6 +25,7 @@ use script_bindings::domstring::DOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::root::DomRoot;
 use servo_base::generic_channel::GenericCallback;
+use servo_constellation_traits::ScriptToConstellationMessage;
 
 use crate::dom::bindings::codegen::DomTypeHolder::DomTypeHolder;
 use crate::dom::bindings::refcounted::Trusted;
@@ -36,14 +34,14 @@ use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::geolocationposition::GeolocationPosition;
 use crate::dom::geolocationpositionerror::GeolocationPositionError;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::permissions::{
-    AsyncPermissionRequest, descriptor_permission_state, record_permission_request_result,
-    request_permission_to_use_async,
-};
+use crate::dom::permissions::{descriptor_permission_state, request_permission_to_use};
 use crate::event_loop::timers::{OneshotTimerCallback, OneshotTimerHandle};
 
 /// Identifies one in-flight *request a position* algorithm.
 type RequestId = u32;
+
+/// How long a watch waits before it looks for the next position.
+const WATCH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// The `PositionOptions` a request was started with.
 #[derive(Clone, JSTraceable, MallocSizeOf)]
@@ -66,14 +64,6 @@ impl From<&PositionOptions> for RequestOptions {
     }
 }
 
-impl From<RequestOptions> for GeolocationRequestOptions {
-    fn from(val: RequestOptions) -> Self {
-        GeolocationRequestOptions {
-            high_accuracy: val.enable_high_accuracy,
-        }
-    }
-}
-
 /// The state of a single in-flight call to `getCurrentPosition()` or `watchPosition()`.
 #[derive(JSTraceable, MallocSizeOf)]
 #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
@@ -88,8 +78,9 @@ struct PositionRequest {
     /// Set once the current acquisition has produced a result, so that a reply racing the timeout
     /// is ignored.
     settled: Cell<bool>,
-    /// Whether the embedder has been asked to keep this watch updated.
-    watching: Cell<bool>,
+    /// What a watch has reported last, because it only reports what's new.
+    #[no_trace]
+    last_result: DomRefCell<Option<GeolocationResult>>,
     /// Set when the request has failed for good, so that a watch is forgotten once its error
     /// callback has run rather than waiting for updates that will never come.
     terminated: Cell<bool>,
@@ -203,34 +194,17 @@ impl Geolocation {
                 watch_id,
                 timeout_handle: Cell::new(None),
                 settled: Cell::new(false),
-                watching: Cell::new(false),
+                last_result: Default::default(),
                 terminated: Cell::new(false),
             },
         );
         request_id
     }
 
-    /// Forget a request, disarming its timeout and ending any embedder subscription it owns.
+    /// Forget a request, disarming its timeout.
     fn discard_request(&self, request_id: RequestId) {
-        let Some((timeout_handle, watch_id, watching)) =
-            self.requests.borrow().get(&request_id).map(|request| {
-                (
-                    request.timeout_handle.take(),
-                    request.watch_id,
-                    request.watching.get(),
-                )
-            })
-        else {
-            return;
-        };
+        self.disarm_timeout(request_id);
         self.requests.borrow_mut().remove(&request_id);
-
-        if let Some(handle) = timeout_handle {
-            self.global().unschedule_callback(handle);
-        }
-        if let (Some(watch_id), true) = (watch_id, watching) {
-            self.stop_embedder_watch(watch_id);
-        }
     }
 
     fn disarm_timeout(&self, request_id: RequestId) {
@@ -244,25 +218,8 @@ impl Geolocation {
         }
     }
 
-    fn embedder_watch_id(&self, watch_id: u32) -> Option<GeolocationWatchId> {
-        let global = self.global();
-        Some(GeolocationWatchId {
-            webview_id: global.webview_id()?,
-            pipeline_id: global.pipeline_id(),
-            index: watch_id,
-        })
-    }
-
-    fn stop_embedder_watch(&self, watch_id: u32) {
-        let Some(id) = self.embedder_watch_id(watch_id) else {
-            return;
-        };
-        self.global()
-            .send_to_embedder(EmbedderMsg::StopGeolocationWatch(id));
-    }
-
-    /// Stop every ongoing watch. Called when the `Window` is torn down, so that the embedder does
-    /// not keep a location subscription alive for a pipeline that no longer exists.
+    /// Stop every ongoing watch. Called when the `Window` is torn down, so that no
+    /// timer of it is left.
     pub(crate) fn stop_all_watches(&self) {
         self.deferred_until_visible.borrow_mut().clear();
         self.watch_ids.borrow_mut().clear();
@@ -270,9 +227,6 @@ impl Geolocation {
         for request in self.requests.borrow().values() {
             if let Some(handle) = request.timeout_handle.take() {
                 self.global().unschedule_callback(handle);
-            }
-            if let (Some(watch_id), true) = (request.watch_id, request.watching.get()) {
-                self.stop_embedder_watch(watch_id);
             }
         }
         self.requests.borrow_mut().clear();
@@ -347,27 +301,22 @@ impl Geolocation {
 
     /// Report an error and terminate the request, whether or not it is a watch.
     fn terminate_with_error(&self, request_id: RequestId, error: PositionError) {
-        let Some((watch_id, was_watching)) =
-            self.requests.borrow().get(&request_id).map(|request| {
-                request.settled.set(true);
-                request.terminated.set(true);
-                (request.watch_id, request.watching.replace(false))
-            })
-        else {
+        let Some(watch_id) = self.requests.borrow().get(&request_id).map(|request| {
+            request.settled.set(true);
+            request.terminated.set(true);
+            request.watch_id
+        }) else {
             return;
         };
         self.disarm_timeout(request_id);
         if let Some(watch_id) = watch_id {
             self.watch_ids.borrow_mut().remove(&watch_id);
-            if was_watching {
-                self.stop_embedder_watch(watch_id);
-            }
         }
         self.queue_completion(request_id, Completion::Failure(error));
     }
 
     /// Finish the acquisition currently under way and report `completion`. A watch stays
-    /// registered, and the next update from the embedder begins a fresh acquisition.
+    /// registered, and looks for the next position after a while.
     fn complete_acquisition(&self, request_id: RequestId, completion: Completion) {
         self.queue_completion(request_id, completion);
         if let Some(request) = self.requests.borrow().get(&request_id) &&
@@ -433,35 +382,12 @@ impl Geolocation {
 
         // Step 6. Let descriptor be a new PermissionDescriptor whose name is "geolocation".
         // Step 7. In parallel, set permission to request permission to use descriptor.
-        let global = self.global();
         let this = Trusted::new(self);
-        let task_source = global
-            .task_manager()
-            .geolocation_task_source()
-            .to_sendable();
-        let callback = GenericCallback::new(move |response: Result<AllowOrDeny, _>| {
-            let this = this.clone();
-            task_source.queue(task!(geolocation_permission_response: move |_cx| {
-                let this = this.root();
-                let state = match response {
-                    Ok(response) => record_permission_request_result(
-                        PermissionName::Geolocation,
-                        &this.global(),
-                        response,
-                    ),
-                    Err(_) => PermissionState::Denied,
-                };
-                this.handle_permission_state(request_id, state);
-            }));
-        })
-        .expect("Could not create callback in script.");
-
-        match request_permission_to_use_async(PermissionName::Geolocation, &global, callback) {
-            AsyncPermissionRequest::Settled(state) => {
-                self.handle_permission_state(request_id, state)
-            },
-            AsyncPermissionRequest::Prompting => {},
-        }
+        request_permission_to_use(
+            PermissionName::Geolocation,
+            &self.global(),
+            move |_, state| this.root().handle_permission_state(request_id, state),
+        );
     }
 
     fn handle_permission_state(&self, request_id: RequestId, state: PermissionState) {
@@ -480,11 +406,11 @@ impl Geolocation {
 
     /// <https://www.w3.org/TR/geolocation/#dfn-acquire-a-position>
     fn acquire_position(&self, request_id: RequestId) {
-        let Some((options, watch_id)) = self
-            .requests
-            .borrow()
-            .get(&request_id)
-            .map(|request| (request.options.clone(), request.watch_id))
+        let Some((options, watch_id, is_first)) =
+            self.requests.borrow().get(&request_id).map(|request| {
+                let is_first = request.last_result.borrow().is_none();
+                (request.options.clone(), request.watch_id, is_first)
+            })
         else {
             return;
         };
@@ -518,7 +444,8 @@ impl Geolocation {
 
         // Step 5.3.2 and 5.3.3. Reuse the cached position if it is fresh enough and was acquired
         // in the same accuracy mode.
-        if options.maximum_age > 0 &&
+        if is_first &&
+            options.maximum_age > 0 &&
             let Some(cached_position) = self.cached_position.get()
         {
             let cache_time = acquisition_time.saturating_sub(options.maximum_age as u64);
@@ -530,6 +457,7 @@ impl Geolocation {
                     request_id,
                     Completion::Success(Trusted::new(&*cached_position)),
                 );
+                self.look_again_later(request_id);
                 return;
             }
         }
@@ -542,40 +470,15 @@ impl Geolocation {
             return;
         }
 
-        // A watch arms its timeout only for the initial fix. Later updates arrive as the device
-        // moves, and re-arming would report a timeout every time it stands still.
-        self.arm_timeout(request_id, options.timeout);
+        self.schedule(
+            request_id,
+            Duration::from_millis(options.timeout as u64),
+            false,
+        );
 
         // Step 5.3.4. Try to acquire position data from the underlying system.
-        let Some(embedder_msg) = self.build_acquisition_message(request_id, watch_id, options)
-        else {
-            self.settle(request_id);
-            self.complete_acquisition(
-                request_id,
-                Completion::Failure(PositionError::PositionUnavailable(
-                    "No geolocation backend is available.",
-                )),
-            );
-            return;
-        };
-        if watch_id.is_some() &&
-            let Some(request) = self.requests.borrow().get(&request_id)
-        {
-            request.watching.set(true);
-        }
-        self.global().send_to_embedder(embedder_msg);
-    }
-
-    /// Ask the embedding layer for a position, either once or as an ongoing subscription.
-    fn build_acquisition_message(
-        &self,
-        request_id: RequestId,
-        watch_id: Option<u32>,
-        options: RequestOptions,
-    ) -> Option<EmbedderMsg> {
-        let global = self.global();
-        let webview_id = global.webview_id()?;
         let this = Trusted::new(self);
+        let global = self.global();
         let task_source = global
             .task_manager()
             .geolocation_task_source()
@@ -594,18 +497,17 @@ impl Geolocation {
         })
         .expect("Could not create callback in script.");
 
-        Some(match watch_id {
-            Some(watch_id) => EmbedderMsg::StartGeolocationWatch(
-                self.embedder_watch_id(watch_id)?,
-                options.into(),
+        global
+            .script_to_constellation_chan()
+            .send(ScriptToConstellationMessage::GetPosition(
+                options.enable_high_accuracy,
                 callback,
-            ),
-            None => EmbedderMsg::RequestGeolocationPosition(webview_id, options.into(), callback),
-        })
+            ))
+            .expect("Could not send a message to the constellation.");
     }
 
-    /// Handle one reply from the embedding layer. A one-shot request is finished by the first
-    /// reply; for a watch, each further reply is a "significant change of geographic position".
+    /// Handle one reply from the browser process. A one-shot request is finished by it; a watch
+    /// asks again after a while.
     fn handle_acquisition_result(
         &self,
         cx: &mut JSContext,
@@ -641,15 +543,25 @@ impl Geolocation {
             return;
         }
 
-        // Step 7.5.2 of `request a position`: drop updates for documents that are not fully
-        // active and visible.
-        if is_watch && !self.document_can_receive_positions() {
-            return;
-        }
-
         // The timeout already fired, or an earlier reply already settled this acquisition.
         if !self.settle(request_id) {
             return;
+        }
+
+        if is_watch {
+            self.look_again_later(request_id);
+            // Step 7.5.2 of `request a position`: drop updates for documents that are not fully
+            // active and visible.
+            if !self.document_can_receive_positions() {
+                return;
+            }
+            let is_new = self.requests.borrow().get(&request_id).is_some_and(|request| {
+                let last = request.last_result.borrow_mut().replace(result.clone());
+                last.as_ref() != Some(&result)
+            });
+            if !is_new {
+                return;
+            }
         }
 
         let completion = match result {
@@ -694,16 +606,36 @@ impl Geolocation {
         }
     }
 
-    fn arm_timeout(&self, request_id: RequestId, timeout: u32) {
+    fn schedule(&self, request_id: RequestId, time: Duration, is_next_look: bool) {
+        // Only one of them matters at a time.
+        self.disarm_timeout(request_id);
         let callback = OneshotTimerCallback::GeolocationTimeout(GeolocationTimeoutCallback {
             geolocation: Trusted::new(self),
             request_id,
+            is_next_look,
         });
-        let handle = self
-            .global()
-            .schedule_callback(callback, Duration::from_millis(timeout as u64));
+        let handle = self.global().schedule_callback(callback, time);
         if let Some(request) = self.requests.borrow().get(&request_id) {
             request.timeout_handle.set(Some(handle));
+        }
+    }
+
+    fn look_again_later(&self, request_id: RequestId) {
+        let is_watch = (self.requests.borrow().get(&request_id))
+            .is_some_and(|request| request.is_watch() && !request.terminated.get());
+        if is_watch {
+            self.schedule(request_id, WATCH_INTERVAL, true);
+        }
+    }
+
+    fn look_again(&self, request_id: RequestId) {
+        if let Some(request) = self.requests.borrow().get(&request_id) {
+            request.timeout_handle.set(None);
+        }
+        if self.document_can_receive_positions() {
+            self.acquire_position(request_id);
+        } else {
+            self.deferred_until_visible.borrow_mut().push(request_id);
         }
     }
 
@@ -816,10 +748,17 @@ pub(crate) struct GeolocationTimeoutCallback {
     #[ignore_malloc_size_of = "Because it is non-owning"]
     geolocation: Trusted<Geolocation>,
     request_id: RequestId,
+    /// This isn't the end of an acquisition, but when a watch begins the next one.
+    is_next_look: bool,
 }
 
 impl GeolocationTimeoutCallback {
     pub(crate) fn invoke(self) {
-        self.geolocation.root().handle_timeout(self.request_id);
+        let geolocation = self.geolocation.root();
+        if self.is_next_look {
+            geolocation.look_again(self.request_id);
+        } else {
+            geolocation.handle_timeout(self.request_id);
+        }
     }
 }

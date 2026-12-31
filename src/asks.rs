@@ -2,6 +2,7 @@
 
 use constellation::dates;
 use constellation::logins::Field as LoginField;
+use constellation::permissions::Asked;
 use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
 use rustybrowser_vault::protocol::{ItemId, Offer};
@@ -10,6 +11,7 @@ use servo::{
     DeviceIntRect, EmbedderControlId, FilePicker, RgbColor, SelectElement,
     SelectElementOptionOrOptgroup, SimpleDialog, WebView,
 };
+use servo_constellation_traits::Permission;
 use url::Url;
 
 use crate::bar::Order;
@@ -55,6 +57,7 @@ enum From {
     /// The number of the file, and what keeps it.
     File(u64, Keep),
     Files,
+    Permission(Asked),
     Places,
     Bookmark,
     Name,
@@ -90,6 +93,8 @@ pub enum Then {
     FillLogin(LoginField, ItemId),
     MakeUpPassword(LoginField),
     Print,
+    /// The person has decided what a website may do.
+    Permit(Asked, bool),
     Close {
         updates: bool,
     },
@@ -345,6 +350,33 @@ impl Ask {
         )
     }
 
+    /// A website wants to do something that the person has to allow. A no only counts for now, unless
+    /// they want to hear no more of it.
+    pub fn permission(number: u64, page: WebView, asked: Asked, site: &str) -> Self {
+        let (title, text) = match asked.permission {
+            Permission::Location => (
+                format!("Tell {site} where you are?"),
+                "It gets the position that your system knows, each time that it asks for it.",
+            ),
+            Permission::Notifications => (
+                format!("Show notifications of {site}?"),
+                "Your system shows them while a page of this website is open, also when you do \
+                 something else.",
+            ),
+        };
+        let question = Question {
+            title,
+            text: text.into(),
+            yes: "Allow",
+            no: Some("Not now"),
+            is_last: Some(false),
+            is_risky: true,
+            ..Question::default()
+        };
+        let what = What::Question(question);
+        Self::own(number, Some(page), what, From::Permission(asked))
+    }
+
     /// A page wants to be printed, and nobody has clicked on anything for that.
     pub fn print(number: u64, page: WebView, site: &str) -> Self {
         let question = Question {
@@ -568,6 +600,7 @@ impl Ask {
                 | From::Dialog(_)
                 | From::SignIn(_)
                 | From::Folder(_)
+                | From::Permission(_)
                 | From::Print
         )
     }
@@ -704,6 +737,12 @@ impl Ask {
                 };
             }
             (From::File(_, keep), _, Answer::Yes) => keep.yes(),
+            (From::Permission(asked), _, Answer::Yes) => return Then::Permit(asked, true),
+            (From::Permission(asked), What::Question(question), _)
+                if question.is_last == Some(true) =>
+            {
+                return Then::Permit(asked, false);
+            }
             (From::Print, _, Answer::Yes) => return Then::Print,
             (From::Print, ..) => {
                 if let Some(page) = &self.page {

@@ -8,6 +8,8 @@ use egui::{
     WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
+use servo_constellation_traits::Permission;
+
 use super::calendar::Calendar;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
@@ -945,6 +947,34 @@ impl Choices {
                 now.with_ads.remove(&site);
             }
             look::divide(ui);
+
+            let permissions = now.permissions();
+            if !permissions.is_empty() {
+                look::label(ui, "What websites may do");
+                let mut open = None;
+                for (what, is_allowed) in &permissions {
+                    let (origin, permission) = what;
+                    let name = match permission {
+                        Permission::Location => "location",
+                        Permission::Notifications => "notifications",
+                    };
+                    let answer = if *is_allowed { "allowed" } else { "blocked" };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        look::plain(ui, &shown_text::clean(origin, 60));
+                        look::small(ui, &format!("{name} {answer}"));
+                        let ask = ui.push_id((origin, name), |ui| look::link(ui, "Ask again"));
+                        if ask.inner.clicked() {
+                            open = Some(what);
+                        }
+                    });
+                }
+                if let Some(what) = open {
+                    now.allowed.remove(what);
+                    now.refused.remove(what);
+                }
+                look::divide(ui);
+            }
 
             #[cfg(target_os = "linux")]
             if rustybrowser_media::openh264::IS_THERE {

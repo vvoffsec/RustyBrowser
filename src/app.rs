@@ -19,6 +19,7 @@ use constellation::dates;
 use constellation::downloads::NewFile;
 use constellation::icons;
 use constellation::logins::{Field as LoginField, field_in, fill};
+use constellation::permissions::{self, Asked};
 use constellation::questions::{self, Asker, Print};
 use constellation::sounds;
 use euclid::{Point2D, Rect, Scale, Size2D};
@@ -34,7 +35,7 @@ use servo::{
     ServoBuilder, SiteData, StorageType, Theme, UrlRequest, WebView, WebViewBuilder,
     WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
 };
-use servo_constellation_traits::FIND;
+use servo_constellation_traits::{FIND, Permission};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -56,6 +57,7 @@ use crate::frame::{self, Frame};
 use crate::import;
 use crate::logins::{self, Logins};
 use crate::memory::{Closed, Grouped, Memory, Session};
+use crate::notes::{News, Notes};
 use crate::over::{
     self, Answer, Bookmark, Choices, Collection, Deed, NameForm, Named, Note, Over, Places, Row,
     Spot, What, Wish,
@@ -63,6 +65,7 @@ use crate::over::{
 use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
 use crate::places::{self, Cause, Place, now};
+use crate::position::{self, Finder};
 use crate::printing::{self, Document, Job};
 use crate::private;
 use crate::settings::{Search, Settings};
@@ -322,6 +325,8 @@ struct Common {
     updates: Option<&'static Updates>,
     logins: RefCell<Logins<LoginField>>,
     passkeys: RefCell<Passkeys>,
+    notes: Notes,
+    finder: Finder,
     downloads: RefCell<Downloads>,
     memory: RefCell<Memory>,
     /// Files that have come since the window last looked.
@@ -511,6 +516,9 @@ impl Common {
                 dom_intersection_observer_enabled: true,
                 // For passkeys.
                 dom_credential_management_enabled: true,
+                dom_notification_enabled: true,
+                dom_geolocation_enabled: position::IS_THERE,
+                dom_permissions_enabled: true,
                 ..Preferences::default()
             })
             .event_loop_waker(Box::new(waker.clone()))
@@ -528,6 +536,10 @@ impl Common {
         let passkeys = Passkeys::new(vault, move || wake.wake());
         let wake = waker.clone();
         dates::ASKED.listen(move || wake.wake());
+        let wake = waker.clone();
+        permissions::ASKED.listen(move || wake.wake());
+        let wake = waker.clone();
+        let notes = Notes::new(move || wake.wake());
         let wake = waker.clone();
         icons::CHANGED.listen(move || wake.wake());
         let wake = waker.clone();
@@ -566,6 +578,8 @@ impl Common {
             updates,
             logins: RefCell::new(logins),
             passkeys: RefCell::new(passkeys),
+            notes,
+            finder: Finder::new(),
             downloads: RefCell::new(downloads),
             memory: RefCell::new(memory),
             new_files,
@@ -898,6 +912,7 @@ impl Browser {
                 }
             }
         }
+        permissions::choose(settings.permissions());
         BLOCKING.set_off(settings.with_ads);
         #[cfg(target_os = "linux")]
         rustybrowser_media::openh264::switch(settings.openh264);
@@ -978,6 +993,12 @@ impl Browser {
         let tabs = self.tabs.borrow();
         let pages = tabs.iter().filter_map(|tab| tab.page.as_ref());
         pages.map(WebView::id).collect()
+    }
+
+    fn number_of(&self, page: WebViewId) -> Option<u64> {
+        let tabs = self.tabs.borrow();
+        let is_it = |tab: &&Tab<WebView>| tab.page.as_ref().is_some_and(|it| it.id() == page);
+        tabs.iter().find(is_it).map(|tab| tab.number)
     }
 
     /// The window closes, and others stay.
@@ -3002,6 +3023,53 @@ impl Browser {
         }
     }
 
+    /// Asks the person what a website may do, and passes on what those with permission have to say.
+    fn look_at_permissions(&self) {
+        if let Some(asked) = permissions::ASKED.take() {
+            let is_seen = |page: &WebView| {
+                page.id() == asked.tab && questions::is_shown(asked.tab, &asked.asker)
+            };
+            // The system may keep what it has shown, so private windows have no notifications.
+            let is_kept = self.is_private() && asked.permission == Permission::Notifications;
+            if let Some(page) = self.page().filter(is_seen)
+                && !is_kept
+                && !self.shown_question()
+                && let Some(site) = website(&asked.origin)
+            {
+                self.ask(Ask::permission(self.next_ask(), page, asked, &site));
+            }
+        }
+        for wish in permissions::take_position_wishes() {
+            self.all.finder.find(wish);
+        }
+        for note in permissions::take_notes() {
+            if let Some(site) = website(&note.origin) {
+                self.all.notes.show(site, note);
+            }
+        }
+        for news in self.all.notes.news() {
+            match news {
+                News::Clicked(tab) => {
+                    if let Some(window) = self.all.window_of(tab) {
+                        if let Some(number) = window.number_of(tab) {
+                            window.go_to(|tabs| tabs.show(number));
+                        }
+                        window.come_to_front();
+                    }
+                }
+                News::NotShown(text) => self.tell(text, LONG),
+            }
+        }
+    }
+
+    fn permit(&self, asked: Asked, is_allowed: bool) {
+        let mut settings = self.all.memory.borrow().settings.clone();
+        settings.permit(asked.origin, asked.permission, is_allowed);
+        // The page can use it as soon as it has the answer.
+        self.set(settings);
+        asked.answer.send(is_allowed);
+    }
+
     /// Shows the calendar for a field that the person has clicked on.
     fn look_at_dates(&self) {
         let Some(asked) = dates::ASKED.take() else {
@@ -3307,6 +3375,7 @@ impl Browser {
                     }
                 }
                 Then::Print => self.print(),
+                Then::Permit(asked, is_allowed) => self.permit(asked, is_allowed),
                 Then::ForgetData(site) => self.forget_data(site),
                 Then::Close { updates } => self.end(updates),
                 Then::KeepHistory(is_wanted) => self.all.memory.borrow_mut().go_on_with(is_wanted),
@@ -4102,6 +4171,7 @@ impl Browser {
         self.look_at_visits();
         self.look_at_default();
         self.look_at_dates();
+        self.look_at_permissions();
         let found = self.all.memory.borrow_mut().load();
         if let Some(last) = found {
             for window in self.all.windows() {
@@ -4525,6 +4595,11 @@ impl WebViewDelegate for Browser {
     fn request_permission(&self, _: WebView, request: PermissionRequest) {
         request.deny();
     }
+}
+
+/// The website with this origin, as the person knows it.
+fn website(origin: &str) -> Option<String> {
+    Some(Address::of(&Url::parse(origin).ok()?).site)
 }
 
 fn hides(event: &WindowEvent) -> Option<bool> {

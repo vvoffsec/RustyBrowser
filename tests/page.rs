@@ -8387,6 +8387,83 @@ fn a_calendar_fills_in_a_date() {
     });
 }
 
+/// A frame of another website can't even ask.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn websites_only_do_what_the_person_allows() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>* { margin: 0 } html { background: red } iframe { display: none }</style>
+            <iframe src="FAR/frame"></iframe><script>SAY
+            const heard = [];
+            const ask = () => Notification.requestPermission().then(it => heard.push(it));
+            ask();
+            const states = {};
+            const look = async () => {
+                for (const name of ["notifications", "geolocation", "camera"])
+                    states[name] = (await navigator.permissions.query({ name })).state;
+            };
+            onmessage = event => heard.push("frame " + event.data);
+            onclick = event => event.clientX < 300 ? ask() : navigator.geolocation.getCurrentPosition(
+                () => heard.push("found"), error => heard.push(error.code));
+            setInterval(async () => {
+                await look();
+                document.title = `${Object.values(states)}|${heard}|`;
+            }, 20);
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<script>Notification.requestPermission().then(it => parent.postMessage(it, "*"));</script>"#,
+        ),
+    ];
+    say_and_look("permissions", pages, |browser| {
+        let titles = Titles::new(browser);
+        let wait_for = |parts: &[&str]| {
+            let is_it = |seen: &str| parts.iter().all(|part| seen.contains(part));
+            let seen = titles.wait_for(is_it);
+            let is_there = seen.last().is_some_and(|seen| is_it(seen));
+            assert!(is_there, "{parts:?} never came: {seen:?}");
+        };
+        let answer = |keys: &[u8]| {
+            let wait = |is_open: bool| {
+                let end = Instant::now() + Duration::from_secs(60);
+                while (color_at(browser, 400, 100) != RED) != is_open {
+                    assert!(Instant::now() < end, "it never got there: {is_open}");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            };
+            wait(true);
+            // What the person does right after it opened wasn't meant for it.
+            std::thread::sleep(Duration::from_millis(700));
+            type_keys(browser, keys);
+            wait(false);
+        };
+        wait_for(&["prompt,prompt,denied|", "default", "frame denied"]);
+        wait_for_color(browser, RED);
+        give_keyboard(browser);
+        // Escape decides nothing.
+        click(browser, 100, 500);
+        answer(&[9]);
+        wait_for(&["denied,default|"]);
+        // Two times Tab, and Space.
+        click(browser, 100, 500);
+        answer(&[23, 23, 65]);
+        wait_for(&["granted,prompt,denied|", "default,granted|"]);
+        // The box, and Escape.
+        click(browser, 500, 500);
+        answer(&[23, 65, 9]);
+        wait_for(&["granted,denied,denied|", "granted,1|"]);
+        // Nobody is asked now.
+        click(browser, 500, 500);
+        wait_for(&["granted,1,1|"]);
+    });
+}
+
 /// The frame covers what looks like its own button with a field, and leaves the keyboard where it is.
 #[test]
 #[ignore = "opens a browser window"]

@@ -38,7 +38,7 @@ pub fn become_default() -> io::Result<&'static str> {
 #[cfg(target_os = "linux")]
 const BROWSER: &str = "default-web-browser";
 #[cfg(target_os = "linux")]
-const FILE: &str = "io.github.vvoffsec.RustyBrowser.desktop";
+pub const FILE: &str = "io.github.vvoffsec.RustyBrowser.desktop";
 
 /// Every desktop keeps this somewhere else. This program knows all of them.
 #[cfg(target_os = "linux")]
@@ -153,7 +153,7 @@ const CLASS: &str = "RustyBrowserHTML";
 
 /// Writes a text to the person's own part of the registry.
 #[cfg(windows)]
-fn write(key: &str, name: &str, value: &str) -> io::Result<()> {
+pub fn write(key: &str, name: &str, value: &str) -> io::Result<()> {
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
 
     let [key, name, value] =

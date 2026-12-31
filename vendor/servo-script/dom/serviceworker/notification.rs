@@ -26,6 +26,7 @@ use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::reflect_dom_object_with_proto;
+use servo_constellation_traits::{ScriptToConstellationMessage, WebsiteNote};
 use servo_url::{ImmutableOrigin, ServoUrl};
 use uuid::Uuid;
 
@@ -35,7 +36,7 @@ use crate::dom::bindings::codegen::Bindings::NotificationBinding::{
     NotificationPermission, NotificationPermissionCallback,
 };
 use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
-    PermissionDescriptor, PermissionName, PermissionState, PermissionStatusMethods,
+    PermissionName, PermissionState,
 };
 use crate::dom::bindings::codegen::UnionTypes::UnsignedLongOrUnsignedLongSequence;
 use crate::dom::bindings::error::{Error, Fallible};
@@ -49,8 +50,7 @@ use crate::dom::csp::{GlobalCspReporting, Violation};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::performanceresourcetiming::InitiatorType;
-use crate::dom::permissions::{PermissionAlgorithm, Permissions, descriptor_permission_state};
-use crate::dom::permissionstatus::PermissionStatus;
+use crate::dom::permissions::{descriptor_permission_state, request_permission_to_use};
 use crate::dom::promise::{Promise, RootedPromise};
 use crate::dom::serviceworkerglobalscope::ServiceWorkerGlobalScope;
 use crate::dom::serviceworkerregistration::ServiceWorkerRegistration;
@@ -267,11 +267,13 @@ impl Notification {
         if !shown {
             // TODO: step 6.1: Append notification to the list of notifications.
             // step 6.2: Display notification on the device
-            self.global()
-                .send_to_embedder(EmbedderMsg::ShowNotification(
-                    self.global().webview_id(),
-                    self.to_embedder_notification(),
-                ));
+            let note = WebsiteNote::new(
+                self.title.to_string(),
+                self.body.to_string(),
+                self.tag.to_string(),
+            );
+            let _ = (self.global().script_to_constellation_chan())
+                .send(ScriptToConstellationMessage::TellPerson(note));
         }
 
         // TODO: step 7: If shown is false or oldNotification is non-null,
@@ -384,7 +386,8 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
             // step 5.2: Run the notification show steps for notification
             // <https://notifications.spec.whatwg.org/#notification-show-steps>
             // step 1: Run the fetch steps for notification.
-            notification.fetch_resources_and_show_when_ready();
+            // Its pictures aren't shown, so they aren't loaded.
+            notification.show();
         }
 
         Ok(notification)
@@ -404,37 +407,31 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         // Step 2: Let promise be a new promise in this’s relevant Realm.
         let promise = Promise::new(cx, global);
 
-        // TODO: Step 3: Run these steps in parallel:
+        // Step 3: Run these steps in parallel:
         // Step 3.1: Let permissionState be the result of requesting permission to use "notifications".
-        let notification_permission = request_notification_permission(cx, global);
-
         // Step 3.2: Queue a global task on the DOM manipulation task source given global to run these steps:
         let trusted_promise = TrustedPromise::from(&promise);
         let uuid = Uuid::new_v4().simple().to_string();
-        let uuid_ = uuid.clone();
-
         if let Some(callback) = permission_callback {
-            global.add_notification_permission_request_callback(uuid, callback);
+            global.add_notification_permission_request_callback(uuid.clone(), callback);
         }
+        request_permission_to_use(PermissionName::Notifications, global, move |cx, state| {
+            let promise = trusted_promise.root(cx);
+            let global = promise.global();
+            let state = notification_permission(state);
 
-        global.task_manager().dom_manipulation_task_source().queue(
-            task!(request_permission: move |cx| {
-                let promise = trusted_promise.root(cx);
-                let global = promise.global();
+            // Step 3.2.1: If deprecatedCallback is given,
+            //             then invoke deprecatedCallback with « permissionState » and "report".
+            if let Some(callback) = global
+                .remove_notification_permission_request_callback(uuid)
+                .as_deref()
+            {
+                let _ = callback.Call__(cx, state, ExceptionHandling::Report);
+            }
 
-                // Step 3.2.1: If deprecatedCallback is given,
-                //             then invoke deprecatedCallback with « permissionState » and "report".
-                if let Some(callback) = global
-                    .remove_notification_permission_request_callback(uuid_)
-                    .as_deref()
-                {
-                    let _ = callback.Call__(cx, notification_permission, ExceptionHandling::Report);
-                }
-
-                // Step 3.2.2: Resolve promise with permissionState.
-                promise.resolve_native(cx, &notification_permission);
-            }),
-        );
+            // Step 3.2.2: Resolve promise with permissionState.
+            promise.resolve_native(cx, &state);
+        });
 
         promise
     }
@@ -693,31 +690,16 @@ fn validate_and_normalize_vibration_pattern(
 
 /// <https://notifications.spec.whatwg.org/#get-the-notifications-permission-state>
 fn get_notifications_permission_state(global: &GlobalScope) -> NotificationPermission {
-    let permission_state = descriptor_permission_state(PermissionName::Notifications, Some(global));
-    match permission_state {
-        PermissionState::Granted => NotificationPermission::Granted,
-        PermissionState::Denied => NotificationPermission::Denied,
-        PermissionState::Prompt => NotificationPermission::Default,
-    }
+    notification_permission(descriptor_permission_state(
+        PermissionName::Notifications,
+        Some(global),
+    ))
 }
 
-fn request_notification_permission(
-    cx: &mut JSContext,
-    global: &GlobalScope,
-) -> NotificationPermission {
-    let promise = &Promise::new(cx, global);
-    let descriptor = PermissionDescriptor {
-        name: PermissionName::Notifications,
-    };
-    let status = PermissionStatus::new(cx, global, &descriptor);
-
-    // The implementation of `request_notification_permission` seemed to be synchronous
-    Permissions::permission_request(cx, promise, &descriptor, &status);
-
-    match status.State() {
+fn notification_permission(state: PermissionState) -> NotificationPermission {
+    match state {
         PermissionState::Granted => NotificationPermission::Granted,
         PermissionState::Denied => NotificationPermission::Denied,
-        // Should only receive "Granted" or "Denied" from the permission request
         PermissionState::Prompt => NotificationPermission::Default,
     }
 }

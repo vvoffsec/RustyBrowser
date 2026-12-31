@@ -5800,6 +5800,7 @@ dependencies = [
  "url",
  "uuid",
  "webrender_api",
+ "windows",
  "windows-sys 0.61.2",
  "winit",
  "x11rb",

@@ -1,9 +1,10 @@
 //! What the person has chosen for the browser.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use servo::Theme;
+use servo_constellation_traits::Permission;
 
 /// The sizes of pages that the person can choose from, in percent.
 pub const ZOOMS: [(u16, &str); 6] = [
@@ -92,6 +93,9 @@ pub struct Settings {
     pub openh264: bool,
     /// The websites that can show ads.
     pub with_ads: BTreeSet<String>,
+    /// What the person has allowed, by the origin of the website, and what no website may ask again.
+    pub allowed: BTreeSet<(String, Permission)>,
+    pub refused: BTreeSet<(String, Permission)>,
 }
 
 impl Default for Settings {
@@ -107,6 +111,8 @@ impl Default for Settings {
             not_at_start: BTreeSet::new(),
             openh264: true,
             with_ads: BTreeSet::new(),
+            allowed: BTreeSet::new(),
+            refused: BTreeSet::new(),
         }
     }
 }
@@ -123,6 +129,14 @@ impl Settings {
                 now.clone_from(after);
             }
         }
+        fn follow_all<T: Clone + Ord>(
+            now: &mut BTreeSet<T>,
+            before: &BTreeSet<T>,
+            after: &BTreeSet<T>,
+        ) {
+            now.retain(|it| !before.contains(it) || after.contains(it));
+            now.extend(after.difference(before).cloned());
+        }
         // Without a rest, so that none can be left out.
         let Self {
             colors,
@@ -135,6 +149,8 @@ impl Settings {
             not_at_start,
             openh264,
             with_ads,
+            allowed,
+            refused,
         } = self;
         follow(colors, &before.colors, &after.colors);
         follow(search, &before.search, &after.search);
@@ -156,17 +172,34 @@ impl Settings {
             &after.shows_most_visited,
         );
         follow(openh264, &before.openh264, &after.openh264);
-        for (now, before, after) in [
-            (with_ads, &before.with_ads, &after.with_ads),
-            (not_at_start, &before.not_at_start, &after.not_at_start),
-        ] {
-            now.retain(|site| !before.contains(site) || after.contains(site));
-            now.extend(after.difference(before).cloned());
-        }
+        follow_all(with_ads, &before.with_ads, &after.with_ads);
+        follow_all(not_at_start, &before.not_at_start, &after.not_at_start);
+        follow_all(allowed, &before.allowed, &after.allowed);
+        follow_all(refused, &before.refused, &after.refused);
     }
 
     pub fn write(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("this can always be written")
+    }
+
+    /// The person has decided what this website may do.
+    pub fn permit(&mut self, origin: String, permission: Permission, is_allowed: bool) {
+        let what = (origin, permission);
+        self.allowed.remove(&what);
+        self.refused.remove(&what);
+        let all = if is_allowed {
+            &mut self.allowed
+        } else {
+            &mut self.refused
+        };
+        all.insert(what);
+    }
+
+    /// All that the person has decided about websites.
+    pub fn permissions(&self) -> BTreeMap<(String, Permission), bool> {
+        let allowed = self.allowed.iter().map(|what| (what.clone(), true));
+        let refused = self.refused.iter().map(|what| (what.clone(), false));
+        allowed.chain(refused).collect()
     }
 
     pub fn zoom(&self) -> f32 {
@@ -204,5 +237,19 @@ mod tests {
         now.change(&before, &of(Colors::Light, true, &["c.example"]));
         let expected = of(Colors::Light, false, &["b.example", "c.example"]);
         assert_eq!(now, expected);
+    }
+
+    #[test]
+    fn a_website_has_one_answer_for_each_permission() {
+        use Permission::{Location, Notifications};
+
+        let site = || String::from("https://a.example");
+        let mut settings = Settings::default();
+        settings.permit(site(), Location, true);
+        settings.permit(site(), Notifications, true);
+        settings.permit(site(), Notifications, false);
+        let expected = [((site(), Location), true), ((site(), Notifications), false)];
+        assert_eq!(settings.permissions(), expected.into());
+        assert_eq!(Settings::read(&settings.write()), Some(settings));
     }
 }

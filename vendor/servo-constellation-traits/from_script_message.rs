@@ -13,7 +13,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
-    AnimationState, FocusSequenceNumber, JSValue, JavaScriptEvaluationError,
+    AnimationState, FocusSequenceNumber, GeolocationResult, JSValue, JavaScriptEvaluationError,
     JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
 };
 use encoding_rs::Encoding;
@@ -949,6 +949,48 @@ pub enum ScriptToConstellationMessage {
     /// The person has clicked on a field for a date or a time. What they choose comes back with this,
     /// as HTML writes it.
     AskForDate(DateRequest, GenericCallback<String>),
+    /// What the person has answered for this website. Nothing if that's still open.
+    GetPermission(Permission, GenericSender<Option<bool>>),
+    /// The page wants the person to decide, and gets the answer with this. Nothing if it's still open
+    /// then. The browser process knows itself which page it is.
+    AskForPermission(Permission, GenericCallback<Option<bool>>),
+    /// Asks where the computer is, and whether that should be as exact as possible.
+    GetPosition(bool, GenericCallback<GeolocationResult>),
+    /// Tells the person something outside of the page.
+    TellPerson(WebsiteNote),
+}
+
+/// What a website can only do once the person has allowed it.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum Permission {
+    Location,
+    Notifications,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WebsiteNote {
+    pub title: String,
+    pub text: String,
+    /// It takes the place of an earlier one with the same tag, unless that's empty.
+    pub tag: String,
+}
+
+impl WebsiteNote {
+    /// In bytes. No system shows more.
+    const LONGEST: usize = 4000;
+
+    pub fn new(mut title: String, mut text: String, mut tag: String) -> Self {
+        for part in [&mut title, &mut text, &mut tag] {
+            part.truncate(part.floor_char_boundary(Self::LONGEST));
+        }
+        Self { title, text, tag }
+    }
+
+    pub fn fits(&self) -> bool {
+        [&self.title, &self.text, &self.tag]
+            .iter()
+            .all(|part| part.len() <= Self::LONGEST)
+    }
 }
 
 /// The texts are as HTML writes them, and empty if there is none.

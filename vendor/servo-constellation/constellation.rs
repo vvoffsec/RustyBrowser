@@ -202,6 +202,7 @@ use crate::pipeline::Pipeline;
 use crate::page_loads::{
     change_address, is_sandboxed, keep_what_fits, may_have_address, shorten_referrer, take_out_form,
 };
+use crate::permissions;
 use crate::ports::{Ports, Queue, TransferState};
 use crate::questions;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
@@ -2370,6 +2371,23 @@ where
             },
             ScriptToConstellationMessage::AskForPasskey(request, answer) => {
                 self.handle_ask_for_passkey(source_pipeline_id, request, answer);
+            },
+            ScriptToConstellationMessage::GetPermission(permission, answer) => {
+                let origin = self.origin_for_permission(source_pipeline_id);
+                let is_allowed = match origin {
+                    Some((_, origin)) => permissions::of(&origin, permission),
+                    None => Some(false),
+                };
+                let _ = answer.send(is_allowed);
+            },
+            ScriptToConstellationMessage::AskForPermission(permission, answer) => {
+                self.handle_ask_for_permission(source_pipeline_id, permission, answer);
+            },
+            ScriptToConstellationMessage::GetPosition(is_exact, answer) => {
+                self.handle_get_position(source_pipeline_id, is_exact, answer);
+            },
+            ScriptToConstellationMessage::TellPerson(note) => {
+                self.handle_tell_person(source_pipeline_id, note);
             },
             ScriptToConstellationMessage::AskForDate(request, answer) => {
                 self.handle_ask_for_date(source_pipeline_id, request, answer);

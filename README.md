@@ -17,6 +17,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
 - Downloads, with a list of them behind a button next to the address bar
 - Searching the open tabs, and muting a tab: click the speaker on it, or use its menu. Tabs that opened each other can only be muted together.
+- Notifications and your location, for websites that you allow it. The settings show what you have answered. Notifications come through your system while a page of the website is open. On macOS, the browser's window shows them, and websites can't ask for the location yet.
 - Deleting what a website has stored, or what all have, in the settings
 - Links from other programs, which open in the window that you used last. On Windows and Linux, the settings have a button that makes RustyBrowser your default browser. Not on macOS yet.
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
@@ -70,7 +71,7 @@ The settings have the colors, the size of pages, the search engine, what comes b
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
 - A request that another site starts brings only the cookies that your website meant for that (`SameSite`).
 - Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
-- Requests for the camera, microphone, location, notifications and similar are refused.
+- A website can only show notifications or learn your location after you have allowed it, and only if its connection is secure. It can ask after you click or press a key in the page, and a page from another website inside of it can't. Private windows start without your answers, and have no notifications. Requests for the camera, the microphone and similar are refused.
 - A page can only open a tab, a list, a calendar or the window for files after you click or press a key in it, and one thing each time.
 - Files only go to your Downloads folder. A page can save one after you click in it, and has to ask for more. Programs and other files that can do harm always need a yes, and Windows and macOS are told that they're from the web.
 - PDFs open in a page of the browser's own, which can't reach the website that they are from.

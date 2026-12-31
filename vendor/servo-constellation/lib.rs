@@ -32,6 +32,7 @@ pub mod icons;
 mod logging;
 pub mod logins;
 pub mod passkeys;
+pub mod permissions;
 mod page_answers;
 mod page_loads;
 #[cfg(feature = "multiprocess")]

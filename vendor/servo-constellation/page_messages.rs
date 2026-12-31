@@ -15,7 +15,7 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
 use embedder_traits::{
     EmbedderControlId, EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg,
-    JavaScriptEvaluationError, NewWebViewDetails, SimpleDialogRequest, Theme,
+    GeolocationError, GeolocationResult, JavaScriptEvaluationError, NewWebViewDetails, SimpleDialogRequest, Theme,
 };
 use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
@@ -35,8 +35,8 @@ use servo_base::id::{
 use servo_config::pref;
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
-    DateRequest, Icon, PasskeyAnswer, PasskeyRequest,
-    ScriptToConstellationMessage,
+    DateRequest, Icon, PasskeyAnswer, PasskeyRequest, Permission,
+    ScriptToConstellationMessage, WebsiteNote,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
@@ -57,6 +57,7 @@ use crate::given_loads::GivenLoads;
 use crate::icons;
 use crate::logins::{self, Field, Sent};
 use crate::passkeys;
+use crate::permissions;
 use crate::page_loads::{
     add_rules_around, check_load, check_origins, clean_load, is_from, keep_what_rules_ask_for,
 };
@@ -881,6 +882,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::LoginField(..)
             | ScriptToConstellationMessage::LoginSent(_)
             | ScriptToConstellationMessage::AskForPasskey(..)
+            | ScriptToConstellationMessage::AskForPermission(..)
+            | ScriptToConstellationMessage::GetPosition(..)
+            | ScriptToConstellationMessage::TellPerson(_)
             | ScriptToConstellationMessage::AskForDate(..) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
             _ => None,
@@ -1098,6 +1102,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::AskForPasskey(request, _) => {
                 ensure(request.fits(), "no website asks for such a passkey")
             },
+            ScriptToConstellationMessage::TellPerson(note) => {
+                ensure(note.fits(), "no notification is that long")
+            },
             ScriptToConstellationMessage::AskForDate(request, _) => {
                 ensure(request.fits(), "no field has such a date")
             },
@@ -1269,6 +1276,73 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 request,
                 answer,
             });
+        }
+    }
+
+    /// The tab of a page, and its origin if it can have permissions. A frame only can if all around it
+    /// is from the same server, because the person decides about the website in the address bar.
+    pub(super) fn origin_for_permission(&self, page: PipelineId) -> Option<(WebViewId, String)> {
+        let own = self.pipelines.get(&page)?;
+        let origin = origin_of_page(own);
+        // Without encryption, others on the way could be the website.
+        let is_fit = matches!(origin, ImmutableOrigin::Tuple(..))
+            && origin.is_potentially_trustworthy()
+            && (self.pages_around(page)).all(|page| origin_of_page(page) == origin);
+        is_fit.then(|| (own.webview_id, origin.ascii_serialization().into_owned()))
+    }
+
+    /// The person has to have pressed something in the page for each question.
+    pub(super) fn handle_ask_for_permission(
+        &mut self,
+        page: PipelineId,
+        permission: Permission,
+        answer: GenericCallback<Option<bool>>,
+    ) {
+        let answer = permissions::Reply::new(answer);
+        let Some((tab, origin)) = self.origin_for_permission(page) else {
+            return answer.send(false);
+        };
+        if let Some(is_allowed) = permissions::of(&origin, permission) {
+            return answer.send(is_allowed);
+        }
+        let Some(process) = self.pipelines.get(&page).map(|page| page.event_loop.id()) else {
+            return;
+        };
+        if !self.person_input.take_press(process, Instant::now()) {
+            return;
+        }
+        if let Some(asker) = questions::shown_page(tab) {
+            permissions::ASKED.put(permissions::Asked {
+                tab,
+                asker,
+                origin,
+                permission,
+                answer,
+            });
+        }
+    }
+
+    pub(super) fn handle_get_position(
+        &mut self,
+        page: PipelineId,
+        is_exact: bool,
+        answer: GenericCallback<GeolocationResult>,
+    ) {
+        let is_allowed = (self.origin_for_permission(page))
+            .and_then(|(_, origin)| permissions::of(&origin, Permission::Location));
+        let wish = permissions::PositionWish { is_exact, answer };
+        if is_allowed == Some(true) {
+            permissions::find(wish);
+        } else {
+            wish.send(Err(GeolocationError::permission_denied("Not allowed")));
+        }
+    }
+
+    pub(super) fn handle_tell_person(&mut self, page: PipelineId, note: WebsiteNote) {
+        if let Some((tab, origin)) = self.origin_for_permission(page)
+            && permissions::of(&origin, Permission::Notifications) == Some(true)
+        {
+            permissions::tell(permissions::Note { tab, origin, note });
         }
     }
 

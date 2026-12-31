@@ -45,4 +45,11 @@ impl<T> Slot<T> {
         drop(before);
         listener();
     }
+
+    /// Calls the listener for something that is elsewhere.
+    pub(crate) fn call(&self) {
+        if let Some(listener) = self.listener.get() {
+            listener();
+        }
+    }
 }

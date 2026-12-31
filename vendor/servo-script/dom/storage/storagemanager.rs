@@ -20,7 +20,7 @@ use crate::dom::bindings::refcounted::TrustedPromise;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::globalscope::GlobalScope;
-use crate::dom::permissions::request_permission_to_use;
+use crate::dom::permissions::descriptor_permission_state;
 use crate::dom::promise::Promise;
 use crate::tasks::task_source::SendableTaskSource;
 
@@ -185,7 +185,8 @@ impl StorageManagerMethods<crate::DomTypeHolder> for StorageManager {
         // Step 5. Otherwise, run these steps in parallel:
         // Step 5.1. Let permission be the result of requesting permission to use
         // "persistent-storage".
-        let permission = request_permission_to_use(PermissionName::Persistent_storage, &global);
+        let permission =
+            descriptor_permission_state(PermissionName::Persistent_storage, Some(&global));
 
         // Step 5.2. Let bucket be shelf’s bucket map["default"].
         // Step 5.3. Let persisted be true if bucket’s mode is "persistent"; otherwise false.

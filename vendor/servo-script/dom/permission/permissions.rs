@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use dom_struct::dom_struct;
-use embedder_traits::{self, AllowOrDeny, EmbedderMsg, PermissionFeature, WakeLockType};
+use embedder_traits::{self, PermissionFeature, WakeLockType};
 use js::context::JSContext;
 use js::conversions::ConversionResult;
 use js::jsapi::JSObject;
@@ -14,6 +14,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::generic_channel;
 use servo_base::generic_channel::GenericCallback;
 use servo_config::pref;
+use servo_constellation_traits::{Permission, ScriptToConstellationMessage};
 
 use crate::conversions::Convert;
 use crate::dom::RootedPromise;
@@ -257,22 +258,7 @@ impl PermissionAlgorithm for Permissions {
         descriptor: &PermissionDescriptor,
         status: &PermissionStatus,
     ) {
-        // Step 1.
-        Permissions::permission_query(cx, promise, descriptor, status);
-
-        match status.State() {
-            // Step 3.
-            PermissionState::Prompt => {
-                let permission_name = status.get_query();
-                let globalscope = GlobalScope::current().expect("No current global object");
-                request_permission_to_use(permission_name, &globalscope);
-            },
-
-            // Step 2.
-            _ => return,
-        }
-
-        // Step 4.
+        // Each feature asks in its own way.
         Permissions::permission_query(cx, promise, descriptor, status);
     }
 
@@ -316,121 +302,70 @@ pub(crate) fn descriptor_permission_state(
         return PermissionState::Denied;
     }
 
-    // Step 5. Let key be the result of generating a permission key for descriptor with settings.
-    // Step 6. Let entry be the result of getting a permission store entry with descriptor and key.
-    // Step 7. If entry is not null, return a PermissionState enum value from entry's state.
-    //
-    // TODO: We aren't making a key based on the descriptor, but on the descriptor's name. This really
-    // only matters for WebBluetooth, which adds more fields to the descriptor beyond the name.
-    if let Some(entry) = global_scope
-        .permission_state_invocation_results()
-        .borrow()
-        .get(&feature)
+    // Step 5 to 8. The browser process knows the website, and what the person has answered. It allows
+    // nothing else.
+    let Some(permission) = permission_of(feature) else {
+        return PermissionState::Denied;
+    };
+    let Some((sender, answer)) = generic_channel::channel() else {
+        return PermissionState::Denied;
+    };
+    let question = ScriptToConstellationMessage::GetPermission(permission, sender);
+    if (global_scope.script_to_constellation_chan())
+        .send(question)
+        .is_err()
     {
-        return *entry;
+        return PermissionState::Denied;
     }
+    state_of(answer.recv().unwrap_or(Some(false)))
+}
 
-    // Step 8. Return the PermissionState enum value that represents the permission state
-    // of feature, taking into account any permission state constraints for descriptor's
-    // name.
-    PermissionState::Prompt
+fn permission_of(feature: PermissionName) -> Option<Permission> {
+    match feature {
+        PermissionName::Geolocation => Some(Permission::Location),
+        PermissionName::Notifications => Some(Permission::Notifications),
+        _ => None,
+    }
+}
+
+fn state_of(answer: Option<bool>) -> PermissionState {
+    match answer {
+        Some(true) => PermissionState::Granted,
+        Some(false) => PermissionState::Denied,
+        None => PermissionState::Prompt,
+    }
 }
 
 /// <https://w3c.github.io/permissions/#request-permission-to-use>
+///
+/// `answer` runs once, in a task of its own. The state is still "prompt" there if the person hasn't
+/// decided.
 pub(crate) fn request_permission_to_use(
     name: PermissionName,
     global_scope: &GlobalScope,
-) -> PermissionState {
+    answer: impl FnOnce(&mut JSContext, PermissionState) + Send + 'static,
+) {
+    let tasks = (global_scope.task_manager())
+        .dom_manipulation_task_source()
+        .to_sendable();
+    let tell = move |state: PermissionState| {
+        tasks.queue(task!(answer_about_permission: move |cx| { answer(cx, state) }));
+    };
     let state = descriptor_permission_state(name, Some(global_scope));
-    if state != PermissionState::Prompt {
-        return state;
-    }
-
-    let state = prompt_user_from_embedder(name, global_scope);
-    global_scope
-        .permission_state_invocation_results()
-        .borrow_mut()
-        .insert(name, state);
-    descriptor_permission_state(name, Some(global_scope))
-}
-
-fn prompt_user_from_embedder(name: PermissionName, global_scope: &GlobalScope) -> PermissionState {
-    let Some(webview_id) = global_scope.webview_id() else {
-        warn!("Requesting permissions from non-webview-associated global scope");
-        return PermissionState::Denied;
+    let Some(permission) = permission_of(name).filter(|_| state == PermissionState::Prompt) else {
+        return tell(state);
     };
-    let (sender, receiver) = generic_channel::channel().expect("Failed to create IPC channel!");
-    global_scope.send_to_embedder(EmbedderMsg::PromptPermission(
-        webview_id,
-        name.convert(),
-        sender,
-    ));
-
-    match receiver.recv() {
-        Ok(AllowOrDeny::Allow) => PermissionState::Granted,
-        Ok(AllowOrDeny::Deny) => PermissionState::Denied,
-        Err(e) => {
-            warn!(
-                "Failed to receive permission state from embedder ({:?}).",
-                e
-            );
-            PermissionState::Denied
-        },
+    let mut tell = Some(tell);
+    let callback = GenericCallback::new(move |answer: Result<Option<bool>, _>| {
+        if let Some(tell) = tell.take() {
+            tell(state_of(answer.unwrap_or_default()));
+        }
+    });
+    if let Ok(callback) = callback {
+        let _ = (global_scope.script_to_constellation_chan()).send(
+            ScriptToConstellationMessage::AskForPermission(permission, callback),
+        );
     }
-}
-
-/// The outcome of request_permission_to_use_async()
-pub(crate) enum AsyncPermissionRequest {
-    /// The state was already known, so the user was not prompted. The caller should continue
-    /// immediately with this state.
-    Settled(PermissionState),
-    /// The user is being prompted. The callback will be invoked with their decision.
-    Prompting,
-}
-
-/// Non-blocking variant of request_permission_to_use(), for specifications that obtain
-/// permission "in parallel" rather than on the script thread.
-///
-/// `callback` is only invoked when the return value is AsyncPermissionRequest::Prompting
-pub(crate) fn request_permission_to_use_async(
-    name: PermissionName,
-    global_scope: &GlobalScope,
-    callback: GenericCallback<AllowOrDeny>,
-) -> AsyncPermissionRequest {
-    let state = descriptor_permission_state(name, Some(global_scope));
-    if state != PermissionState::Prompt {
-        return AsyncPermissionRequest::Settled(state);
-    }
-
-    let Some(webview_id) = global_scope.webview_id() else {
-        warn!("Requesting permissions from non-webview-associated global scope");
-        return AsyncPermissionRequest::Settled(PermissionState::Denied);
-    };
-
-    global_scope.send_to_embedder(EmbedderMsg::RequestPermission(
-        webview_id,
-        name.convert(),
-        callback,
-    ));
-    AsyncPermissionRequest::Prompting
-}
-
-/// Store the user's answer to a prompt started by request_permission_to_use_async(), and return
-/// the resulting permission state.
-pub(crate) fn record_permission_request_result(
-    name: PermissionName,
-    global_scope: &GlobalScope,
-    response: AllowOrDeny,
-) -> PermissionState {
-    let state = match response {
-        AllowOrDeny::Allow => PermissionState::Granted,
-        AllowOrDeny::Deny => PermissionState::Denied,
-    };
-    global_scope
-        .permission_state_invocation_results()
-        .borrow_mut()
-        .insert(name, state);
-    descriptor_permission_state(name, Some(global_scope))
 }
 
 impl Convert<PermissionFeature> for PermissionName {

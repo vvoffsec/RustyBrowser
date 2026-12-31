@@ -94,7 +94,10 @@ impl Memory {
     }
 
     /// What a private window remembers until it closes.
-    pub fn private(settings: Settings) -> Self {
+    pub fn private(mut settings: Settings) -> Self {
+        // A website could know the person by these.
+        settings.allowed.clear();
+        settings.refused.clear();
         Self {
             settings,
             disk: Disk::Private,
