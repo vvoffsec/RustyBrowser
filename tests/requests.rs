@@ -1931,6 +1931,34 @@ fn policies_do_not_tell_where_a_redirect_leads() {
 }
 
 #[test]
+fn policies_only_know_hashes_that_are_checked() {
+    let (port, requests) =
+        serve_with(|_, connection| connection.write_all(&answer_with("", &"a".repeat(10))));
+    let runs = |allowed, integrity: String| {
+        let mut container = PolicyContainer::default();
+        container.set_csp_list(Some(CspList::parse(
+            &format!("script-src '{allowed}'"),
+            PolicySource::Header,
+            PolicyDisposition::Enforce,
+        )));
+        send(
+            get(port, "script", &format!("http://127.0.0.1:{port}"))
+                .destination(Destination::Script)
+                .integrity_metadata(integrity)
+                .policy_container(container.into()),
+        )
+    };
+    assert!(runs(HASH_OF_SMALL, HASH_OF_SMALL.to_owned()));
+    assert!(!runs(HASH, HASH.to_owned()));
+    assert_eq!(requests.try_iter().count(), 2);
+    let upper = HASH.replace("sha", "SHA");
+    for ignored in [upper, format!("x{HASH}"), format!("x?{HASH}")] {
+        assert!(!runs(HASH, ignored));
+    }
+    assert_eq!(requests.try_iter().count(), 0);
+}
+
+#[test]
 fn a_file_that_only_a_load_still_has_gets_no_address() {
     let send = |message| {
         let message = CoreResourceMsg::ToFileManager(message);

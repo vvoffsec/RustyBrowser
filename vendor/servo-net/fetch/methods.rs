@@ -68,7 +68,9 @@ use crate::http_loader::{
     HttpState, MOST_ON_THE_WAY, determine_requests_referrer, http_fetch, set_default_accept,
 };
 use crate::protocols::{ProtocolRegistry, is_url_potentially_trustworthy};
-use crate::subresource_integrity::{IntegrityCheck, is_eligible_for_integrity_validation};
+use crate::subresource_integrity::{
+    IntegrityCheck, enforced_metadata, is_eligible_for_integrity_validation,
+};
 
 pub type Target<'a> = &'a mut (dyn FetchTaskTarget + Send);
 
@@ -327,7 +329,7 @@ pub(crate) fn convert_request_to_csp_request(request: &Request) -> Option<csp::R
             _ => csp::Initiator::None,
         },
         nonce: request.cryptographic_nonce_metadata.clone(),
-        integrity_metadata: request.integrity_metadata.clone(),
+        integrity_metadata: enforced_metadata(&request.integrity_metadata),
         parser_metadata: match request.parser_metadata {
             ParserMetadata::ParserInserted => csp::ParserMetadata::ParserInserted,
             ParserMetadata::NotParserInserted => csp::ParserMetadata::NotParserInserted,
@@ -1004,7 +1006,7 @@ async fn wait_for_response(
                     if let Some(held) = held.as_mut() {
                         // shortcut: a file that is too large for what may be on its way fails as if
                         // its hash was wrong, check it in the page's process when pages need such.
-                        if !held.size.grow(bytes.len()) {
+                        if !held.size.grow(bytes.len() + size_of::<Bytes>()) {
                             response.set_network_error(NetworkError::SubresourceIntegrity);
                             break;
                         }

@@ -4,13 +4,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use content_security_policy as csp;
 use net_traits::ResourceFetchTimingContainer;
 use net_traits::fetch::fetch_controller::{FetchController, FetchControllerState};
 use net_traits::request::{PreloadEntry, PreloadId, PreloadKey, Request, RequestClient};
 use net_traits::response::Response;
 use rustc_hash::FxHashMap;
 use tokio::sync::oneshot::Receiver as TokioReceiver;
+
+use crate::subresource_integrity::enforced_metadata;
 
 /// <https://fetch.spec.whatwg.org/#fetch-params-preloaded-response-candidate>
 pub enum PreloadResponseCandidate {
@@ -114,14 +115,14 @@ impl ConsumePreloadedResources for RequestClient {
 
         // Step 5. Let consumerIntegrityMetadata be the result of parsing integrityMetadata.
         let consumer_integrity_metadata =
-            csp::parse_subresource_integrity_metadata(&request.integrity_metadata);
+            enforced_metadata(&request.integrity_metadata);
         // Step 6. Let preloadIntegrityMetadata be the result of parsing entry's integrity metadata.
         let preload_integrity_metadata =
-            csp::parse_subresource_integrity_metadata(&preload_entry.integrity_metadata);
+            enforced_metadata(&preload_entry.integrity_metadata);
         // Step 7. If none of the following conditions apply:
         if !(
             // consumerIntegrityMetadata is no metadata;
-            consumer_integrity_metadata == csp::SubresourceIntegrityMetadata::NoMetadata
+            consumer_integrity_metadata.is_empty()
             // consumerIntegrityMetadata is equal to preloadIntegrityMetadata; or
             || consumer_integrity_metadata == preload_integrity_metadata
         ) {

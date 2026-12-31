@@ -112,6 +112,20 @@ pub fn parsed_metadata<'a>(integrity_metadata: &'a str) -> Vec<SriEntry<'a>> {
     result
 }
 
+/// The hashes that [`IntegrityCheck`] looks at, and nothing else. Others read what they get here,
+/// because their own parsers find hashes in words that the check ignores.
+pub(crate) fn enforced_metadata(integrity_metadata: &str) -> String {
+    let hashes = parsed_metadata(integrity_metadata).into_iter().map(|entry| {
+        let algorithm = match entry.algorithm {
+            Algorithm::Sha256 => "sha256",
+            Algorithm::Sha384 => "sha384",
+            Algorithm::Sha512 => "sha512",
+        };
+        format!("{algorithm}-{}", entry.val)
+    });
+    hashes.collect::<Vec<_>>().join(" ")
+}
+
 /// <https://w3c.github.io/webappsec-subresource-integrity/#get-the-strongest-metadata>
 pub fn get_strongest_metadata<'a>(integrity_metadata_list: Vec<SriEntry<'a>>) -> Vec<SriEntry<'a>> {
     let mut result: Vec<SriEntry> = vec![integrity_metadata_list[0].clone()];
