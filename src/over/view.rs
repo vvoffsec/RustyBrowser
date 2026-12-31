@@ -623,7 +623,9 @@ impl Places {
             look::quiet(ui, nothing);
         }
         let mut answer = None;
-        let height = (room.height() - 210.0).clamp(80.0, 460.0);
+        let more = [self.imported.is_some(), self.has_imported];
+        let more = more.into_iter().filter(|is_there| *is_there).count() as f32 * 34.0;
+        let height = (room.height() - 210.0 - more).clamp(80.0, 460.0);
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for page in &self.rows {
