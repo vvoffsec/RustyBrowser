@@ -8365,7 +8365,7 @@ fn a_calendar_fills_in_a_date() {
         let choose = |keys: &[u8]| {
             wait_for_calendar(true);
             // What the person does right after it opened wasn't meant for it.
-            std::thread::sleep(Duration::from_millis(700));
+            rest(browser);
             type_keys(browser, keys);
             wait_for_calendar(false);
         };
@@ -8443,7 +8443,7 @@ fn websites_only_do_what_the_person_allows() {
             };
             wait(true);
             // What the person does right after it opened wasn't meant for it.
-            std::thread::sleep(Duration::from_millis(700));
+            rest(browser);
             type_keys(browser, keys);
             wait(false);
         };
@@ -8545,7 +8545,7 @@ fn dangerous_websites_only_open_after_a_warning() {
                 std::thread::sleep(Duration::from_millis(20));
             }
             // What the person does right after a question opened isn't meant for it.
-            std::thread::sleep(Duration::from_millis(700));
+            rest(browser);
         };
         wait_for_files(&browser.2.join("RustyBrowser/Dangers"), &["se-4b"]);
         wait_for(RED, false);
@@ -8606,9 +8606,9 @@ fn the_calendar_of_a_frame_is_not_at_the_field_of_the_page() {
         let below_field = (150, 84 + 120);
         click(browser, 100, 84 + 25);
         wait_for_calendar(below_field.0, below_field.1);
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         type_keys(browser, &[9]);
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         assert!(is_black(below_field.0, below_field.1));
         click(browser, 650, 84 + 100);
         wait_for_calendar(650, 84 + 160);
@@ -8702,25 +8702,25 @@ fn an_empty_tab_leads_to_the_websites_from_before() {
         type_keys(browser, &[]);
         // The person hasn't chosen this page so far.
         write(browser, CONTROL, "d");
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         type_keys(browser, &[ENTER]);
 
         write(browser, CONTROL, "t");
         wait_for(&is_empty);
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         type_keys(browser, &[DOWN, ENTER]);
         wait_for(&is_page);
 
         write(browser, CONTROL, "t");
         wait_for(&is_empty);
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         click(browser, 150, 84 + 116);
         wait_for(&is_page);
 
         // What the person types goes to the address again.
         write(browser, CONTROL, "t");
         wait_for(&is_empty);
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         type_keys(browser, &[DOWN]);
         write(browser, &[], "about:blank");
         type_keys(browser, &[ENTER]);
@@ -10217,6 +10217,21 @@ fn paste_slowly(browser: &Browser, pause: Duration) {
             sent.unwrap().check().unwrap();
         }
     });
+}
+
+/// Gives a list the time to come out of its place. It takes no answer before it has been seen, which
+/// takes longer on a busy computer. The window's thread has nothing left to do then.
+#[cfg(target_os = "linux")]
+fn rest(browser: &Browser) {
+    std::thread::sleep(Duration::from_millis(700));
+    let file = format!("/proc/{}/stat", browser.0.id());
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut quiet = 0;
+    while quiet < 10 && Instant::now() < end {
+        let sleeps = std::fs::read_to_string(&file).unwrap().contains(") S ");
+        quiet = if sleeps { quiet + 1 } else { 0 };
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// A window ignores the keys that are down when it hears of this.
@@ -12970,7 +12985,7 @@ fn a_page_cannot_close_the_lists_of_the_browser() {
         let titles = Titles::new(browser);
         wait_for_color(browser, RED);
         type_keys(browser, &[]);
-        let pause = || std::thread::sleep(Duration::from_millis(700));
+        let pause = || rest(browser);
         write(browser, CONTROL, "h");
         pause();
         for letter in ["a", "b", "c", "d"] {
@@ -13132,8 +13147,7 @@ fn pages_can_be_found_again() {
         };
         let hold = |held: &[u8], keys: &str| {
             write(browser, held, keys);
-            // Lists come out of their place first.
-            std::thread::sleep(Duration::from_millis(700));
+            rest(browser);
         };
         type_keys(browser, &[]);
         hold(CONTROL, "d");
@@ -13209,7 +13223,7 @@ fn a_bookmark_opens_from_its_folder_on_the_bar() {
                 "no {wanted} in {seen:?}"
             );
         };
-        let pause = || std::thread::sleep(Duration::from_millis(700));
+        let pause = || rest(browser);
         type_keys(browser, &[]);
         next("opened 1");
         write(browser, CONTROL, "d");
@@ -13261,14 +13275,14 @@ fn settings_change_pages_at_once() {
         type_keys(browser, &[]);
         next("1", BLACK);
         write(browser, CONTROL, ",");
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         // Each choice can be reached with the keys.
         write(browser, &[], "\t\t\t ");
         next("1", LIGHT);
         write(browser, &[], "\t\t\t\t\t ");
         next("1.25", LIGHT);
         write(browser, &[], "\x1b");
-        std::thread::sleep(Duration::from_millis(700));
+        rest(browser);
         let (display, root) = browser.1.connect();
         let window = window_of(&display, root, browser.0.id()).unwrap();
         let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 300, 500, 1, 1, !0);
