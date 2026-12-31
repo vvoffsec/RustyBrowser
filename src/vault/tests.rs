@@ -755,4 +755,10 @@ fn saved_sign_ins_can_be_removed() {
         other_end.got_nothing_else();
     }
     assert!(Vault::nobody().forget_sign_ins(None));
+    // What an ended vault has saved comes back with the next start.
+    let (ended, made_up) = MadeUpVault::start();
+    drop(made_up);
+    for domain in [Some("example.com"), None, None] {
+        assert!(!ended.forget_sign_ins(domain));
+    }
 }

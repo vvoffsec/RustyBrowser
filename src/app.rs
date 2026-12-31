@@ -2039,7 +2039,8 @@ impl Browser {
             let text = if is_gone {
                 "The data is deleted."
             } else {
-                "Deleted, but a saved sign-in is still in the vault, because it's locked."
+                "Deleted, but saved sign-ins may still be in the vault. Start the browser again and \
+                 repeat this."
             };
             self.tell(text.into(), LONG);
         }

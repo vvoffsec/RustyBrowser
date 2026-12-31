@@ -53,6 +53,8 @@ struct State {
     raise: Option<Raise>,
     /// It didn't start or has ended. It isn't started again.
     is_gone: bool,
+    /// This browser mustn't have any, so there's nothing in it either.
+    is_nobody: bool,
     /// Whether the person can still be asked to open the sign-ins, so that new ones can be saved.
     /// That happens once at most.
     may_ask_to_save: bool,
@@ -130,6 +132,7 @@ impl Vault {
                 line: None,
                 raise: None,
                 is_gone: false,
+                is_nobody: false,
                 may_ask_to_save: true,
                 is_closing: false,
                 is_asking: false,
@@ -148,7 +151,9 @@ impl Vault {
 
     /// One that is gone from the start, for a browser that mustn't have any.
     pub fn nobody() -> &'static Self {
-        Self::new().0
+        let vault = Self::new().0;
+        vault.state().is_nobody = true;
+        vault
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -307,8 +312,8 @@ impl Vault {
     /// minutes, so this needs a thread of its own. False if one may still be there.
     pub fn forget_sign_ins(&'static self, domain: Option<&str>) -> bool {
         let Some(mut turn) = self.turn_after(true) else {
-            // Without a vault, there are none.
-            return true;
+            // One that has ended can't remove what's on the disk.
+            return self.state().is_nobody;
         };
         let Some(domain) = domain else {
             return matches!(turn.ask(&Request::RemoveSignIns), Some(Answer::Done));
