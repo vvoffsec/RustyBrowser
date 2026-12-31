@@ -5371,6 +5371,46 @@ fn a_damaged_answer_does_not_end_the_page() {
     assert_eq!(said, ["refused", "cancelled", "alive"]);
 }
 
+/// Some pages of Apple log an element that contains itself, and then try a selector that isn't valid.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_goes_on_after_it_logged_what_cannot_be_shown() {
+    let said = say_in_order(
+        "console",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<body><script>SAY
+            const fail = () => { throw new Error("no"); };
+            const circle = document.createElement("div");
+            circle.me = { circle };
+            const nameless = document.createElement("div");
+            nameless.toString = fail;
+            const values = {
+                circle,
+                nameless,
+                getter: { get name() { return fail(); } },
+                keys: new Proxy({}, { ownKeys: fail }),
+                source: Object.assign(new Map(), { toSource: fail }),
+            };
+            onload = async () => {
+                for (const [name, value] of Object.entries(values)) {
+                    for (const way of ["warn", "dir", "table"]) {
+                        console[way](value);
+                        try { document.querySelector("a["); } catch (error) {
+                            if (error.name !== "SyntaxError") say(`${way}-${error}`);
+                        }
+                    }
+                    await say(name);
+                }
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["circle", "nameless", "getter", "keys", "source"]);
+}
+
 /// <https://webidl.spec.whatwg.org/#interface-prototype-object>
 #[test]
 #[ignore = "opens a browser window"]

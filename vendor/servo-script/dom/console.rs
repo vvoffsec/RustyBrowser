@@ -184,8 +184,16 @@ impl Console {
 fn handle_value_to_string(cx: &mut JSContext, value: HandleValue) -> DOMString {
     match std::ptr::NonNull::new(unsafe { JS_ValueToSource(cx, value) }) {
         Some(js_str) => unsafe { jsstr_to_string(cx, js_str) }.into(),
-        None => DOMString::from_static("<error converting value to string>"),
+        None => failed(cx, "<error converting value to string>"),
     }
+}
+
+/// Getters, proxies and `toString()` can throw. The page doesn't hear of that here, and an exception
+/// that stayed would end its process at the next one.
+#[expect(unsafe_code)]
+fn failed(cx: &mut JSContext, text: &'static str) -> DOMString {
+    unsafe { JS_ClearPendingException(cx) };
+    DOMString::from_static(text)
 }
 
 #[cfg(feature = "devtools")]
@@ -270,6 +278,9 @@ mod devtools {
                 seen.push(Heap::boxed(handle_value.get()));
                 rooted!(&in(cx) let object = handle_value.to_object());
                 let console_object = console_object_from_handle_value(cx, handle_value, seen);
+                if console_object.is_none() {
+                    unsafe { JS_ClearPendingException(cx) };
+                }
                 let prototype = object_prototype_debugger_value(cx, object.handle(), seen);
                 debug_assert_eq!(
                     seen.last().map(|js_value| js_value.get().asBits_),
@@ -611,7 +622,7 @@ fn stringify_object_from_handle_value(
     rooted!(&in(cx) let mut obj = value.to_object());
     let mut object_class = ESClass::Other;
     if !unsafe { GetBuiltinClass(cx, obj.handle(), &mut object_class as *mut _) } {
-        return DOMString::from_static("/* invalid */");
+        return failed(cx, "/* invalid */");
     }
     let mut ids = IdVector::new(cx);
     if !GetPropertyKeys(
@@ -620,7 +631,7 @@ fn stringify_object_from_handle_value(
         jsapi::JSITER_OWNONLY | jsapi::JSITER_SYMBOLS,
         ids.handle_mut(),
     ) {
-        return DOMString::from_static("/* invalid */");
+        return failed(cx, "/* invalid */");
     }
     let truncate = ids.len() > MAX_LOG_CHILDREN;
     if object_class != ESClass::Array && object_class != ESClass::Object {
@@ -645,12 +656,12 @@ fn stringify_object_from_handle_value(
             desc.handle_mut(),
             &mut is_none,
         ) {
-            return DOMString::from_static("/* invalid */");
+            return failed(cx, "/* invalid */");
         }
 
         rooted!(&in(cx) let mut property = UndefinedValue());
         if !JS_GetPropertyById(cx, obj.handle(), id.handle(), property.handle_mut()) {
-            return DOMString::from_static("/* invalid */");
+            return failed(cx, "/* invalid */");
         }
 
         if !explicit_keys {
@@ -669,7 +680,7 @@ fn stringify_object_from_handle_value(
             let key = if id.is_string() || id.is_symbol() || id.is_int() {
                 rooted!(&in(cx) let mut key_value = UndefinedValue());
                 if !JS_IdToValue(cx, id.handle().get(), key_value.handle_mut()) {
-                    return DOMString::from_static("/* invalid */");
+                    return failed(cx, "/* invalid */");
                 }
                 handle_value_to_string(cx, key_value.handle())
             } else {
@@ -746,9 +757,7 @@ fn maybe_stringify_dom_object(cx: &mut JSContext, value: HandleValue) -> Option<
     }
     rooted!(&in(cx) let class_name = unsafe { ToString(cx, value) });
     let Some(class_name) = NonNull::new(class_name.get()) else {
-        return Some(DOMString::from_static(
-            "<error converting DOM object to string>",
-        ));
+        return Some(failed(cx, "<error converting DOM object to string>"));
     };
     let class_name = unsafe { jsstr_to_string(cx, class_name) }
         .replace("[object ", "")
@@ -780,9 +789,7 @@ fn maybe_stringify_dom_object(cx: &mut JSContext, value: HandleValue) -> Option<
         )
     };
     if !stringify_result {
-        return Some(DOMString::from_static(
-            "<error converting DOM object to string>",
-        ));
+        return Some(failed(cx, "<error converting DOM object to string>"));
     }
     Some(repr.into())
 }
