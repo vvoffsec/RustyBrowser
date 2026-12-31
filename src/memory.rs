@@ -34,6 +34,20 @@ pub struct Session {
     pub goes_on: bool,
     /// How many of the first ones are pinned.
     pub pinned: usize,
+    /// They're written after all windows, because older versions don't know them.
+    #[serde(skip)]
+    pub groups: Vec<Grouped>,
+}
+
+/// Tabs that stand side by side as a group.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Grouped {
+    pub name: String,
+    pub color: usize,
+    pub is_folded: bool,
+    /// The place of the first one, and how many there are.
+    pub first: usize,
+    pub count: usize,
 }
 
 /// Whether anything outlives this run of the browser.
@@ -365,16 +379,23 @@ fn encode_tabs(windows: &[Session]) -> Vec<u8> {
         [first, others @ ..] => (first, others),
         [] => (&Session::default(), windows),
     };
-    postcard::to_allocvec(&(first, others)).expect("this can always be written")
+    let groups: Vec<_> = windows.iter().map(|window| &window.groups).collect();
+    postcard::to_allocvec(&(first, others, groups)).expect("this can always be written")
 }
 
-/// Older versions have written only one window.
+/// Older versions have written only one window, or no groups.
 fn read_tabs(written: &[u8]) -> Vec<Session> {
     let Ok((first, others)) = postcard::take_from_bytes::<Session>(written) else {
         return Vec::new();
     };
     let mut windows = vec![first];
-    windows.extend(postcard::from_bytes::<Vec<_>>(others).unwrap_or_default());
+    if let Ok((others, groups)) = postcard::take_from_bytes::<Vec<_>>(others) {
+        windows.extend(others);
+        let groups = postcard::from_bytes::<Vec<_>>(groups).unwrap_or_default();
+        for (window, groups) in windows.iter_mut().zip(groups) {
+            window.groups = groups;
+        }
+    }
     windows.retain(|window| !window.addresses.is_empty());
     windows
 }
@@ -474,6 +495,20 @@ mod tests {
         let new = encode_tabs(&windows);
         assert_eq!(read_tabs(&new), windows);
         assert_eq!(postcard::from_bytes::<Session>(&new), Ok(window("a")));
+        let mut windows = windows;
+        windows[1].groups = vec![Grouped {
+            name: "Trip".into(),
+            count: 1,
+            ..Grouped::default()
+        }];
+        let new = encode_tabs(&windows);
+        assert_eq!(read_tabs(&new), windows);
+        type Older = (Session, Vec<Session>);
+        let (first, mut others): Older = postcard::from_bytes(&new).unwrap();
+        assert_eq!(first, windows[0]);
+        others.push(first);
+        windows[1].groups.clear();
+        assert_eq!(others[0], windows[1]);
         assert_eq!(read_tabs(&encode_tabs(&[])), []);
         assert_eq!(read_tabs(&[]), []);
     }

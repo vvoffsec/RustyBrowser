@@ -16,8 +16,8 @@ use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
 use crate::logins;
 use crate::over::{
-    Answer, Bookmark, Calendar, Choices, Color, Field, Files, Line, List, Places, Question, Row,
-    What,
+    Answer, Bookmark, Calendar, Choices, Color, Field, Files, GroupForm, Line, List, Places,
+    Question, Row, What,
 };
 use crate::passkeys::{Held, Refusal};
 use crate::printing;
@@ -56,6 +56,7 @@ enum From {
     Files,
     Places,
     Bookmark,
+    Group,
     Settings,
     /// What each line does.
     Browser(Vec<Option<Order>>),
@@ -402,6 +403,10 @@ impl Ask {
         Self::own(number, None, What::Bookmark(bookmark), From::Bookmark)
     }
 
+    pub fn group(number: u64, group: GroupForm) -> Self {
+        Self::own(number, None, What::Group(group), From::Group)
+    }
+
     pub fn settings(number: u64, page: Option<WebView>, choices: Choices) -> Self {
         Self::own(number, page, What::Settings(choices), From::Settings)
     }
@@ -636,6 +641,9 @@ impl Ask {
             }
             (From::Bookmark, What::Bookmark(it), Answer::Yes) => {
                 return Then::Do(Order::KeepMark(it.address, [it.name, it.folder]));
+            }
+            (From::Group, What::Group(it), Answer::Yes) => {
+                return Then::Do(Order::KeepGroup(it.number, it.name, it.color));
             }
             (From::Color(mut picker), What::Color(color), Answer::Yes) => {
                 let [red, green, blue, _] = color.chosen().to_array();

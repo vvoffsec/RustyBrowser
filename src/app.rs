@@ -45,7 +45,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Then};
-use crate::bar::{self, Bar, Mark, Order, Shown, Sound};
+use crate::bar::{self, Bar, GROUP_COLORS, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
 use crate::default_browser;
 use crate::door::{Door, Visit};
@@ -54,9 +54,10 @@ use crate::drag::{self, Drag};
 use crate::folders::Sorted;
 use crate::import;
 use crate::logins::{self, Logins};
-use crate::memory::{Closed, Memory, Session};
+use crate::memory::{Closed, Grouped, Memory, Session};
 use crate::over::{
-    self, Answer, Bookmark, Choices, Collection, Deed, Note, Over, Places, Row, Spot, What, Wish,
+    self, Answer, Bookmark, Choices, Collection, Deed, GroupForm, Note, Over, Places, Row, Spot,
+    What, Wish,
 };
 use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
@@ -66,7 +67,7 @@ use crate::private;
 use crate::settings::{Search, Settings};
 use crate::shown_text::{self, Address};
 use crate::start::{self, StartPage};
-use crate::tabs::{Files, Tab, Tabs, Verdict};
+use crate::tabs::{Files, Group, Tab, Tabs, Verdict};
 use crate::updates::Updates;
 use crate::vault::Vault;
 use crate::{input, lifetime, policy};
@@ -188,6 +189,7 @@ enum Listed {
     Menu,
     Places(Collection),
     Bookmark,
+    Group,
     Settings,
     /// A menu of the bookmark bar that begins so far from the left.
     Marks(i32),
@@ -1126,6 +1128,39 @@ impl Browser {
                 self.arrange(|tabs| tabs.pin(number, is_pinned));
             }
             (Order::MuteTab(number, is_muted), _) => self.mute(number, is_muted),
+            (Order::BeginGroup(tab, left), _) => {
+                let mut group = None;
+                self.arrange(|tabs| group = tabs.begin_group(tab, GROUP_COLORS.len()));
+                if let Some(group) = group {
+                    self.edit_group(group, left);
+                }
+            }
+            (Order::JoinGroup(tab, group), _) => self.arrange(|tabs| tabs.join(tab, group)),
+            (Order::MoveGroup(group, is_forward), _) => {
+                self.arrange(|tabs| tabs.move_group(group, is_forward));
+            }
+            (Order::FoldGroup(group, is_folded), _) => self.fold_group(group, is_folded),
+            (Order::ShowGroupMenu(group, left), page) => self.show_group_menu(page, group, left),
+            (Order::OpenInGroup(group), _) => {
+                let last = self.tabs.borrow().in_group(group).pop();
+                if let Some(last) = last {
+                    self.go_to(|tabs| {
+                        tabs.show(last);
+                        tabs.open();
+                    });
+                }
+            }
+            (Order::EditGroup(group, left), _) => self.edit_group(group, left),
+            (Order::KeepGroup(group, name, color), _) => self.keep_group(group, &name, color),
+            (Order::EndGroup(group), _) => self.arrange(|tabs| tabs.end_group(group)),
+            (Order::CloseGroup(group), _) => {
+                let all = self.tabs.borrow().in_group(group);
+                // First, or each one that comes to the front in between would load its page.
+                self.fold_group(group, true);
+                for tab in all {
+                    self.close(tab);
+                }
+            }
             (Order::ShowTabMenu(number, left), page) => self.show_tab_menu(page, number, left),
             (Order::ReloadTab(number), _) => {
                 let page = self.page_in(number);
@@ -1812,6 +1847,7 @@ impl Browser {
             What::Places(places) => Some(Listed::Places(places.kind)),
             What::Settings(_) => Some(Listed::Settings),
             What::Bookmark(_) => Some(Listed::Bookmark),
+            What::Group(_) => Some(Listed::Group),
             _ if ask.is_browser_menu() => Some(Listed::Menu),
             _ => ask.menu_left().map(Listed::Marks),
         });
@@ -1875,7 +1911,7 @@ impl Browser {
         let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
         let is_muted = tab.is_muted;
         let mute = if is_muted { "Unmute tab" } else { "Mute tab" };
-        let lines = vec![
+        let mut lines = vec![
             Some(("Reload tab", Order::ReloadTab(number), tab.page.is_some())),
             Some(("Duplicate tab", Order::CopyTab(number), has_address)),
             Some((
@@ -1904,9 +1940,91 @@ impl Browser {
                 self.all.memory.borrow().can_reopen(),
             )),
         ];
+        // Those of the groups come at the end, so that the others are always in the same place.
+        let others = tabs.groups().iter();
+        let others = others.filter(|group| tab.group != Some(group.number));
+        let others: Vec<_> = others.map(|it| (join_line(it), it.number)).collect();
+        lines.push(None);
+        lines.push(Some((
+            "Add to new group",
+            Order::BeginGroup(number, left),
+            tab.group.is_none_or(|group| tabs.in_group(group).len() > 1),
+        )));
+        lines
+            .extend((others.iter()).map(|(line, group)| {
+                Some((&**line, Order::JoinGroup(number, Some(*group)), true))
+            }));
+        if tab.group.is_some() {
+            let leave = Order::JoinGroup(number, None);
+            lines.push(Some(("Remove from group", leave, true)));
+        }
         drop(tabs);
         let beside = self.below_bar(left);
         self.ask(Ask::tab(self.next_ask(), page, lines, beside));
+    }
+
+    fn show_group_menu(&self, page: Option<WebView>, group: u64, left: i32) {
+        let is_folded = {
+            let tabs = self.tabs.borrow();
+            let mut groups = tabs.groups().iter();
+            let Some(group) = groups.find(|it| it.number == group) else {
+                return;
+            };
+            group.is_folded
+        };
+        let fold = if is_folded { "Show tabs" } else { "Hide tabs" };
+        let lines = vec![
+            Some(("New tab in group", Order::OpenInGroup(group), true)),
+            Some(("Change name and color", Order::EditGroup(group, left), true)),
+            Some((fold, Order::FoldGroup(group, !is_folded), true)),
+            None,
+            Some(("Ungroup", Order::EndGroup(group), true)),
+            Some(("Close group", Order::CloseGroup(group), true)),
+        ];
+        let beside = self.below_bar(left);
+        self.ask(Ask::tab(self.next_ask(), page, lines, beside));
+    }
+
+    fn edit_group(&self, number: u64, left: i32) {
+        let form = {
+            let mut tabs = self.tabs.borrow_mut();
+            let Some(group) = tabs.group_mut(number) else {
+                return;
+            };
+            GroupForm {
+                number,
+                name: group.name.clone(),
+                color: group.color,
+                beside: self.below_bar(left),
+            }
+        };
+        if self.may_list(Listed::Group) {
+            // It has a field of its own to type in.
+            self.bar.borrow_mut().leave();
+            self.leave_full_screen();
+            self.ask(Ask::group(self.next_ask(), form));
+        }
+    }
+
+    fn keep_group(&self, number: u64, name: &str, color: usize) {
+        self.arrange(|tabs| {
+            if let Some(group) = tabs.group_mut(number) {
+                group.name = shown_text::clean(name, 40);
+                group.color = color;
+            }
+        });
+    }
+
+    fn fold_group(&self, group: u64, is_folded: bool) {
+        self.go_to(|tabs| {
+            if !tabs.fold(group, is_folded) {
+                // Something has to be in front.
+                tabs.open();
+                tabs.join(tabs.front().number, None);
+                tabs.fold(group, is_folded);
+            }
+        });
+        self.arrange(|_| ());
     }
 
     /// Where a menu hangs that begins so far from the left.
@@ -2441,12 +2559,22 @@ impl Browser {
     }
 
     fn restore(&self, last: &Session, is_wanted: bool) {
-        let addresses = last.addresses.iter().filter_map(|it| Url::parse(it).ok());
-        let addresses = addresses.filter(policy::may_open);
+        let addresses = last.addresses.iter().enumerate().filter_map(|(place, it)| {
+            let is_in = |group: &Grouped| place >= group.first && place - group.first < group.count;
+            let address = Url::parse(it).ok().filter(policy::may_open)?;
+            Some((address, last.groups.iter().position(is_in)))
+        });
+        let groups = last.groups.iter().map(|group| Group {
+            name: shown_text::clean(&group.name, 40),
+            color: group.color,
+            is_folded: group.is_folded,
+            ..Group::default()
+        });
+        let groups: Vec<_> = groups.collect();
         // The person can already have begun something else.
         let is_free = is_wanted || self.page().is_none() && self.search.borrow().is_none();
         let front = is_free.then_some(last.front);
-        (self.tabs.borrow_mut()).restore(addresses, front, last.pinned);
+        (self.tabs.borrow_mut()).restore(addresses, front, last.pinned, &groups);
         self.has_moved.set(true);
         self.is_changed.set(true);
         if is_free {
@@ -2461,6 +2589,8 @@ impl Browser {
             let mut tabs = self.tabs.borrow_mut();
             let front = tabs.front().number;
             let mut session = Session::default();
+            let groups = tabs.groups().to_vec();
+            let mut in_group = None;
             for tab in tabs.iter_mut() {
                 let url = match &tab.page {
                     Some(page) => page.url(),
@@ -2486,6 +2616,23 @@ impl Browser {
                         session.front = session.addresses.len();
                     }
                     session.pinned += usize::from(tab.is_pinned);
+                    let group = groups.iter().find(|group| tab.group == Some(group.number));
+                    if let Some(group) = group {
+                        let place = session.addresses.len();
+                        let last = session.groups.last_mut();
+                        // They stand side by side.
+                        match last.filter(|_| in_group == tab.group) {
+                            Some(last) => last.count += 1,
+                            None => session.groups.push(Grouped {
+                                name: group.name.clone(),
+                                color: group.color,
+                                is_folded: group.is_folded,
+                                first: place,
+                                count: 1,
+                            }),
+                        }
+                    }
+                    in_group = tab.group;
                     session.addresses.push(address);
                 }
             }
@@ -2951,9 +3098,13 @@ impl Browser {
         let was_open = !lists.is_empty();
         for mut list in lists.drain(..) {
             let answer = list.what.leave();
-            // Only a bookmark still has something to do then.
-            if let Then::Do(Order::KeepMark(address, parts)) = list.answer(answer) {
-                self.keep_mark(&address, parts);
+            // Only what the person has written still has something to do then.
+            match list.answer(answer) {
+                Then::Do(Order::KeepMark(address, parts)) => self.keep_mark(&address, parts),
+                Then::Do(Order::KeepGroup(group, name, color)) => {
+                    self.keep_group(group, &name, color);
+                }
+                _ => {}
             }
         }
         if was_open {
@@ -3564,6 +3715,7 @@ impl Browser {
         let downloads = self.all.downloads.borrow();
         Shown {
             tabs: tabs.iter().map(shown_tab).collect(),
+            groups: tabs.groups().to_vec(),
             front: front.number,
             address: address(front),
             connection: connection(front),
@@ -3943,6 +4095,16 @@ fn link(place: &Place) -> String {
     url.map_or(String::new(), |url| shown_text::link(&url))
 }
 
+/// What the menu of a tab says to put it in this group.
+fn join_line(group: &Group) -> String {
+    if group.name.is_empty() {
+        let (color, _) = GROUP_COLORS[group.color % GROUP_COLORS.len()];
+        format!("Add to the {} group", color.to_lowercase())
+    } else {
+        format!("Add to \"{}\"", group.name)
+    }
+}
+
 fn mark(place: &Place) -> Mark {
     let title = shown_text::clean(&place.title, 100);
     Mark {
@@ -4012,6 +4174,7 @@ fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
         number: tab.number,
         name,
         is_pinned: tab.is_pinned,
+        group: tab.group,
         sound: match &tab.page {
             _ if tab.is_muted => Sound::Muted,
             Some(page) if sounds::is_heard(page.id()) => Sound::Heard,

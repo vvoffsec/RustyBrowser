@@ -4,14 +4,14 @@
 use egui::ecolor::Hsva;
 use egui::{
     Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect, Response,
-    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2,
-    vec2,
+    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    WidgetInfo, accesskit::Role, pos2, vec2,
 };
 
 use super::calendar::Calendar;
-use crate::bar::Order;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
+use crate::bar::{GROUP_COLORS, Order, group_color};
 use crate::folders;
 use crate::settings::{Colors, Search, Settings, ZOOMS};
 use crate::shown_text;
@@ -39,6 +39,7 @@ pub enum What {
     Files(Files),
     Places(Places),
     Bookmark(Bookmark),
+    Group(GroupForm),
     Settings(Choices),
     Start(Start),
 }
@@ -68,6 +69,14 @@ pub struct Bookmark {
     pub folders: Vec<String>,
     /// Why it doesn't last longer than the browser is open, if that's so.
     pub warning: Option<String>,
+    pub beside: Rect,
+}
+
+/// A group of tabs, to change it.
+pub struct GroupForm {
+    pub number: u64,
+    pub name: String,
+    pub color: usize,
     pub beside: Rect,
 }
 
@@ -248,7 +257,7 @@ impl What {
     pub fn has_fields(&self) -> bool {
         match self {
             Self::Question(question) => !question.fields.is_empty(),
-            Self::Places(_) | Self::Bookmark(_) => true,
+            Self::Places(_) | Self::Bookmark(_) | Self::Group(_) => true,
             _ => false,
         }
     }
@@ -258,7 +267,7 @@ impl What {
         match self {
             Self::List(list) => list.close(),
             // Nothing asks before it's lost.
-            Self::Bookmark(_) => Answer::Yes,
+            Self::Bookmark(_) | Self::Group(_) => Answer::Yes,
             _ => Answer::No,
         }
     }
@@ -792,6 +801,52 @@ impl Bookmark {
             }
             if look::button(ui, Kind::Quiet, "Remove").clicked() {
                 answer = Some(Answer::Do(Order::RemoveMark(self.address.clone())));
+            }
+        });
+        ui.input(|input| {
+            if input.key_pressed(Key::Escape) {
+                answer = Some(Answer::No);
+            } else if input.key_pressed(Key::Enter) && answer.is_none() {
+                answer = Some(Answer::Yes);
+            }
+        });
+        answer.filter(|_| ready >= 1.0)
+    }
+}
+
+impl GroupForm {
+    fn show(&mut self, ui: &mut Ui, ready: f32) -> Option<Answer> {
+        look::title(ui, "Tab group");
+        let name = look::text_field(ui, "Name", &mut self.name, "No name");
+        if ui.memory(|memory| memory.focused().is_none()) {
+            name.request_focus();
+        }
+        look::label(ui, "Color");
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (color, (name, _)) in GROUP_COLORS.into_iter().enumerate() {
+                let (rect, dot) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                let ink = group_color(ui, color);
+                let is_chosen = color == self.color;
+                let grown = f32::from(u8::from(dot.hovered()));
+                let grown = motion::follow(ui, dot.id, grown, motion::HOVER);
+                ui.painter().circle_filled(rect.center(), 8.0 + grown, ink);
+                if is_chosen {
+                    let ring = Stroke::new(2.0, ink);
+                    ui.painter().circle_stroke(rect.center(), 12.5, ring);
+                }
+                look::focus_ring(ui, rect, &dot, 9);
+                dot.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, name));
+                if dot.clicked() {
+                    self.color = color;
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let mut answer = None;
+        ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| {
+            if look::button(ui, Kind::Main, "Done").clicked() {
+                answer = Some(Answer::Yes);
             }
         });
         ui.input(|input| {
@@ -1462,6 +1517,12 @@ pub fn show(
                 let left = (bookmark.beside.right() - width).max(room.left() + 8.0);
                 let top = pos2(left, bookmark.beside.bottom());
                 boxed(ui, top, width, |ui| bookmark.show(ui, ready))
+            }
+            What::Group(group) => {
+                let width = (room.width() - 16.0).clamp(200.0, 310.0);
+                let left = group.beside.left().min(room.right() - 8.0 - width);
+                let top = pos2(left.max(room.left() + 8.0), group.beside.bottom());
+                boxed(ui, top, width, |ui| group.show(ui, ready))
             }
             What::Settings(choices) => {
                 let width = (room.width() - 16.0).clamp(200.0, 460.0);

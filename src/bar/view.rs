@@ -21,6 +21,7 @@ use super::look::{self, Icon, Look};
 use super::motion::{self, Glide, IsStill, Tween};
 use crate::settings::Settings;
 use crate::shown_text::{self, Address};
+use crate::tabs::Group;
 
 /// How high the bar is, in points, and the part of it with the tabs.
 pub const HEIGHT: f32 = 84.0;
@@ -38,6 +39,8 @@ const NARROWEST_TAB: f32 = 88.0;
 const ICON: f32 = 16.0;
 /// How wide a pinned tab is.
 const PINNED_TAB: f32 = 40.0;
+/// How much room the name of a group gets.
+const LONGEST_GROUP: f32 = 120.0;
 /// How near to the edge a dragged tab has to be so that hidden ones come.
 const REACH: f32 = 30.0;
 const BUTTON: f32 = 32.0;
@@ -70,6 +73,24 @@ pub enum Order {
     ShowTabMenu(u64, i32),
     PinTab(u64, bool),
     MuteTab(u64, bool),
+    /// Begins a group with this tab, and shows its form so far from the left.
+    BeginGroup(u64, i32),
+    /// Puts a tab in a group, or takes it out of its own.
+    JoinGroup(u64, Option<u64>),
+    /// Moves a group past what is before it, or after it.
+    MoveGroup(u64, bool),
+    /// Hides the tabs of a group, or shows them again.
+    FoldGroup(u64, bool),
+    /// Shows the menu of a group, so far from the left.
+    ShowGroupMenu(u64, i32),
+    OpenInGroup(u64),
+    /// Shows its form, so far from the left.
+    EditGroup(u64, i32),
+    /// Gives a group this name and this color.
+    KeepGroup(u64, String, usize),
+    /// Its tabs stay.
+    EndGroup(u64),
+    CloseGroup(u64),
     /// Shows all tabs in a list, to search in it.
     ShowTabs,
     ReloadTab(u64),
@@ -139,6 +160,7 @@ pub enum Order {
 #[derive(Default)]
 pub struct Shown {
     pub tabs: Vec<Tab>,
+    pub groups: Vec<Group>,
     /// The number of the tab in front.
     pub front: u64,
     /// Of the page in front. Only the browser process knows this for sure, so it never comes from
@@ -202,6 +224,33 @@ pub struct Tab {
     pub icon: Option<Arc<SiteIcon>>,
     pub is_pinned: bool,
     pub sound: Sound,
+    /// The number of its group.
+    pub group: Option<u64>,
+}
+
+/// The names of the colors that a group can have, and how they look on a light and on a dark window.
+pub const GROUP_COLORS: [(&str, [Color32; 2]); 8] = [
+    ("Gray", colors(0x5f686c, 0xb4bcc0)),
+    ("Blue", colors(0x2b62a8, 0x8db8ec)),
+    ("Red", colors(0xb23a36, 0xf09a94)),
+    ("Yellow", colors(0x8a6100, 0xe8c25c)),
+    ("Green", colors(0x2c7348, 0x86cfa0)),
+    ("Pink", colors(0xa93a76, 0xf09cc8)),
+    ("Purple", colors(0x7448ad, 0xc4a4f0)),
+    ("Teal", colors(0x1b6f78, 0x7accd4)),
+];
+
+const fn colors(light: u32, dark: u32) -> [Color32; 2] {
+    let [_, r, g, b] = light.to_be_bytes();
+    let light = Color32::from_rgb(r, g, b);
+    let [_, r, g, b] = dark.to_be_bytes();
+    [light, Color32::from_rgb(r, g, b)]
+}
+
+/// The color of a group, on which `Look::page` can be read.
+pub fn group_color(ui: &Ui, color: usize) -> Color32 {
+    let (_, colors) = GROUP_COLORS[color % GROUP_COLORS.len()];
+    colors[usize::from(ui.visuals().dark_mode)]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,9 +261,10 @@ pub enum Sound {
     Muted,
 }
 
-/// The person moves a tab with the mouse.
+/// The person moves a tab or a group with the mouse.
 struct Drag {
-    tab: u64,
+    /// Its number.
+    held: u64,
     /// How far from its left end they hold it.
     grip: f32,
 }
@@ -481,13 +531,40 @@ impl View {
         };
         let room = all.width() - 16.0 - BUTTON - 4.0 - sign;
         let pinned = shown.tabs.iter().take_while(|tab| tab.is_pinned).count();
-        let others = shown.tabs.len() - pinned;
+        let is_folded = |tab: &Tab| {
+            let mut groups = shown.groups.iter();
+            groups.any(|group| group.is_folded && tab.group == Some(group.number))
+        };
+        let others = shown.tabs[pinned..].iter();
+        let others = others.filter(|tab| !is_folded(tab)).count();
+        let signs: Vec<_> = (shown.groups.iter())
+            .map(|group| group_width(ui, group))
+            .collect();
+        let all_signs: f32 = signs.iter().sum();
         // Even many pinned ones leave some room.
         let small = (room / 2.0 / pinned.max(1) as f32).min(PINNED_TAB);
         let start = 8.0 + pinned as f32 * small;
         let rest = 8.0 + room - start;
-        let width = (rest / others.max(1) as f32).clamp(NARROWEST_TAB, WIDEST_TAB);
-        let hidden = (others as f32 * width - rest).max(0.0);
+        let width = (rest - all_signs) / others.max(1) as f32;
+        let width = width.clamp(NARROWEST_TAB, WIDEST_TAB);
+        let total = others as f32 * width + all_signs;
+        let hidden = (total - rest).max(0.0);
+        // Where they are if nobody holds one: the tabs that aren't pinned, and the signs of the groups.
+        let mut slots = Vec::with_capacity(shown.tabs.len());
+        let mut heads = Vec::with_capacity(shown.groups.len());
+        let mut end = 0.0;
+        for tab in &shown.tabs[pinned..] {
+            let group = (shown.groups.iter()).position(|group| tab.group == Some(group.number));
+            if let Some(group) = group
+                && heads.iter().all(|(other, _)| *other != group)
+            {
+                heads.push((group, vec2(end, signs[group])));
+                end += signs[group];
+            }
+            let width = if is_folded(tab) { 0.0 } else { width };
+            slots.push(vec2(end, width));
+            end += width;
+        }
         let front = shown.tabs.iter().position(|tab| tab.number == shown.front);
         let front = front.unwrap_or(0);
         self.follow_drag(ui, shown);
@@ -498,7 +575,7 @@ impl View {
                 (pointer - (8.0 + room - REACH)).max(0.0) - (start + REACH - pointer).max(0.0);
             let is_pinned = shown.tabs[..pinned]
                 .iter()
-                .any(|tab| tab.number == drag.tab);
+                .any(|tab| tab.number == drag.held);
             if past != 0.0 && hidden > 0.0 && !is_pinned {
                 let passed = ui.input(|input| input.stable_dt.min(0.05));
                 self.scroll += (past / REACH).clamp(-1.0, 1.0) * passed * 900.0;
@@ -506,7 +583,7 @@ impl View {
             }
         } else if front >= pinned {
             // If not all of them fit, those around the one in front can be seen.
-            self.scroll = ((front - pinned) as f32 + 0.5) * width - rest / 2.0;
+            self.scroll = slots[front - pinned].x + width / 2.0 - rest / 2.0;
         }
         self.scroll = self.scroll.clamp(0.0, hidden);
 
@@ -516,43 +593,91 @@ impl View {
             self.plate = None;
         }
         let is_first = self.places.is_empty();
-        self.places
-            .retain(|number, _| shown.tabs.iter().any(|tab| tab.number == *number));
+        self.places.retain(|number, _| {
+            shown.tabs.iter().any(|tab| tab.number == *number)
+                || shown.groups.iter().any(|group| group.number == *number)
+        });
         let rect = |place: Vec2| {
             Rect::from_min_max(pos2(place.x, 6.0), pos2(place.x + place.y.max(0.0), bottom))
         };
+        let left = start - self.scroll;
+        // The mouse can take one a little over the ends, to get it out of a group there.
+        let slack = if heads.is_empty() { 0.0 } else { width / 2.0 };
+        // How far the held group is from its place.
+        let mut moved = (None, 0.0);
+        let mut signs_at = Vec::with_capacity(heads.len());
+        for &(group, slot) in &heads {
+            let number = shown.groups[group].number;
+            let mut to = vec2(left + slot.x, slot.y);
+            if let Some(drag) = self.drag.as_ref().filter(|drag| drag.held == number) {
+                let place = slots.iter().zip(&shown.tabs[pinned..]);
+                let ends = place.filter(|(_, tab)| tab.group == Some(number));
+                let end = ends.map(|(slot, _)| slot.x + slot.y).next_back();
+                let long = end.map_or(slot.y, |end| end - slot.x);
+                let last = left + end_of(&slots, &heads) - long;
+                let at = (pointer - drag.grip)
+                    .min(last.min(8.0 + room - long))
+                    .max(start);
+                moved = (Some(number), at - to.x);
+                to.x = at;
+                let near = |is_forward| {
+                    let middle = neighbor(shown, pinned, &slots, &heads, number, is_forward)?;
+                    Some(left + middle)
+                };
+                if near(false).is_some_and(|middle| at < middle) {
+                    orders.push(Order::MoveGroup(number, false));
+                } else if near(true).is_some_and(|middle| at + long > middle) {
+                    orders.push(Order::MoveGroup(number, true));
+                }
+            }
+            let from = if is_first { to } else { vec2(to.x, 0.0) };
+            let glide = self.places.entry(number);
+            let glide = glide.or_insert(Glide::resting(from, PULL));
+            if moved.0 == Some(number) {
+                *glide = Glide::resting(to, PULL);
+            }
+            signs_at.push((group, rect(glide.follow(ui, to))));
+        }
         let mut plate = Rect::NOTHING;
         let mut places = Vec::with_capacity(shown.tabs.len());
         for (place, tab) in shown.tabs.iter().enumerate() {
-            let (left, width, first, count) = if place < pinned {
-                (8.0, small, 0, pinned)
+            let mut to = if place < pinned {
+                vec2(8.0 + place as f32 * small, small)
             } else {
-                (start - self.scroll, width, pinned, others)
+                slots[place - pinned] + vec2(left, 0.0)
             };
-            let mut to = vec2(left + (place - first) as f32 * width, width);
-            let is_held = self.drag.as_ref().filter(|drag| drag.tab == tab.number);
+            let is_held = self.drag.as_ref().filter(|drag| drag.held == tab.number);
             if let Some(drag) = is_held {
-                let last = left + (count - 1) as f32 * width;
-                let end = last.min(8.0 + room - width);
-                to.x = (pointer - drag.grip)
-                    .min(end)
-                    .max(if place < pinned { 8.0 } else { start });
-                let middle = (to.x + width / 2.0 - left).max(0.0);
-                let wanted = first + ((middle / width) as usize).min(count - 1);
-                if wanted != place {
-                    orders.push(Order::MoveTab(tab.number, wanted));
+                let wanted = pointer - drag.grip;
+                if place < pinned {
+                    let last = 8.0 + (pinned - 1) as f32 * small;
+                    to.x = wanted.min(last).max(8.0);
+                    let wanted = ((to.x + small / 2.0 - 8.0) / small) as usize;
+                    if wanted != place {
+                        orders.push(Order::MoveTab(tab.number, wanted.min(pinned - 1)));
+                    }
+                } else {
+                    let last = left + total - width + slack;
+                    let end = last.min(8.0 + room - width + slack);
+                    to.x = wanted.min(end).max(start - slack);
+                    let middle = (to.x + width / 2.0 - left).max(0.0);
+                    orders.extend(drop_at(shown, pinned, &slots, &heads, place, middle));
                 }
             }
             let from = if is_first { to } else { vec2(to.x, 0.0) };
             let glide = self.places.entry(tab.number);
             let glide = glide.or_insert(Glide::resting(from, PULL));
-            if is_held.is_some() {
+            let goes_along = moved.0.is_some() && tab.group == moved.0;
+            if goes_along {
+                to.x += moved.1;
+            }
+            if is_held.is_some() || goes_along {
                 // It stays at the mouse.
                 *glide = Glide::resting(to, PULL);
             }
             places.push(rect(glide.follow(ui, to)));
             if place == front {
-                if is_held.is_some() {
+                if is_held.is_some() || goes_along {
                     self.plate = None;
                 }
                 let ground = self.plate.get_or_insert(Glide::resting(to, PULL));
@@ -572,7 +697,7 @@ impl View {
             painter.rect_filled(plate, round, look.page);
         };
         // The one that the person moves lies on top of the others.
-        let held = self.drag.as_ref().map(|drag| drag.tab);
+        let held = self.drag.as_ref().map(|drag| drag.held);
         let held = shown.tabs.iter().position(|tab| Some(tab.number) == held);
         let all_places = (0..shown.tabs.len()).filter(|place| Some(*place) != held);
         if held.is_none() {
@@ -580,16 +705,17 @@ impl View {
         }
         let icons = std::mem::take(&mut self.icons);
         self.hint = None;
+        let covered = if self.scroll > 0.0 { start } else { 8.0 };
         for place in all_places.chain(held) {
             if Some(place) == held {
                 paint_plate();
             }
             let tab = &shown.tabs[place];
-            let covered = if place >= pinned && self.scroll > 0.0 {
-                start
-            } else {
-                8.0
-            };
+            // Nobody can click on a tab of a folded group, or read it.
+            if is_folded(tab) && places[place].width() < 1.0 {
+                continue;
+            }
+            let covered = if place >= pinned { covered } else { 8.0 };
             inner.set_clip_rect(shown_part.with_min_x(covered));
             let icon = tab.icon.as_ref().map(|icon| {
                 let last = icons.get(&tab.number).cloned();
@@ -611,7 +737,15 @@ impl View {
                 self.icons.insert(tab.number, icon);
             }
         }
-        let end = start + (others as f32 * width).min(rest);
+        inner.set_clip_rect(shown_part.with_min_x(covered));
+        for (group, sign) in signs_at {
+            let group = &shown.groups[group];
+            let tabs = shown.tabs.iter().zip(&places);
+            let tabs = tabs.filter(|(tab, _)| tab.group == Some(group.number));
+            let end = tabs.map(|(_, place)| place.right()).fold(0.0, f32::max);
+            show_group(&mut inner, sign, end, group, shown, orders);
+        }
+        let end = start + total.min(rest);
         let place = pos2(end + 4.0 + BUTTON / 2.0, all.center().y + 2.0);
         let plus = sign_button(ui, place, "New tab", true, |painter, center, ink| {
             look::icon(painter, Icon::Plus, center, 14.0, ink);
@@ -642,18 +776,26 @@ impl View {
 
     /// Finds out which tab the person moves now.
     fn follow_drag(&mut self, ui: &Ui, shown: &Shown) {
-        let held = shown.tabs.iter().find_map(|tab| {
-            let response = ui.ctx().read_response(tab_id(tab.number))?;
-            let is_held = response.dragged_by(PointerButton::Primary);
-            is_held.then_some((tab.number, response.rect.left()))
+        let left_of = |number| Some(ui.ctx().read_response(tab_id(number))?.rect.left());
+        let all = shown.tabs.iter().map(|tab| (tab.number, tab.group));
+        let groups = shown.groups.iter().map(|group| (group.number, None));
+        let held = all.chain(groups).find_map(|(number, group)| {
+            let response = ui.ctx().read_response(tab_id(number))?;
+            if !response.dragged_by(PointerButton::Primary) {
+                return None;
+            }
+            // Its only tab takes the group along.
+            let count = shown.tabs.iter().filter(|tab| tab.group == group).count();
+            let held = group.filter(|_| count == 1).unwrap_or(number);
+            Some((held, left_of(held)?))
         });
         let last = self.drag.take();
-        self.drag = held.and_then(|(tab, left)| {
-            let last = last.filter(|last| last.tab == tab);
+        self.drag = held.and_then(|(held, left)| {
+            let last = last.filter(|last| last.held == held);
             last.or_else(|| {
                 let start = ui.input(|input| input.pointer.press_origin())?;
                 let grip = start.x - left;
-                Some(Drag { tab, grip })
+                Some(Drag { held, grip })
             })
         });
     }
@@ -1603,8 +1745,172 @@ impl Drawn {
     }
 }
 
+/// Of a tab or a group.
 fn tab_id(number: u64) -> Id {
     Id::unique(("tab", number))
+}
+
+/// The groups that have tabs, with the places of their signs.
+type Heads = [(usize, Vec2)];
+
+fn end_of(slots: &[Vec2], heads: &Heads) -> f32 {
+    let heads = heads.iter().map(|(_, slot)| slot);
+    let ends = slots.iter().chain(heads).map(|slot| slot.x + slot.y);
+    ends.fold(0.0, f32::max)
+}
+
+/// The middle of what is before a group, or after it: a tab, or another group with all its tabs.
+fn neighbor(
+    shown: &Shown,
+    pinned: usize,
+    slots: &[Vec2],
+    heads: &Heads,
+    group: u64,
+    is_forward: bool,
+) -> Option<f32> {
+    let tabs = &shown.tabs[pinned..];
+    let is_own = |tab: &Tab| tab.group == Some(group);
+    let place = if is_forward {
+        tabs.iter().rposition(is_own)? + 1
+    } else {
+        tabs.iter().position(is_own)?.checked_sub(1)?
+    };
+    let other = tabs.get(place)?.group;
+    let Some(other) = other else {
+        return Some(slots[place].x + slots[place].y / 2.0);
+    };
+    let (_, head) = (heads.iter()).find(|(head, _)| shown.groups[*head].number == other)?;
+    let last = tabs.iter().rposition(|tab| tab.group == Some(other))?;
+    Some((head.x + slots[last].x + slots[last].y) / 2.0)
+}
+
+/// What becomes of the tab at `place` when its middle is held there.
+fn drop_at(
+    shown: &Shown,
+    pinned: usize,
+    slots: &[Vec2],
+    heads: &Heads,
+    place: usize,
+    middle: f32,
+) -> Option<Order> {
+    let tab = &shown.tabs[place];
+    let is_in = |slot: &Vec2| slot.x <= middle && middle < slot.x + slot.y;
+    let is_folded = |number: u64| {
+        let mut groups = shown.groups.iter();
+        groups.any(|group| group.is_folded && group.number == number)
+    };
+    let moves = |to: usize| (to != place).then_some(Order::MoveTab(tab.number, to));
+    if let Some(at) = slots.iter().position(is_in) {
+        let over = shown.tabs[pinned + at].group;
+        if over.is_some() && over != tab.group {
+            return Some(Order::JoinGroup(tab.number, over));
+        }
+        if middle > end_of(slots, heads) - 4.0 && tab.group.is_some() {
+            return Some(Order::JoinGroup(tab.number, None));
+        }
+        return moves(pinned + at);
+    }
+    let Some((group, slot)) = heads.iter().find(|(_, slot)| is_in(slot)) else {
+        // Behind them all.
+        return if tab.group.is_some() {
+            Some(Order::JoinGroup(tab.number, None))
+        } else {
+            moves(shown.tabs.len() - 1)
+        };
+    };
+    let number = shown.groups[*group].number;
+    let is_own = |tab: &Tab| tab.group == Some(number);
+    let first = shown.tabs.iter().position(is_own)?;
+    if tab.group == Some(number) && first != place {
+        moves(first)
+    } else if tab.group.is_some() {
+        Some(Order::JoinGroup(tab.number, None))
+    } else if is_folded(number) {
+        let half = slot.x + slot.y / 2.0;
+        if place < first && middle > half {
+            moves(shown.tabs.iter().rposition(is_own)?)
+        } else if place > first && middle < half {
+            moves(first)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// The name on the sign of a group.
+fn group_name(ui: &Ui, group: &Group) -> Arc<Galley> {
+    let name = look::readable(ui, &group.name).into_owned();
+    (ui.painter()).layout_no_wrap(name, look::strong(12.5), Look::of(ui).page)
+}
+
+/// How much room the sign takes.
+fn group_width(ui: &Ui, group: &Group) -> f32 {
+    if group.name.is_empty() {
+        28.0
+    } else {
+        group_name(ui, group).size().x.min(LONGEST_GROUP) + 24.0
+    }
+}
+
+/// Shows the sign of a group, and a line below its tabs up to `end`.
+fn show_group(
+    ui: &mut Ui,
+    rect: Rect,
+    end: f32,
+    group: &Group,
+    shown: &Shown,
+    orders: &mut Vec<Order>,
+) {
+    let look = Look::of(ui);
+    let color = group_color(ui, group.color);
+    let response = ui.interact(rect, tab_id(group.number), Sense::click_and_drag());
+    let middle = rect.center().y;
+    if end > rect.right() + 1.0 {
+        let line = Rect::from_min_max(
+            pos2(rect.left() + 4.0, rect.bottom() - 2.0),
+            pos2(end - 2.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(line, 1, color);
+    }
+    let hovered = f32::from(u8::from(response.hovered()));
+    let hovered = motion::follow(ui, response.id, hovered, motion::HOVER);
+    let ground = color.lerp_to_gamma(look.text, 0.15 * hovered);
+    let plate = Rect::from_x_y_ranges(rect.x_range().shrink(4.0), middle - 11.0..=middle + 11.0);
+    if group.name.is_empty() {
+        // Folded, it's a ring.
+        let place = pos2(rect.center().x, middle);
+        if group.is_folded {
+            (ui.painter()).circle_stroke(place, 6.0, Stroke::new(3.0, ground));
+        } else {
+            ui.painter().circle_filled(place, 7.0, ground);
+        }
+    } else {
+        let name = group_name(ui, group);
+        let text = plate.shrink2(vec2(8.0, 0.0));
+        let is_cut = name.size().x > text.width() + 0.5;
+        let at = pos2(text.left(), middle - name.size().y / 2.0);
+        ui.painter().rect_filled(plate, 7, ground);
+        let painter = ui.painter().with_clip_rect(text.intersect(ui.clip_rect()));
+        painter.galley(at, name, look.page);
+        if is_cut {
+            fade_out(&painter, text, ground);
+        }
+    }
+    look::focus_ring(ui, plate.expand(2.0), &response, 9);
+    let count = shown.tabs.iter();
+    let count = count.filter(|tab| tab.group == Some(group.number)).count();
+    let name = format!("Group {}: {count} tabs", group.name);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, !group.is_folded, &name));
+    if response.clicked() {
+        orders.push(Order::FoldGroup(group.number, !group.is_folded));
+    }
+    let has_key = response.has_focus()
+        && ui.input(|input| input.modifiers.shift && input.key_pressed(Key::F10));
+    if response.secondary_clicked() || has_key {
+        orders.push(Order::ShowGroupMenu(group.number, rect.left() as i32));
+    }
 }
 
 fn show_tab(
