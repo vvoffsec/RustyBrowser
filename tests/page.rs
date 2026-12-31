@@ -6138,6 +6138,29 @@ fn a_script_has_one_address_in_any_encoding() {
     assert_eq!(said, ["early-slow from ", "early?%E4 from ", "ran"]);
 }
 
+/// Every script makes the parser wait, and looks for others in what follows. That ends at a drawing.
+#[test]
+#[ignore = "opens a browser window"]
+fn many_scripts_before_a_drawing_do_not_read_all_that_follows() {
+    const SCRIPT: &str = "Content-Type: text/javascript\r\nCache-Control: max-age=60";
+    let scripts = r#"<script src="/quick"></script>"#.repeat(300);
+    let text = "<b>text</b>".repeat(300_000);
+    let page = format!(
+        r#"<script>SAY</script><script src="/slower"></script><script>const start = Date.now();
+        </script>{scripts}<script>say(Date.now() - start); say("end");</script><svg></svg>
+        <template>{text}</template>"#
+    );
+    let pages = [
+        ("/", "Content-Type: text/html", &*page.leak()),
+        ("/slower", SCRIPT, ""),
+        ("/quick", SCRIPT, ""),
+    ];
+    let said = say_in_order("many-scripts", pages.to_vec().leak());
+    let time: u32 = said[0].parse().unwrap();
+    println!("300 scripts took {time} ms");
+    assert!(time < 3000, "{time} ms");
+}
+
 /// The server has to confirm the second script on each page, which is long after the page needs it.
 #[test]
 #[ignore = "opens a browser window"]

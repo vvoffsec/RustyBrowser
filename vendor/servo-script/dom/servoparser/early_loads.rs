@@ -45,6 +45,14 @@ impl Scanner {
     }
 }
 
+impl Finds {
+    /// The tokenizer hands back the rest of the text for a script, and nobody reads it then.
+    fn stop(&self) -> TokenSinkResult<()> {
+        self.has_stopped.set(true);
+        TokenSinkResult::Script(())
+    }
+}
+
 impl TokenSink for Finds {
     type Handle = ();
 
@@ -52,9 +60,6 @@ impl TokenSink for Finds {
         let Token::TagToken(tag) = token else {
             return TokenSinkResult::Continue;
         };
-        if self.has_stopped.get() {
-            return TokenSinkResult::Continue;
-        }
         let templates = self.templates.get();
         let is_start = tag.kind == TagKind::StartTag;
         match tag.name {
@@ -70,9 +75,9 @@ impl TokenSink for Finds {
             local_name!("link") if is_start && templates == 0 => self.tags.borrow_mut().push(tag),
             // Drawings and formulas are read in another way, also where they end.
             local_name!("base") | local_name!("svg") | local_name!("math") if is_start => {
-                self.has_stopped.set(true);
+                return self.stop();
             },
-            local_name!("meta") if is_start && sets_rules(&tag) => self.has_stopped.set(true),
+            local_name!("meta") if is_start && sets_rules(&tag) => return self.stop(),
             // The parser takes the content of these for text.
             local_name!("title") | local_name!("textarea") if is_start => {
                 return TokenSinkResult::RawData(RawKind::Rcdata);

@@ -642,6 +642,8 @@ impl ServoParser {
         let is_page = matches!(self.tokenizer, Tokenizer::Html(_)) &&
             !self.script_created_parser &&
             self.document.has_browsing_context();
+        // shortcut: a scanner that has stopped begins anew at every script, up to where it stopped.
+        // Remember that place if pages with many scripts before a late `<svg>` turn out slow.
         let is_ready = (self.scanner.borrow().as_ref()).is_some_and(|it| !it.has_stopped());
         if is_page && !is_ready {
             self.scanner.replace(Some(Scanner::new()));
