@@ -5779,6 +5779,11 @@ fn a_frame_leaves_room_for_other_pages() {
             box-sizing: border-box; width: 6100px; height: 6100px; border: 2030px solid;
             border-image: linear-gradient(#0f01, #ff01) 33.3% fill
         }
+        .many.blur {
+            width: 4300px; height: 4300px; background: #0f01; filter: blur(2px);
+            transform: perspective(500px) translateZ(-20000px) rotateY(5deg); transform-origin: 0 0
+        }
+        .many.blur:nth-child(3) { filter: none; opacity: .9 }
         </style><body><script>
         const wait = time => new Promise(done => setTimeout(done, time));
         onload = async () => {
@@ -5809,6 +5814,8 @@ fn a_frame_leaves_room_for_other_pages() {
         ("gradient", "effect", "1", "5"),
         // And these have nine large ones each.
         ("border", "effect", "1", "5"),
+        // The first two and the third use up nearly all, and then the fourth doesn't fit.
+        ("blur", "effect", "1", "4"),
     ] {
         let [page, frame, other] = [page, frame, other].map(|page| {
             let page = page.replace("STYLE", STYLE).replace("KIND", kind);
@@ -5832,7 +5839,8 @@ fn a_frame_leaves_room_for_other_pages() {
                 // Blue, green and red.
                 let shown = [(0, [255, 0, 0]), (150, [0, 255, 0]), (300, RED)]
                     .map(|(x, color)| shows(x, color));
-                if shown == [false, true, true] {
+                // Where large ones are left out, there can still be room for the small box.
+                if shown[1..] == [true, true] && (!shown[0] || ["border", "blur"].contains(&kind)) {
                     break;
                 }
                 assert!(Instant::now() < end, "{count} {kind}: {shown:?}");
@@ -5840,6 +5848,39 @@ fn a_frame_leaves_room_for_other_pages() {
             }
         });
     }
+}
+
+/// The page needs all that it can have, and each of its many frames has only a small part. That's
+/// enough for a rounded box of any size, because only its corners need a texture.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn large_rounded_boxes_need_little_room() {
+    const PAGE: &str = r#"<style>
+        body { margin: 0 }
+        div, #shown { position: absolute; left: 0; top: 0; width: 100%; height: 100%; border: 0 }
+        div { background: #00f1; opacity: .5 }
+        </style><script>SAY
+        onload = async () => {
+            document.body.innerHTML = "<div></div>".repeat(2500)
+                + "<iframe></iframe>".repeat(200) + `<iframe id="shown" src="/box"></iframe>`;
+            await new Promise(done => shown.onload = done);
+            say("end");
+        };</script>"#;
+    const BOX: &str = r#"<style>body { margin: 0 }</style>
+        <div style="height: 100vh; background: red; border-radius: 9px"></div>"#;
+    const HTML: &str = "Content-Type: text/html";
+    let pages = &[("/", HTML, PAGE), ("/box", HTML, BOX)];
+    say_and_look("rounded-box", pages, |browser| wait_for_color(browser, RED));
+
+    // Only a small part of these corners can be seen.
+    const CIRCLE: &str = r#"<style>body { margin: 0; overflow: hidden }</style>
+        <div style="position: absolute; left: -8000px; top: -10px; width: 20000px; height: 20000px;
+            border-radius: 45%; background: linear-gradient(red, red)"></div>
+        <p style="position: absolute; top: 400px">Text</p>
+        <script>SAY onload = () => say("end");</script>"#;
+    let pages = &[("/", HTML, CIRCLE)];
+    say_and_look("circle", pages, |browser| wait_for_color(browser, RED));
 }
 
 /// The boxes at the bottom need more than the limit, so the one above isn't drawn. Later the page

@@ -184,7 +184,7 @@ impl NormalBorderData {
         frame_context: &FrameBuildingContext,
         frame_state: &mut FrameBuildingState,
         task_ids: &mut [RenderTaskId],
-    ) {
+    ) -> bool {
         // TODO(gw): For now, the scale factors to rasterize borders at are
         //           based on the true world transform of the primitive. When
         //           raster roots with local scale are supported in future,
@@ -209,6 +209,16 @@ impl NormalBorderData {
         let mut scale = world_scale * device_pixel_scale;
         let max_scale = get_max_scale_for_border(border_segments);
         scale.0 = scale.0.min(max_scale.0);
+
+        let mut size_scale = scale;
+        let pixels = border_segments
+            .iter()
+            .map(|segment| to_cache_size(segment.local_task_size, &mut size_scale).to_i64().area())
+            .sum();
+        let page = frame_state.rg_builder.limit.page;
+        if frame_state.rg_builder.must_skip(page, pixels) {
+            return false;
+        }
 
         // For each edge and corner, request the render task by content key
         // from the render task cache. This ensures that the render task for
@@ -249,6 +259,7 @@ impl NormalBorderData {
 
             task_ids[i] = task_id;
         }
+        true
     }
 }
 

@@ -342,6 +342,10 @@ impl ImageData {
                     size.width += padding.horizontal();
                     size.height += padding.vertical();
 
+                    // One for the picture with its space, and one to copy it from.
+                    let page = frame_state.rg_builder.limit.page;
+                    let has_room = !frame_state.rg_builder.must_skip(page, 2 * size.to_i64().area());
+
                     if padding != DeviceIntSideOffsets::zero() {
                         common.opacity = PrimitiveOpacity::translucent();
                     }
@@ -357,7 +361,7 @@ impl ImageData {
                     };
 
                     // Request a pre-rendered image task.
-                    let cached_task_handle = frame_state.resource_cache.request_render_task(
+                    image_scratch.src_color = has_room.then(|| frame_state.resource_cache.request_render_task(
                         Some(RenderTaskCacheKey {
                             origin: DeviceIntPoint::zero(),
                             size,
@@ -390,9 +394,7 @@ impl ImageData {
                                 rg_builder,
                             )
                         }
-                    );
-
-                    image_scratch.src_color = Some(cached_task_handle);
+                    ));
                 }
             }
             // Tiled image path.

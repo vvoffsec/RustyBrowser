@@ -138,7 +138,7 @@ use crate::tile_cache::{TileKey, SubSliceIndex};
 use crate::invalidation::InvalidationReason;
 use crate::tile_cache::MAX_SURFACE_SIZE;
 
-pub use crate::picture_composite_mode::{PictureCompositeMode, prepare_composite_mode};
+pub use crate::picture_composite_mode::{PictureCompositeMode, get_backdrop_rects, prepare_composite_mode};
 
 // Maximum blur radius for blur filter (different than box-shadow blur).
 // Taken from FilterNodeSoftware.cpp in Gecko.
@@ -832,7 +832,19 @@ impl PictureInstance {
                     None => return None,
                 };
 
-                if frame_state.rg_builder.must_skip(page) {
+                let size = surface_rects.clipped.size()
+                    .max(surface_rects.source.size())
+                    .max(surface_rects.task_size.to_f32());
+                let mut pixels = size.area() as i64 * raster_config.composite_mode.most_textures();
+                if let PictureCompositeMode::MixBlend(..) = raster_config.composite_mode {
+                    let backdrop = get_backdrop_rects(
+                        &frame_state.surfaces[raster_config.surface_index.0],
+                        &frame_state.surfaces[parent_surface_index.0],
+                        frame_context.spatial_tree,
+                    );
+                    pixels += backdrop.map_or(0, |(available_rect, _)| available_rect.area() as i64);
+                }
+                if frame_state.rg_builder.must_skip(page, pixels) {
                     return None;
                 }
 

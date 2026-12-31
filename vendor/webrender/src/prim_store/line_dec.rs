@@ -98,7 +98,7 @@ impl LineDecorationData {
         prim_spatial_node_index: SpatialNodeIndex,
         frame_context: &FrameBuildingContext,
         frame_state: &mut FrameBuildingState,
-    ) -> (RenderTaskId, GpuBufferAddress) {
+    ) -> Option<(RenderTaskId, GpuBufferAddress)> {
         let cache_key = get_line_decoration_size(
             &prim_size,
             self.orientation,
@@ -135,11 +135,11 @@ impl LineDecorationData {
                 prim_spatial_node_index,
                 frame_context,
                 frame_state,
-            ),
+            )?,
             None => RenderTaskId::INVALID,
         };
 
-        (task_id, gpu_address)
+        Some((task_id, gpu_address))
     }
 
     fn allocate_render_task(
@@ -148,7 +148,7 @@ impl LineDecorationData {
         prim_spatial_node_index: SpatialNodeIndex,
         frame_context: &FrameBuildingContext,
         frame_state: &mut FrameBuildingState,
-    ) -> RenderTaskId {
+    ) -> Option<RenderTaskId> {
         // TODO(gw): These scale factors don't do a great job if the world transform
         //           contains perspective
         let scale = frame_context
@@ -188,8 +188,13 @@ impl LineDecorationData {
         task_size.width = task_size.width.max(1);
         task_size.height = task_size.height.max(1);
 
+        let page = frame_state.rg_builder.limit.page;
+        if frame_state.rg_builder.must_skip(page, task_size.to_i64().area()) {
+            return None;
+        }
+
         // Request a pre-rendered image task.
-        frame_state.resource_cache.request_render_task(
+        Some(frame_state.resource_cache.request_render_task(
             Some(RenderTaskCacheKey {
                 origin: DeviceIntPoint::zero(),
                 size: task_size,
@@ -211,7 +216,7 @@ impl LineDecorationData {
                     ),
                 ))
             }
-        )
+        ))
     }
 }
 

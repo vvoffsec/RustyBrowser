@@ -358,6 +358,11 @@ pub fn prepare_repeatable_quad(
                     &mut indirect_transform,
                 );
 
+                let page = frame_state.rg_builder.limit.page;
+                if frame_state.rg_builder.must_skip(page, surface_rect.area() as i64) {
+                    return;
+                }
+
                 let Some(task_id) = prepare_indirect_pattern(
                     transform.prim_spatial_node_index(),
                     transform.raster_spatial_node_index(),
@@ -523,12 +528,6 @@ pub fn prepare_border_image_nine_patch(
     let base_indirect_transform = ScaleOffset::from_scale(scales.into());
 
     nine_patch.for_each_segment(local_rect, &mut|dst_rect, src_rect, side, _repeat_h, _repeat_v| {
-        // Each segment needs a texture of its own.
-        let page = frame_state.rg_builder.limit.page;
-        if frame_state.rg_builder.must_skip(page) {
-            return;
-        }
-
         // First find the sub-rect of the source pattern that this segment is using.
         let min_x = local_rect.min.x + stretch_size.width * src_rect.uv0.x;
         let min_y = local_rect.min.y + stretch_size.height * src_rect.uv0.y;
@@ -558,6 +557,12 @@ pub fn prepare_border_image_nine_patch(
             &mut surface_rect,
             &mut indirect_transform,
         );
+
+        // Each segment needs a texture of its own.
+        let page = frame_state.rg_builder.limit.page;
+        if frame_state.rg_builder.must_skip(page, surface_rect.area() as i64) {
+            return;
+        }
 
         let Some(task_id) = prepare_indirect_pattern(
             transform.prim_spatial_node_index(),
@@ -747,7 +752,16 @@ fn prepare_quad_impl(
 
     // One element can have any number of these pieces.
     let page = frame_state.rg_builder.limit.page;
-    if frame_state.rg_builder.must_skip(page) {
+    let pixels = match strategy {
+        // Only the visible parts of the corners need one.
+        QuadRenderStrategy::NinePatch { radius, .. } => {
+            let scale = transform.scale_factors();
+            let corner = (radius.x * scale.0).abs().ceil() * (radius.y * scale.1).abs().ceil();
+            (4.0 * corner).min(clipped_surface_rect.area())
+        }
+        _ => clipped_surface_rect.area(),
+    };
+    if frame_state.rg_builder.must_skip(page, pixels as i64) {
         return;
     }
 

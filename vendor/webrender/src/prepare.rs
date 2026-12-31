@@ -262,7 +262,8 @@ fn prepare_prim_for_render(
     }
 
     let prim_instance = &mut prim_instances[prim_instance_index];
-    let needs_texture = scratch.frame.draws[prim_instance_index].clip_chain.needs_mask
+    let clip_chain = &scratch.frame.draws[prim_instance_index].clip_chain;
+    let needs_texture = clip_chain.needs_mask
         || !matches!(
             prim_instance.kind,
             PrimitiveKind::Picture { .. }
@@ -278,7 +279,19 @@ fn prepare_prim_for_render(
         _ => frame_context.spatial_tree.get_spatial_node(cluster.spatial_node_index).pipeline_id,
     };
     frame_state.resource_cache.glyph_limit.page = page;
-    if needs_texture && frame_state.rg_builder.must_skip(page) {
+    frame_state.rg_builder.limit.page = page;
+    let mask = clip_chain.needs_mask.then(|| {
+        frame_state.surfaces[pic_context.surface_index.0]
+            .get_surface_rect(&clip_chain.pic_coverage_rect, frame_context.spatial_tree)
+    });
+    let mask_pixels = mask.flatten().map_or(0, |rect| {
+        let most = DeviceIntSize::new(MAX_MASK_SIZE, MAX_MASK_SIZE);
+        rect.size().min(most).to_i64().area()
+    });
+    // All others ask again where the size of their textures is known.
+    let is_picture = matches!(prim_instance.kind, PrimitiveKind::Picture { .. });
+    let pixels = if is_picture { mask_pixels } else { 0 };
+    if needs_texture && frame_state.rg_builder.must_skip(page, pixels) {
         return;
     }
 
@@ -353,6 +366,10 @@ fn prepare_prim_for_render(
         }
 
         if should_update_clip_task {
+            if mask_pixels > 0 && frame_state.rg_builder.must_skip(page, mask_pixels) {
+                return;
+            }
+
             let prim_rect = data_stores.get_local_prim_rect(
                 prim_instance,
                 scratch.frame.draws[prim_instance_index].snapped_local_rect,
@@ -587,6 +604,12 @@ fn prepare_interned_prim_for_render(
             let minimal_shadow_rect_origin = LayoutPoint::new(blur_region, blur_region);
             let device_pixel_scale_for_task = DevicePixelScale::new(content_scale.0);
 
+            // The mask, and one for each direction of the blur.
+            let page = frame_state.rg_builder.limit.page;
+            if frame_state.rg_builder.must_skip(page, 3 * cache_size.to_i64().area()) {
+                return;
+            }
+
             let task_id = frame_state.resource_cache.request_render_task(
                 Some(RenderTaskCacheKey {
                     origin: DeviceIntPoint::zero(),
@@ -699,12 +722,14 @@ fn prepare_interned_prim_for_render(
             profile_scope!("LineDecoration");
             let prim_data = &data_stores.line_decoration[*data_handle];
 
-            let (task_id, gpu_address) = prim_data.kind.prepare(
+            let Some((task_id, gpu_address)) = prim_data.kind.prepare(
                 prim_info.snapped_local_rect.size(),
                 prim_spatial_node_index,
                 frame_context,
                 frame_state,
-            );
+            ) else {
+                return;
+            };
 
             let line_dec_handle = scratch.frame.line_decoration.push(LineDecorationScratch {
                 task_id,
@@ -813,7 +838,7 @@ fn prepare_interned_prim_for_render(
                 ref mut border_task_ids,
                 ..
             } = scratch.frame;
-            border_data.update(
+            let has_room = border_data.update(
                 &border_segments[nb_scratch.border_segments_range],
                 prim_spatial_node_index,
                 device_pixel_scale,
@@ -821,6 +846,9 @@ fn prepare_interned_prim_for_render(
                 frame_state,
                 &mut border_task_ids[nb_scratch.task_ids],
             );
+            if !has_room {
+                return;
+            }
         }
         PrimitiveKind::ImageBorder { data_handle, .. } => {
             profile_scope!("ImageBorder");

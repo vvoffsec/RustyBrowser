@@ -350,11 +350,11 @@ impl RenderTaskGraphBuilder {
         self.skipped_before = std::mem::take(&mut self.skipped);
     }
 
-    /// Whether to leave out something of the page that needs a texture, because this frame has too
-    /// many
-    pub fn must_skip(&mut self, page: PipelineId) -> bool {
+    /// Whether to leave out something of the page that needs textures with this many pixels,
+    /// because this frame has too many
+    pub fn must_skip(&mut self, page: PipelineId, pixels: i64) -> bool {
         self.limit.page = page;
-        let is_full = !self.limit.has_room(1);
+        let is_full = !self.limit.has_room(pixels.max(1));
         self.skipped |= is_full;
         is_full
     }

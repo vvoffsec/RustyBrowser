@@ -14,17 +14,11 @@ use crate::spatial_tree::SpatialTree;
 pub struct SharedLimit {
     /// What is left of the first half
     for_all: i64,
-    parts: FastHashMap<PipelineId, Part>,
+    /// What is left for each page
+    parts: FastHashMap<PipelineId, i64>,
     /// The page that is drawn now, and whether it uses the first half
     pub page: PipelineId,
     uses_first_half: bool,
-}
-
-/// What is left for a page and for its frames.
-struct Part {
-    parent: Option<PipelineId>,
-    own: i64,
-    for_frames: i64,
 }
 
 impl SharedLimit {
@@ -43,16 +37,18 @@ impl SharedLimit {
             pages.push((node.pipeline_id, parent));
         });
 
-        let mut parts: FastHashMap<PipelineId, Part> = FastHashMap::default();
+        let mut parts = FastHashMap::default();
+        let mut for_frames: FastHashMap<PipelineId, i64> = FastHashMap::default();
         for (page, parent) in pages {
-            let whole = parent.map_or(most / 2, |parent| parts[&parent].for_frames / frames[&parent]);
+            let whole = parent.map_or(most / 2, |parent| for_frames[&parent] / frames[&parent]);
             let own = match page {
                 // These are the browser's own, around the page of the tab.
                 PipelineId(0, _) => 0,
                 _ if frames[&page] == 0 => whole,
                 _ => whole / 2,
             };
-            parts.insert(page, Part { parent, own, for_frames: whole - own });
+            parts.insert(page, own);
+            for_frames.insert(page, whole - own);
         }
         SharedLimit {
             for_all: most / 2,
@@ -65,31 +61,15 @@ impl SharedLimit {
     /// Whether the page can have this much more
     pub fn has_room(&mut self, amount: i64) -> bool {
         self.uses_first_half = self.for_all >= amount;
-        self.uses_first_half || self.has_own_room(amount)
-    }
-
-    fn has_own_room(&self, amount: i64) -> bool {
-        let Some(part) = self.parts.get(&self.page) else {
-            return false;
-        };
-        let mut around = std::iter::successors(part.parent, |page| self.parts[page].parent);
-        part.own >= amount && around.all(|page| self.parts[&page].for_frames >= amount)
+        self.uses_first_half || self.parts.get(&self.page).is_some_and(|own| *own >= amount)
     }
 
     /// Counts what the page uses
     pub fn count(&mut self, amount: i64) {
         if self.uses_first_half {
             self.for_all -= amount;
-            return;
-        }
-        let Some(part) = self.parts.get_mut(&self.page) else {
-            return;
-        };
-        part.own -= amount;
-        let mut parent = part.parent;
-        while let Some(part) = parent.and_then(|page| self.parts.get_mut(&page)) {
-            part.for_frames -= amount;
-            parent = part.parent;
+        } else if let Some(own) = self.parts.get_mut(&self.page) {
+            *own -= amount;
         }
     }
 }

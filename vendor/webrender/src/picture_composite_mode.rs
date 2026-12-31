@@ -263,6 +263,17 @@ impl PictureCompositeMode {
         }
     }
 
+    /// How many textures as large as the picture this needs at most. Blurs with a large radius are
+    /// drawn at half the size or less, and all of those sizes together are less than one.
+    pub fn most_textures(&self) -> i64 {
+        match self {
+            PictureCompositeMode::Filter(Filter::Blur { .. }) => 3,
+            PictureCompositeMode::Filter(Filter::DropShadows(shadows)) => 1 + 2 * shadows.len() as i64,
+            PictureCompositeMode::SVGFEGraph(filters) => 1 + 6 * filters.len() as i64,
+            _ => 1,
+        }
+    }
+
     /// Returns a static str describing the type of PictureCompositeMode (and
     /// filter type if applicable)
     pub fn kind(&self) -> &'static str {
@@ -292,6 +303,27 @@ impl PictureCompositeMode {
             PictureCompositeMode::Filter(Filter::SVGGraphNode(..)) => "Filter::SVGGraphNode",
         }
     }
+}
+
+/// What a picture with a blend mode copies from the surface behind it, and where the whole picture is
+/// there. That can be much larger than the picture itself.
+pub fn get_backdrop_rects(
+    surface: &SurfaceInfo,
+    parent_surface: &SurfaceInfo,
+    spatial_tree: &SpatialTree,
+) -> Option<(DeviceRect, DeviceRect)> {
+    let map_pic_to_parent = SpaceMapper::new_with_target(
+        parent_surface.surface_spatial_node_index,
+        surface.surface_spatial_node_index,
+        parent_surface.clipping_rect,
+        spatial_tree,
+    );
+    let backdrop_rect = map_pic_to_parent.map(&surface.clipped_local_rect)?;
+    let available_rect = backdrop_rect.intersection(&parent_surface.clipping_rect)?;
+    Some((
+        parent_surface.map_to_device_rect(&available_rect, spatial_tree).round_out(),
+        parent_surface.map_to_device_rect(&backdrop_rect, spatial_tree),
+    ))
 }
 
 pub fn prepare_composite_mode(
@@ -466,32 +498,8 @@ pub fn prepare_composite_mode(
         ).is_none() => {
             let parent_surface = &frame_state.surfaces[parent_surface_index.0];
 
-            let map_pic_to_parent = SpaceMapper::new_with_target(
-                parent_surface.surface_spatial_node_index,
-                surface_spatial_node_index,
-                parent_surface.clipping_rect,
-                frame_context.spatial_tree,
-            );
-            let pic_rect = surface.clipped_local_rect;
-            let pic_in_raster_space = map_pic_to_parent
-                .map(&pic_rect)
-                .expect("bug: unable to map mix-blend content into parent");
-
-            let backdrop_rect = pic_in_raster_space;
-            let parent_surface_rect = parent_surface.clipping_rect;
-
-            let readback_task_id = match backdrop_rect.intersection(&parent_surface_rect) {
-                Some(available_rect) => {
-                    let backdrop_rect = parent_surface.map_to_device_rect(
-                        &backdrop_rect,
-                        frame_context.spatial_tree,
-                    );
-
-                    let available_rect = parent_surface.map_to_device_rect(
-                        &available_rect,
-                        frame_context.spatial_tree,
-                    ).round_out();
-
+            let readback_task_id = match get_backdrop_rects(surface, parent_surface, frame_context.spatial_tree) {
+                Some((available_rect, backdrop_rect)) => {
                     let backdrop_uv = calculate_uv_rect_kind(
                         available_rect,
                         backdrop_rect,
