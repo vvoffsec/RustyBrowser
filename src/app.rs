@@ -48,7 +48,7 @@ use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
 use crate::default_browser;
-use crate::door::Door;
+use crate::door::{Door, Visit};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
 use crate::folders::Sorted;
@@ -315,7 +315,7 @@ struct Common {
     /// More of a file has arrived, or it has ended.
     has_file_news: Arc<AtomicBool>,
     /// What others have brought that were started while this one runs. See [`Door`].
-    visits: (Sender<Option<String>>, Receiver<Option<String>>),
+    visits: (Sender<Visit>, Receiver<Visit>),
     /// The same when it's found out, and what the person has to hear about it.
     defaults: (Sender<DefaultNews>, Receiver<DefaultNews>),
     /// Whether other programs open links here, as far as it's known.
@@ -2159,7 +2159,10 @@ impl Browser {
 
     /// The person has clicked on a link in another program, or started the browser once more.
     fn look_at_visits(&self) {
-        for text in self.all.visits.1.try_iter() {
+        for visit in self.all.visits.1.try_iter() {
+            if !visit.accept() {
+                continue;
+            }
             let is_empty = {
                 let tabs = self.tabs.borrow();
                 let front = tabs.front();
@@ -2169,7 +2172,7 @@ impl Browser {
                 self.tabs.borrow_mut().open();
                 self.show_front();
             }
-            if let Some(text) = text {
+            if let Some(text) = visit.text {
                 self.open_text(text, Cause::Page);
             }
             self.window.set_minimized(false);
@@ -2459,7 +2462,9 @@ impl Browser {
             (Deed::Stop, _) => {
                 downloads.stop(number);
                 // The file may be whole already, and wait for an answer.
-                self.take_asks(|ask| ask.is_about(number));
+                for window in self.all.windows() {
+                    window.take_asks(|ask| ask.is_about(number));
+                }
             }
             _ => {}
         }
@@ -3862,13 +3867,13 @@ fn page_size(window: PhysicalSize<u32>, bar: u32) -> PhysicalSize<u32> {
     PhysicalSize::new(window.width.max(1), height.max(1))
 }
 
-/// The address of a place as the person sees it.
 /// The registrable domain that the data of a page belongs to.
 fn registered(url: &Url) -> Option<String> {
     let host = registered_domain_name(&url.clone().into())?;
     Some(host.to_string())
 }
 
+/// The address of a place as the person sees it.
 fn link(place: &Place) -> String {
     let url = Url::parse(&place.address);
     url.map_or(String::new(), |url| shown_text::link(&url))
@@ -4202,8 +4207,8 @@ impl ApplicationHandler<Wake> for App {
             self.open(event_loop, &all, start);
             if let Some(door) = &self.door {
                 let (sender, waker) = (all.visits.0.clone(), self.waker.clone());
-                door.open(move |text| {
-                    let _ = sender.send(text);
+                door.open(move |visit| {
+                    let _ = sender.send(visit);
                     waker.wake();
                 });
             }

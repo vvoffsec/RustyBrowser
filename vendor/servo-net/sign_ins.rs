@@ -123,7 +123,9 @@ pub fn forget(domain: Option<&str>) {
         return;
     };
     let mut jar = jar.write();
-    match domain {
+    // The cookies of an IPv6 address are kept without its brackets.
+    let domain = domain.map(reg_host);
+    match &domain {
         Some(domain) => {
             jar.cookies_map.remove(domain);
             // It may not be known yet.
@@ -132,7 +134,7 @@ pub fn forget(domain: Option<&str>) {
         None => jar.cookies_map.clear(),
     }
     for (name, known) in jar.domains.iter_mut().flatten() {
-        if domain.is_none_or(|domain| domain == name) {
+        if domain.as_ref().is_none_or(|domain| domain == name) {
             *known = Domain {
                 is_settled: true,
                 came_back: false,

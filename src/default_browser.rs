@@ -57,7 +57,8 @@ fn settings(arguments: &[&str]) -> io::Result<String> {
 /// <https://specifications.freedesktop.org/desktop-entry-spec/latest/>
 #[cfg(target_os = "linux")]
 fn entry(program: &Path) -> io::Result<String> {
-    let program = program.to_str().filter(|it| !it.contains('\n'));
+    // `env` would take one with `=` for a variable.
+    let program = program.to_str().filter(|it| !it.contains(['\n', '=']));
     let program = program.ok_or(io::ErrorKind::InvalidFilename)?;
     let mut quoted = String::new();
     for letter in program.chars() {
@@ -199,6 +200,8 @@ mod tests {
         };
         assert_eq!(line("/my apps/Browser"), r#"env "/my apps/Browser" %u"#);
         assert_eq!(line(r#"/a"b$c\d%u"#), r#"env "/a\\"b\\$c\\\\d%%u" %u"#);
-        assert!(entry("/a\nb".as_ref()).is_err());
+        for odd in ["/a\nb", "/a=b/c"] {
+            assert!(entry(odd.as_ref()).is_err());
+        }
     }
 }

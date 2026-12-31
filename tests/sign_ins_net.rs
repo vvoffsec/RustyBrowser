@@ -631,6 +631,13 @@ fn the_person_can_have_a_website_forgotten() {
     assert_eq!(changes_of(domain), [None]);
     assert_eq!(visit(domain, "first"), "");
     assert_eq!(calls(domain), 0);
+
+    // The address bar has brackets around such an address.
+    let address = url("[2001:db8::1]", "");
+    script_sets(address.clone(), "id=1;Max-Age=1000");
+    assert!(script_reads(address.clone()).is_some());
+    forget(Some("[2001:db8::1]"));
+    assert_eq!(script_reads(address), None);
 }
 
 #[test]

@@ -93,7 +93,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         None
     } else {
         match door::look(first.as_deref()) {
-            door::Found::Somebody => return Ok(()),
+            door::Found::Somebody => {
+                if let Some(updates) = updates {
+                    updates.was_no_try();
+                }
+                return Ok(());
+            }
             door::Found::Nobody(door) => door,
         }
     };

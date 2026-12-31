@@ -173,6 +173,13 @@ impl Updates {
     pub fn works(&self) {
         if let Some(own) = &self.own {
             let _ = File::create(own.join(WORKED));
+        }
+        self.was_no_try();
+    }
+
+    /// This start says nothing about the version, because another browser runs already.
+    pub fn was_no_try(&self) {
+        if let Some(own) = &self.own {
             for name in TRIES {
                 let _ = fs::remove_file(own.join(name));
             }
@@ -440,8 +447,11 @@ mod tests {
             has_news: AtomicBool::new(false),
             starts_again: Mutex::new(false),
         };
-        updates.works();
+        assert!(!versions::is_usable(&folder));
+        updates.was_no_try();
         assert!(versions::is_usable(&folder) && !folder.join(TRIES[0]).exists());
+        assert!(!folder.join(WORKED).exists());
+        updates.works();
         // Now that it has worked, it's loaded again at once.
         for name in TRIES {
             assert!(is_there(&folder));

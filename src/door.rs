@@ -26,11 +26,20 @@ const NAME: &str = "name";
 const PATIENCE: Duration = Duration::from_secs(3);
 const PAUSE: Duration = Duration::from_millis(50);
 
+/// What another browser has handed over.
 #[derive(Deserialize, Serialize)]
-struct Visit {
+pub struct Visit {
     /// An address, or something to search for. Without it, the person only wants to see a window.
-    text: Option<String>,
+    pub text: Option<String>,
     answer: IpcSender<()>,
+}
+
+impl Visit {
+    /// Tells the other browser that it isn't needed. False if it has started by itself, because that
+    /// took too long.
+    pub fn accept(&self) -> bool {
+        self.answer.send(()).is_ok()
+    }
 }
 
 /// The browser that has this gets the addresses of all that start after it.
@@ -101,6 +110,8 @@ impl Door {
         builder.create(folder)?;
         let lock = File::create(folder.join(LOCK))?;
         lock.try_lock()?;
+        // One that crashed has left it behind.
+        let _ = fs::remove_file(folder.join(NAME));
         Ok(Self {
             folder: folder.into(),
             lock: Arc::new(Mutex::new(Some(lock))),
@@ -108,31 +119,37 @@ impl Door {
         })
     }
 
-    /// Calls `tell` from another thread with what each visit brings.
-    pub fn open(&self, tell: impl Fn(Option<String>) + Send + 'static) {
+    /// Calls `tell` from another thread with each visit.
+    pub fn open(&self, tell: impl Fn(Visit) + Send + 'static) {
         let (folder, lock) = (self.folder.clone(), self.lock.clone());
         let waiting = thread::spawn(move || {
+            let locked = || lock.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                let visit = match wait(&folder) {
-                    Ok(visit) => visit,
+                // While this is locked, the door can't close.
+                let mut file = locked();
+                if file.is_none() {
+                    return;
+                }
+                let server = match invite(&folder) {
+                    Ok(server) => server,
                     Err(error) => {
                         crate::app::log(&format!(
                             "Another browser can't hand over its address: {error}"
                         ));
+                        // Others don't have to wait for this one then.
+                        *file = None;
                         return;
                     }
                 };
-                // While this is locked, the door can't close.
-                let lock = lock.lock().unwrap_or_else(PoisonError::into_inner);
-                if lock.is_none() {
+                drop(file);
+                let visit = server.accept();
+                if locked().is_none() {
                     return;
                 }
                 match visit {
-                    Some(visit) => {
-                        tell(visit.text);
-                        let _ = visit.answer.send(());
-                    }
-                    None => thread::sleep(PAUSE),
+                    Ok((_, visit)) => tell(visit),
+                    // Somebody came and said nothing that makes sense.
+                    Err(_) => thread::sleep(PAUSE),
                 }
             }
         });
@@ -141,29 +158,33 @@ impl Door {
 
     /// From now on, others start by themselves.
     pub fn close(&self) {
+        let mut lock = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
         let file = self.folder.join(NAME);
         let name = fs::read_to_string(&file);
         let _ = fs::remove_file(file);
-        drop((self.lock.lock().unwrap_or_else(PoisonError::into_inner)).take());
-        // An empty visit ends the wait, which otherwise leaves its connection behind on the disk.
+        *lock = None;
+        drop(lock);
+        // A last visit ends the wait, which otherwise leaves its connection behind on the disk.
         let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(waiting) = waiting.take()
             && let Ok(name) = name
             && let Some((_, name)) = name.split_once('\n')
-            && IpcSender::<Visit>::connect(name.into()).is_ok()
+            && let Ok((answer, _)) = ipc::channel()
+            && let Ok(door) = IpcSender::connect(name.into())
+            && door.send(Visit { text: None, answer }).is_ok()
         {
             let _ = waiting.join();
         }
     }
 }
 
-/// Waits for the next visit. Nothing if somebody came and said nothing that makes sense.
-fn wait(folder: &Path) -> io::Result<Option<Visit>> {
+/// Makes a connection for the next visit, and tells others its name.
+fn invite(folder: &Path) -> io::Result<IpcOneShotServer<Visit>> {
     let (server, name) = IpcOneShotServer::new()?;
     let new = folder.join("name.new");
     fs::write(&new, format!("{}\n{name}", std::process::id()))?;
     fs::rename(&new, folder.join(NAME))?;
-    Ok(server.accept().ok().map(|(_, visit)| visit))
+    Ok(server)
 }
 
 #[cfg(test)]
@@ -186,7 +207,10 @@ mod tests {
         };
         thread::sleep(PAUSE);
         let (sender, visits) = channel();
-        first.open(move |text| sender.send(text).unwrap());
+        first.open(move |visit| {
+            assert!(visit.accept());
+            sender.send(visit.text).unwrap();
+        });
         let next = || visits.recv_timeout(long).unwrap();
         assert_eq!(next().as_deref(), Some("early"));
         assert!(matches!(early.join().unwrap(), Found::Somebody));
