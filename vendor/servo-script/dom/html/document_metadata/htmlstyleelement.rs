@@ -225,8 +225,9 @@ impl HTMLStyleElement {
     ) {
         *self.stylesheet.safe_borrow_mut(no_gc) = Some(stylesheet.clone());
         *self.stylesheetcontents_cache_key.safe_borrow_mut(no_gc) = cache_key;
-        self.stylesheet_list_owner()
-            .add_owned_stylesheet(no_gc, self.upcast(), stylesheet);
+        let owner = self.stylesheet_list_owner();
+        owner.add_owned_stylesheet(no_gc, self.upcast(), stylesheet);
+        owner.restyle_shadow_tree(no_gc);
     }
 
     pub(crate) fn will_modify_stylesheet(&self, no_gc: &NoGC) {
@@ -313,8 +314,9 @@ impl HTMLStyleElement {
     fn remove_stylesheet(&self, no_gc: &NoGC) {
         self.clean_stylesheet_ownership(no_gc);
         if let Some(s) = self.stylesheet.safe_borrow_mut(no_gc).take() {
-            self.stylesheet_list_owner()
-                .remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
+            let owner = self.stylesheet_list_owner();
+            owner.remove_stylesheet(StylesheetSource::Element(Dom::from_ref(self.upcast())), &s);
+            owner.restyle_shadow_tree(no_gc);
             let _ = self
                 .stylesheetcontents_cache_key
                 .safe_borrow_mut(no_gc)
@@ -404,7 +406,7 @@ impl VirtualMethods for HTMLStyleElement {
                 AttributeMutation::Set(_) => *media = self.create_media_list(&attr.value()),
                 AttributeMutation::Removed => *media = StyleMediaList::empty(),
             };
-            self.owner_document().invalidate_stylesheets(cx.no_gc());
+            self.stylesheet_list_owner().invalidate_stylesheets(cx.no_gc());
         }
     }
 }

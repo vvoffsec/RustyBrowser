@@ -6512,6 +6512,40 @@ onload = async () => {
 
 #[test]
 #[ignore = "opens a browser window"]
+fn new_style_sheets_in_a_shadow_tree_count() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><div id="host"></div><script>SAY
+onload = () => {
+    const root = host.attachShadow({ mode: "open" });
+    root.innerHTML = "<style>p { color: #010101 }</style><p>1</p>";
+    const color = () => getComputedStyle(root.lastChild).color.replace(/[^\w]/g, "");
+    const seen = [color()];
+    const [first] = root.children;
+    first.textContent = "p { color: #020202 }";
+    seen.push(color());
+    first.media = "(max-width: 1px)";
+    seen.push(color());
+    const second = document.createElement("style");
+    second.textContent = "p { color: #030303 }";
+    root.prepend(second);
+    seen.push(color());
+    second.remove();
+    seen.push(color());
+    say(seen.join("_"));
+    say("end");
+};
+</script>"#,
+    )];
+    assert_eq!(
+        say_in_order("shadow-sheets", pages),
+        ["rgb111_rgb222_rgb000_rgb333_rgb000"]
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
 fn changes_beside_a_new_style_sheet_show() {
     let pages = &[(
         "/",

@@ -83,6 +83,14 @@ impl StyleSheetListOwner {
         }
     }
 
+    /// Layout finds out by itself about a style sheet of the document that was added or removed, but not
+    /// about one of a shadow tree.
+    pub(crate) fn restyle_shadow_tree(&self, no_gc: &NoGC) {
+        if let StyleSheetListOwner::ShadowRoot(shadow_root) = self {
+            shadow_root.invalidate_stylesheets(no_gc);
+        }
+    }
+
     /// For whole style sheets that were added or removed.
     pub(crate) fn restyle_for_stylesheets(&self, no_gc: &NoGC) {
         match *self {
