@@ -1932,7 +1932,8 @@ impl Browser {
         }
         if let Some(mut refusal) = refusal {
             if self.is_private() {
-                refusal.text = "Private windows have no passkeys.";
+                refusal.title = "Private windows have no passkeys".into();
+                refusal.text = "You can use them in your other windows.";
             }
             self.ask(Ask::no_passkey(self.next_ask(), refusal));
         }
@@ -2207,11 +2208,7 @@ impl Browser {
                         self.load_behind(url);
                     }
                 }
-                Then::OpenPrivate(url) => {
-                    if policy::page_may_navigate_to(&url, None) {
-                        self.open_private(Some(url));
-                    }
-                }
+                Then::OpenPrivate(url) => self.open_private(Some(url)),
                 Then::Fetch(url) => {
                     if let Some(page) = page {
                         self.fetch(&page, url);

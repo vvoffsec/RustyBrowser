@@ -57,6 +57,8 @@ pub fn open(settings: Settings, address: Option<Url>) -> io::Result<()> {
     let start = serde_json::to_vec(&start)?;
     let mut command = Command::new(std::env::current_exe()?);
     command.args([FLAG, HANDED_OVER]).stdin(Stdio::piped());
+    // Many desktops keep what programs print, and it can hold addresses.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut window = lifetime::start_outliving_browser(&mut command)?;
     // It may take its time to read. Unix also keeps ended programs until somebody asks how they ended.
     thread::spawn(move || {
