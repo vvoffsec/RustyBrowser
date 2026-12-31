@@ -9028,6 +9028,8 @@ fn the_next_page_does_not_keep_the_whole_screen() {
             number.unwrap_or_else(|| panic!("no {name}: {seen:?}"))
         };
         let small = height("small ");
+        // The window needs the keyboard.
+        type_keys(browser, &[]);
         click(browser, 300, 300);
         assert!(height("large ") > small);
         let other = titles.wait_for(|title| title.contains(&format!("other {small}")));

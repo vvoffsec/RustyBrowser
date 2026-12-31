@@ -969,6 +969,7 @@ pub(crate) fn create_a_potential_cors_request_with_claim(
         })
         // Step 5. Return a new request whose URL is url, destination is destination,
         // mode is mode, credentials mode is credentialsMode, and whose use-URL-credentials flag is set.
+        //
+        // The flag isn't set here, because other people can choose what a page shows.
         .destination(destination)
-        .use_url_credentials(true)
 }

@@ -807,7 +807,7 @@ struct Handshake {
 }
 
 /// Speaks HTTP/2 over TLS. Leads from `/moved` to another address with a user name and a password,
-/// and wants a password for `/locked`.
+/// wants a password for `/locked`, and takes none for `/signed-out`.
 fn serve_securely() -> (u16, Receiver<SecureRequest>) {
     serve_securely_with(&[rustls::crypto::aws_lc_rs::DEFAULT_KX_GROUPS])
 }
@@ -916,7 +916,7 @@ async fn answer_securely(
             let next = format!("https://b.example:y@{host}/next");
             Response::builder().status(307).header("Location", next)
         }
-        "/locked" if !has_password => {
+        "/locked" | "/signed-out" if !has_password || path == "/signed-out" => {
             let question = "Basic realm=\"a\"";
             Response::builder()
                 .status(401)
@@ -952,8 +952,8 @@ fn secure_request(port: u16, start_of_address: &str, path: &str, site: &str) -> 
 
 #[test]
 fn an_address_is_sent_without_its_user_name_and_password() {
-    let (port, requests) = serve_securely();
     for has_body in [false, true] {
+        let (port, requests) = serve_securely();
         for (path, expected) in [
             ("open", vec![("/open", false)]),
             ("moved", vec![("/moved", false), ("/next", false)]),
@@ -978,15 +978,32 @@ fn an_address_is_sent_without_its_user_name_and_password() {
 #[test]
 fn a_password_is_only_used_for_the_site_that_it_was_typed_on() {
     let (port, requests) = serve_securely();
-    for (login, site, expected) in [
-        ("a:x@", SITE, &[false, true][..]),
+    let picture = Destination::Image;
+    for (login, path, destination, site, expected) in [
+        // Anybody can have a picture shown in some pages.
+        ("b:y@", "locked", picture, SITE, &[false][..]),
+        ("a:x@", "locked", Destination::None, SITE, &[false, true]),
         // It's known now, and nothing has to be asked for.
-        ("", SITE, &[true]),
-        ("", "http://b.example", &[false]),
+        ("", "locked", Destination::None, SITE, &[true]),
+        ("b:y@", "locked", picture, SITE, &[true]),
+        (
+            "",
+            "locked",
+            Destination::None,
+            "http://b.example",
+            &[false],
+        ),
+        ("", "signed-out", Destination::None, SITE, &[true]),
+        ("", "locked", Destination::None, SITE, &[false]),
     ] {
-        assert!(send(secure_request(port, login, "locked", site)));
+        let request = secure_request(port, login, path, site).destination(destination);
+        assert!(send(request));
         let has_password = requests.try_iter().map(|request| request.has_password);
-        assert_eq!(has_password.collect::<Vec<_>>(), expected, "{login} {site}");
+        assert_eq!(
+            has_password.collect::<Vec<_>>(),
+            expected,
+            "{login} {path} {site}"
+        );
     }
 }
 

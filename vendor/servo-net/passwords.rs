@@ -68,6 +68,22 @@ impl Passwords {
             .map(|it| it.answer.clone())
     }
 
+    /// The server doesn't take this answer any more, perhaps because the person has signed out.
+    pub(crate) fn forget(
+        &mut self,
+        partition: &Option<CachePartition>,
+        origin: &ImmutableOrigin,
+        challenge: &HeaderValue,
+        answer: &HeaderValue,
+    ) {
+        let all = (partition.as_ref()).and_then(|partition| self.0.get_mut(partition));
+        if let Some(all) = all {
+            all.retain(|it| {
+                it.origin != *origin || it.challenge != challenge || it.answer != answer
+            });
+        }
+    }
+
     /// The server has let someone in with `answer`.
     pub(crate) fn remember(
         &mut self,

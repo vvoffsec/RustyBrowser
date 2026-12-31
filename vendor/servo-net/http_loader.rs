@@ -1387,8 +1387,12 @@ async fn http_network_or_cache_fetch(
     context: &FetchContext,
 ) -> Response {
     let request = &mut fetch_params.request;
-    let from_address =
-        passwords::from_address(&request.current_url()).filter(|_| request.use_url_credentials);
+    // Only the person or a script gives one, not something that a page shows or a server that sends
+    // an `XMLHttpRequest` on. Otherwise, others could sign the person in as somebody else.
+    let may_bring_password = request.destination == Destination::Document ||
+        request.destination == Destination::None && request.url_list.len() == 1;
+    let from_address = passwords::from_address(&request.current_url())
+        .filter(|_| request.use_url_credentials && may_bring_password);
     // Everything in a page can read the page's own address.
     if request.mode == RequestMode::Navigate {
         passwords::remove_from_address(request.current_url_mut());
@@ -1830,6 +1834,13 @@ async fn http_network_or_cache_fetch(
 
         let partition = CachePartition::new(&fetch_params.request);
         let origin = fetch_params.request.current_url().origin();
+        let forget = |answer: &HeaderValue| {
+            let mut passwords = context.state.passwords.write();
+            passwords.forget(&partition, &origin, &challenge, answer);
+        };
+        if let Some(tried) = &tried {
+            forget(tried);
+        }
         // Step 14.3 If request’s use-URL-credentials flag is unset or isAuthenticationFetch is true, then:
         // The ones in the address and the ones from before can both be wrong, or for another area
         // of the server.
@@ -1839,8 +1850,7 @@ async fn http_network_or_cache_fetch(
                 .state
                 .passwords
                 .read()
-                .for_challenge(&partition, &origin, &challenge)
-                .filter(|known| Some(known) != tried.as_ref()),
+                .for_challenge(&partition, &origin, &challenge),
         ]
         .into_iter()
         .flatten();
@@ -1890,6 +1900,7 @@ async fn http_network_or_cache_fetch(
                 passwords.remember(partition, origin, challenge, answer);
                 break;
             }
+            forget(&answer);
         }
     }
 
