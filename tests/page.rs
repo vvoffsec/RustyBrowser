@@ -6437,8 +6437,9 @@ fn a_frame_only_learns_whether_it_can_be_seen() {
                 <iframe class="below" src="/frame?own-below"></iframe>
                 <iframe class="below" src="NEAR/frame?near-below"></iframe>
                 <iframe class="below" src="FAR/frame?far-below"></iframe>
+                <iframe src="FAR/frame?far-shown"></iframe>
                 <script>SAY
-                let left = 6;
+                let left = 7;
                 onmessage = () => --left || say("end");
                 </script>"#,
             ),
@@ -6448,12 +6449,18 @@ fn a_frame_only_learns_whether_it_can_be_seen() {
                 r#"<body>text<script>SAY
                 let last;
                 const margins = { rootMargin: "9000px", scrollMargin: "9000px" };
+                document.body.append(document.createElement("hr"));
+                const under = document.querySelector("hr");
+                under.style = "position: absolute; top: 3000px";
+                let sees_under;
+                new IntersectionObserver(entries => sees_under = entries.at(-1).isIntersecting)
+                    .observe(under);
                 new IntersectionObserver(entries => last = entries.at(-1), margins)
                     .observe(document.body);
                 wait(3000).then(async () => {
                     const { rootBounds, isIntersecting } = last;
                     const name = location.search.slice(1);
-                    await say(`${name}-${rootBounds && "size"}-${isIntersecting}`);
+                    await say(`${name}-${rootBounds && "size"}-${isIntersecting}-${sees_under}`);
                     parent.postMessage("", "*");
                 });
                 </script>"#,
@@ -6461,12 +6468,14 @@ fn a_frame_only_learns_whether_it_can_be_seen() {
         ],
     );
     let expected = [
-        "far-below-null-false",
-        "near-below-null-false",
-        "near-scrolled-null-false",
-        "near-shown-null-true",
-        "own-below-size-true",
-        "own-scrolled-size-true",
+        // The browser doesn't tell another process where its frame is, so it only knows its own view.
+        "far-below-null-true-false",
+        "far-shown-null-true-false",
+        "near-below-null-false-false",
+        "near-scrolled-null-false-false",
+        "near-shown-null-true-false",
+        "own-below-size-true-false",
+        "own-scrolled-size-true-false",
     ];
     assert_eq!(said, expected);
 }

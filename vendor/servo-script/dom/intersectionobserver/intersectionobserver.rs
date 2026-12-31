@@ -520,7 +520,7 @@ impl IntersectionObserver {
     pub(crate) fn root_intersection_rectangle(&self) -> Option<Rect<Au, CSSPixel>> {
         let intersection_rectangle = match self.concrete_root() {
             // Handle if root is an element.
-            Some(ElementOrDocument::Element(element)) => {
+            ElementOrDocument::Element(element) => {
                 // TODO: recheck scrollbar approach and clip-path clipping from Chromium implementation.
                 if IntersectionObserver::has_content_clip(&element) {
                     // > Otherwise, if the intersection root has a content clip, it’s the element’s padding area.
@@ -531,7 +531,7 @@ impl IntersectionObserver {
                 }
             },
             // Handle if root is a Document, which includes implicit root and explicit Document root.
-            Some(ElementOrDocument::Document(document)) => {
+            ElementOrDocument::Document(document) => {
                 // > If the intersection root is a document, it’s the size of the document's viewport
                 // > (note that this processing step can only be reached if the document is fully active).
                 // TODO: viewport should consider native scrollbar if exist. Recheck Servo's scrollbar approach.
@@ -541,7 +541,6 @@ impl IntersectionObserver {
                     Au::from_f32_px(viewport.height),
                 )))
             },
-            None => None,
         };
 
         // > When calculating the root intersection rectangle for a same-origin-domain target,
@@ -565,7 +564,12 @@ impl IntersectionObserver {
     /// The page of another origin around a frame must not tell its size, nor where the frame lies in
     /// it, which a margin would show.
     fn may_measure_root(&self) -> bool {
-        match self.concrete_root() {
+        let root = match &self.root {
+            Some(root) => Some(root.into()),
+            None => (self.owner_doc.window().top_level_document_if_local())
+                .map(ElementOrDocument::Document),
+        };
+        match root {
             Some(ElementOrDocument::Element(_)) => true,
             Some(ElementOrDocument::Document(root)) => {
                 self.owner_doc.origin().same_origin_domain(&root.origin())
@@ -576,15 +580,10 @@ impl IntersectionObserver {
 
     /// Return root or try to get the top-level browsing context document in case if this is a implicit root.
     /// <https://w3c.github.io/IntersectionObserver/#intersectionobserver-intersection-root>
-    // TODO: Currently we are unable to get the cross `ScriptThread` document.
-    fn concrete_root(&self) -> Option<ElementOrDocument> {
+    fn concrete_root(&self) -> ElementOrDocument {
         match &self.root {
-            Some(root) => Some(root.into()),
-            None => self
-                .owner_doc
-                .window()
-                .top_level_document_if_local()
-                .map(ElementOrDocument::Document),
+            Some(root) => root.into(),
+            None => ElementOrDocument::Document(implicit_root(self.owner_doc.window())),
         }
     }
 
@@ -633,8 +632,8 @@ impl IntersectionObserver {
             // > the implicit root is the top-level browsing context's document of the target
             // A page can hold another window and observe an element there. Its own window must not
             // be the measure for that, because it could find out where the other one shows a frame.
-            None if target.owner_window().top_level_document_if_local() !=
-                self.owner_doc.window().top_level_document_if_local() =>
+            None if implicit_root(&target.owner_window()) !=
+                implicit_root(self.owner_doc.window()) =>
             {
                 return IntersectionObservationOutput::default_skipped();
             },
@@ -647,9 +646,7 @@ impl IntersectionObserver {
 
         // Following the implementation of Gecko, we will skip further processing if these
         // information not available. This would also handle display none element.
-        let (Some(root_bounds), Some(target_rect), Some(root_intersection)) =
-            (maybe_root_bounds, maybe_target_rect, self.concrete_root())
-        else {
+        let (Some(root_bounds), Some(target_rect)) = (maybe_root_bounds, maybe_target_rect) else {
             return IntersectionObservationOutput::default_skipped();
         };
 
@@ -662,7 +659,7 @@ impl IntersectionObserver {
         let maybe_intersection_rect = compute_the_intersection(
             cx,
             target,
-            &root_intersection,
+            &self.concrete_root(),
             root_bounds,
             target_rect,
             &self.scroll_margin.borrow(),
@@ -971,6 +968,14 @@ impl IntersectionObserverRegistration {
             previous_is_visible: Cell::new(false),
         }
     }
+}
+
+/// The document of the page, or the one of this window if the page is in another process. Such a frame
+/// takes itself for visible, because it can't find out more about the page around it.
+fn implicit_root(window: &Window) -> DomRoot<Document> {
+    window
+        .top_level_document_if_local()
+        .unwrap_or_else(|| window.Document())
 }
 
 /// <https://w3c.github.io/IntersectionObserver/#parse-a-margin>
