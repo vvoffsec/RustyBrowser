@@ -156,6 +156,11 @@ debug = "line-tables-only"
 debug = false
 opt-level = 1
 
+# Servo's crates come after this one and use its copies of generic functions, such as those that read
+# messages from other processes.
+[profile.dev.package.rustybrowser-media]
+opt-level = 1
+
 # Decoding video would be too slow to test.
 [profile.dev.package.opus-pure]
 opt-level = 3
