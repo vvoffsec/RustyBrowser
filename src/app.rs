@@ -46,6 +46,7 @@ use crate::bar::{self, Bar, Mark, Order, Shown};
 use crate::blocking::{self, BLOCKING};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
+use crate::folders::Sorted;
 use crate::import;
 use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
@@ -59,6 +60,7 @@ use crate::printing::{self, Document, Job};
 use crate::private;
 use crate::settings::{Search, Settings};
 use crate::shown_text::{self, Address};
+use crate::start::{self, StartPage};
 use crate::tabs::{Files, Tab, Tabs, Verdict};
 use crate::updates::Updates;
 use crate::vault::Vault;
@@ -186,6 +188,8 @@ type Marks = ([u64; 2], Arc<[Mark]>);
 enum Part {
     Bar,
     Page,
+    /// What an empty tab shows in the place of a page.
+    Start,
     /// What the person can answer, over the page.
     Over,
 }
@@ -196,6 +200,17 @@ const CALM: Duration = Duration::from_millis(500);
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
 const SEARCH_WAITS: &str = "The search starts once your system has opened the settings.";
+const EMPTY_START: [&str; 2] = [
+    "Your websites will be here",
+    "Once you have opened a few, new tabs show the ones that you open most, and your bookmarks. You \
+     can switch that off in the settings.",
+];
+const PRIVATE_START: [&str; 2] = [
+    "This window is private",
+    "Once it closes, it forgets the pages that you opened, your cookies and what you wrote there. Files \
+     that you save stay on your computer. Websites, and whoever runs your network, can still see what \
+     you do.",
+];
 const PRIVATE_LIST: &str = "This window is private. It doesn't show what your other windows keep, \
      and what you change here is gone once it closes.";
 /// How long the mouse has to be over something before its tooltip comes.
@@ -271,6 +286,7 @@ struct Browser {
     /// The one that is over the page now.
     shown_ask: Cell<Option<u64>>,
     over: RefCell<Over>,
+    start: RefCell<StartPage>,
     note: RefCell<Note>,
     /// What the browser says for a while.
     notice: RefCell<Option<(String, Instant)>>,
@@ -420,6 +436,8 @@ impl Browser {
         let _ = window_context.make_current();
         let bar = Bar::new(window.clone(), &window_context).expect("could not set up the bar");
         let over = Over::new(window.clone(), &window_context).expect("could not set up lists");
+        let start_page =
+            StartPage::new(window.clone(), &window_context).expect("could not set up empty tabs");
         let note = Note::new(window.clone(), &window_context).expect("could not set up notes");
         let page_size = page_size(window.inner_size(), bar.height());
         let page_context = Rc::new(window_context.offscreen_context(page_size));
@@ -504,6 +522,7 @@ impl Browser {
             last_ask: Cell::new(0),
             shown_ask: Cell::new(None),
             over: RefCell::new(over),
+            start: RefCell::new(start_page),
             note: RefCell::new(note),
             notice: RefCell::default(),
             tooltip: RefCell::default(),
@@ -628,6 +647,7 @@ impl Browser {
         }
         let event = WindowEvent::ThemeChanged(window_theme(theme));
         self.over.borrow_mut().hear(&event);
+        self.start.borrow_mut().hear(&event);
         self.note.borrow_mut().hear(&event);
         self.bar.borrow_mut().hear(&event);
         self.is_changed.set(true);
@@ -1794,7 +1814,13 @@ impl Browser {
                 let start = now().saturating_sub(HOUR);
                 self.memory.borrow_mut().forget_since(start);
             }
-            Wish::ForgetAll => self.memory.borrow_mut().forget_since(0),
+            Wish::ForgetAll => {
+                self.memory.borrow_mut().forget_since(0);
+                // These tell where the person was, too.
+                let mut settings = self.memory.borrow().settings.clone();
+                settings.not_at_start.clear();
+                self.set(settings);
+            }
             Wish::Import => self.import_bookmarks(),
         }
     }
@@ -2718,6 +2744,9 @@ impl Browser {
                 if self.is_asked() {
                     self.hear_over(whole);
                 }
+                if self.has_start() {
+                    self.hear_start(whole);
+                }
                 return self.hear_bar(whole);
             }
             if was_for != front {
@@ -2725,8 +2754,13 @@ impl Browser {
             }
         } else {
             let is_shortcut = self.handle_shortcut(event);
+            let is_for_start = !is_shortcut && self.has_start() && !self.is_asked();
+            if is_for_start && self.goes_to_start(&event.logical_key) {
+                self.keys.borrow_mut().insert(key);
+                return self.hear_start(whole);
+            }
             let mut bar = self.bar.borrow_mut();
-            if !is_shortcut && self.page().is_none() && !bar.has_keyboard() && !self.is_asked() {
+            if is_for_start && !bar.has_keyboard() {
                 bar.edit("");
             }
             let has_bar = bar.has_keyboard();
@@ -2778,6 +2812,138 @@ impl Browser {
         let sent = self.page_input(InputEvent::Keyboard(event));
         if let Some(order) = order.filter(|_| is_order) {
             self.asked_to.replace(sent.zip(Some(order)));
+        }
+    }
+
+    /// Whether the tab in front is an empty one.
+    fn has_start(&self) -> bool {
+        self.page().is_none()
+    }
+
+    /// Whether a key is for the websites in an empty tab. The arrow down leads there from an empty
+    /// address, and everything that they have no use for leads back.
+    fn goes_to_start(&self, key: &Key) -> bool {
+        let mut start = self.start.borrow_mut();
+        let mut bar = self.bar.borrow_mut();
+        if start.has_keyboard() && !bar.has_keyboard() {
+            let stays = matches!(
+                key,
+                Key::Named(
+                    NamedKey::ArrowDown
+                        | NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight
+                        | NamedKey::ArrowUp
+                        | NamedKey::Tab
+                        | NamedKey::Enter
+                        | NamedKey::Space
+                        | NamedKey::Shift
+                        | NamedKey::Control
+                        | NamedKey::Super
+                )
+            );
+            if !stays {
+                start.leave();
+            }
+            return stays;
+        }
+        let enters =
+            *key == Key::Named(NamedKey::ArrowDown) && bar.has_empty_address() && start.enter();
+        if enters {
+            bar.leave();
+        }
+        enters
+    }
+
+    fn hear_start(self: &Rc<Self>, event: &WindowEvent) {
+        self.start.borrow_mut().hear(event);
+        self.update_start();
+        self.draw_soon();
+    }
+
+    fn update_start(self: &Rc<Self>) {
+        if !self.has_start() {
+            return;
+        }
+        let state = {
+            let memory = self.memory.borrow();
+            let settings = &memory.settings;
+            start::State {
+                tab: self.tabs.borrow().front().number,
+                versions: [
+                    memory.history.version,
+                    memory.bookmarks.version,
+                    memory.folders.version,
+                ],
+                is_ready: memory.is_ready(),
+                has_bar: settings.shows_bookmarks,
+                shows_most_visited: settings.shows_most_visited,
+                not_at_start: settings.not_at_start.clone(),
+            }
+        };
+        let mut start = self.start.borrow_mut();
+        if start.has_keyboard() && self.bar.borrow().has_keyboard() {
+            start.leave();
+        }
+        let (answer, moves) = start.update(state, self.room(), || self.fill_start());
+        drop(start);
+        if moves {
+            self.go_on();
+        }
+        match answer {
+            Some(Answer::Page(Wish::Remove(address))) => {
+                let mut settings = self.memory.borrow().settings.clone();
+                let site = Url::parse(&address).map(|url| Address::of(&url).site);
+                settings.not_at_start.extend(site);
+                self.set(settings);
+            }
+            Some(Answer::Page(wish)) => self.do_with_place(wish),
+            _ => {}
+        }
+    }
+
+    fn fill_start(&self) -> over::Start {
+        const MOST: usize = 8;
+        let memory = self.memory.borrow();
+        if memory.is_private() {
+            return over::Start {
+                hint: Some(PRIVATE_START),
+                ..over::Start::default()
+            };
+        }
+        // There's little room, and which website it is matters most.
+        let website = |place: &Place| {
+            let url = Url::parse(&place.address).ok()?;
+            let is_site = matches!(url.scheme(), "http" | "https");
+            is_site.then(|| url.join("/").ok()).flatten()
+        };
+        let page = |place: &Place| over::Page {
+            address: place.address.clone(),
+            link: website(place).map_or_else(|| link(place), |url| shown_text::link(&url)),
+            title: shown_text::clean(&place.title, 100),
+            about: String::new(),
+        };
+        let settings = &memory.settings;
+        let visited = if settings.shows_most_visited {
+            places::most_visited(&memory.history, &settings.not_at_start, MOST, now())
+        } else {
+            Vec::new()
+        };
+        // The bar has them already.
+        let sorted = if settings.shows_bookmarks {
+            Sorted::default()
+        } else {
+            memory.folders.sort(&memory.bookmarks)
+        };
+        let in_folders = sorted.folders.into_iter().flat_map(|(_, places)| places);
+        let marked = sorted.others.into_iter().chain(in_folders).take(MOST);
+        let marked: Vec<_> = marked.map(page).collect();
+        let is_empty = visited.is_empty() && marked.is_empty();
+        let has_hint = is_empty && memory.is_ready() && settings.shows_most_visited;
+        over::Start {
+            visited: visited.into_iter().map(page).collect(),
+            marked,
+            hint: (has_hint && settings.keeps_history).then_some(EMPTY_START),
+            gets_keyboard: false,
         }
     }
 
@@ -2866,6 +3032,7 @@ impl Browser {
             match last {
                 Part::Bar => self.hear_bar(&left),
                 Part::Over => self.hear_over(&left),
+                Part::Start => self.hear_start(&left),
                 Part::Page => {
                     let event = MouseLeftViewportEvent::default();
                     self.page_input(InputEvent::MouseLeftViewport(event));
@@ -2875,6 +3042,7 @@ impl Browser {
         match part {
             Part::Bar => self.hear_bar(whole),
             Part::Over => self.hear_over(whole),
+            Part::Start => self.hear_start(whole),
             Part::Page => {
                 if last != part {
                     let page = self.page();
@@ -2903,7 +3071,7 @@ impl Browser {
         }
         if is_down && part != Part::Over && self.close_lists() {
             // The click was for closing it, but another menu may come in its place.
-            if part == Part::Page && button != MouseButton::Secondary {
+            if matches!(part, Part::Page | Part::Start) && button != MouseButton::Secondary {
                 return;
             }
             part = self.part.get();
@@ -2916,6 +3084,16 @@ impl Browser {
                 }
             }
             Part::Over => self.hear_over(whole),
+            Part::Start => {
+                if is_down {
+                    self.bar.borrow_mut().leave();
+                    self.update_bar();
+                }
+                // The page that was there may have closed itself under the mouse.
+                if !self.is_asked() && !(is_down && self.is_calm()) {
+                    self.hear_start(whole);
+                }
+            }
             Part::Page => {
                 if is_down {
                     self.bar.borrow_mut().leave();
@@ -2948,6 +3126,9 @@ impl Browser {
         match self.part.get() {
             Part::Bar => self.hear_bar(whole),
             Part::Over => self.hear_over(whole),
+            Part::Start => {
+                self.close_lists();
+            }
             Part::Page if modifiers.control_key() => {
                 // A touchpad sends many small movements.
                 let turned = self.turned.get() + delta.y;
@@ -2974,6 +3155,10 @@ impl Browser {
             Part::Over
         } else if !self.is_page_full.get() && pointer.y < self.bar.borrow().end() as f32 {
             Part::Bar
+        } else if self.has_start()
+            && (self.start.borrow()).contains(egui::pos2(pointer.x, pointer.y))
+        {
+            Part::Start
         } else {
             Part::Page
         }
@@ -3019,6 +3204,7 @@ impl Browser {
             self.update_over();
             self.follow_field();
         }
+        self.update_start();
         if let Some(page) = self.any_page() {
             page.paint();
         }
@@ -3042,6 +3228,10 @@ impl Browser {
         // After the page, because a part of it can be over the page.
         if !self.is_page_full.get() {
             self.bar.borrow_mut().draw(size, is_empty);
+            if is_empty && self.has_start() {
+                let end = self.bar.borrow().end();
+                self.start.borrow_mut().draw(size, end);
+            }
         }
         // A page decides where its lists open, and could cover the note about the whole screen with one.
         // Everywhere else, a question matters more, and its title says who asks.
@@ -3580,6 +3770,7 @@ impl ApplicationHandler<Wake> for App {
                 }
                 browser.bar.borrow_mut().hear(&event);
                 browser.over.borrow_mut().hear(&event);
+                browser.start.borrow_mut().hear(&event);
                 browser.note.borrow_mut().hear(&event);
                 browser.close_lists();
                 browser.resize();
@@ -3589,6 +3780,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.turned.set(0.0);
                 browser.bar.borrow_mut().hear(&event);
                 browser.over.borrow_mut().hear(&event);
+                browser.start.borrow_mut().hear(&event);
             }
             WindowEvent::KeyboardInput {
                 event: key,
@@ -3658,6 +3850,7 @@ impl ApplicationHandler<Wake> for App {
                     browser.page_input(InputEvent::MouseLeftViewport(left));
                 }
                 browser.over.borrow_mut().hear(&event);
+                browser.start.borrow_mut().hear(&event);
                 browser.note.borrow_mut().hear(&event);
                 browser.hear_bar(&event);
             }

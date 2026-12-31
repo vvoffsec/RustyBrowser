@@ -3,8 +3,9 @@
 
 use egui::ecolor::Hsva;
 use egui::{
-    Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect, RichText,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect, Response,
+    RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2,
+    vec2,
 };
 
 use super::calendar::Calendar;
@@ -38,6 +39,19 @@ pub enum What {
     Places(Places),
     Bookmark(Bookmark),
     Settings(Choices),
+    Start(Start),
+}
+
+/// What an empty tab shows.
+#[derive(Default)]
+pub struct Start {
+    /// The websites that the person opens most.
+    pub visited: Vec<Page>,
+    pub marked: Vec<Page>,
+    /// A title and a text if there is something to explain.
+    pub hint: Option<[&'static str; 2]>,
+    /// The first of them gets the keyboard with the next picture.
+    pub gets_keyboard: bool,
 }
 
 /// One bookmark, to change it.
@@ -765,6 +779,14 @@ impl Choices {
             look::divide(ui);
 
             look::checkbox(ui, &mut now.shows_bookmarks, "Show the bookmark bar");
+            let text = "Show the websites that you open most in new tabs";
+            if look::checkbox(ui, &mut now.shows_most_visited, text).clicked() {
+                now.not_at_start.clear();
+            }
+            if !now.not_at_start.is_empty() {
+                let text = "Switch this off and on again to bring back those that you removed there.";
+                look::small(ui, text);
+            }
             look::divide(ui);
 
             look::checkbox(ui, &mut now.keeps_history, "Remember the pages that you open");
@@ -893,28 +915,16 @@ impl Page {
         let name = format!("{}, {}, {}", self.title, self.link, self.about);
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, &name));
-        // A sign that comes with the mouse or the keyboard.
-        let is_pressed = |what: &str, away: f32, lines: &[&[[f32; 2]]]| {
+        let is_pressed = |what: &str, away: f32, lines: Lines| {
             let center = pos2(rect.right() - away, rect.center().y);
-            let place = Rect::from_center_size(center, vec2(26.0, 26.0));
-            let button = ui.interact(place, id.with(what), Sense::click());
-            button.widget_info(|| {
-                let name = format!("{what} {}", self.link);
-                egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name)
-            });
-            let ink = if button.has_focus() {
-                look.text
-            } else if button.contains_pointer() {
-                look.text.gamma_multiply(hovered)
-            } else {
-                look.muted.gamma_multiply(hovered)
-            };
-            for line in lines {
-                let line = line.iter().map(|[x, y]| center + vec2(*x, *y));
-                ui.painter().line(line.collect(), Stroke::new(1.5, ink));
-            }
-            look::focus_ring(ui, place, &button, 5);
-            button.clicked()
+            sign(
+                ui,
+                center,
+                id.with(what),
+                hovered,
+                [what, &self.link],
+                lines,
+            )
         };
         let pencil: [&[_]; 2] = [
             &[
@@ -927,19 +937,147 @@ impl Page {
             ],
             &[[1.0, -3.5], [3.5, -1.0]],
         ];
-        let cross: [&[_]; 2] = [&[[-4.0, -4.0], [4.0, 4.0]], &[[-4.0, 4.0], [4.0, -4.0]]];
         let edits = is_marked && is_pressed("Edit", 40.0, &pencil);
-        let removes = is_pressed("Remove", 12.0, &cross);
-        let behind = ui.input(|input| input.modifiers.command);
+        let removes = is_pressed("Remove", 12.0, CROSS);
         if edits {
             Some(Wish::Edit(self.address.clone()))
         } else if removes {
             Some(Wish::Remove(self.address.clone()))
-        } else if response.middle_clicked() || response.clicked() && behind {
+        } else {
+            self.opened(ui, &response)
+        }
+    }
+
+    /// What comes of a click on it.
+    fn opened(&self, ui: &Ui, response: &Response) -> Option<Wish> {
+        let behind = ui.input(|input| input.modifiers.command);
+        if response.middle_clicked() || response.clicked() && behind {
             Some(Wish::OpenBehind(self.address.clone()))
         } else {
             response.clicked().then(|| Wish::Open(self.address.clone()))
         }
+    }
+
+    /// One of the websites in an empty tab.
+    fn show_tile(&self, ui: &mut Ui, rect: Rect, is_first: bool, can_go: bool) -> Option<Wish> {
+        let look = Look::of(ui);
+        let id = Id::unique(("tile", can_go, &self.address));
+        let response = ui.interact(rect, id, Sense::click());
+        if is_first {
+            response.request_focus();
+        }
+        let hovered = f32::from(u8::from(response.contains_pointer()));
+        let hovered = motion::follow(ui, id, hovered, motion::HOVER);
+        let ground = look.card.lerp_to_gamma(look.quiet_hovered, hovered);
+        ui.painter().rect_filled(rect, ROUND, ground);
+        let edge = Stroke::new(1.0, look.line);
+        ui.painter()
+            .rect_stroke(rect, ROUND, edge, StrokeKind::Inside);
+        look::focus_ring(ui, rect, &response, ROUND as u8);
+        let name = (self.link.split_once("://")).map_or(&*self.link, |(_, name)| name);
+        look::letter_mark(ui, rect.left_center() + vec2(30.0, 0.0), 34.0, name);
+        let title = if self.title.is_empty() {
+            &self.link
+        } else {
+            &self.title
+        };
+        let inside = rect.with_max_x(rect.right() - if can_go { 14.0 } else { 0.0 });
+        look::two_lines(ui, inside, 58.0, title, &self.link);
+        let name = format!("{}, {}", self.title, self.link);
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, &name));
+        let corner = rect.right_top() + vec2(-15.0, 15.0);
+        let names = ["Remove", &self.link];
+        if can_go && sign(ui, corner, id.with("Remove"), hovered, names, CROSS) {
+            return Some(Wish::Remove(self.address.clone()));
+        }
+        self.opened(ui, &response)
+    }
+}
+
+type Lines<'a> = &'a [&'a [[f32; 2]]];
+
+const CROSS: Lines = &[&[[-4.0, -4.0], [4.0, 4.0]], &[[-4.0, 4.0], [4.0, -4.0]]];
+
+/// A small sign that comes with the mouse or the keyboard. Returns whether it was pressed. `names` are
+/// what it does, and to what.
+fn sign(ui: &Ui, center: Pos2, id: Id, hovered: f32, names: [&str; 2], lines: Lines) -> bool {
+    let look = Look::of(ui);
+    let place = Rect::from_center_size(center, vec2(26.0, 26.0));
+    let button = ui.interact(place, id, Sense::click());
+    button.widget_info(|| {
+        let name = names.join(" ");
+        egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name)
+    });
+    let ink = if button.has_focus() {
+        look.text
+    } else if button.contains_pointer() {
+        look.text.gamma_multiply(hovered)
+    } else {
+        look.muted.gamma_multiply(hovered)
+    };
+    for line in lines {
+        let line = line.iter().map(|[x, y]| center + vec2(*x, *y));
+        ui.painter().line(line.collect(), Stroke::new(1.5, ink));
+    }
+    look::focus_ring(ui, place, &button, 5);
+    button.clicked()
+}
+
+impl Start {
+    /// Shows as much as there is room for. Returns where it is.
+    fn show(&mut self, ui: &mut Ui, room: Rect, ready: f32) -> (Rect, Option<Answer>) {
+        const TILE: f32 = 62.0;
+        const HEADING: f32 = 34.0;
+        const BETWEEN: f32 = 10.0;
+        /// Around it, for the ring that shows where the keyboard is.
+        const AROUND: f32 = 4.0;
+        let look = Look::of(ui);
+        let width = (room.width() - 48.0).clamp(160.0, 880.0);
+        let top = room.top() + (room.height() * 0.1).clamp(12.0, 64.0);
+        let left = room.center().x - width / 2.0;
+        let all = Rect::from_min_size(pos2(left, top), vec2(width, 0.0));
+        if let Some([title, text]) = self.hint {
+            let narrow = Rect::from_center_size(all.center(), vec2(width.min(480.0), 0.0));
+            let (place, ()) = boxed(ui, narrow.min, narrow.width(), |ui| {
+                look::title(ui, title);
+                look::body(ui, text);
+            });
+            return (place, None);
+        }
+        let columns = ((width + BETWEEN) / 200.0).floor().clamp(1.0, 4.0);
+        let wide = (width + BETWEEN) / columns - BETWEEN;
+        let (mut wish, mut down) = (None, top);
+        let mut is_first = std::mem::take(&mut self.gets_keyboard);
+        let parts = [
+            ("Websites you open most", &self.visited, true),
+            ("Bookmarks", &self.marked, false),
+        ];
+        for (name, pages, can_go) in parts {
+            if pages.is_empty() || down + HEADING + TILE > room.bottom() {
+                continue;
+            }
+            let at = pos2(left, down);
+            ui.painter()
+                .text(at, Align2::LEFT_TOP, name, look::strong(15.0), look.text);
+            down += HEADING;
+            for row in pages.chunks(columns as usize) {
+                if down + TILE > room.bottom() {
+                    break;
+                }
+                for (column, page) in row.iter().enumerate() {
+                    let at = pos2(left + column as f32 * (wide + BETWEEN), down);
+                    let rect = Rect::from_min_size(at, vec2(wide, TILE));
+                    let is_first = std::mem::take(&mut is_first);
+                    wish = page.show_tile(ui, rect, is_first, can_go).or(wish);
+                }
+                down += TILE + BETWEEN;
+            }
+            down += 22.0;
+        }
+        let place = all.with_max_y(down.max(top + 1.0)).expand(AROUND);
+        let answer = wish.map(Answer::Page).filter(|_| ready >= 1.0);
+        (place.intersect(room), answer)
     }
 }
 
@@ -1237,6 +1375,13 @@ pub fn show(
                 let left = (choices.beside.right() - width).max(room.left() + 8.0);
                 let top = pos2(left, choices.beside.bottom());
                 boxed(ui, top, width, |ui| choices.show(ui, room, ready))
+            }
+            What::Start(start) => {
+                (place, answer) = start.show(ui, room, ready);
+                // There's nothing below it that it has to stand out from.
+                let shape = Shape::rect_filled(place, 0, look.page);
+                ui.painter().set(ground, shape);
+                return;
             }
         };
         let shape =

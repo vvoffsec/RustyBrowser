@@ -84,6 +84,10 @@ pub struct Settings {
     pub keeps_history: bool,
     /// Whether the bookmarks have a row below the address.
     pub shows_bookmarks: bool,
+    /// Whether an empty tab shows the websites that the person opens most.
+    pub shows_most_visited: bool,
+    /// Those that it leaves out.
+    pub not_at_start: BTreeSet<String>,
     /// Whether MP4 videos can use Cisco's library. Only Linux needs it.
     pub openh264: bool,
     /// The websites that can show ads.
@@ -99,6 +103,8 @@ impl Default for Settings {
             brings_tabs_back: false,
             keeps_history: true,
             shows_bookmarks: false,
+            shows_most_visited: true,
+            not_at_start: BTreeSet::new(),
             openh264: true,
             with_ads: BTreeSet::new(),
         }
@@ -125,6 +131,8 @@ impl Settings {
             brings_tabs_back,
             keeps_history,
             shows_bookmarks,
+            shows_most_visited,
+            not_at_start,
             openh264,
             with_ads,
         } = self;
@@ -142,9 +150,19 @@ impl Settings {
             &before.shows_bookmarks,
             &after.shows_bookmarks,
         );
+        follow(
+            shows_most_visited,
+            &before.shows_most_visited,
+            &after.shows_most_visited,
+        );
         follow(openh264, &before.openh264, &after.openh264);
-        with_ads.retain(|site| !before.with_ads.contains(site) || after.with_ads.contains(site));
-        with_ads.extend(after.with_ads.difference(&before.with_ads).cloned());
+        for (now, before, after) in [
+            (with_ads, &before.with_ads, &after.with_ads),
+            (not_at_start, &before.not_at_start, &after.not_at_start),
+        ] {
+            now.retain(|site| !before.contains(site) || after.contains(site));
+            now.extend(after.difference(before).cloned());
+        }
     }
 
     pub fn write(&self) -> Vec<u8> {

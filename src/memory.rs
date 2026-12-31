@@ -202,6 +202,11 @@ impl Memory {
         matches!(self.disk, Disk::Private)
     }
 
+    /// Whether the disk was read, or can't be.
+    pub fn is_ready(&self) -> bool {
+        !matches!(self.disk, Disk::Waits)
+    }
+
     /// Whether what is here outlives the browser.
     pub fn works(&self) -> bool {
         matches!(self.disk, Disk::Works)

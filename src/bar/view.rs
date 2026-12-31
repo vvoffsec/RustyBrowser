@@ -342,6 +342,10 @@ impl View {
         self.typed.is_some() || self.context.memory(|memory| memory.focused().is_some())
     }
 
+    pub fn has_empty_address(&self) -> bool {
+        self.typed.as_ref().is_some_and(String::is_empty)
+    }
+
     /// Without what only lies over the page for a while.
     pub fn height(&self) -> f32 {
         let marks = if self.marks.is_some() { MARKS } else { 0.0 };

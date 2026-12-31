@@ -31,6 +31,7 @@ mod private;
 mod sandbox;
 mod settings;
 mod shown_text;
+mod start;
 mod tabs;
 mod updates;
 mod vault;

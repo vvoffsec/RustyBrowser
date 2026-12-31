@@ -92,6 +92,11 @@ impl Bar {
         self.view.has_keyboard()
     }
 
+    /// Whether the person can write an address, but hasn't yet.
+    pub fn has_empty_address(&self) -> bool {
+        self.view.has_empty_address()
+    }
+
     /// The name of the pinned tab under the mouse, and its place.
     pub fn hint(&self) -> Option<(String, Rect)> {
         self.view.hint.clone()

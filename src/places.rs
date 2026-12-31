@@ -1,5 +1,6 @@
 //! The pages that the person was on, and those that they marked.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -88,7 +89,7 @@ impl Place {
     }
 
     /// Whoever has a site can make up any number of servers in it, and use all of their ports.
-    fn site(&self) -> String {
+    pub fn site(&self) -> String {
         let Ok(mut url) = Url::parse(&self.address) else {
             return String::new();
         };
@@ -350,6 +351,35 @@ impl Places {
     }
 }
 
+/// The websites that the person opens most, each with the page that they open most there. Those in
+/// `without` are left out.
+pub fn most_visited<'a>(
+    history: &'a Places,
+    without: &BTreeSet<String>,
+    most: usize,
+    now: u64,
+) -> Vec<&'a Place> {
+    /// The rest can't change much, and it takes a while to find out which site each one is from.
+    const LOOKED_AT: usize = 500;
+    let is_site = |place: &&Place| place.visits > 0 && place.address.starts_with("http");
+    let mut all: Vec<_> = (history.all.values().filter(is_site))
+        .map(|place| (Reverse(place.weight(now)), place.address.len(), place))
+        .collect();
+    all.sort_unstable_by_key(|(weight, length, place)| (*weight, *length, &place.address));
+    let mut sites = Vec::<(String, u64, &Place)>::new();
+    for (Reverse(weight), _, place) in all.into_iter().take(LOOKED_AT) {
+        let site = place.site();
+        match sites.iter_mut().find(|(other, ..)| *other == site) {
+            Some((_, sum, _)) => *sum += weight,
+            None if without.contains(&site) => {}
+            None => sites.push((site, weight, place)),
+        }
+    }
+    // Those with the same weight stay in their order.
+    sites.sort_by_key(|(_, sum, _)| Reverse(*sum));
+    sites.into_iter().take(most).map(|(.., it)| it).collect()
+}
+
 /// What the person may want to open when they've typed this, and whether it's marked.
 pub fn suggest(
     history: &Places,
@@ -475,6 +505,43 @@ mod tests {
 
     fn addresses(places: Vec<&Place>) -> Vec<&str> {
         places.into_iter().map(|it| &*it.address).collect()
+    }
+
+    #[test]
+    fn each_website_counts_once_at_the_start() {
+        const NOW: u64 = 100 * DAY;
+        let mut history = Places::new(Name::History);
+        let mut visit = |address: &str, times: u64, day: u64| {
+            for time in 1..=times {
+                let time = (100 - day) * DAY - time * 2 * SHORTEST;
+                history.visit(&Url::parse(address).unwrap(), "", time, Cause::Person);
+            }
+        };
+        visit("https://news.example/", 3, 1);
+        visit("https://news.example/one", 1, 1);
+        visit("https://www.news.example/two", 1, 1);
+        visit("https://shop.example/basket", 4, 1);
+        visit("https://old.example/", 20, 60);
+        visit("https://gone.example/", 9, 1);
+        visit("file:///home/list.html", 9, 1);
+        history.visit(
+            &Url::parse("https://alone.example/").unwrap(),
+            "",
+            NOW,
+            Cause::Page,
+        );
+        let without = ["gone.example".to_owned()].into();
+        let of = |most| {
+            let found = most_visited(&history, &without, most, NOW);
+            found.iter().map(|it| &*it.address).collect::<Vec<_>>()
+        };
+        let all = [
+            "https://news.example/",
+            "https://shop.example/basket",
+            "https://old.example/",
+        ];
+        assert_eq!(of(8), all);
+        assert_eq!(of(2), all[..2]);
     }
 
     #[test]

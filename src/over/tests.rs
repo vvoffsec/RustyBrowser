@@ -6,7 +6,7 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec
 use super::calendar::Calendar;
 use super::view::{
     self, Answer, Bookmark, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question,
-    Row, Spot, What, Wish,
+    Row, Spot, Start, What, Wish,
 };
 
 use jiff::civil::date;
@@ -741,4 +741,60 @@ fn a_bookmark_gets_a_name_and_a_folder() {
     assert_eq!(stage.key(Key::Escape), Some(Answer::No));
     // Going elsewhere loses nothing.
     assert_eq!(stage.what.leave(), Answer::Yes);
+}
+
+fn tile(name: &str) -> Page {
+    Page {
+        address: format!("https://{name}.example/"),
+        link: format!("{name}.example"),
+        title: format!("All about {name}"),
+        about: String::new(),
+    }
+}
+
+#[test]
+fn an_empty_tab_leads_to_websites() {
+    let names = ["a", "b", "c", "d", "e"];
+    let mut stage = Stage::new(What::Start(Start {
+        visited: names.iter().map(|name| tile(name)).collect(),
+        marked: vec![tile("a")],
+        ..Start::default()
+    }));
+    let open = |name: &str| Some(Answer::Page(Wish::Open(format!("https://{name}.example/"))));
+    assert_eq!(stage.click("All about c"), open("c"));
+    // The arrow down leads here from the address.
+    let What::Start(start) = &mut stage.what else {
+        unreachable!()
+    };
+    start.gets_keyboard = true;
+    stage.pass(vec![]);
+    assert_eq!(stage.key(Key::Enter), open("a"));
+    assert_eq!(stage.key(Key::ArrowRight), None);
+    assert_eq!(stage.key(Key::Enter), open("b"));
+
+    // The cross is in the upper right corner, and bookmarks have none.
+    let gone = Some(Answer::Page(Wish::Remove("https://a.example/".into())));
+    let first = stage.place.min + vec2(4.0, 4.0 + 34.0);
+    let wide = (stage.place.width() - 8.0 + 10.0) / 4.0 - 10.0;
+    assert_eq!(stage.click_at(first + vec2(wide - 15.0, 15.0)), gone);
+    let marked = first + vec2(0.0, 2.0 * 72.0 + 22.0 + 34.0);
+    assert_eq!(stage.click_at(marked + vec2(wide - 15.0, 15.0)), open("a"));
+}
+
+#[test]
+fn an_empty_tab_shows_what_fits() {
+    let start = || Start {
+        visited: ["a", "b", "c", "d", "e"].map(tile).into(),
+        ..Start::default()
+    };
+    let mut what = What::Start(start());
+    let context = view::new_context(false);
+    let room = Rect::from_min_max(pos2(0.0, 90.0), pos2(300.0, 260.0));
+    let input = RawInput {
+        screen_rect: Some(Rect::from_min_max(Pos2::ZERO, room.max)),
+        ..RawInput::default()
+    };
+    let (output, place, _) = view::show(&context, input, &mut what, room, 1.0, true);
+    output.drop_without_applying_deltas();
+    assert!(room.contains_rect(place), "{place:?}");
 }

@@ -11,6 +11,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Drop-down lists, calendars for date fields, messages from pages, colour choosers, file uploads and server sign-ins
 - Files that you drag into a page. What the page has no use for opens in a new tab
 - History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list. Bookmarks from another browser can be imported: export them there as an HTML file, then open the list of bookmarks. Bookmarks can be in folders, and have a bar below the address if you want: press Ctrl+Shift+B, or switch it on in the settings.
+- New tabs show the websites that you open most, and your bookmarks. The browser draws this itself, and no website hears of it. The cross on a website removes it from there, and the settings switch that part off. The arrow down leads from the empty address to the first one.
 - Private windows, which forget the pages, cookies and sign-ins once they close. They start without those of your other windows, and have no saved passwords, passkeys or bookmarks. Downloaded files stay, and what you copy stays in the clipboard. Websites and your network can still see what you do.
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
 - Downloads, with a list of them behind a button next to the address bar

@@ -8363,6 +8363,53 @@ fn the_list_of_a_frame_stays_there_and_closes_no_other() {
     });
 }
 
+/// The pictures of it are checked in `src/over/tests.rs`.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn an_empty_tab_leads_to_the_websites_from_before() {
+    const DOWN: u8 = 116;
+    const ENTER: u8 = 36;
+    let page = r#"<title>Birds</title><script>SAY
+        onload = () => say("end");</script>"#;
+    let pages = Vec::from([("/", "Content-Type: text/html", page)]).leak();
+    say_and_look("start", pages, |browser| {
+        let titles = Titles::new(browser);
+        let wait_for = |is_it: &dyn Fn(&str) -> bool| {
+            let seen = titles.wait_for(is_it);
+            assert!(seen.iter().any(|title| is_it(title)), "{seen:?}");
+        };
+        let is_empty = |title: &str| title == "RustyBrowser";
+        let is_page = |title: &str| title.contains("Birds");
+        type_keys(browser, &[]);
+        // The person hasn't chosen this page so far.
+        write(browser, CONTROL, "d");
+        std::thread::sleep(Duration::from_millis(700));
+        type_keys(browser, &[ENTER]);
+
+        write(browser, CONTROL, "t");
+        wait_for(&is_empty);
+        std::thread::sleep(Duration::from_millis(700));
+        type_keys(browser, &[DOWN, ENTER]);
+        wait_for(&is_page);
+
+        write(browser, CONTROL, "t");
+        wait_for(&is_empty);
+        std::thread::sleep(Duration::from_millis(700));
+        click(browser, 150, 84 + 116);
+        wait_for(&is_page);
+
+        // What the person types goes to the address again.
+        write(browser, CONTROL, "t");
+        wait_for(&is_empty);
+        std::thread::sleep(Duration::from_millis(700));
+        type_keys(browser, &[DOWN]);
+        write(browser, &[], "about:blank");
+        type_keys(browser, &[ENTER]);
+        wait_for(&|title| title.contains("[about:blank]"));
+    });
+}
+
 /// Another page can write into such a tab, so it mustn't look like an empty one of the browser.
 #[test]
 #[ignore = "opens a browser window"]

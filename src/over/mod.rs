@@ -20,7 +20,7 @@ use crate::less_motion::wants_less_motion;
 pub use calendar::Calendar;
 pub use view::{
     Answer, Bookmark, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row,
-    Spot, What, Wish,
+    Spot, Start, What, Wish,
 };
 
 mod calendar;
@@ -162,6 +162,10 @@ impl Over {
         self.place.is_some_and(|place| place.contains(point))
     }
 
+    pub fn has_keyboard(&self) -> bool {
+        self.context.memory(|memory| memory.focused().is_some())
+    }
+
     /// Takes an event that is meant for it, or for the whole window.
     pub fn hear(&mut self, event: &WindowEvent) {
         match event {
@@ -200,7 +204,8 @@ impl Over {
             | What::Files(_)
             | What::Places(_)
             | What::Bookmark(_)
-            | What::Settings(_) => TIME_TO_SEE,
+            | What::Settings(_)
+            | What::Start(_) => TIME_TO_SEE,
         };
         self.has_fields = what.has_fields();
         let seen = self.seen.map_or(Duration::ZERO, |seen| seen.elapsed());
@@ -240,6 +245,15 @@ impl Over {
         };
         self.sheet.draw(window, motion::ease(open), false);
         open < 1.0
+    }
+
+    /// Draws all of it that is below this row of the window.
+    pub fn draw_below(&mut self, window: PhysicalSize<u32>, end: u32) {
+        self.seen.get_or_insert_with(Instant::now);
+        let Sheet { size, place, .. } = self.sheet;
+        let above = (end as i32 - place[1]).clamp(0, size.height as i32);
+        let place = [place[0], place[1] + above];
+        (self.sheet.picture).draw_over(window, above as u32..size.height, place, 0);
     }
 }
 
