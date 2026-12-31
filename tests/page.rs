@@ -3538,7 +3538,11 @@ fn say_and_look<T>(
                     .replace("NEAR", &format!("http://localhost:{other}"))
                     .replace("FAR", &format!("http://127.0.0.1:{other}"))
             });
-            let status = if headers.contains("Location:") {
+            let is_known = headers.contains("ETag:") && header("if-none-match").is_some();
+            let body = if is_known { String::new() } else { body };
+            let status = if is_known {
+                "304 Not Modified"
+            } else if headers.contains("Location:") {
                 "302 Found"
             } else if let Some((_, realm)) = headers.split_once("WWW-Authenticate: Basic realm=\"")
                 // The name of the area is also what opens it.
@@ -6109,6 +6113,44 @@ fn a_script_that_is_on_its_way_is_not_asked_for_again() {
     );
     said.sort();
     let expected = ["early-1 from ", "early-slower-2 from ", "ran-1", "ran-2"];
+    assert_eq!(said, expected);
+}
+
+/// The server has to confirm the second script on each page, which is long after the page needs it.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_script_is_only_confirmed_once_for_a_page() {
+    let mut said = say_in_order(
+        "early-confirmed",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY</script><script src="/early-slower"></script>
+                <script>location = "/again"</script>"#,
+            ),
+            (
+                "/again",
+                "Content-Type: text/html",
+                r#"<script>SAY</script><script src="/early"></script>
+                <script src="/early-slower"></script><script>say("end")</script>"#,
+            ),
+            ("/early", "Content-Type: text/javascript", ""),
+            (
+                "/early-slower",
+                "Content-Type: text/javascript\r\nCache-Control: no-cache\r\nETag: \"1\"",
+                "say('ran')",
+            ),
+        ],
+    );
+    said.sort();
+    let expected = [
+        "early from again",
+        "early-slower from ",
+        "early-slower from again",
+        "ran",
+        "ran",
+    ];
     assert_eq!(said, expected);
 }
 

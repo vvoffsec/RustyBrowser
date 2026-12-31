@@ -582,7 +582,14 @@ pub struct HttpCache {
 pub(crate) struct Asked<'a> {
     cache: &'a HttpCache,
     key: (Option<PipelineId>, CacheKey),
-    _sender: watch::Sender<()>,
+    sender: watch::Sender<()>,
+}
+
+impl Asked<'_> {
+    /// Tells those who wait that the server has just confirmed what is in the cache.
+    pub(crate) fn is_confirmed(&self) {
+        let _ = self.sender.send(());
+    }
 }
 
 impl Drop for Asked<'_> {
@@ -655,7 +662,7 @@ impl HttpCache {
         Some(Ok(Asked {
             cache: self,
             key,
-            _sender: sender,
+            sender,
         }))
     }
 

@@ -1625,7 +1625,7 @@ async fn http_network_or_cache_fetch(
     let should_wait = {
         // Enter critical section on cache entry.
         let mut has_waited = false;
-        let (mut cache_guard, _asked) = loop {
+        let (mut cache_guard, asked) = loop {
             let cache_guard = block_for_cache_ready(
                 context,
                 http_request,
@@ -1642,13 +1642,17 @@ async fn http_network_or_cache_fetch(
                 Some(Err(mut other)) if !has_waited => {
                     has_waited = true;
                     drop(cache_guard);
-                    // The result is always an error: the sender is gone, and never sent anything.
                     let wait = other.changed();
-                    if (context.cancellation_listener.run_until_cancelled(wait).await).is_none() {
+                    let Some(confirmed) = context
+                        .cancellation_listener
+                        .run_until_cancelled(wait)
+                        .await
+                    else {
                         return Response::network_error(NetworkError::LoadCancelled);
-                    }
-                    if !revalidating_flag {
-                        // What is stored now arrived in the meantime, so it's new enough.
+                    };
+                    if !revalidating_flag || confirmed.is_ok() {
+                        // What is stored now arrived or was confirmed in the meantime, so it's new
+                        // enough.
                         // shortcut: a `no-store` answer is asked for again only now, remember such
                         // scripts when pages are slow because of that.
                         http_request.cache_mode = CacheMode::ForceCache;
@@ -1710,6 +1714,9 @@ async fn http_network_or_cache_fetch(
                 match &mut response {
                     Some(response) => {
                         response.cache_state = CacheState::Validated;
+                        if let Some(asked) = &asked {
+                            asked.is_confirmed();
+                        }
                     },
                     // The validated entry was no longer in the cache when we expected it to be.
                     None => {
