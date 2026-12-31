@@ -2032,7 +2032,12 @@ fn going_back_does_not_keep_the_title_of_the_other_page() {
     assert!(has(&titles, "localhost", "last words"), "{titles:?}");
     assert!(has(&titles, "127.0.0.1", "second words"), "{titles:?}");
     assert!(!has(&titles, "localhost", "second words"), "{titles:?}");
-    assert!(!has(&titles, "127.0.0.1", "first words"), "{titles:?}");
+    // The title comes just before the address, and the window can draw in between.
+    for pair in titles.windows(2) {
+        if has(&pair[..1], "127.0.0.1", "first words") {
+            assert!(has(&pair[1..], "localhost", "first words"), "{titles:?}");
+        }
+    }
 }
 
 /// Opens a page, and collects the window's titles until one has the last words. Also returns the
