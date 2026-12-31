@@ -198,7 +198,7 @@ fn open_decoders() -> Option<SyncSender<Open>> {
                 }
             }
             // If it has just ended, the page asks again.
-            if let Some(end) = decoders.as_ref().and_then(|process| process.open(request)) {
+            if let Some(end) = decoders.as_mut().and_then(|process| process.open(request)) {
                 crashes += usize::from(end == End::Crash);
                 decoders = None;
             }
@@ -215,6 +215,29 @@ fn open_decoders() -> Option<SyncSender<Open>> {
 #[derive(Default)]
 pub struct Mixer {
     sounds: BTreeMap<(u64, u32), Sound>,
+    /// What each process plays, left and right.
+    outputs: BTreeMap<u64, [Output; 2]>,
+    /// Only here so that `fill` needs no new memory each time.
+    sums: Vec<[f32; 2]>,
+}
+
+/// Takes out what doesn't move. That can't be heard, but it would leave no room for the sound of
+/// other pages.
+#[derive(Default)]
+struct Output {
+    before: f32,
+    result: f32,
+}
+
+impl Output {
+    fn next(&mut self, value: f32) -> f32 {
+        /// Only weakens what is far below the lowest tones that people hear.
+        const KEPT: f32 = 0.999;
+        let value = value.clamp(-1., 1.);
+        self.result = value - self.before + KEPT * self.result;
+        self.before = value;
+        self.result.clamp(-1., 1.)
+    }
 }
 
 #[derive(Default)]
@@ -310,6 +333,7 @@ impl Mixer {
 
     fn forget(&mut self, process: u64) {
         self.sounds.retain(|&(owner, _), _| owner != process);
+        self.outputs.remove(&process);
     }
 
     pub fn is_playing(&self) -> bool {
@@ -328,18 +352,29 @@ impl Mixer {
             }
         };
         let (frames, _) = output.as_chunks_mut::<2>();
-        for sound in self.sounds.values_mut().filter(|sound| sound.is_playing) {
-            let count = frames.len().min(sound.waiting.len());
-            for (frame, sample) in frames.iter_mut().zip(sound.waiting.drain(..count)) {
-                frame[0] += limit(sample[0] * sound.volume);
-                frame[1] += limit(sample[1] * sound.volume);
+        let playing = self.sounds.iter_mut().filter(|(_, sound)| sound.is_playing);
+        let mut playing = playing.peekable();
+        while let Some(&(&(process, _), _)) = playing.peek() {
+            self.sums.clear();
+            self.sums.resize(frames.len(), [0.; 2]);
+            while let Some((_, sound)) = playing.next_if(|((owner, _), _)| *owner == process) {
+                let count = frames.len().min(sound.waiting.len());
+                for (sum, sample) in self.sums.iter_mut().zip(sound.waiting.drain(..count)) {
+                    sum[0] += limit(sample[0] * sound.volume);
+                    sum[1] += limit(sample[1] * sound.volume);
+                }
+                if count > 0 {
+                    sound.taken += count as u64;
+                    sound.since = Some((Instant::now(), delay));
+                }
+                if count < frames.len() {
+                    sound.missed += 1;
+                }
             }
-            if count > 0 {
-                sound.taken += count as u64;
-                sound.since = Some((Instant::now(), delay));
-            }
-            if count < frames.len() {
-                sound.missed += 1;
+            let [left, right] = self.outputs.entry(process).or_default();
+            for (frame, sum) in frames.iter_mut().zip(&self.sums) {
+                frame[0] += left.next(sum[0]);
+                frame[1] += right.next(sum[1]);
             }
         }
         for value in output {
@@ -539,7 +574,7 @@ mod tests {
         start(&mut mixer, 2, 0, 150);
         let mut output = [0.; 240];
         mixer.fill(&mut output, Duration::ZERO);
-        assert_eq!((output[0], output[199], output[200]), (0.5, 0.5, 0.25));
+        assert_eq!(output[..2], [0.5; 2]);
         let progress = |mixer: &Mixer, process| {
             let progress = mixer.report(process)[0];
             (progress.taken, progress.heard, progress.missed)
@@ -573,10 +608,37 @@ mod tests {
         let numbers = [f32::NAN, f32::INFINITY, f32::MIN, f32::MAX];
         for id in 0..2 {
             start(&mut mixer, 2, id, 0);
-            mixer.apply(2, Request::Samples(id, [numbers, [0.25; 4]].concat()));
+            mixer.apply(2, Request::Samples(id, numbers.to_vec()));
         }
-        let mut output = [0.; 8];
+        let mut output = [0.; 4];
         mixer.fill(&mut output, Duration::ZERO);
-        assert_eq!(output, [0.25, 0.25, -1., 1., 0.75, 0.75, 0.75, 0.75]);
+        assert_eq!(output[..2], [0.25; 2]);
+        assert!(output[2] < -0.7 && output[3] == 1., "{output:?}");
+    }
+
+    #[test]
+    fn a_page_cannot_silence_others() {
+        const FRAMES: usize = RATE as usize;
+        let tone = |frame: usize| {
+            if (frame / 50).is_multiple_of(2) {
+                0.5
+            } else {
+                -0.5
+            }
+        };
+        let mut mixer = Mixer::default();
+        start(&mut mixer, 1, 0, 0);
+        let samples = (0..2 * FRAMES).map(|index| tone(index / 2)).collect();
+        mixer.apply(1, Request::Samples(0, samples));
+        for id in 0..3 {
+            start(&mut mixer, 2, id, 0);
+            mixer.apply(2, Request::Samples(id, vec![1.; 2 * FRAMES]));
+        }
+        let mut output = vec![0.; 2 * FRAMES];
+        mixer.fill(&mut output, Duration::ZERO);
+        let last = output.iter().enumerate().skip(FRAMES);
+        for (index, value) in last {
+            assert!((value - tone(index / 2)).abs() < 0.1, "{index}: {value}");
+        }
     }
 }

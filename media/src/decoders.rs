@@ -110,6 +110,8 @@ pub struct DecoderProcess {
     requests: IpcSender<Open>,
     /// Closes when the process ends, on every system.
     notes: IpcReceiver<Note>,
+    /// When it was started or got its last request.
+    asked: Instant,
 }
 
 impl DecoderProcess {
@@ -142,6 +144,7 @@ impl DecoderProcess {
                 process,
                 requests,
                 notes,
+                asked: Instant::now(),
             }),
             Err(error) => {
                 stop(&mut process);
@@ -153,12 +156,16 @@ impl DecoderProcess {
     /// Returns how the process has ended, if it didn't take the request any more. The page process
     /// hears of that here, because on Windows, the channels in a request that nobody takes stay
     /// open.
-    pub fn open(&self, request: Open) -> Option<End> {
+    pub fn open(&mut self, request: Open) -> Option<End> {
         let answers = request.answers.clone();
+        let asked = Instant::now();
         let _ = self.requests.send(request);
         let end = match self.notes.try_recv_timeout(TIME_TO_TAKE) {
-            Ok(Note::Taken) => return None,
-            Ok(Note::Idle) => End::Idle,
+            Ok(Note::Taken) => {
+                self.asked = asked;
+                return None;
+            }
+            Ok(Note::Idle) => self.idle(),
             Err(_) => End::Crash,
         };
         let _ = answers.send(Answer::Gone);
@@ -169,8 +176,18 @@ impl DecoderProcess {
     pub fn end(&self) -> Option<End> {
         match self.notes.try_recv() {
             Err(TryRecvError::Empty) | Ok(Note::Taken) => None,
-            Ok(Note::Idle) => Some(End::Idle),
+            Ok(Note::Idle) => Some(self.idle()),
             Err(_) => Some(End::Crash),
+        }
+    }
+
+    /// The process may be hacked, and it could be started again without end if this was just
+    /// believed.
+    fn idle(&self) -> End {
+        if self.asked.elapsed() < IDLE {
+            End::Crash
+        } else {
+            End::Idle
         }
     }
 }
@@ -568,5 +585,31 @@ impl pictures::Decoder for Remote {
 
     fn is_gone(&self) -> bool {
         self.is_gone
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_process_cannot_be_idle_at_once() {
+        let (requests, _for_process) = ipc::channel().unwrap();
+        let (for_browser, notes) = ipc::channel().unwrap();
+        let mut program = process::Command::new(std::env::current_exe().unwrap());
+        let mut process = DecoderProcess {
+            process: program.arg("--list").stdout(Stdio::null()).spawn().unwrap(),
+            requests,
+            notes,
+            asked: Instant::now(),
+        };
+        assert_eq!(process.end(), None);
+        for_browser.send(Note::Idle).unwrap();
+        assert_eq!(process.end(), Some(End::Crash));
+        if let Some(before) = Instant::now().checked_sub(IDLE) {
+            process.asked = before;
+            for_browser.send(Note::Idle).unwrap();
+            assert_eq!(process.end(), Some(End::Idle));
+        }
     }
 }
