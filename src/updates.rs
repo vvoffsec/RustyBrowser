@@ -12,12 +12,12 @@ use std::time::Duration;
 use aws_lc_rs::digest::{Context, SHA256};
 use flate2::read::GzDecoder;
 use http_body_util::{BodyExt, Empty};
-use net::async_runtime::spawn_blocking_task;
 use net::connector::{
     CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
 };
 use servo::EventLoopWaker;
 use tar::{Archive, Unpacked};
+use tokio::runtime::Builder;
 use url::Url;
 
 use crate::app::log;
@@ -343,7 +343,8 @@ impl Write for Hashed {
 }
 
 /// Servo does this as for pages, with post-quantum keys if the server knows them. But nothing depends
-/// on that: what comes from here has to be signed.
+/// on that: what comes from here has to be signed. It has a runtime of its own, because a page can keep
+/// all threads busy that look up names for Servo.
 fn download(address: &str, limit: u64, time: Duration, to: &mut impl Write) -> Result<()> {
     let certificates = CertificateErrorOverrideManager::new();
     let client = create_http_client(create_tls_config(
@@ -355,7 +356,7 @@ fn download(address: &str, limit: u64, time: Duration, to: &mut impl Write) -> R
         let mut url = Url::parse(address)?;
         // GitHub sends us on to another server, once or twice.
         for _ in 0..5 {
-            if url.scheme() != "https" && !cfg!(feature = "test-updates") {
+            if url.scheme() != "https" && !cfg!(any(test, feature = "test-updates")) {
                 break;
             }
             let request = http::Request::get(url.as_str())
@@ -382,15 +383,22 @@ fn download(address: &str, limit: u64, time: Duration, to: &mut impl Write) -> R
         }
         Err("the redirects lead nowhere".into())
     };
-    spawn_blocking_task(async { tokio::time::timeout(time, load).await })?
+    let runtime = Builder::new_current_thread().enable_all().build()?;
+    let result = runtime.block_on(async { tokio::time::timeout(time, load).await });
+    // Doesn't wait for a lookup that still runs.
+    runtime.shutdown_background();
+    result?
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+    use std::net::TcpListener;
     use std::time::SystemTime;
 
     use flate2::{Compression, write::GzEncoder};
-    use tar::{Builder, EntryType, Header};
+    use net::async_runtime::{init_async_runtime, spawn_task};
+    use tar::{EntryType, Header};
 
     use super::*;
 
@@ -436,6 +444,30 @@ mod tests {
     }
 
     #[test]
+    fn slow_lookups_of_pages_dont_hold_up_an_update() {
+        // Dropping it would wait for the threads.
+        std::mem::forget(init_async_runtime());
+        // As many as there are.
+        spawn_task(async {
+            for _ in 0..512 {
+                tokio::task::spawn_blocking(|| thread::sleep(Duration::from_secs(60)));
+            }
+        });
+        let server = TcpListener::bind("localhost:0").unwrap();
+        let address = format!("http://localhost:{}", server.local_addr().unwrap().port());
+        thread::spawn(move || {
+            let mut connection = server.accept().unwrap().0;
+            let _ = connection.read(&mut [0; 1000]).unwrap();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntext";
+            connection.write_all(answer).unwrap();
+            thread::sleep(Duration::from_secs(60));
+        });
+        let mut text = Vec::new();
+        download(&address, 4, Duration::from_secs(10), &mut text).unwrap();
+        assert_eq!(text, b"text");
+    }
+
+    #[test]
     fn a_release_without_the_whole_program_is_refused() {
         let folder = std::env::temp_dir().join(format!("rustybrowser-{}", std::process::id()));
         fs::create_dir(&folder).unwrap();
@@ -451,7 +483,7 @@ mod tests {
             let mut header = Header::new_gnu();
             header.set_entry_type(kind);
             header.set_size(0);
-            let mut builder = Builder::new(file);
+            let mut builder = tar::Builder::new(file);
             builder.append_data(&mut header, path, io::empty()).unwrap();
             builder.into_inner().unwrap().finish().unwrap();
             let place = folder.join("place");

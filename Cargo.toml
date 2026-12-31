@@ -36,7 +36,7 @@ rustybrowser-vault = { path = "vault", default-features = false }
 # browser process opens fonts with it. The FreeType of the Linux system gets security updates.
 servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "clipboard", "default_tooling", "harfrust", "js_jit", "multiprocess"] }
 tar = { version = "0.4", default-features = false }
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
 url = "2"
 winit = "0.30.13"
 zeroize = "1"
@@ -66,7 +66,6 @@ servo-config = "=0.9.0"
 servo-constellation-traits = "=0.9.0"
 servo-url = "=0.9.0"
 storage_traits = { package = "servo-storage-traits", version = "=0.9.0" }
-tokio = { version = "1", features = ["net", "rt"] }
 tokio-rustls = { version = "0.26", default-features = false }
 uuid = "1"
 webrender_api = "0.70"
