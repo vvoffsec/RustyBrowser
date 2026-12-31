@@ -42,7 +42,7 @@ jobs:
   build:
     name: ${{ matrix.runner }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +64,11 @@ jobs:
           # macOS has too little space for what is on its way in several network tests at once.
           RUST_TEST_THREADS: 1
         run: cargo test --locked --no-fail-fast
+
+      # GitHub's Linux machines have no program that keeps keys.
+      - name: Keep the key of the history
+        if: ${{ !cancelled() && runner.os != 'Linux' }}
+        run: cargo test --locked --bin rustybrowser the_system_keeps_the_key -- --ignored
 
       # Only its macOS code reads messages that no other test sends.
       - name: Test the channels on macOS
