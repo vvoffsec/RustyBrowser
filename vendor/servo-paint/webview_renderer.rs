@@ -244,9 +244,6 @@ impl WebViewRenderer {
             return false;
         }
 
-        // Flush the LCP candidates when exiting pipeline.
-        pipeline.get_mut().lcp_candidates.clear();
-
         pipeline.remove_entry();
         true
     }

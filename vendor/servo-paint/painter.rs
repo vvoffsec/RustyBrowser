@@ -20,9 +20,7 @@ use gleam::gl::RENDERER;
 use image::RgbaImage;
 use log::{debug, error, info, warn};
 use media::WindowGLContext;
-use paint_api::display_list::{
-    PaintDisplayListInfo, PaintTimingInfo, PaintTimingReport, ScrollType,
-};
+use paint_api::display_list::{PaintDisplayListInfo, ScrollType};
 use paint_api::rendering_context::RenderingContext;
 use paint_api::viewport_description::ViewportDescription;
 use paint_api::{
@@ -33,12 +31,11 @@ use profile_traits::time::{ProfilerCategory, ProfilerChan};
 use profile_traits::time_profile;
 use rustc_hash::{FxHashMap, FxHashSet};
 use servo_base::Epoch;
-use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::{GenericReceiver, GenericSharedMemory};
 use servo_base::id::{PainterId, PipelineId, WebViewId};
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_config::{opts, pref};
-use servo_constellation_traits::{EmbedderToConstellationMessage, PaintMetricEvent};
+use servo_constellation_traits::EmbedderToConstellationMessage;
 use servo_geometry::DeviceIndependentPixel;
 use smallvec::SmallVec;
 use style_traits::CSSPixel;
@@ -505,7 +502,6 @@ impl Painter {
         }
 
         self.screenshot_taker.maybe_take_screenshots(self);
-        self.send_pending_paint_metrics_messages_after_composite();
     }
 
     fn clear_background(&self) {
@@ -522,145 +518,6 @@ impl Painter {
             color[3] as f32,
         );
         self.webrender_gl.clear(gleam::gl::COLOR_BUFFER_BIT);
-    }
-
-    /// Send all pending paint metrics messages after a composite operation, which may advance
-    /// the epoch for pipelines in the WebRender scene.
-    ///
-    /// If there are pending paint metrics, we check if any of the painted epochs is one
-    /// of the ones that the paint metrics recorder is expecting. In that case, we get the
-    /// current time, inform the constellation about it and remove the pending metric from
-    /// the list.
-    fn send_pending_paint_metrics_messages_after_composite(&mut self) {
-        // From: <https://www.w3.org/TR/paint-timing/#mark-paint-timing>
-        // Step 12.2. Set paintTimingInfo’s implementation-defined presentation
-        // time to the current high resolution time given document’s relevant
-        // global object.
-        //
-        // Note: As per Servo, this is next in line after `Painter::render`,
-        // when the frame is presented to the screen. So we append current time
-        // to [`PaintTimingInfo`] and send it to constellation.
-        let paint_time = CrossProcessInstant::now();
-        let mut paint_metric_events = Vec::new();
-
-        for webview_renderer in self.webview_renderers.values_mut() {
-            for (pipeline_id, pipeline) in webview_renderer.pipelines.iter_mut() {
-                let Some(current_epoch) = self
-                    .webrender_renderer
-                    .as_ref()
-                    .and_then(|wr| wr.current_epoch(self.webrender_document, pipeline_id.into()))
-                else {
-                    continue;
-                };
-
-                match pipeline.first_paint_metric {
-                    // We need to check whether the current epoch is later, because
-                    // CrossProcessPaintMessage::SendInitialTransaction sends an
-                    // empty display list to WebRender which can happen before we receive
-                    // the first "real" display list.
-                    PaintMetricState::Seen(epoch, first_reflow, paint_timing_info)
-                        if epoch <= current_epoch =>
-                    {
-                        assert!(epoch <= current_epoch);
-                        #[cfg(feature = "tracing")]
-                        tracing::info!(
-                            name: "FirstPaint",
-                            servo_profiling = true,
-                            epoch = ?epoch,
-                            paint_time = ?paint_time,
-                            pipeline_id = ?pipeline_id,
-                        );
-
-                        paint_metric_events.push((
-                            *pipeline_id,
-                            PaintMetricEvent::FirstPaint(
-                                paint_timing_info.with_presentation_time(paint_time),
-                                first_reflow,
-                            ),
-                        ));
-
-                        pipeline.first_paint_metric = PaintMetricState::Sent;
-                    },
-                    _ => {},
-                }
-
-                match pipeline.first_contentful_paint_metric {
-                    PaintMetricState::Seen(epoch, first_reflow, paint_timing_info)
-                        if epoch <= current_epoch =>
-                    {
-                        #[cfg(feature = "tracing")]
-                        tracing::info!(
-                            name: "FirstContentfulPaint",
-                            servo_profiling = true,
-                            epoch = ?epoch,
-                            paint_time = ?paint_time,
-                            pipeline_id = ?pipeline_id,
-                        );
-                        paint_metric_events.push((
-                            *pipeline_id,
-                            PaintMetricEvent::FirstContentfulPaint(
-                                paint_timing_info.with_presentation_time(paint_time),
-                                first_reflow,
-                            ),
-                        ));
-                        pipeline.first_contentful_paint_metric = PaintMetricState::Sent;
-                    },
-                    _ => {},
-                }
-
-                let pending_lcp_candidates = &mut pipeline.lcp_candidates;
-                while let Some((epoch, (id, area), paint_timing_info)) =
-                    pending_lcp_candidates.pop_front()
-                {
-                    if epoch > current_epoch {
-                        pending_lcp_candidates.push_front((epoch, (id, area), paint_timing_info));
-                        break;
-                    }
-                    #[cfg(feature = "tracing")]
-                    tracing::info!(
-                        name: "LargestContentfulPaint",
-                        servo_profiling = true,
-                        paint_time = ?paint_time,
-                        area = ?area,
-                        pipeline_id = ?pipeline_id,
-                    );
-                    paint_metric_events.push((
-                        *pipeline_id,
-                        PaintMetricEvent::LargestContentfulPaint(
-                            paint_timing_info.with_presentation_time(paint_time),
-                            id,
-                        ),
-                    ));
-                }
-
-                let pending_container_timing = &mut pipeline.container_timing_candidates;
-                while let Some((epoch, ids)) = pending_container_timing.pop_front() {
-                    if epoch > current_epoch {
-                        pending_container_timing.push_front((epoch, ids));
-                        break;
-                    }
-                    #[cfg(feature = "tracing")]
-                    tracing::info!(
-                        name: "ContainerTiming",
-                        servo_profiling = true,
-                        paint_time = ?paint_time,
-                        count = ids.len(),
-                        pipeline_id = ?pipeline_id,
-                    );
-                    paint_metric_events.push((
-                        *pipeline_id,
-                        PaintMetricEvent::ContainerTiming(paint_time, ids),
-                    ));
-                }
-            }
-        }
-
-        for (pipeline_id, event) in paint_metric_events {
-            self.send_to_constellation(EmbedderToConstellationMessage::PaintMetric(
-                pipeline_id,
-                event,
-            ));
-        }
     }
 
     fn request_frame(&mut self, reason: RenderReasons) {
@@ -1172,40 +1029,6 @@ impl Painter {
         details.viewport_scale = Some(display_list_info.viewport_details.hidpi_scale_factor);
 
         let epoch = display_list_info.epoch.into();
-        let first_reflow = display_list_info.first_reflow;
-        if details.first_paint_metric == PaintMetricState::Waiting &&
-            display_list_info
-                .paint_timing_report
-                .contains(PaintTimingReport::FirstPaint)
-        {
-            details.first_paint_metric =
-                PaintMetricState::Seen(epoch, first_reflow, display_list_info.paint_timing_info);
-        }
-
-        if details.first_contentful_paint_metric == PaintMetricState::Waiting &&
-            display_list_info
-                .paint_timing_report
-                .contains(PaintTimingReport::FirstContentfulPaint)
-        {
-            details.first_contentful_paint_metric =
-                PaintMetricState::Seen(epoch, first_reflow, display_list_info.paint_timing_info);
-        }
-
-        if let Some(lcp_candidate) = display_list_info.lcp_candidate {
-            details.lcp_candidates.push_back((
-                epoch,
-                lcp_candidate,
-                display_list_info.paint_timing_info,
-            ));
-        }
-
-        let container_timing_candidates = display_list_info.container_timing_candidates;
-        if !container_timing_candidates.is_empty() {
-            details
-                .container_timing_candidates
-                .push_back((epoch, container_timing_candidates));
-        }
-
         details.animations.handle_new_display_list(
             display_list_info.caret_property_binding,
             &self.web_content_animator,
@@ -1819,26 +1642,6 @@ impl FrameDelayer {
     pub(crate) fn take_waiting_pipelines(&mut self) -> Vec<PipelineId> {
         self.waiting_pipelines.drain().collect()
     }
-}
-
-/// The paint status of a particular pipeline in a [`Painter`]. This is used to trigger metrics
-/// in script (via the constellation) when display lists are received.
-///
-/// See <https://w3c.github.io/paint-timing/#first-contentful-paint>.
-#[derive(Clone, Copy, PartialEq)]
-pub(crate) enum PaintMetricState {
-    /// The painter is still waiting to process a display list which triggers this metric.
-    Waiting,
-    /// The painter has processed the display list which will trigger this event, marked the Servo
-    /// instance ready to paint, and is waiting for the given epoch to actually be rendered.
-    /// Carries the paint timing info of the display list that triggered this metric.
-    Seen(
-        WebRenderEpoch,
-        bool, /* first_reflow */
-        PaintTimingInfo,
-    ),
-    /// The metric has been sent to the constellation and no more work needs to be done.
-    Sent,
 }
 
 /// Hook implementation to boost webrender thread priority.

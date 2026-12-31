@@ -785,13 +785,6 @@ impl Rules {
         }
         info.iframes
             .retain(|id, _| page_id(*id).is_some_and(|frame| self.may_show(page, frame)));
-        // These are kept for each frame until it's shown. Pages only use them if they are on.
-        if !pref!(largest_contentful_paint_enabled) {
-            info.lcp_candidate = None;
-        }
-        if !pref!(container_timing_enabled) {
-            info.container_timing_candidates.clear();
-        }
 
         let mut messages = Around::default();
         // What's in a frame can't keep the page around it from being shown.

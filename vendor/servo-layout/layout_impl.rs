@@ -37,7 +37,9 @@ use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
 use net_traits::image_cache::ImageCache;
 use paint_api::CrossProcessPaintApi;
-use paint_api::display_list::{AxesScrollSensitivity, PaintDisplayListInfo, ScrollType};
+use paint_api::display_list::{
+    AxesScrollSensitivity, PaintDisplayListInfo, PaintTimingReport, ScrollType,
+};
 use parking_lot::{Mutex, RwLock};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::time::{
@@ -54,10 +56,12 @@ use script::printing::is_printing;
 use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
+use servo_base::generic_channel::GenericSender;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
+use servo_constellation_traits::PaintMetricEvent;
 use servo_url::ServoUrl;
 use style::animation::DocumentAnimationSet;
 use style::context::{
@@ -163,6 +167,9 @@ pub struct LayoutThread {
     /// The channel to send messages to the Embedder.
     embedder_chan: ScriptToEmbedderChan,
 
+    /// The script thread of this page.
+    script_chan: GenericSender<ScriptThreadMessage>,
+
     /// Reference to the script thread image cache.
     image_cache: Arc<dyn ImageCache>,
 
@@ -265,8 +272,7 @@ pub struct LayoutThread {
 
     /// The Container Timing records produced by the display list build of the reflow
     /// currently in progress, waiting to be handed to script on the [`ReflowResult`].
-    /// Paint receives only their [`servo_base::id::ContainerTimingID`]s, via the display
-    /// list, and hands them back once it knows the frame's real paint time.
+    /// `report_paint_times` only sends their IDs.
     pending_container_timing_records: RefCell<Vec<ContainerTimingRecord>>,
 
     /// Whether accessibility is active for this Layout.
@@ -1002,7 +1008,8 @@ impl LayoutThread {
             },
         );
 
-        let locked_script_channel = Mutex::new(config.script_chan.clone());
+        let script_chan = config.script_chan;
+        let locked_script_channel = Mutex::new(script_chan.clone());
         let pipeline_id = config.id;
         let web_font_finished_loading_callback = move |event| {
             let _ = locked_script_channel
@@ -1017,6 +1024,7 @@ impl LayoutThread {
             is_iframe: config.is_iframe,
             time_profiler_chan: config.time_profiler_chan,
             embedder_chan: config.embedder_chan.clone(),
+            script_chan,
             registered_painters: RegisteredPaintersImpl(Default::default()),
             image_cache: config.image_cache,
             font_context: config.font_context,
@@ -1841,8 +1849,8 @@ impl LayoutThread {
             stacking_context_tree.paint_info.lcp_candidate = None;
         }
 
-        // Paint only needs the IDs in order to attach a paint time to them; the records
-        // themselves go to script on the `ReflowResult`.
+        // The paint time is reported with the IDs. The records themselves go to script on the
+        // `ReflowResult`.
         let container_timing_records = paint_timing_handler.take_container_timing_records();
         stacking_context_tree.paint_info.container_timing_candidates = container_timing_records
             .iter()
@@ -1850,6 +1858,7 @@ impl LayoutThread {
             .collect();
         *self.pending_container_timing_records.borrow_mut() = container_timing_records;
 
+        self.report_paint_times(&stacking_context_tree.paint_info);
         self.paint_api.send_display_list(
             self.webview_id,
             &stacking_context_tree.paint_info,
@@ -1878,6 +1887,30 @@ impl LayoutThread {
         self.previously_highlighted_dom_node
             .set(reflow_request.highlighted_dom_node);
         true
+    }
+
+    /// The renderer doesn't do this, so that the times only depend on this page.
+    fn report_paint_times(&self, info: &PaintDisplayListInfo) {
+        let times = info.paint_timing_info;
+        let report = info.paint_timing_report;
+        let is_first = info.first_reflow;
+        let first_paint = report
+            .contains(PaintTimingReport::FirstPaint)
+            .then_some(PaintMetricEvent::FirstPaint(times, is_first));
+        let first_contentful_paint = report
+            .contains(PaintTimingReport::FirstContentfulPaint)
+            .then_some(PaintMetricEvent::FirstContentfulPaint(times, is_first));
+        let largest = info
+            .lcp_candidate
+            .map(|(id, _)| PaintMetricEvent::LargestContentfulPaint(times, id));
+        let containers = &info.container_timing_candidates;
+        let containers = (!containers.is_empty())
+            .then(|| PaintMetricEvent::ContainerTiming(times.paint_time(), containers.clone()));
+        let events = [first_paint, first_contentful_paint, largest, containers];
+        for event in events.into_iter().flatten() {
+            let message = ScriptThreadMessage::PaintMetric(self.id, event);
+            let _ = self.script_chan.send(message);
+        }
     }
 
     fn set_scroll_offset_from_script(

@@ -9655,32 +9655,7 @@ fn a_page_cannot_tell_that_the_window_is_busy() {
     let (_, title) = say_and_look("busy-window", pages, |browser| {
         let titles = Titles::new(browser);
         titles.wait_for(|title| title.contains("start"));
-        let (display, window) = other_window(browser);
-        let clipboard = atom(&display, b"CLIPBOARD").unwrap();
-        let owner = display.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME);
-        owner.unwrap().check().unwrap();
-        std::thread::spawn(move || {
-            while let Ok(event) = display.wait_for_event() {
-                let Event::SelectionRequest(asked) = event else {
-                    continue;
-                };
-                std::thread::sleep(Duration::from_millis(80));
-                let (to, property, kind) = (asked.requestor, asked.property, asked.target);
-                let text = display.change_property8(PropMode::REPLACE, to, property, kind, b"a");
-                text.unwrap().check().unwrap();
-                let answer = SelectionNotifyEvent {
-                    response_type: SELECTION_NOTIFY_EVENT,
-                    sequence: 0,
-                    time: asked.time,
-                    requestor: to,
-                    selection: asked.selection,
-                    target: kind,
-                    property,
-                };
-                let sent = display.send_event(false, to, EventMask::NO_EVENT, answer);
-                sent.unwrap().check().unwrap();
-            }
-        });
+        paste_slowly(browser, Duration::from_millis(80));
         write(browser, CONTROL, "l");
         for _ in 0..20 {
             write(browser, CONTROL, "v");
@@ -9690,6 +9665,75 @@ fn a_page_cannot_tell_that_the_window_is_busy() {
     });
     let title = title.expect("no page");
     assert!(title.contains("even"), "{title}");
+}
+
+/// They only depend on the page itself.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn paint_times_do_not_wait_for_the_window() {
+    const PAGE: &str = r#"<body><script>SAY
+        const inner = `<p>text<script>new PerformanceObserver(() => parent.postMessage("", "*"))
+            .observe({ type: "paint", buffered: true })<\/script>`;
+        onload = async () => {
+            say("end");
+            document.title = "start";
+            let longest = 0;
+            const end = performance.now() + 6000;
+            while (performance.now() < end) {
+                const start = performance.now();
+                const frame = Object.assign(document.createElement("iframe"), { srcdoc: inner });
+                await new Promise(done => {
+                    onmessage = done;
+                    document.body.append(frame);
+                });
+                longest = Math.max(longest, performance.now() - start);
+                frame.remove();
+            }
+            document.title = longest < 2000 ? "end: even" : `end: waited for ${longest}`;
+        };</script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let (_, title) = say_and_look("paint-times", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("start"));
+        paste_slowly(browser, Duration::from_secs(3));
+        write(browser, CONTROL, "l");
+        write(browser, CONTROL, "v");
+        titles.wait_for(|title| title.contains("end")).pop()
+    });
+    let title = title.expect("no page");
+    assert!(title.contains("even"), "{title}");
+}
+
+/// From now on, the window's thread waits this long each time that something is pasted.
+#[cfg(target_os = "linux")]
+fn paste_slowly(browser: &Browser, pause: Duration) {
+    let (display, window) = other_window(browser);
+    let clipboard = atom(&display, b"CLIPBOARD").unwrap();
+    let owner = display.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME);
+    owner.unwrap().check().unwrap();
+    std::thread::spawn(move || {
+        while let Ok(event) = display.wait_for_event() {
+            let Event::SelectionRequest(asked) = event else {
+                continue;
+            };
+            std::thread::sleep(pause);
+            let (to, property, kind) = (asked.requestor, asked.property, asked.target);
+            let text = display.change_property8(PropMode::REPLACE, to, property, kind, b"a");
+            text.unwrap().check().unwrap();
+            let answer = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: asked.time,
+                requestor: to,
+                selection: asked.selection,
+                target: kind,
+                property,
+            };
+            let sent = display.send_event(false, to, EventMask::NO_EVENT, answer);
+            sent.unwrap().check().unwrap();
+        }
+    });
 }
 
 /// Presses the keys with these numbers, one after the other.

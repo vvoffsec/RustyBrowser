@@ -6719,6 +6719,7 @@ dependencies = [
  "serde",
  "servo-base",
  "servo-config",
+ "servo-constellation-traits",
  "servo-embedder-traits",
  "servo-fonts",
  "servo-fonts-traits",
