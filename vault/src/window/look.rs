@@ -38,7 +38,7 @@ pub struct Look {
     pub muted: Color32,
     /// The one color that stands out. White can be read on it.
     pub accent: Color32,
-    accent_hovered: Color32,
+    pub accent_hovered: Color32,
     /// The same as text, which needs more contrast.
     pub accent_text: Color32,
     pub selection: Color32,

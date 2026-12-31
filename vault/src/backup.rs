@@ -26,7 +26,7 @@ use crate::recovery::RecoveryCode;
 use crate::secret::{self, KEY_SIZE, Key};
 use crate::setup::lacks;
 use crate::store::take_array;
-use crate::{Error, Result, crypto, files};
+use crate::{Error, Result, crypto, data_folder, files};
 
 /// How many backups are kept in any case, and for how many days the last one of the day.
 const KEEP: usize = 5;
@@ -289,7 +289,7 @@ pub fn is_current(newest: Option<&Backup>, backup_key: &Key, contents: &Contents
 
 /// The folder for backups. It stays on this computer: other people's servers don't need a copy.
 pub fn default_folder() -> Result<PathBuf> {
-    let base = local_data_folder().ok_or(Error::Unsupported("a folder for the person's data"))?;
+    let base = data_folder::local().ok_or(Error::Unsupported("a folder for the person's data"))?;
     folder_in(&base)
 }
 
@@ -312,29 +312,6 @@ fn folder_in(base: &Path) -> Result<PathBuf> {
         return Err(synced);
     }
     Ok(folder)
-}
-
-/// The local folder, and not the roaming one, which Windows copies to other computers at work.
-#[cfg(windows)]
-fn local_data_folder() -> Option<PathBuf> {
-    folder_from_environment("LOCALAPPDATA")
-}
-
-#[cfg(target_os = "macos")]
-fn local_data_folder() -> Option<PathBuf> {
-    folder_from_environment("HOME").map(|home| home.join("Library/Application Support"))
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-fn local_data_folder() -> Option<PathBuf> {
-    folder_from_environment("XDG_DATA_HOME")
-        .or_else(|| folder_from_environment("HOME").map(|home| home.join(".local/share")))
-}
-
-fn folder_from_environment(name: &str) -> Option<PathBuf> {
-    std::env::var_os(name)
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
 }
 
 /// Whether a folder has the name that a cloud service gives to its own.

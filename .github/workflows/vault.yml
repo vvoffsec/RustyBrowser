@@ -3,9 +3,9 @@ name: Vault
 on:
   push:
     branches: [main, vault]
-    paths: ['vault/**', '.github/workflows/vault.yml']
+    paths: ['vault/**', 'src/updates/signed.rs', 'src/versions.rs', '.github/workflows/vault.yml']
   pull_request:
-    paths: ['vault/**', '.github/workflows/vault.yml']
+    paths: ['vault/**', 'src/updates/signed.rs', 'src/versions.rs', '.github/workflows/vault.yml']
   workflow_dispatch:
 
 permissions:
@@ -57,6 +57,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
-      - name: Lint what the browser uses
+      - name: Lint what the browser and the key for updates use
         if: ${{ !cancelled() }}
-        run: cargo clippy --locked --lib --no-default-features -- -D warnings
+        run: |
+          cargo clippy --locked --lib --no-default-features -- -D warnings
+          cargo clippy --locked --lib --bins --no-default-features --features keys -- -D warnings

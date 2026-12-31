@@ -28,6 +28,7 @@ use crate::bar::{self, Bar, Order, Shown};
 use crate::pace::{Pace, Timer};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Tab, Tabs};
+use crate::updates::Updates;
 use crate::vault::Vault;
 use crate::{input, lifetime, policy};
 
@@ -118,6 +119,7 @@ pub struct App {
     start_url: Option<Url>,
     waker: Waker,
     vault: &'static Vault,
+    updates: Option<&'static Updates>,
     browser: Option<Rc<Browser>>,
 }
 
@@ -137,6 +139,7 @@ struct Browser {
     waker: Waker,
     servo: Servo,
     vault: &'static Vault,
+    updates: Option<&'static Updates>,
     bar: RefCell<Bar>,
     tabs: RefCell<Tabs<WebView>>,
     /// In pixels of the window.
@@ -173,11 +176,13 @@ impl App {
         event_loop: &EventLoop<Wake>,
         start_url: Option<Url>,
         vault: &'static Vault,
+        updates: Option<&'static Updates>,
     ) -> Self {
         Self {
             start_url,
             waker: Waker::new(event_loop.create_proxy()),
             vault,
+            updates,
             browser: None,
         }
     }
@@ -189,6 +194,7 @@ impl Browser {
         waker: Waker,
         start_url: Option<Url>,
         vault: &'static Vault,
+        updates: Option<&'static Updates>,
     ) -> Rc<Self> {
         let attributes = Window::default_attributes()
             .with_title("RustyBrowser")
@@ -231,6 +237,9 @@ impl Browser {
             })
             .event_loop_waker(Box::new(waker.clone()))
             .build();
+        if let Some(updates) = updates {
+            updates.begin(Box::new(waker.clone()));
+        }
 
         let browser = Rc::new(Self {
             window,
@@ -240,6 +249,7 @@ impl Browser {
             waker,
             servo,
             vault,
+            updates,
             bar: RefCell::new(bar),
             tabs: RefCell::new(Tabs::new()),
             pointer: Cell::new(DevicePoint::zero()),
@@ -357,6 +367,7 @@ impl Browser {
             (Order::ShowTab(number), _) => self.go_to(|tabs| tabs.show(number)),
             (Order::CloseTab(number), _) => self.close(number),
             (Order::ShowVault, _) => self.vault.show_window(),
+            (Order::Update, _) => self.update(),
             (Order::Reload, Some(page)) => page.reload(),
             (Order::Back, Some(page)) if page.can_go_back() => {
                 page.go_back(1);
@@ -367,6 +378,13 @@ impl Browser {
             _ => {}
         }
         self.is_changed.set(true);
+    }
+
+    fn update(&self) {
+        if let Some(updates) = self.updates {
+            updates.start_again();
+            self.is_over.set(true);
+        }
     }
 
     fn go_to(&self, choose: impl FnOnce(&mut Tabs<WebView>)) {
@@ -524,6 +542,7 @@ impl Browser {
             can_go_back: page.is_some_and(WebView::can_go_back),
             can_go_forward: page.is_some_and(WebView::can_go_forward),
             has_vault: self.vault.is_there(),
+            has_update: self.updates.is_some_and(Updates::is_ready),
         }
     }
 
@@ -628,6 +647,12 @@ impl Browser {
         // page. So the page may only be there now. The old one is never drawn after that.
         if self.has_new_address.take() {
             self.servo.spin_event_loop();
+        }
+        if self.updates.is_some_and(Updates::has_news) {
+            self.is_changed.set(true);
+            // A test can't press the button on every system.
+            #[cfg(feature = "test-updates")]
+            self.update();
         }
         if self.pace.is_due() {
             if self.moves.take() {
@@ -801,6 +826,7 @@ impl ApplicationHandler<Wake> for App {
                 self.waker.clone(),
                 self.start_url.clone(),
                 self.vault,
+                self.updates,
             ));
         }
     }
@@ -809,14 +835,24 @@ impl ApplicationHandler<Wake> for App {
     /// returns to `main`.
     fn exiting(&mut self, _: &ActiveEventLoop) {
         self.vault.close();
-        lifetime::exit_within(Duration::from_secs(2), self.vault);
+        let (vault, updates) = (self.vault, self.updates);
+        let finish = move || {
+            vault.finish();
+            if let Some(updates) = updates {
+                updates.finish();
+            }
+        };
+        lifetime::exit_within(Duration::from_secs(2), finish);
+        if let Some(updates) = updates {
+            updates.works();
+        }
         if let Some(browser) = self.browser.take() {
             // The pages and the browser refer to each other, so release the pages first. Otherwise
             // Servo never gets to shut down.
             drop(browser.tabs.replace(Tabs::new()));
         }
         // Servo has shut down now, so no more cookies come.
-        self.vault.finish();
+        finish();
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {

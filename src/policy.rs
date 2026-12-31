@@ -7,8 +7,9 @@ use url::{Host, Url};
 /// Where words go that aren't an address. They are added to its end.
 const SEARCH: &str = "https://duckduckgo.com/?q=";
 
-/// Where the address bar leads. What isn't an address, or not clearly one, is searched for. Nowhere
-/// if it's a file that can't be opened, because its name is nothing for the search engine.
+/// Where the address bar leads, or what the browser is started with. What isn't an address, or not
+/// clearly one, is searched for. Nowhere if it's a file that can't be opened, because its name is
+/// nothing for the search engine.
 pub fn destination(input: &str) -> Option<Url> {
     let input = input.trim();
     if names_file(input) {
@@ -68,7 +69,7 @@ fn is_address(input: &str, url: &Url) -> bool {
 }
 
 /// Turns what a person typed into a URL. An address without a scheme gets `https://`.
-pub fn parse_address(input: &str) -> Result<Url, url::ParseError> {
+fn parse_address(input: &str) -> Result<Url, url::ParseError> {
     let input = input.trim();
     match Url::parse(input) {
         // Windows would send the person's name and a form of their password to that computer.

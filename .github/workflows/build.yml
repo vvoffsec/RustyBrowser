@@ -10,6 +10,7 @@ on:
       - '!vault/**'
       - 'vault/Cargo.toml'
       - 'vault/fonts/**'
+      - 'vault/src/data_folder.rs'
       - 'vault/src/error.rs'
       - 'vault/src/harden/**'
       - 'vault/src/launch/**'
@@ -82,6 +83,11 @@ jobs:
       - name: Stay signed in
         if: ${{ !cancelled() }}
         run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --test sign_ins -- --ignored
+
+      # Not the browser that people use: this one takes updates from the test.
+      - name: Update the browser
+        if: ${{ !cancelled() }}
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --features test-updates --test updates
 
       - name: Show what the macOS sandbox refused
         if: ${{ !cancelled() && runner.os == 'macOS' }}

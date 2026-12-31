@@ -5,9 +5,9 @@
 
 use zeroize::Zeroizing;
 
+use crate::crypto::normalized;
 use crate::recovery::{LONGEST_WORD, TransferCode};
 use crate::secret::SecretString;
-use crate::store::normalized;
 
 const WORDS: usize = 6;
 

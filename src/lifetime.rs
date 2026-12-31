@@ -1,17 +1,19 @@
 //! Makes sure web content processes never outlive the browser, even if it crashes, and that the
 //! browser never outlives its window.
 
+use std::path::Path;
+use std::process::Command;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::time::Duration;
-
-use crate::vault::Vault;
 
 /// Called when the browser closes. Ends the browser if Servo takes longer than `limit` to
 /// shut down: it waits for every page to finish, so a page process that hangs could keep the
-/// browser running forever. Only the vault saves anything, so nothing else can be lost.
-pub fn exit_within(limit: Duration, vault: &'static Vault) {
+/// browser running forever. `finish` saves what must not be lost.
+pub fn exit_within(limit: Duration, finish: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         std::thread::sleep(limit);
-        vault.finish();
+        finish();
         std::process::exit(0);
     });
 }
@@ -66,6 +68,10 @@ pub fn memory() -> Option<u64> {
     worked.then_some(memory.ullTotalPhys)
 }
 
+/// The job object of the browser.
+#[cfg(windows)]
+static JOB: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+
 /// Called in the browser process before Servo starts any content process.
 ///
 /// Puts the browser in a job object that Windows ends together with the browser. Content
@@ -73,37 +79,73 @@ pub fn memory() -> Option<u64> {
 #[cfg(windows)]
 pub fn tie_children_to_browser() -> std::io::Result<()> {
     use std::io::Error;
-    use std::mem::size_of;
-    use std::ptr::{from_ref, null};
+    use std::ptr::null;
 
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-
-    // SAFETY: the pointers are null or point to `limits`, which outlives the calls, and the size
-    // passed is the size of `limits`. The job handle is left open on purpose: Windows closes it
-    // when the browser exits, and that is what ends the content processes.
-    unsafe {
-        let job = CreateJobObjectW(null(), null());
-        if job.is_null()
-            || SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                from_ref(&limits).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            ) == 0
-            || AssignProcessToJobObject(job, GetCurrentProcess()) == 0
-        {
-            return Err(Error::last_os_error());
-        }
+    // SAFETY: neither a name nor special rights are given, which is allowed. The job handle is left
+    // open on purpose: Windows closes it when the browser exits, and that is what ends the content
+    // processes.
+    let job = unsafe { CreateJobObjectW(null(), null()) };
+    if job.is_null() {
+        return Err(Error::last_os_error());
+    }
+    JOB.store(job, Ordering::Relaxed);
+    limit_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+    // SAFETY: both handles are valid.
+    if unsafe { AssignProcessToJobObject(job, GetCurrentProcess()) } == 0 {
+        return Err(Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn limit_job(flags: u32) -> std::io::Result<()> {
+    use std::ptr::from_ref;
+
+    use windows_sys::Win32::System::JobObjects::{
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+
+    let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    limits.BasicLimitInformation.LimitFlags = flags;
+    // SAFETY: the pointer is to `limits`, which outlives the call, and the size is that of `limits`.
+    // The job is never closed.
+    let result = unsafe {
+        SetInformationJobObject(
+            JOB.load(Ordering::Relaxed),
+            JobObjectExtendedLimitInformation,
+            from_ref(&limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Starts a program that goes on after the browser has ended. Only call this right before that:
+/// from then on, others that the browser starts could do the same on Windows.
+pub fn start_outliving_browser(program: &Path) -> std::io::Result<()> {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+
+        use windows_sys::Win32::System::JobObjects::{
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+        use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
+
+        limit_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK)?;
+        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB);
+    }
+    command.spawn().map(|_| ())
 }
 
 /// Called in the browser process. On other systems, content processes do this for themselves.

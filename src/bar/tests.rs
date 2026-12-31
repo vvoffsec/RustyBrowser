@@ -454,6 +454,27 @@ fn buttons_only_work_when_there_is_something_to_do() {
 }
 
 #[test]
+fn an_update_can_be_started_and_leaves_room_for_the_address() {
+    let mut stage = Stage::new("https://example.com/");
+    let place = pos2(920.0, 60.0);
+    assert_eq!(stage.click(place, PointerButton::Primary), []);
+    stage.view.leave();
+    stage.shown.has_update = true;
+    let name = "Update (closes all tabs)";
+    let texts = stage.settle();
+    let button = find(&texts, name).rect;
+    assert!(button.contains(place));
+    assert!(find(&texts, "example.com").clip.right() < button.left());
+    assert_eq!(stage.click(place, PointerButton::Primary), [Order::Update]);
+    stage.width = 400.0;
+    let texts = stage.settle();
+    assert!(texts.iter().all(|it| it.text != name));
+    assert!(find(&texts, "example.com").clip.width() > 150.0);
+    let place = pos2(340.0, 60.0);
+    assert_eq!(stage.click(place, PointerButton::Primary), [Order::Update]);
+}
+
+#[test]
 fn the_tab_in_front_can_be_seen_among_many() {
     let mut stage = Stage::new("https://example.com/");
     stage.shown.tabs = (1..=60)

@@ -28,13 +28,12 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::backup::MOST_CODES;
-use crate::crypto::{self, OVERHEAD, PasswordCost};
+use crate::crypto::{self, OVERHEAD, PasswordCost, normalized};
 use crate::model::{About, Contents, Entry, History, Item, ItemId, Summary, now};
 use crate::secret::{self, KEY_SIZE, Key, SecretString};
 use crate::{Error, Result, files};
@@ -617,17 +616,6 @@ fn unlock_key(
 ) -> Result<Key> {
     let password_key = crypto::password_key(&normalized(password), salt, cost)?;
     Ok(password_key.combine(device.bytes(), "rustybrowser vault: unlock key"))
-}
-
-/// The same letters can be other bytes on another system, such as é in one piece, or as e and an
-/// accent. This makes them the same everywhere (Unicode calls it NFKC).
-pub(crate) fn normalized(password: &SecretString) -> SecretString {
-    let characters =
-        || ComposingNormalizerBorrowed::new_nfkc().normalize_iter(password.reveal().chars());
-    // Never grows, which would leave a copy behind.
-    let mut text = String::with_capacity(characters().map(char::len_utf8).sum());
-    characters().for_each(|character| text.push(character));
-    SecretString::new(text)
 }
 
 /// Makes the header of the file.

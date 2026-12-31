@@ -5,6 +5,7 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use aws_lc_rs::{digest, hkdf};
+use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
@@ -169,6 +170,17 @@ impl PasswordCost {
     const MOST_MEMORY_KIB: u32 = 4 * 1024 * 1024;
     const MOST_PASSES: u32 = 64;
     const MOST_LANES: u32 = 64;
+}
+
+/// The same letters can be other bytes on another system, such as é in one piece, or as e and an
+/// accent. This makes them the same everywhere (Unicode calls it NFKC).
+pub fn normalized(password: &SecretString) -> SecretString {
+    let characters =
+        || ComposingNormalizerBorrowed::new_nfkc().normalize_iter(password.reveal().chars());
+    // Never grows, which would leave a copy behind.
+    let mut text = String::with_capacity(characters().map(char::len_utf8).sum());
+    characters().for_each(|character| text.push(character));
+    SecretString::new(text)
 }
 
 /// Turns a master password into a key with Argon2id.

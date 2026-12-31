@@ -15,16 +15,19 @@ name = "rustybrowser-vault"
 path = "src/main.rs"
 required-features = ["program"]
 
+# Not part of the vault. It signs new versions of the browser, and uses the same cryptography.
+[[bin]]
+name = "sign-updates"
+required-features = ["keys"]
+
 [features]
 default = ["program"]
 # Everything that the browser doesn't need to start the vault and talk to it.
 program = [
+    "keys",
     "dep:accesskit_winit",
     "dep:arboard",
-    "dep:argon2",
-    "dep:aws-lc-rs",
     "dep:egui",
-    "dep:icu_normalizer",
     "dep:minicbor",
     "dep:objc2",
     "dep:objc2-app-kit",
@@ -38,6 +41,9 @@ program = [
     "dep:winit",
     "dep:xkbcommon-dl",
 ]
+# Only what `sign-updates` needs. The crates that it brings could steal the key for updates, so
+# `tests/sign_updates.rs` has a list of them.
+keys = ["dep:argon2", "dep:aws-lc-rs", "dep:icu_normalizer"]
 # Answers the vault's questions from a file instead of a person, for the attack tests. Never turn
 # this on in a build that people use.
 test-prompts = []
@@ -79,7 +85,7 @@ objc2-local-authentication = { version = "0.3", default-features = false, featur
 objc2-security = { version = "0.3", default-features = false, features = ["std", "SecAccessControl", "SecBase", "SecItem", "SecKey"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com", "Win32_System_ErrorReporting", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Com", "Win32_System_Console", "Win32_System_ErrorReporting", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_Power", "Win32_System_RemoteDesktop", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_System_Time", "Win32_System_WindowsProgramming", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 bip39 = { version = "3", default-features = false, features = ["alloc"] }

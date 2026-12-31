@@ -1,5 +1,8 @@
 //! RustyBrowser: a security-focused desktop web browser built on Servo.
 
+// Otherwise Windows opens a terminal beside the window. Those who build it want to see the log.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod bar;
 mod input;
@@ -11,7 +14,9 @@ mod policy;
 mod sandbox;
 mod shown_text;
 mod tabs;
+mod updates;
 mod vault;
+mod versions;
 
 use std::error::Error;
 use std::io::{self, Write};
@@ -26,7 +31,9 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(windows)]
     sandbox::load_only_trusted_libraries()?;
 
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args_os()
+        .skip(1)
+        .map(|it| it.to_string_lossy().into_owned());
     let first = args.next();
 
     // Servo starts this same executable again, with this flag, for each web content process.
@@ -45,6 +52,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         // processes don't get this variable.
         std::env::set_var("RUST_MIN_STACK", STACK_SIZE);
     }
+    let updates = updates::Updates::new();
     sandbox::check()?;
     let wants_less_motion = less_motion::wants_less_motion();
     // SAFETY: Windows allows this at any time. Elsewhere, the browser has no other threads yet, and
@@ -60,7 +68,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();
-    let start_url = first.as_deref().map(policy::parse_address).transpose()?;
+    let start_url = first.as_deref().and_then(policy::destination);
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -75,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     let event_loop = EventLoop::with_user_event().build()?;
-    let mut app = app::App::new(&event_loop, start_url, vault);
+    let mut app = app::App::new(&event_loop, start_url, vault, updates);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

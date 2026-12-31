@@ -5341,6 +5341,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "rustybrowser"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "content-security-policy",
  "crossbeam-channel",
@@ -5354,6 +5355,7 @@ dependencies = [
  "h2",
  "headers",
  "http",
+ "http-body-util",
  "ipc-channel",
  "keyboard-types",
  "landlock",
@@ -5383,6 +5385,7 @@ dependencies = [
  "servo-profile-traits",
  "servo-storage-traits",
  "servo-url",
+ "tar",
  "tokio",
  "tokio-rustls",
  "url",

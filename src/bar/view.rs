@@ -24,6 +24,8 @@ const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
 const BUTTON: f32 = 32.0;
 const HIGHEST_DRAWER: f32 = 200.0;
+/// How wide the address has to be before another button may have a text.
+const ROOM_FOR_TEXT: f32 = 480.0;
 /// In letters. Laying out much more would take long, and a page can have an address of any length.
 const LONGEST: usize = 4096;
 const FONT: FontId = FontId::proportional(15.0);
@@ -39,6 +41,8 @@ pub enum Order {
     Forward,
     Reload,
     ShowVault,
+    /// Close the browser, and start its newest version.
+    Update,
 }
 
 /// What there is to show.
@@ -55,6 +59,8 @@ pub struct Shown {
     pub can_go_back: bool,
     pub can_go_forward: bool,
     pub has_vault: bool,
+    /// A newer version is ready to start.
+    pub has_update: bool,
 }
 
 pub struct Tab {
@@ -291,9 +297,17 @@ impl View {
         if vault.clicked() {
             orders.push(Order::ShowVault);
         }
+        let mut right = place.x - BUTTON / 2.0 - 6.0;
+        if shown.has_update {
+            let update = update_button(ui, pos2(right, place.y), right - left > ROOM_FOR_TEXT);
+            right = update.rect.left() - 6.0;
+            if update.clicked() {
+                orders.push(Order::Update);
+            }
+        }
         let field = Rect::from_min_max(
             pos2(left, all.top() + 5.0),
-            pos2((place.x - BUTTON / 2.0 - 6.0).max(left), all.bottom() - 6.0),
+            pos2(right.max(left), all.bottom() - 6.0),
         );
         if self.typed.is_none() {
             self.show_address(ui, field, shown);
@@ -692,6 +706,41 @@ fn small_sign_button(
     sign(ui.painter(), center, ink);
     look::focus_ring(ui, rect.shrink(2.0), &response, 5);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, is_enabled, name));
+    response
+}
+
+/// Its right end is at `right`. In a narrow window it's only a sign, because the address matters more.
+fn update_button(ui: &Ui, right: Pos2, has_text: bool) -> Response {
+    let look = Look::of(ui);
+    // Pages don't come back after a restart, so nobody should be surprised by that.
+    let name = "Update (closes all tabs)";
+    let (font, ink) = (FontId::proportional(13.0), Color32::WHITE);
+    let galley = ui.painter().layout_no_wrap(name.into(), font, ink);
+    let width = if has_text {
+        galley.size().x + 22.0
+    } else {
+        BUTTON
+    };
+    let rect = Rect::from_center_size(right - vec2(width / 2.0, 0.0), vec2(width, BUTTON - 4.0));
+    let response = ui.interact(rect, Id::unique("update"), Sense::click());
+    let hovered = f32::from(u8::from(response.hovered()));
+    let hovered = motion::follow(ui, response.id, hovered, motion::HOVER);
+    let fill = look.accent.lerp_to_gamma(look.accent_hovered, hovered);
+    ui.painter().rect_filled(rect, 7, fill);
+    if has_text {
+        let at = rect.center() - galley.size() / 2.0;
+        ui.painter().galley(at, galley, ink);
+    } else {
+        // An arrow to a line.
+        let lines: [&[_]; 3] = [
+            &[(0.0, 3.0), (0.0, -6.0)],
+            &[(-4.0, -2.0), (0.0, -6.0), (4.0, -2.0)],
+            &[(-5.0, 6.0), (5.0, 6.0)],
+        ];
+        draw_lines(ui.painter(), rect.center(), ink, &lines);
+    }
+    look::focus_ring(ui, rect.shrink(2.0), &response, 5);
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
     response
 }
 
