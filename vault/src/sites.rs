@@ -283,6 +283,19 @@ pub fn fits(page: &Page, about: &About) -> Fit {
     }
 }
 
+/// The other websites of its organization that a login is for, if that's the only reason why it's
+/// offered on this page.
+pub fn related_sites(page: &Page, about: &About) -> Vec<String> {
+    let (About::Login { addresses, .. }, Fit::Approved | Fit::AskFirst(_)) =
+        (about, fits(page, about))
+    else {
+        return Vec::new();
+    };
+    (places(addresses).map(|place| place.site))
+        .filter(|site| are_related(site, &page.0.site))
+        .collect()
+}
+
 /// Where the addresses of a login lead, without those that never fit any page.
 fn places(addresses: &[Address]) -> impl Iterator<Item = Place> {
     (addresses.iter())
@@ -381,6 +394,12 @@ pub fn rp_id_allowed(page: &Page, rp_id: &str) -> bool {
         return rp_id == "localhost";
     }
     page.https && !page.only_exact && is_within(&page.host, rp_id) && is_within(rp_id, &page.site)
+}
+
+/// Where a passkey can be used, if that's more than the host of the page that asks.
+pub fn wider_than_host(page: &Page, rp_id: &str) -> Option<Shown> {
+    let whole = Page::of_site(&format!("https://{rp_id}")).ok()?;
+    (whole.0.host != page.0.host).then(|| display(&whole))
 }
 
 /// Whether `host` is `domain` or a subdomain of it.

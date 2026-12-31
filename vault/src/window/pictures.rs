@@ -460,6 +460,7 @@ fn questions(album: &mut Album) {
             "create-passkey",
             Question::CreatePasskey {
                 page: page(),
+                wider: None,
                 user_name: user_name(),
                 replaces: Some(user_name()),
             },
@@ -467,7 +468,8 @@ fn questions(album: &mut Album) {
         (
             "sign-in",
             Question::SignWithPasskey {
-                page: page(),
+                page: shown("login.bank.example"),
+                wider: Some(page()),
                 user_name: user_name(),
             },
         ),
@@ -486,6 +488,7 @@ fn questions(album: &mut Album) {
                     text: "\u{9280}\u{884c}.example".into(),
                     warning: Some(Warning::Lookalikes),
                 },
+                wider: None,
                 user_name: Name::new("\u{5f20}\u{4f1f}"),
             },
         ),

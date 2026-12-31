@@ -92,6 +92,8 @@ pub enum Request {
     /// the person removes it.
     CreatePasskey {
         page: Origins,
+        /// As in `SignWithPasskey`.
+        challenge: String,
         rp_id: String,
         rp_name: String,
         user_handle: Vec<u8>,
@@ -111,10 +113,12 @@ pub enum Request {
     },
     SignWithPasskey {
         page: Origins,
+        /// What the website wants to have signed, in base64url without `=`. The vault adds which page
+        /// it is, so that the signature is only good for the page that the person has seen.
+        challenge: String,
         rp_id: String,
         /// The passkeys that the site accepts. Empty means any.
         allowed: Vec<Vec<u8>>,
-        client_data_hash: [u8; 32],
     },
     /// Whether it's worth asking for the sign-in of a site. Never asks the person anything. After
     /// very many sites the answer is `Locked`. `LoadSignIn` asks who is there then. After a no to
@@ -181,6 +185,7 @@ pub enum Answer {
         backed_up: bool,
     },
     PasskeyCreated {
+        client_data: String,
         credential_id: Vec<u8>,
         attestation_object: Vec<u8>,
         authenticator_data: Vec<u8>,
@@ -195,6 +200,7 @@ pub enum Answer {
         more: bool,
     },
     PasskeySignature {
+        client_data: String,
         credential_id: Vec<u8>,
         authenticator_data: Vec<u8>,
         signature: Vec<u8>,

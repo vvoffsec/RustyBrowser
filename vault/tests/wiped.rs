@@ -179,6 +179,7 @@ fn save_login(session: &mut Session<Person>, password: &Hidden) -> ItemId {
 fn use_passkey(session: &mut Session<Person>, algorithm: i32) -> Vec<u8> {
     let request = Request::CreatePasskey {
         page: page(),
+        challenge: "AQID".into(),
         rp_id: "example.com".into(),
         rp_name: "Example".into(),
         user_handle: algorithm.to_le_bytes().to_vec(),
@@ -192,9 +193,9 @@ fn use_passkey(session: &mut Session<Person>, algorithm: i32) -> Vec<u8> {
     };
     let request = Request::SignWithPasskey {
         page: page(),
+        challenge: "AQID".into(),
         rp_id: "example.com".into(),
         allowed: vec![credential_id.clone()],
-        client_data_hash: [2; 32],
     };
     let answer = ask(session, request);
     assert!(matches!(answer, Answer::PasskeySignature { .. }));

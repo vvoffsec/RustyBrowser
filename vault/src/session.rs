@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use self::orders::Order;
 pub use self::orders::Orders;
+use crate::crypto::sha256;
 use crate::device::{self, DeviceSecret};
 use crate::launch::Connection;
 use crate::model::{About, Address, Item, ItemId, Login, Matching, Summary, now};
@@ -98,9 +99,7 @@ pub enum Question {
     /// Everything will be written to an encrypted file for another RustyBrowser.
     WriteTransfer,
     /// The person wants to see a password in the vault's own window.
-    ShowPassword {
-        login: Name,
-    },
+    ShowPassword { login: Name },
     /// To find or fill logins on this page.
     Unlock(Shown),
     /// To stay signed in to this site.
@@ -112,10 +111,7 @@ pub enum Question {
     /// Sign-ins were looked for on very many websites in a short time.
     ManySignIns(Shown),
     /// Fill a login on a website that is related to its own.
-    FillRelated {
-        page: Shown,
-        login: Name,
-    },
+    FillRelated { page: Shown, login: Name },
     /// Make up a password for a new login.
     NewLogin(Shown),
     SaveLogin {
@@ -126,6 +122,8 @@ pub enum Question {
     },
     CreatePasskey {
         page: Shown,
+        /// Where else the passkey can be used: on this website and on all below it.
+        wider: Option<Shown>,
         user_name: Name,
         /// The name in the passkey that the website has for the same account. That one stays until
         /// the person removes it, but the website may not accept it any more.
@@ -133,6 +131,8 @@ pub enum Question {
     },
     SignWithPasskey {
         page: Shown,
+        /// As in `CreatePasskey`.
+        wider: Option<Shown>,
         user_name: Name,
     },
 }
@@ -336,21 +336,19 @@ impl Refusals {
 
 /// The websites that something was looked for on since the person last answered about that. Opening
 /// the vault again doesn't end this: the browser can lock it, and bring the window to the front.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Searched(Vec<(String, Instant)>);
 
 impl Searched {
     /// False if there were `most` others already. One that was there already always has room.
-    fn has_room(&mut self, page: &Page, most: usize, now: Instant) -> bool {
+    fn has_room(&mut self, site: &str, most: usize, now: Instant) -> bool {
         (self.0).retain(|(_, when)| !is_over(SITES_WITHIN, *when, now));
-        let site = sites::site(page);
         self.0.iter().filter(|(other, _)| other != site).count() < most
     }
 
     /// Counts a website if it has room.
-    fn count(&mut self, page: &Page, most: usize, now: Instant) -> bool {
-        let has_room = self.has_room(page, most, now);
-        let site = sites::site(page);
+    fn count(&mut self, site: &str, most: usize, now: Instant) -> bool {
+        let has_room = self.has_room(site, most, now);
         self.0.retain(|(other, _)| other != site);
         if has_room {
             self.0.push((site.to_owned(), now));
@@ -682,10 +680,10 @@ impl<S: Surroundings> Session<S> {
             Request::FindPasskeys { page, rp_id } => self.find_passkeys(&page, &rp_id),
             Request::SignWithPasskey {
                 page,
+                challenge,
                 rp_id,
                 allowed,
-                client_data_hash,
-            } => self.sign_with_passkey(&page, &rp_id, &allowed, &client_data_hash),
+            } => self.sign_with_passkey(&page, &challenge, &rp_id, &allowed),
             Request::MightHaveSignIn { site } => {
                 let page = parse_site(&site)?;
                 self.search_sign_ins(&page, false)?;
@@ -747,6 +745,7 @@ impl<S: Surroundings> Session<S> {
     fn find_logins(&mut self, page: &Origins, ask: bool) -> Outcome<Answer> {
         let page = parse(page)?;
         self.search(&page, ask)?;
+        self.count_related(&page, ask)?;
         let mut found: Vec<_> = (self.summaries()?.iter())
             .filter_map(|summary| {
                 let About::Login {
@@ -784,8 +783,8 @@ impl<S: Surroundings> Session<S> {
     }
 
     /// Comes before anything about a website is looked up in the items, and opens them. Whatever
-    /// this answers, it must be the same whether there is something for the website or not. True if
-    /// the person typed the password for this.
+    /// this answers, it must be the same whether there is something for the website or not. Only
+    /// `count_related` is an exception. True if the person typed the password for this.
     fn search(&mut self, page: &Page, ask: bool) -> Outcome<bool> {
         self.not_all_paused()?;
         let mut just_checked = false;
@@ -797,15 +796,44 @@ impl<S: Surroundings> Session<S> {
             return Err(Reason::NotFound);
         }
         let now = self.surroundings.time().steady;
-        if !self.searched.count(page, MOST_SITES, now) {
+        if !self.searched.count(sites::site(page), MOST_SITES, now) {
             if !ask {
                 return Err(Reason::Locked);
             }
             self.check_person(page, &Question::ManySites(sites::display(page)))?;
-            self.searched.count(page, MOST_SITES, now);
+            self.searched.count(sites::site(page), MOST_SITES, now);
             just_checked = true;
         }
         Ok(just_checked)
+    }
+
+    /// The answer to `FindLogins` also names other websites of the same organization. So they count as
+    /// if the browser had asked about each of them, or none of them if there isn't room for all.
+    ///
+    /// Then the answer tells that there are logins of related websites, but not of which ones. The
+    /// person may also get this question right after the one that opened the items, which didn't say
+    /// that so many websites were looked for.
+    fn count_related(&mut self, page: &Page, ask: bool) -> Outcome<()> {
+        let summaries = self.summaries()?.iter();
+        let related: Vec<_> = summaries
+            .flat_map(|summary| sites::related_sites(page, &summary.about))
+            .collect();
+        let now = self.surroundings.time().steady;
+        let count = |searched: &mut Searched| {
+            (related.iter()).all(|site| searched.count(site, MOST_SITES, now))
+        };
+        let mut searched = self.searched.clone();
+        if count(&mut searched) {
+            self.searched = searched;
+            return Ok(());
+        }
+        if !ask {
+            return Err(Reason::Locked);
+        }
+        self.check_person(page, &Question::ManySites(sites::display(page)))?;
+        self.searched.count(sites::site(page), MOST_SITES, now);
+        count(&mut self.searched);
+        Ok(())
     }
 
     /// The same for the sign-ins. Without `ask`, they stay locked if they are.
@@ -820,18 +848,19 @@ impl<S: Surroundings> Session<S> {
             return Err(Reason::Paused);
         }
         let now = self.surroundings.time().steady;
-        let has_room = (self.searched_sign_ins).has_room(page, MOST_SIGN_IN_SITES, now);
+        let has_room =
+            (self.searched_sign_ins).has_room(sites::site(page), MOST_SIGN_IN_SITES, now);
         if ask && has_room && self.sign_ins.is_none() {
             self.unlock_sign_ins(page, &Question::UnlockSignIns(sites::display(page)))?;
         }
         let now = self.surroundings.time().steady;
-        if !(self.searched_sign_ins).count(page, MOST_SIGN_IN_SITES, now) {
+        if !(self.searched_sign_ins).count(sites::site(page), MOST_SIGN_IN_SITES, now) {
             if !ask {
                 return Err(Reason::Locked);
             }
             self.unlock_sign_ins(page, &Question::ManySignIns(sites::display(page)))?;
             self.searched_sign_ins = Searched::default();
-            (self.searched_sign_ins).count(page, MOST_SIGN_IN_SITES, now);
+            (self.searched_sign_ins).count(sites::site(page), MOST_SIGN_IN_SITES, now);
         }
         Ok(())
     }
@@ -1056,6 +1085,7 @@ impl<S: Surroundings> Session<S> {
     fn create_passkey(&mut self, request: Request) -> Outcome<Answer> {
         let Request::CreatePasskey {
             page,
+            challenge,
             rp_id,
             rp_name,
             user_handle,
@@ -1071,6 +1101,7 @@ impl<S: Surroundings> Session<S> {
         if !sites::rp_id_allowed(&page, &rp_id) {
             return Err(Reason::NotAllowed);
         }
+        let client_data = passkeys::client_data(true, &challenge, &page).ok_or(Reason::Invalid)?;
         let create = passkeys::Create {
             rp_id,
             rp_name,
@@ -1087,6 +1118,7 @@ impl<S: Surroundings> Session<S> {
             .find(|passkey| passkey.user_handle == create.user_handle);
         let question = Question::CreatePasskey {
             page: sites::display(&page),
+            wider: sites::wider_than_host(&page, &create.rp_id),
             user_name: Name::new(&create.user_name),
             replaces: replaced.map(|passkey| passkey.user_name.clone()),
         };
@@ -1108,6 +1140,7 @@ impl<S: Surroundings> Session<S> {
         let item = Item::Passkey(created.passkey);
         (open.store.put(None, &item, &open.key)).map_err(|_| Reason::Failed)?;
         Ok(Answer::PasskeyCreated {
+            client_data,
             credential_id: created.credential_id,
             attestation_object: created.attestation_object,
             authenticator_data: created.authenticator_data,
@@ -1141,11 +1174,12 @@ impl<S: Surroundings> Session<S> {
     fn sign_with_passkey(
         &mut self,
         page: &Origins,
+        challenge: &str,
         rp_id: &str,
         allowed: &[Vec<u8>],
-        client_data_hash: &[u8; 32],
     ) -> Outcome<Answer> {
         let page = parse(page)?;
+        let client_data = passkeys::client_data(false, challenge, &page).ok_or(Reason::Invalid)?;
         if !sites::rp_id_allowed(&page, rp_id) {
             return Err(Reason::NotAllowed);
         }
@@ -1171,6 +1205,7 @@ impl<S: Surroundings> Session<S> {
         };
         let question = Question::SignWithPasskey {
             page: shown,
+            wider: sites::wider_than_host(&page, rp_id),
             user_name: chosen.user_name.clone(),
         };
         self.verify(&page, &question, just_checked)?;
@@ -1179,9 +1214,10 @@ impl<S: Surroundings> Session<S> {
         let Item::Passkey(passkey) = open.store.get(chosen.id, &open.key)? else {
             return Err(Reason::Failed);
         };
-        let signed = passkeys::sign(&passkey, rp_id, client_data_hash)?;
+        let signed = passkeys::sign(&passkey, rp_id, &sha256(client_data.as_bytes()))?;
 
         Ok(Answer::PasskeySignature {
+            client_data,
             credential_id: passkey.credential_id,
             authenticator_data: signed.authenticator_data,
             signature: signed.signature,
@@ -1243,7 +1279,7 @@ impl<S: Surroundings> Session<S> {
         let page_shown = sites::display(page);
         let question = if self.were_many_filled(now) {
             Question::ManyLogins(page_shown)
-        } else if !self.searched.has_room(page, MOST_SITES, now) {
+        } else if !self.searched.has_room(sites::site(page), MOST_SITES, now) {
             Question::ManySites(page_shown)
         } else {
             Question::Unlock(page_shown)

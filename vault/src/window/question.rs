@@ -317,6 +317,7 @@ fn explain(ui: &mut Ui, question: &Question) {
         } => explain_save(ui, page, username, replaces.as_ref()),
         Question::CreatePasskey {
             page,
+            wider,
             user_name,
             replaces,
         } => {
@@ -326,6 +327,7 @@ fn explain(ui: &mut Ui, question: &Question) {
                 "You can then sign in without a password on this website:",
             );
             site(ui, page);
+            passkey_for(ui, wider.as_ref());
             fact(ui, "Account", user_name);
             if let Some(old) = replaces {
                 look::quiet(
@@ -336,11 +338,23 @@ fn explain(ui: &mut Ui, question: &Question) {
                 fact(ui, "Older passkey", old);
             }
         }
-        Question::SignWithPasskey { page, user_name } => {
+        Question::SignWithPasskey {
+            page,
+            wider,
+            user_name,
+        } => {
             look::title(ui, "Sign in with your passkey?");
             site(ui, page);
+            passkey_for(ui, wider.as_ref());
             fact(ui, "Account", user_name);
         }
+    }
+}
+
+fn passkey_for(ui: &mut Ui, wider: Option<&Shown>) {
+    if let Some(wider) = wider {
+        look::label(ui, "The passkey is for all of");
+        address(ui, wider, 15.5);
     }
 }
 

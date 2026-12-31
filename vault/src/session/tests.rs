@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use aws_lc_rs::signature::{ML_DSA_65, UnparsedPublicKey};
 use tempfile::TempDir;
 
 use super::*;
@@ -264,6 +265,7 @@ impl Setup {
     fn create_passkey(&mut self, url: &str, rp_id: &str, excluded: Vec<Vec<u8>>) -> Answer {
         self.session.handle(Request::CreatePasskey {
             page: page(url),
+            challenge: "AQID".into(),
             rp_id: rp_id.into(),
             rp_name: "Example".into(),
             user_handle: vec![1],
@@ -278,6 +280,7 @@ impl Setup {
     fn create_passkey_for(&mut self, handle: u8) -> Vec<u8> {
         match self.session.handle(Request::CreatePasskey {
             page: page(SITE),
+            challenge: "AQID".into(),
             rp_id: "example.com".into(),
             rp_name: "Example".into(),
             user_handle: vec![handle],
@@ -294,9 +297,9 @@ impl Setup {
     fn sign(&mut self, url: &str, rp_id: &str) -> Answer {
         self.session.handle(Request::SignWithPasskey {
             page: page(url),
+            challenge: "AQID".into(),
             rp_id: rp_id.into(),
             allowed: vec![],
-            client_data_hash: [1; 32],
         })
     }
 }
@@ -359,6 +362,45 @@ fn saving_again_replaces_the_password() {
     });
     assert_eq!(answer, Answer::Refused(Reason::Declined));
     assert_eq!(setup.fill(SITE, id).unwrap(), "new");
+}
+
+#[test]
+fn related_sites_count_as_looked_for() {
+    let mut setup = setup();
+    let related = ["amazon.com", "amazon.de", "amazon.fr", "amazon.it"];
+    for site in related {
+        setup.save(&format!("https://{site}"), site, "hunter2");
+    }
+    setup.wait(SITES_WITHIN);
+    setup.unlock();
+    setup.questions();
+
+    let url = |number: usize| format!("https://site{number}.com");
+    let refused = Answer::Refused(Reason::Locked);
+    for number in 2..MOST_SITES - 1 {
+        assert_ne!(setup.look(&url(number), false), refused);
+    }
+    // There is room for this website, but not for all that the answer would name.
+    let page = "https://amazon.com";
+    assert_eq!(setup.look(page, false), refused);
+    // Only what was asked about is counted then.
+    assert_ne!(setup.look(&url(1), false), refused);
+    assert_ne!(setup.look(&url(0), false), refused);
+    assert_eq!(setup.look(&url(99), false), refused);
+    assert_eq!(setup.questions(), 0);
+    assert_eq!(setup.found(page).len(), related.len());
+    assert_eq!(
+        setup.person.asked.take(),
+        [Question::ManySites(sites::display(
+            &Page::of_site(page).unwrap()
+        ))]
+    );
+    // They count from now on, and only once.
+    for number in 0..MOST_SITES - related.len() {
+        assert_ne!(setup.look(&url(number), false), refused);
+    }
+    assert_eq!(setup.look(&url(99), false), refused);
+    assert_ne!(setup.look("https://amazon.it", false), refused);
 }
 
 #[test]
@@ -601,6 +643,71 @@ fn passkeys_check_the_person_every_time() {
 
     let answer = setup.create_passkey(SITE, "example.com", vec![credential_id]);
     assert_eq!(answer, Answer::Refused(Reason::AlreadyThere));
+}
+
+#[test]
+fn a_signature_is_only_good_for_the_page_that_was_shown() {
+    let mut setup = setup();
+    let page = "https://login.example.com";
+    let whole = Some(sites::display(&Page::of_site(SITE).unwrap()));
+    let Answer::PasskeyCreated {
+        client_data,
+        public_key_der,
+        ..
+    } = setup.create_passkey(page, "example.com", vec![])
+    else {
+        panic!("no passkey");
+    };
+    let expected = |kind| {
+        format!(
+            r#"{{"type":"webauthn.{kind}","challenge":"AQID","origin":"{page}","crossOrigin":false}}"#
+        )
+    };
+    assert_eq!(client_data, expected("create"));
+    let Some(Question::CreatePasskey { wider, .. }) = setup.person.asked.take().pop() else {
+        panic!("not asked");
+    };
+    assert_eq!(wider, whole);
+
+    let Answer::PasskeySignature {
+        client_data,
+        authenticator_data,
+        signature,
+        ..
+    } = setup.sign(page, "example.com")
+    else {
+        panic!("no signature");
+    };
+    assert_eq!(client_data, expected("get"));
+    let signed = [
+        authenticator_data.as_slice(),
+        &sha256(client_data.as_bytes()),
+    ]
+    .concat();
+    UnparsedPublicKey::new(&ML_DSA_65, public_key_der)
+        .verify(&signed, &signature)
+        .unwrap();
+    let asked = setup.person.asked.take();
+    let Some(Question::SignWithPasskey { wider, .. }) = asked.last() else {
+        panic!("{asked:?}");
+    };
+    assert_eq!(*wider, whole);
+
+    setup.create_passkey(SITE, "example.com", vec![]);
+    let Some(Question::CreatePasskey { wider, .. }) = setup.person.asked.take().pop() else {
+        panic!("not asked");
+    };
+    assert_eq!(wider, None);
+
+    // It would end the challenge early, and add an origin of its own.
+    let answer = setup.session.handle(Request::SignWithPasskey {
+        page: super::tests::page(page),
+        challenge: r#"","origin":"https://example.com"#.into(),
+        rp_id: "example.com".into(),
+        allowed: vec![],
+    });
+    assert_eq!(answer, Answer::Refused(Reason::Invalid));
+    assert_eq!(setup.questions(), 0);
 }
 
 #[test]
@@ -903,6 +1010,7 @@ fn impossible_passkeys_bother_nobody() {
     ] {
         let answer = setup.session.handle(Request::CreatePasskey {
             page: page(SITE),
+            challenge: "AQID".into(),
             rp_id: "example.com".into(),
             rp_name: "Example".into(),
             user_handle,
@@ -1057,6 +1165,7 @@ fn questions_show_no_tricks() {
     for (handle, user_name) in [(1, "one\u{202e}"), (2, "two\r\n")] {
         let answer = setup.session.handle(Request::CreatePasskey {
             page: page(SITE),
+            challenge: "AQID".into(),
             rp_id: "example.com".into(),
             rp_name: "Example".into(),
             user_handle: vec![handle],
@@ -1330,9 +1439,9 @@ fn a_new_password_reaches_no_http_address_of_its_website() {
 fn sign_with(allowed: &[&Vec<u8>]) -> Request {
     Request::SignWithPasskey {
         page: page(SITE),
+        challenge: "AQID".into(),
         rp_id: "example.com".into(),
         allowed: allowed.iter().map(|&id| id.clone()).collect(),
-        client_data_hash: [1; 32],
     }
 }
 
@@ -1569,12 +1678,13 @@ fn lookups(host: &str) -> Vec<Request> {
         },
         Request::SignWithPasskey {
             page: page(&url),
+            challenge: "AQID".into(),
             rp_id: host.into(),
             allowed: vec![],
-            client_data_hash: [1; 32],
         },
         Request::CreatePasskey {
             page: page(&url),
+            challenge: "AQID".into(),
             rp_id: host.into(),
             rp_name: "Example".into(),
             user_handle: vec![1],

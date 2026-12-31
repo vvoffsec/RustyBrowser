@@ -19,6 +19,7 @@ use minicbor::encode;
 use crate::crypto::{random, random_array, sha256};
 use crate::model::{Algorithm, Passkey};
 use crate::secret::SecretBytes;
+use crate::sites::Page;
 use crate::{Error, Result};
 
 const MAX_USER_HANDLE: usize = 64;
@@ -74,6 +75,22 @@ pub struct Assertion {
     pub authenticator_data: Vec<u8>,
     pub signature: Vec<u8>,
     pub user_handle: Vec<u8>,
+}
+
+/// What a signature is about: a challenge of the website, and the page that asked. The website checks
+/// both. `None` if the challenge isn't in base64url.
+/// <https://www.w3.org/TR/webauthn-3/#clientdatajson-serialization>
+pub fn client_data(creates: bool, challenge: &str, page: &Page) -> Option<String> {
+    let is_letter = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_');
+    if !challenge.bytes().all(is_letter) {
+        return None;
+    }
+    let kind = if creates { "create" } else { "get" };
+    // Nothing in an origin has to be escaped. The order is one that some websites count on.
+    let origin = page.origin();
+    Some(format!(
+        r#"{{"type":"webauthn.{kind}","challenge":"{challenge}","origin":"{origin}","crossOrigin":false}}"#
+    ))
 }
 
 /// Whether [`create`] can do this, to find out before the person is asked. Returns the algorithm

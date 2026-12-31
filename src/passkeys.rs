@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
-use aws_lc_rs::digest::{SHA256, digest};
 use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use constellation::passkeys::{self, Asked, Reply};
@@ -29,7 +28,6 @@ pub struct Passkeys {
 
 struct Waiting {
     from: From,
-    client_data: String,
     creates: bool,
 }
 
@@ -97,7 +95,7 @@ impl Passkeys {
             reply: asked.answer,
         };
         let creates = matches!(asked.request.wish, PasskeyWish::Create { .. });
-        let client_data = client_data(creates, &asked.request.challenge, origin);
+        let challenge = BASE64_URL_SAFE_NO_PAD.encode(&asked.request.challenge);
         let page = Origins {
             from_the_tab: asked.origins,
         };
@@ -122,6 +120,7 @@ impl Passkeys {
                 ..
             } => Request::CreatePasskey {
                 page,
+                challenge,
                 rp_id,
                 rp_name: site_name,
                 user_handle,
@@ -130,15 +129,12 @@ impl Passkeys {
                 algorithms,
                 excluded,
             },
-            PasskeyWish::Use { allowed } => {
-                let hash = digest(&SHA256, client_data.as_bytes());
-                Request::SignWithPasskey {
-                    page,
-                    rp_id,
-                    allowed,
-                    client_data_hash: hash.as_ref().try_into().ok()?,
-                }
-            }
+            PasskeyWish::Use { allowed } => Request::SignWithPasskey {
+                page,
+                challenge,
+                rp_id,
+                allowed,
+            },
         };
         let (sender, answer) = channel();
         let (vault, wake) = (self.vault, self.wake.clone());
@@ -146,11 +142,7 @@ impl Passkeys {
             let _ = sender.send(vault.ask(&request, true));
             wake();
         });
-        let waiting = Waiting {
-            from,
-            client_data,
-            creates,
-        };
+        let waiting = Waiting { from, creates };
         self.waiting = Some((waiting, answer));
         None
     }
@@ -167,14 +159,10 @@ impl From {
 }
 
 fn pass_on(waiting: Waiting, answer: Option<Answer>) -> Option<Refusal> {
-    let Waiting {
-        from,
-        client_data,
-        creates,
-    } = waiting;
-    let client_data = client_data.into_bytes();
+    let Waiting { from, creates } = waiting;
     let answer = match answer {
         Some(Answer::PasskeyCreated {
+            client_data,
             credential_id,
             attestation_object,
             authenticator_data,
@@ -182,7 +170,7 @@ fn pass_on(waiting: Waiting, answer: Option<Answer>) -> Option<Refusal> {
             public_key_der,
             ..
         }) => PasskeyAnswer::Created {
-            client_data,
+            client_data: client_data.into_bytes(),
             passkey: NewPasskey {
                 id: credential_id,
                 attestation_object,
@@ -192,12 +180,13 @@ fn pass_on(waiting: Waiting, answer: Option<Answer>) -> Option<Refusal> {
             },
         },
         Some(Answer::PasskeySignature {
+            client_data,
             credential_id,
             authenticator_data,
             signature,
             user_handle,
         }) => PasskeyAnswer::Signed {
-            client_data,
+            client_data: client_data.into_bytes(),
             signature: PasskeySignature {
                 id: credential_id,
                 authenticator_data,
@@ -238,18 +227,6 @@ fn why(creates: bool, answer: Option<Answer>) -> &'static str {
         _ if creates => "The vault couldn't make one that this website accepts.",
         _ => "The vault couldn't look for one.",
     }
-}
-
-/// Says what is signed and where. The website checks it, so that nobody can use a signature for
-/// another one: <https://www.w3.org/TR/webauthn-3/#clientdatajson-serialization>
-fn client_data(creates: bool, challenge: &[u8], origin: &str) -> String {
-    let kind = if creates { "create" } else { "get" };
-    let challenge = BASE64_URL_SAFE_NO_PAD.encode(challenge);
-    let origin = serde_json::Value::from(origin);
-    // An order that some websites count on.
-    format!(
-        r#"{{"type":"webauthn.{kind}","challenge":"{challenge}","origin":{origin},"crossOrigin":false}}"#
-    )
 }
 
 /// The number of the algorithm in a COSE key. It's the second entry in all that the vault makes, after
@@ -301,17 +278,6 @@ mod tests {
         assert_eq!(short, "€".repeat(85));
         assert!(request(32, creates(&short, 64)).fits());
         assert!(!request(32, creates(&short, 65)).fits());
-    }
-
-    #[test]
-    fn the_client_data_is_written_as_websites_expect() {
-        assert_eq!(
-            client_data(false, &[0xfb, 0xff, 1], "https://example.com"),
-            r#"{"type":"webauthn.get","challenge":"-_8B","origin":"https://example.com","crossOrigin":false}"#
-        );
-        let new = client_data(true, b"", "https://example.com:8443");
-        assert!(new.starts_with(r#"{"type":"webauthn.create","challenge":"","#));
-        assert!(new.contains(r#""origin":"https://example.com:8443""#));
     }
 
     #[test]

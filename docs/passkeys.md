@@ -10,7 +10,7 @@ A passkey signs you in to a website without a password. [The vault](../vault/doc
 ## How it's kept safe
 
 - A page can only ask after you have pressed a button or a key in it, once for each press, and only while you see its tab. While the vault still asks you about one passkey, all other requests are refused.
-- Which website asks comes from the browser's own records, not from the page. The browser also writes the text that says where the signature is for. So a page that has broken out of the JavaScript engine still can't get a signature for another website.
+- Which website asks comes from the browser's own records, not from the page. The vault writes the text that says where the signature is for, and shows you that website. If the passkey is for a wider domain than that server, it shows that domain too. So a page that has broken out of the JavaScript engine still can't get a signature for another website.
 - A page can only use passkeys of its own domain, and only over an encrypted connection or on `localhost`. The page's side, the vault and the website itself each check that.
 - A frame gets no passkey if any page around it is from another server, because you can't see where a frame is from.
 - A website doesn't get to know why there was no passkey. The answer is the same if you say no, if there is none, if the vault is locked or if you have no vault. The one exception is a website that names a passkey that you have and wants a new one: once you have agreed to that, it hears that there is one already.

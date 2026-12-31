@@ -311,6 +311,7 @@ pub fn shown(text: &str) -> Shown {
 fn sign_in() -> What {
     What::Agree(Question::SignWithPasskey {
         page: shown("example.com"),
+        wider: None,
         user_name: Name::new("someone"),
     })
 }
@@ -986,6 +987,7 @@ fn never_is_an_answer_only_to_a_new_login() {
     });
     let passkey = What::Agree(Question::CreatePasskey {
         page: shown("example.com"),
+        wider: None,
         user_name: Name::new("someone"),
         replaces: None,
     });
@@ -3539,11 +3541,35 @@ fn passwords_are_only_shown_in_front() {
 }
 
 #[test]
+fn a_passkey_for_more_than_the_page_says_so() {
+    for (wider, is_said) in [(None, false), (Some(shown("whole.example")), true)] {
+        let create = Question::CreatePasskey {
+            page: shown("page.example"),
+            wider: wider.clone(),
+            user_name: Name::new("someone"),
+            replaces: None,
+        };
+        let sign = Question::SignWithPasskey {
+            page: shown("page.example"),
+            wider,
+            user_name: Name::new("someone"),
+        };
+        for question in [create, sign] {
+            let mut stage = Stage::new(overview(None));
+            let _answers = stage.ask(What::Agree(question));
+            assert_eq!(stage.shows("The passkey is for all of"), is_said);
+            assert_eq!(stage.shows("whole.example"), is_said);
+        }
+    }
+}
+
+#[test]
 fn other_letters_look_different() {
     let picture = |name: &str| {
         let mut stage = Stage::new(overview(None));
         let _answers = stage.ask(What::Agree(Question::SignWithPasskey {
             page: shown("example.com"),
+            wider: None,
             user_name: Name::new(name),
         }));
         stage.pass(100);
