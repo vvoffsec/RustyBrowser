@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::ffi::CStr;
 use std::fmt::Debug;
-use std::ptr::NonNull;
+use std::ptr::{self, NonNull};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -28,13 +28,16 @@ use js::jsapi::{
     SetScriptPrivateReferenceHooks, Value,
 };
 use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
+use js::module_stencil::compile_module_to_stencil;
 use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
-    CompileJsonModule1, CompileModule1, CreateDefaultExportSyntheticModule,
-    DefineFunctionWithReserved, GetModuleRequestSpecifier, JS_ClearPendingException,
+    CompileJsonModule1, CreateDefaultExportSyntheticModule, DefineFunctionWithReserved,
+    GetModuleRequestSpecifier, InstantiateModuleStencil, JS_ClearPendingException,
     JS_DefineProperty4, JS_GetModulePrivate, JS_GetPendingException, JS_NewStringCopyN,
 };
-use js::rust::{Handle, HandleValue, ToString, transform_str_to_source_text};
+use js::rust::{
+    Handle, HandleValue, ToString, instantiate_options, transform_str_to_source_text,
+};
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::mime_classifier::MimeClassifier;
@@ -76,7 +79,10 @@ use crate::scripting::import_map::{ImportMap, ReferringScript};
 use crate::scripting::module_loading::{
     LoadState, host_load_imported_module, load_requested_modules,
 };
-use crate::scripting::script_execution::{ScriptOptions, fill_compile_options};
+use crate::scripting::script_execution::{
+    CompiledScript, ScriptKey, ScriptOptions, fill_compile_options, find_compiled_script,
+    keep_compiled_script,
+};
 use crate::tasks::task::NonSendTaskBox;
 use crate::unminify::{ScriptSource, unminify_js};
 
@@ -223,11 +229,28 @@ impl ModuleTree {
         if let Some(unminified_js_dir) = global.unminified_js_dir() {
             unminify_js(&mut module_source, unminified_js_dir);
         }
-        let mut source = transform_str_to_source_text(&module_source.source);
+
+        let key = if external {
+            ScriptKey::new(global, url, ScriptOptions::Module, introduction_type)
+        } else {
+            None
+        };
+        let kept = key
+            .as_ref()
+            .and_then(|key| find_compiled_script(key, &module_source.source));
 
         unsafe {
             // Step 7. Let result be ParseModule(source, settings's realm, script).
-            rooted!(&in(cx) let module_script = CompileModule1(cx, compile_options.ptr, &mut source));
+            let (stencil, instantiate) = kept.clone().unwrap_or_else(|| {
+                let compile = &*compile_options.ptr;
+                let stencil = compile_module_to_stencil(cx, compile, &module_source.source);
+                (Rc::new(stencil), instantiate_options(compile))
+            });
+            rooted!(&in(cx) let module_script = if stencil.is_null() {
+                ptr::null_mut()
+            } else {
+                InstantiateModuleStencil(cx, &instantiate, **stencil, ptr::null_mut())
+            });
 
             // Step 8. If result is a list of errors, then:
             if module_script.is_null() {
@@ -255,6 +278,17 @@ impl ModuleTree {
 
             // Step 9. Set script's record to result.
             module.set_record(module_script.handle());
+
+            if kept.is_none() &&
+                let Some(key) = key
+            {
+                keep_compiled_script(CompiledScript {
+                    key,
+                    source: Arc::new(module_source.source.into_owned()),
+                    stencil,
+                    options: instantiate,
+                });
+            }
         }
 
         // Step 10. Return script.

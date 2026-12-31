@@ -13619,6 +13619,77 @@ fn compiled_scripts_are_kept_apart() {
     assert_eq!(said, expected);
 }
 
+/// The second page gets the modules from memory. They must run as if they were new.
+#[test]
+#[ignore = "opens a browser window"]
+fn kept_modules_run_like_new_ones() {
+    let html = "Content-Type: text/html";
+    let script = "Content-Type: text/javascript";
+    let page = |end: &str| -> &'static str {
+        let page = r#"<head></head><script>SAY
+            const load = (src, type) => new Promise(done => {
+                const script = document.createElement("script");
+                Object.assign(script, { src, type, onload: done, onerror: () => done("refused") });
+                document.head.append(script);
+            });
+            const errors = [];
+            // Any module that waits is reported as undefined.
+            onerror = (message, address, line) => message.includes("undefined") || errors.push(line);
+            const finished = new Promise(done => self.finish = done);
+            onload = async () => {
+                await load("/main.js", "module");
+                const result = await finished;
+                await load("/broken.js", "module");
+                await load("/both.js", "");
+                await load("/both.js", "module");
+                await say([result, errors, both].join());
+                const start = performance.now();
+                await import("/large.js");
+                const time = performance.now() - start;"#;
+        Box::leak(format!("{page}{end}}};</script>").into_boxed_str())
+    };
+    let large = format!(
+        "if (self.never) {{ {} }}",
+        "self.x = self.x * 3 + 1; ".repeat(300_000)
+    );
+    let both = format!(
+        "(self.both ??= []).push(typeof this);/*{}*/",
+        "long".repeat(5000)
+    );
+    let pages = Box::leak(Box::new([
+        (
+            "/",
+            html,
+            page(r#"sessionStorage.time = time; location = "/next";"#),
+        ),
+        (
+            "/next",
+            html,
+            page(r#"await say(`kept-${sessionStorage.time > 2 * time}`); say("end");"#),
+        ),
+        (
+            "/main.js",
+            script,
+            r#"import add, { count } from "./part.js";
+            const before = count;
+            add();
+            const late = await new Promise(done => setTimeout(done, 20, "late"));
+            const address = new URL(import.meta.url).pathname;
+            finish([before, count, late, address, import.meta.resolve("./x").endsWith("/x")]);"#,
+        ),
+        (
+            "/part.js",
+            script,
+            "export let count = 0; export default () => { count++; };",
+        ),
+        ("/broken.js", script, "self.never = true;\nlet = = 1;"),
+        ("/both.js", script, Box::leak(both.into_boxed_str())),
+        ("/large.js", script, Box::leak(large.into_boxed_str())),
+    ]));
+    let ran = "0,1,late,/main.js,true,2,object,undefined";
+    assert_eq!(say_in_order("kept-modules", pages), [ran, ran, "kept-true"]);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {

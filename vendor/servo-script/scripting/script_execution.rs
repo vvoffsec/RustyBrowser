@@ -15,8 +15,8 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
 use js::gc::Handle;
 use js::jsapi::{
-    ExceptionStackBehavior, HadFrontendErrors, Heap, InstantiationStorage, JSObject, JSScript,
-    ModuleErrorBehaviour, SetScriptPrivate,
+    ExceptionStackBehavior, HadFrontendErrors, Heap, InstantiateOptions, InstantiationStorage,
+    JSObject, JSScript, ModuleErrorBehaviour, SetScriptPrivate,
 };
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
@@ -27,7 +27,7 @@ use js::rust::wrappers2::{
     ThrowOnModuleEvaluationFailure,
 };
 use js::rust::{
-    CompileOptionsWrapper, HandleValue, MutableHandleValue, OwningCompileOptionsWrapper, Stencil,
+    CompileOptionsWrapper, HandleValue, MutableHandleValue, Stencil, instantiate_options,
     transform_str_to_source_text,
 };
 use net_traits::pub_domains::Site;
@@ -60,6 +60,8 @@ bitflags! {
         const ReturnsAValue = 1 << 1;
         /// Whether or not this script was external.
         const External = 1 << 2;
+        /// Whether or not this script is a module.
+        const Module = 1 << 3;
     }
 }
 
@@ -71,6 +73,7 @@ pub(crate) struct ScriptKey {
     origin: ImmutableOrigin,
     url: ServoUrl,
     options: ScriptOptions,
+    introduction_type: Option<&'static CStr>,
 }
 
 impl ScriptKey {
@@ -78,48 +81,75 @@ impl ScriptKey {
         global: &GlobalScope,
         url: &ServoUrl,
         options: ScriptOptions,
+        introduction_type: Option<&'static CStr>,
     ) -> Option<Self> {
+        // These addresses are new each time, or as long as the script.
+        if matches!(url.scheme(), "blob" | "data") {
+            return None;
+        }
         let document = global.downcast::<Window>()?.Document();
         Some(Self {
             top_level_site: document.determine_the_network_partition_key()?,
             origin: document.origin().immutable().clone(),
             url: url.clone(),
             options,
+            introduction_type,
         })
     }
 }
 
 /// A script as it was compiled, before it ran anywhere.
-struct CompiledScript {
-    key: ScriptKey,
-    source: Arc<String>,
-    stencil: Stencil,
-    compile_options: OwningCompileOptionsWrapper,
+pub(crate) struct CompiledScript {
+    pub(crate) key: ScriptKey,
+    pub(crate) source: Arc<String>,
+    pub(crate) stencil: Rc<Stencil>,
+    pub(crate) options: InstantiateOptions,
 }
 
-/// In bytes of their text, for all pages of a thread.
+impl CompiledScript {
+    /// In bytes of text. Short scripts need some memory too.
+    fn size(&self) -> usize {
+        self.source.len() + self.key.url.as_str().len() + 1024
+    }
+}
+
+/// For all pages of a thread.
 const LARGEST_COMPILED_SCRIPTS: usize = 32 * 1024 * 1024;
 
 thread_local! {
-    /// External scripts for the next time that they load, with the newest at the end. They have
+    /// External scripts for the next time that they load, with the last used at the end. They have
     /// passed all checks again by then.
-    static COMPILED_SCRIPTS: RefCell<VecDeque<Rc<CompiledScript>>> = const { RefCell::new(VecDeque::new()) };
+    static COMPILED_SCRIPTS: RefCell<VecDeque<CompiledScript>> = const { RefCell::new(VecDeque::new()) };
 }
 
 pub(crate) fn forget_compiled_scripts() {
     COMPILED_SCRIPTS.take();
 }
 
-fn keep_compiled_script(script: CompiledScript) {
+/// The script if it was compiled before. Its text must be exactly the same.
+pub(crate) fn find_compiled_script(
+    key: &ScriptKey,
+    source: &str,
+) -> Option<(Rc<Stencil>, InstantiateOptions)> {
+    COMPILED_SCRIPTS.with_borrow_mut(|scripts| {
+        let place = scripts
+            .iter()
+            .position(|kept| kept.key == *key && *kept.source == source)?;
+        let script = scripts.remove(place)?;
+        let found = (script.stencil.clone(), script.options);
+        scripts.push_back(script);
+        Some(found)
+    })
+}
+
+pub(crate) fn keep_compiled_script(script: CompiledScript) {
     COMPILED_SCRIPTS.with_borrow_mut(|scripts| {
         // A server can have a new version at the same address.
         scripts.retain(|kept| kept.key != script.key);
-        scripts.push_back(Rc::new(script));
-        let mut size: usize = scripts.iter().map(|script| script.source.len()).sum();
+        scripts.push_back(script);
+        let mut size: usize = scripts.iter().map(CompiledScript::size).sum();
         while size > LARGEST_COMPILED_SCRIPTS {
-            size -= scripts
-                .pop_front()
-                .map_or(size, |script| script.source.len());
+            size -= scripts.pop_front().map_or(size, |script| script.size());
         }
     });
 }
@@ -158,17 +188,13 @@ impl ClassicScript {
         self.error_to_rethrow.is_some()
     }
 
-    /// The script if it was compiled before. Its text must be exactly the same.
     pub(crate) fn from_compiled(
         cx: &mut JSContext,
         key: &ScriptKey,
         source: &str,
         fetch_options: &ScriptFetchOptions,
     ) -> Option<RootedTraceableBox<ClassicScript>> {
-        let compiled = COMPILED_SCRIPTS.with_borrow(|scripts| {
-            let is_same = |kept: &&Rc<CompiledScript>| kept.key == *key && *kept.source == source;
-            scripts.iter().find(is_same).cloned()
-        })?;
+        let (stencil, options) = find_compiled_script(key, source)?;
         let mut script = RootedTraceableBox::new(ClassicScript {
             record: None,
             error_to_rethrow: None,
@@ -176,8 +202,8 @@ impl ClassicScript {
         });
         script.instantiate(
             cx,
-            &compiled.stencil,
-            &compiled.compile_options,
+            &stencil,
+            &options,
             ptr::null_mut(),
             key.url.clone(),
             fetch_options.clone(),
@@ -190,19 +216,30 @@ impl ClassicScript {
         &mut self,
         cx: &mut JSContext,
         stencil: &Stencil,
-        compile_options: &OwningCompileOptionsWrapper,
+        options: &InstantiateOptions,
         storage: *mut InstantiationStorage,
         url: ServoUrl,
         fetch_options: ScriptFetchOptions,
     ) {
-        let instantiate_options = compile_options.into();
         rooted!(&in(cx) let script = unsafe {
-            InstantiateGlobalStencil(cx, &instantiate_options, **stencil, storage)
+            InstantiateGlobalStencil(cx, options, **stencil, storage)
         });
+        if script.is_null() {
+            return self.take_pending_error(cx);
+        }
         maybe_associate_with_script(cx, script.handle(), url, fetch_options);
 
         self.record = Some(Heap::default());
         self.record.as_ref().unwrap().set(script.get());
+    }
+
+    fn take_pending_error(&mut self, cx: &mut JSContext) {
+        let error = RethrowError::from_pending_exception(cx);
+        self.error_to_rethrow = Some(Heap::default());
+        self.error_to_rethrow
+            .as_ref()
+            .unwrap()
+            .set(error.handle().get());
     }
 
     #[expect(unsafe_code)]
@@ -231,10 +268,11 @@ impl ClassicScript {
         match stencil {
             Some(stencil) => {
                 debug_assert!(!stencil.is_null());
+                let options = instantiate_options(compile_options.read_only());
                 classic_script.instantiate(
                     cx,
                     &stencil,
-                    &compile_options,
+                    &options,
                     storage.as_mut_ptr(),
                     url,
                     fetch_options,
@@ -243,8 +281,8 @@ impl ClassicScript {
                     keep_compiled_script(CompiledScript {
                         key,
                         source,
-                        stencil,
-                        compile_options,
+                        stencil: Rc::new(stencil),
+                        options,
                     });
                 }
             },
@@ -254,14 +292,7 @@ impl ClassicScript {
                 let options = compile_options.read_only();
                 unsafe { ConvertFrontendErrorsToRuntimeErrors(cx, *fc, options) };
 
-                let error = RethrowError::from_pending_exception(cx);
-
-                classic_script.error_to_rethrow = Some(Heap::default());
-                classic_script
-                    .error_to_rethrow
-                    .as_ref()
-                    .unwrap()
-                    .set(error.handle().get());
+                classic_script.take_pending_error(cx);
             },
         }
 

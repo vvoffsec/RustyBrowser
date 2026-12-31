@@ -552,16 +552,13 @@ impl Drop for OwningCompileOptionsWrapper {
     }
 }
 
-impl From<&OwningCompileOptionsWrapper> for InstantiateOptions {
-    fn from(value: &OwningCompileOptionsWrapper) -> Self {
-        let options = value.read_only();
-        InstantiateOptions {
-            skipFilenameValidation: options._base.skipFilenameValidation_,
-            hideScriptFromDebugger: options._base.hideScriptFromDebugger_,
-            deferDebugMetadata: options._base.deferDebugMetadata_,
-            eagerDelazificationStrategy_: options._base.eagerDelazificationStrategy_,
-            eagerBaselineStrategy_: options._base.eagerBaselineStrategy_,
-        }
+pub fn instantiate_options(options: &ReadOnlyCompileOptions) -> InstantiateOptions {
+    InstantiateOptions {
+        skipFilenameValidation: options._base.skipFilenameValidation_,
+        hideScriptFromDebugger: options._base.hideScriptFromDebugger_,
+        deferDebugMetadata: options._base.deferDebugMetadata_,
+        eagerDelazificationStrategy_: options._base.eagerDelazificationStrategy_,
+        eagerBaselineStrategy_: options._base.eagerBaselineStrategy_,
     }
 }
 

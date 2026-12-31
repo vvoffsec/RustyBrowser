@@ -3723,7 +3723,6 @@ dependencies = [
 name = "mozjs"
 version = "0.28.0"
 dependencies = [
- "bindgen",
  "cc",
  "encoding_rs",
  "libc",

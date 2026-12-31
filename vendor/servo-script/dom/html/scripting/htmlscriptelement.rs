@@ -428,7 +428,12 @@ impl FetchResponseListener for ClassicContext {
         let is_long =
             source_text.len() >= COMPILE_BESIDE_FROM && global.unminified_js_dir().is_none();
         let key = if is_long {
-            ScriptKey::new(&global, &final_url, script_options)
+            ScriptKey::new(
+                &global,
+                &final_url,
+                script_options,
+                Some(IntroductionType::SRC_SCRIPT),
+            )
         } else {
             None
         };
