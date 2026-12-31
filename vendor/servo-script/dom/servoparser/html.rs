@@ -12,7 +12,7 @@ use html5ever::serialize::TraversalScope::IncludeNode;
 use html5ever::serialize::{AttrRef, Serialize, Serializer, TraversalScope};
 use html5ever::tokenizer::{Tokenizer as HtmlTokenizer, TokenizerOpts};
 use html5ever::tree_builder::{QuirksMode as HTML5EverQuirksMode, TreeBuilder, TreeBuilderOpts};
-use html5ever::{QualName, local_name, ns};
+use html5ever::{Namespace, QualName, local_name, ns};
 use markup5ever::TokenizerResult;
 use script_bindings::script_runtime::temp_cx;
 use script_bindings::trace::CustomTraceable;
@@ -129,7 +129,11 @@ impl Tokenizer {
 }
 
 /// <https://html.spec.whatwg.org/multipage/#html-fragment-serialisation-algorithm>
-fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Result<()> {
+fn start_element<S: Serializer>(
+    element: &Element,
+    serializer: &mut S,
+    for_xml: bool,
+) -> io::Result<()> {
     let name = QualName::new(
         None,
         element.namespace().clone(),
@@ -148,8 +152,26 @@ fn start_element<S: Serializer>(element: &Element, serializer: &mut S) -> io::Re
         attributes.push((qualified_name, AttrValue::String(is_value.to_string())));
     }
 
+    // No XML parser takes an element with the same attribute twice. The writer for XML adds the
+    // namespace of the element itself, and leaves the prefix of names like `xlink:href` out.
+    // An `xmlns` that a script set has no namespace.
+    let attrs = element.attrs().borrow();
+    let is_written_twice = |namespace: &Namespace, name: &LocalName| {
+        if *name == local_name!("xmlns") {
+            *element.namespace() != ns!()
+        } else {
+            *namespace != ns!() &&
+                attrs
+                    .iter()
+                    .any(|other| *other.namespace() == ns!() && other.local_name() == name)
+        }
+    };
+
     // Collect all the "normal" attributes
-    attributes.extend(element.attrs().borrow().iter().map(|attr| {
+    let normal = attrs
+        .iter()
+        .filter(|attr| !for_xml || !is_written_twice(attr.namespace(), attr.local_name()));
+    attributes.extend(normal.map(|attr| {
         let qname = QualName::new(None, attr.namespace().clone(), attr.local_name().clone());
         let value = attr.value().clone();
         (qname, value)
@@ -285,6 +307,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     traversal_scope: TraversalScope,
     serialize_shadow_roots: bool,
     shadow_roots: Vec<DomRoot<ShadowRoot>>,
+    for_xml: bool,
 ) -> io::Result<()> {
     let iter = SerializationIterator::new(
         cx,
@@ -297,7 +320,7 @@ pub(crate) fn serialize_html_fragment<S: Serializer>(
     for cmd in iter {
         match cmd {
             SerializationCommand::OpenElement(n) => {
-                start_element(&n, serializer)?;
+                start_element(&n, serializer, for_xml)?;
             },
             SerializationCommand::CloseElement(name) => {
                 serializer.end_elem(name)?;
@@ -386,6 +409,14 @@ impl Serialize for HtmlSerialize<'_> {
         // TODO: https://github.com/servo/servo/issues/42839
         let mut cx = unsafe { temp_cx() };
         let cx = &mut cx;
-        serialize_html_fragment(cx, self.node, serializer, traversal_scope, false, vec![])
+        serialize_html_fragment(
+            cx,
+            self.node,
+            serializer,
+            traversal_scope,
+            false,
+            vec![],
+            true,
+        )
     }
 }

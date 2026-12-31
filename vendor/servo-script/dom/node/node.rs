@@ -3703,6 +3703,7 @@ impl Node {
             traversal_scope,
             serialize_shadow_roots,
             shadow_roots,
+            false,
         )
         .expect("Serializing node failed");
 

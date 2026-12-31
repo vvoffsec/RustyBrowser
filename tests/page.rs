@@ -5411,6 +5411,45 @@ fn a_page_goes_on_after_it_logged_what_cannot_be_shown() {
     assert_eq!(said, ["circle", "nameless", "getter", "keys", "source"]);
 }
 
+/// Drawings in a page are written as XML first, and drawn from that.
+#[test]
+#[ignore = "opens a browser window"]
+fn drawings_in_a_page_become_valid_xml() {
+    let said = say_in_order(
+        "drawings",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r##"<body><script>SAY
+            const own = `xmlns="http://www.w3.org/2000/svg"`;
+            const xlink = `xmlns:xlink="http://www.w3.org/1999/xlink"`;
+            const drawings = {
+                own: `<svg ${own} width="7" height="7"><path/></svg>`,
+                xlink: `<svg ${own} ${xlink} width="7" height="7"><use xlink:href="#a"/></svg>`,
+                nested: `<svg ${own} width="7" height="7"><svg ${own}><g ${own}/></svg></svg>`,
+                both: `<svg width="7" height="7"><use href="#a" xlink:href="#a"/></svg>`,
+                languages: `<svg lang="en" xml:lang="en" width="7" height="7"></svg>`,
+            };
+            onload = async () => {
+                for (const [name, drawing] of Object.entries(drawings)) {
+                    document.body.innerHTML = drawing;
+                    document.body.firstChild.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+                    const xml = new XMLSerializer().serializeToString(document.body.firstChild);
+                    const image = new Image();
+                    const loaded = new Promise(done => image.onload = image.onerror = done);
+                    image.src = "data:image/svg+xml," + encodeURIComponent(xml);
+                    await loaded;
+                    await say(`${name}-${image.naturalWidth}`);
+                }
+                say("end");
+            };
+            </script>"##,
+        )],
+    );
+    let expected = ["own-7", "xlink-7", "nested-7", "both-7", "languages-7"];
+    assert_eq!(said, expected);
+}
+
 /// <https://webidl.spec.whatwg.org/#interface-prototype-object>
 #[test]
 #[ignore = "opens a browser window"]
