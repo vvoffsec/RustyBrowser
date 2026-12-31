@@ -419,6 +419,8 @@ pub struct Remote {
     is_complete: bool,
     /// The time of the last picture that came out.
     shown: Time,
+    /// A new decoder starts further back, and all pictures up to this time have come out before.
+    came_out: Time,
     is_gone: bool,
 }
 
@@ -443,6 +445,7 @@ impl Remote {
             kept_size: 0,
             is_complete: true,
             shown: Time::MIN,
+            came_out: Time::MIN,
             is_gone: false,
         })
     }
@@ -489,7 +492,7 @@ impl Remote {
         if let Some(open) = &mut *link
             && let Some(answer) = open.ask(last)
         {
-            return self.show(answer, show, Time::MIN);
+            return self.show(answer, show);
         }
         // It wasn't used for a while, or its process has ended.
         *link = None;
@@ -505,7 +508,7 @@ impl Remote {
                 return Err(Broken);
             }
         };
-        let shown = self.shown;
+        self.came_out = self.shown;
         let mut result = Ok(());
         for command in std::mem::take(&mut self.kept) {
             let answer = new.ask(command.clone());
@@ -516,23 +519,28 @@ impl Remote {
                 self.is_complete = false;
                 return Err(Broken);
             };
-            result = self.show(answer, show, shown);
+            result = self.show(answer, show);
         }
         if let Some(command) = then
             && let Some(answer) = new.ask(command)
         {
-            result = self.show(answer, show, shown);
+            result = self.show(answer, show);
         }
         *link = Some(new);
         result
     }
 
     /// Leaves out what was shown before.
-    fn show(&mut self, answer: Answer, show: &mut dyn Show, after: Time) -> Result<(), Broken> {
+    fn show(&mut self, answer: Answer, show: &mut dyn Show) -> Result<(), Broken> {
         let Answer::Pictures(frames) = answer else {
             return Err(Broken);
         };
-        for frame in frames.into_iter().filter(|frame| frame.time > after) {
+        for frame in frames {
+            if frame.time <= self.came_out {
+                continue;
+            }
+            // They come out in their order, so the others are new.
+            self.came_out = Time::MIN;
             self.shown = frame.time;
             if show.wants(frame.time) {
                 let (width, height) = (frame.width, frame.height);
@@ -580,6 +588,7 @@ impl pictures::Decoder for Remote {
         self.forget();
         self.is_complete = true;
         self.shown = Time::MIN;
+        self.came_out = Time::MIN;
         Remote::reset(self);
     }
 
@@ -591,6 +600,57 @@ impl pictures::Decoder for Remote {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demux::Codec;
+    use crate::pictures::Picture;
+    use crate::system::Colors;
+
+    struct Times(Vec<Time>);
+
+    impl Show for Times {
+        fn wants(&mut self, time: Time) -> bool {
+            self.0.push(time);
+            false
+        }
+
+        fn show(&mut self, _: Picture) {}
+    }
+
+    /// A new decoder may give them out later than the one before did.
+    #[test]
+    fn a_new_decoder_repeats_no_pictures() {
+        let mut remote = Remote {
+            track: Track {
+                id: 1,
+                codec: Codec::H264,
+                setup: vec![],
+                width: 2,
+                height: 2,
+                rate: 0,
+                channels: 0,
+            },
+            link: SharedLink::default(),
+            kept: vec![],
+            kept_size: 0,
+            is_complete: true,
+            shown: 3,
+            came_out: 3,
+            is_gone: false,
+        };
+        let mut seen = Times(vec![]);
+        for times in [&[1, 2][..], &[], &[3, 4], &[5]] {
+            let frame = |&time: &Time| SharedFrame {
+                time,
+                width: 2,
+                height: 2,
+                planes: IpcSharedMemory::from_bytes(&[]),
+                colors: Colors::Unknown,
+                is_full_range: false,
+            };
+            let answer = Answer::Pictures(times.iter().map(frame).collect());
+            assert!(remote.show(answer, &mut seen).is_ok());
+        }
+        assert_eq!(seen.0, [4, 5]);
+    }
 
     #[test]
     fn a_process_cannot_be_idle_at_once() {
