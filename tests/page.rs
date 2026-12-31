@@ -8220,6 +8220,63 @@ fn a_calendar_fills_in_a_date() {
     });
 }
 
+/// The frame covers what looks like its own button with a field, and leaves the keyboard where it is.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_calendar_of_a_frame_is_not_at_the_field_of_the_page() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>html { background: black } input, iframe { position: absolute; top: 0; border: 0 }
+            input { left: 0; width: 200px; height: 50px } iframe { left: 500px; height: 200px }</style>
+            <input type="date"><iframe src="FAR/frame"></iframe><script>SAY
+            const field = document.querySelector("input");
+            setInterval(() => {
+                document.title = `has focus: ${document.activeElement === field} ${field.value}`;
+            }, 20);
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<style>* { margin: 0; background: black }
+            input { width: 100vw; height: 100vh; opacity: 0 }</style>
+            <input type="date" value="2026-12-30"><script>
+            onmousedown = event => event.preventDefault();</script>"#,
+        ),
+    ];
+    say_and_look("frame-date", pages, |browser| {
+        wait_for_color(browser, [0; 3]);
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let is_black = |x: i16, y: i16| {
+            let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, x, y, 1, 1, !0);
+            pixel.unwrap().reply().unwrap().data[..3] == [0; 3]
+        };
+        let wait_for_calendar = |x, y| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while is_black(x, y) {
+                assert!(Instant::now() < end, "there is no calendar");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let below_field = (150, 84 + 120);
+        click(browser, 100, 84 + 25);
+        wait_for_calendar(below_field.0, below_field.1);
+        std::thread::sleep(Duration::from_millis(700));
+        type_keys(browser, &[9]);
+        std::thread::sleep(Duration::from_millis(700));
+        assert!(is_black(below_field.0, below_field.1));
+        click(browser, 650, 84 + 100);
+        wait_for_calendar(650, 84 + 160);
+        assert!(is_black(below_field.0, below_field.1));
+        let title = title_of_window(&display, root, browser.0.id()).unwrap();
+        assert!(title.contains("has focus: true"), "{title}");
+    });
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]

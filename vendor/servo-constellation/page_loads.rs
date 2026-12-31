@@ -25,7 +25,7 @@ use net_traits::request::{InsecureRequestsPolicy, Referrer};
 use net_traits::response::ResponseInit;
 use servo_base::id::PipelineId;
 use servo_constellation_traits::{LoadData, LoadOrigin};
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::gate::has_simple_type;
 use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name};
@@ -312,6 +312,12 @@ pub(crate) fn may_have_address(page: &ServoUrl, address: &ServoUrl) -> bool {
             "file" => page.path() == address.path(),
             _ => page.is_equal_excluding_fragments(address),
         }
+}
+
+/// Whether an address doesn't claim another host, port or scheme than those of this origin.
+pub(crate) fn is_from(origin: &ImmutableOrigin, address: &ServoUrl) -> bool {
+    let claimed = address.origin();
+    !claimed.is_tuple() || claimed == *origin
 }
 
 /// Changes a load as the answer of the server asks, like the network code does:

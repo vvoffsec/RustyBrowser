@@ -57,7 +57,9 @@ use crate::given_loads::GivenLoads;
 use crate::icons;
 use crate::logins::{self, Field, Sent};
 use crate::passkeys;
-use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rules_ask_for};
+use crate::page_loads::{
+    add_rules_around, check_load, clean_load, is_from, keep_what_rules_ask_for,
+};
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
 use crate::posted_data;
@@ -831,6 +833,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let ensure = |allowed: bool, reason| allowed.then_some(()).ok_or(reason);
         const OTHER_PAGE: &str = "it's about a page in another process";
         const OTHER_SITE: &str = "it's about another site";
+        const OTHER_ORIGIN: &str = "it's an address that the page didn't come from";
         const OTHER_TAB: &str = "it's about a page in a tab that it has nothing to do with";
         const NOT_USED: &str = "this is turned off";
         const NO_SIZE: &str = "a frame can't have this size";
@@ -1052,12 +1055,14 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
 
             // The address bar shows these.
             ScriptToConstellationMessage::SetFinalUrl(url) => {
-                ensure(site.may_show(url), OTHER_SITE)
+                ensure(site.may_show(url), OTHER_SITE)?;
+                ensure(page.is_none_or(|page| may_be_at(page, url)), OTHER_ORIGIN)
             },
             ScriptToConstellationMessage::PushHistoryState(_, url)
             | ScriptToConstellationMessage::ReplaceHistoryState(_, url)
             | ScriptToConstellationMessage::NavigatedToFragment(url, _) => {
                 ensure(site.may_show(url), OTHER_SITE)?;
+                ensure(page.is_none_or(|page| may_be_at(page, url)), OTHER_ORIGIN)?;
                 // A page that was loaded from a longer address can keep that.
                 ensure(
                     url.as_str().len() <= LONGEST_HISTORY_ADDRESS
@@ -1260,13 +1265,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             return;
         };
         let (tab, process) = (pipeline.webview_id, pipeline.event_loop.id());
-        if !self.person_input.take_press(process, Instant::now()) {
+        let Some(press) = (self.person_input).take_press_and_place(process, Instant::now()) else {
             return;
-        }
+        };
         if let Some(asker) = questions::shown_page(tab) {
             dates::ASKED.put(dates::Asked {
                 tab,
+                page,
                 asker,
+                press,
                 request,
                 answer: dates::Reply(answer),
             });
@@ -1592,15 +1599,30 @@ fn process(event_loop: &EventLoop) -> Process {
     }
 }
 
-/// The address of a page only says its origin if it has one there.
+/// Doesn't depend on anything that the page says.
 fn origin_of_page(page: &Pipeline) -> ImmutableOrigin {
+    if is_page_sandboxed(page) {
+        ImmutableOrigin::new_opaque()
+    } else {
+        origin_of_source(page)
+    }
+}
+
+/// The origin of where the page came from, as if it weren't in a sandbox.
+fn origin_of_source(page: &Pipeline) -> ImmutableOrigin {
     match &page.load_data.load_origin {
-        _ if is_page_sandboxed(page) => ImmutableOrigin::new_opaque(),
         LoadOrigin::Script(origin) if is_blank_or_srcdoc(&page.load_data.url) => {
             origin.immutable().clone()
         },
-        _ => page.url.origin(),
+        _ => (page.event_loop.given_loads().origin(page.id))
+            .unwrap_or_else(|| page.load_data.url.origin()),
     }
+}
+
+/// Whether a page can have this address, now or in the history. The browser says so in the address
+/// bar, and tells it to whoever the person signs in to.
+fn may_be_at(page: &Pipeline, address: &ServoUrl) -> bool {
+    is_from(&origin_of_source(page), address)
 }
 
 /// Whether a load is the empty page that every frame starts with.

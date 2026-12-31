@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use embedder_traits::{
     AllowOrDeny, ClipboardAction, ContextMenuAction, EmbedderControlId, EmbedderControlRequest,
     EmbedderMsg, GeolocationError, InputEvent, InputEventAndId, InputEventId, MouseButton,
-    MouseButtonAction, SimpleDialogRequest, TouchEventType,
+    MouseButtonAction, SimpleDialogRequest, TouchEventType, WebViewPoint,
 };
 use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use servo_base::id::{PipelineId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
+use webrender_api::units::DevicePoint;
 
 use crate::questions::{self, Print};
 
@@ -71,8 +72,9 @@ pub(crate) struct PersonInput {
     copies: HashMap<ScriptEventLoopId, Instant>,
     /// Each time that the person pressed the keys for pasting, until the page has pasted.
     pastes: Vec<(ScriptEventLoopId, Instant)>,
-    /// When the person last pressed a key or button, if nothing was opened because of it yet.
-    presses: HashMap<ScriptEventLoopId, Instant>,
+    /// When the person last pressed a key or button, if nothing was opened because of it yet, and
+    /// where in the tab that was.
+    presses: HashMap<ScriptEventLoopId, (Instant, Option<DevicePoint>)>,
     /// The same, for the button that opens the menu of what is under the mouse.
     menu_presses: HashMap<ScriptEventLoopId, Instant>,
     /// Processes where the person pressed something since they last showed a dialog.
@@ -94,7 +96,7 @@ impl PersonInput {
             self.chose(to, now);
         }
         if is_press(&event.event) {
-            self.presses.insert(to, now);
+            self.presses.insert(to, (now, place_of(&event.event)));
             self.may_ask.insert(to);
         }
         if opens_menu(&event.event) {
@@ -157,8 +159,17 @@ impl PersonInput {
     /// Each press is good for opening one thing over the page or beside it: a list, a window for
     /// files, the whole screen or another tab.
     pub(crate) fn take_press(&mut self, process: ScriptEventLoopId, now: Instant) -> bool {
-        let press = self.presses.remove(&process);
-        press.is_some_and(|pressed| is_active(pressed, now))
+        self.take_press_and_place(process, now).is_some()
+    }
+
+    /// The same. Returns where it was, or nothing in there if it was a key.
+    pub(crate) fn take_press_and_place(
+        &mut self,
+        process: ScriptEventLoopId,
+        now: Instant,
+    ) -> Option<Option<DevicePoint>> {
+        let (pressed, place) = self.presses.remove(&process)?;
+        is_active(pressed, now).then_some(place)
     }
 
     fn take_menu_press(&mut self, process: ScriptEventLoopId, now: Instant) -> bool {
@@ -250,6 +261,19 @@ fn is_press(event: &InputEvent) -> bool {
                 && !event.event.repeat
         }
         _ => is_choice(event),
+    }
+}
+
+fn place_of(event: &InputEvent) -> Option<DevicePoint> {
+    let point = match event {
+        InputEvent::MouseButton(event) => event.point,
+        InputEvent::Touch(event) => event.point,
+        _ => return None,
+    };
+    match point {
+        WebViewPoint::Device(point) => Some(point),
+        // The window never sends these.
+        WebViewPoint::Page(_) => None,
     }
 }
 
@@ -504,7 +528,7 @@ mod tests {
     use embedder_traits::{
         AlertResponse, ContextMenuRequest, Cursor, InputEventOutcome, KeyboardEvent, LoadStatus,
         MouseButtonEvent, PermissionFeature, PipelineRect, RgbColor, TooltipRequest, TouchEvent,
-        TouchId, TouchPointerType, WebViewPoint,
+        TouchId, TouchPointerType,
     };
     use euclid::Rect;
     use keyboard_types::{Code, Location};

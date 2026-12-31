@@ -1914,15 +1914,26 @@ impl Browser {
         let field = self.field.borrow();
         let field = field
             .as_ref()
+            .filter(|field| field.id.pipeline_id == asked.page)
             .filter(|field| questions::is_shown(asked.tab, &field.asker));
-        let beside = match field {
-            Some(field) => asks::in_window(field.place, self.bar_height(), scale),
-            None => {
-                let pointer = self.pointer.get();
-                let pointer = egui::pos2(pointer.x, pointer.y) / scale;
-                egui::Rect::from_min_max(pointer, pointer)
-            }
+        let at_point = |x: f32, y: f32| {
+            let point = egui::pos2(x, y) / scale;
+            egui::Rect::from_min_max(point, point)
         };
+        let press = asked.press;
+        let at_press = press.map(|it| at_point(it.x, it.y + self.bar_height() as f32));
+        let at_field = field.map(|field| asks::in_window(field.place, self.bar_height(), scale));
+        let beside = if asked.is_in_frame() {
+            // Its field can be much larger than what can be seen of it, or not be there at all. The
+            // calendar mustn't look as if it belonged to a field of the page around it.
+            at_press.or(at_field)
+        } else {
+            let pointer = self.pointer.get();
+            at_field
+                .or(at_press)
+                .or(Some(at_point(pointer.x, pointer.y)))
+        };
+        let Some(beside) = beside else { return };
         let id = field.map(|field| field.id);
         self.ask(Ask::date(self.next_ask(), page, id, asked, beside));
     }

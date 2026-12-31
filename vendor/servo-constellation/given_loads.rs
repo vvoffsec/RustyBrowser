@@ -42,6 +42,8 @@ struct Loads {
     encrypted: HashMap<PipelineId, Answered>,
     /// The pages that couldn't be loaded, so that the browser shows an error in their place.
     failed: HashSet<PipelineId>,
+    /// Where the answers for the pages came from. A page can't change that.
+    origins: HashMap<PipelineId, ImmutableOrigin>,
 }
 
 struct GivenLoad {
@@ -111,6 +113,7 @@ impl GivenLoads {
         loads.sandboxes.remove(&page);
         loads.encrypted.remove(&page);
         loads.failed.remove(&page);
+        loads.origins.remove(&page);
     }
 
     pub(crate) fn fail(&self, page: PipelineId) {
@@ -122,6 +125,14 @@ impl GivenLoads {
     pub(crate) fn has_failed(&self, page: PipelineId) -> bool {
         let loads = self.loads();
         loads.failed.contains(&page) || loads.running.contains_key(&page)
+    }
+
+    /// The origin of the address that this page really came from, or still comes from. Nothing if it
+    /// needed no load.
+    pub(crate) fn origin(&self, page: PipelineId) -> Option<ImmutableOrigin> {
+        let loads = self.loads();
+        let answered = loads.origins.get(&page).cloned();
+        answered.or_else(|| Some(loads.running.get(&page)?.load_data.url.origin()))
     }
 
     /// Whether this page has an origin of its own because of the server's answer.
@@ -203,6 +214,9 @@ impl GivenLoads {
                     url: load_data.url,
                 });
             }
+            // The network can have changed it to https here too.
+            let address = shown.map_or(&load_data.url, |answer| &answer.final_url);
+            loads.origins.insert(page, address.origin());
             if !sandbox.is_empty() {
                 loads.sandboxes.insert(page, sandbox);
             }
@@ -398,6 +412,7 @@ mod tests {
 
     use super::*;
     use crate::connections::Connection;
+    use crate::page_loads::is_from;
 
     const RULES: HeaderName = CONTENT_SECURITY_POLICY;
 
@@ -540,6 +555,8 @@ mod tests {
         let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
         assert!(loads.answered(TEST_PIPELINE_ID, &answer).is_none());
         assert!(loads.has_failed(TEST_PIPELINE_ID));
+        let origin = loads.origin(TEST_PIPELINE_ID).unwrap();
+        assert_eq!(origin.ascii_serialization(), "https://a.example");
         loads.forget(TEST_PIPELINE_ID);
         assert!(!loads.has_failed(TEST_PIPELINE_ID));
     }
@@ -592,6 +609,36 @@ mod tests {
         let load = &loads.running[&TEST_PIPELINE_ID];
         for left in load.addresses.iter().chain([&load.load_data.url]) {
             assert_eq!(left.as_str(), "https://a.example/");
+        }
+    }
+
+    #[test]
+    fn a_page_cannot_change_where_it_came_from() {
+        let loads = GivenLoads::default();
+        let address = ServoUrl::parse("http://a.example").unwrap();
+        let load_data = LoadData::new_for_new_unrelated_webview(address);
+        assert!(loads.origin(TEST_PIPELINE_ID).is_none());
+        loads.give(TEST_PIPELINE_ID, &load_data);
+        let may_be_at = |address: &str| {
+            let origin = loads.origin(TEST_PIPELINE_ID).unwrap();
+            is_from(&origin, &ServoUrl::parse(address).unwrap())
+        };
+        assert!(may_be_at("http://a.example/#a") && !may_be_at("https://a.example"));
+        // The network has changed it to https.
+        let answer = Metadata::default(ServoUrl::parse("https://a.example/a").unwrap());
+        let answer = Ok(FetchMetadata::Unfiltered(answer));
+        let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
+        assert!(loads.answered(TEST_PIPELINE_ID, &answer).is_none());
+        for own in ["https://a.example/b?c#d", "about:blank", "data:,"] {
+            assert!(may_be_at(own), "{own}");
+        }
+        for other in [
+            "http://a.example/a",
+            "https://a.example:8443/a",
+            "https://www.a.example/a",
+            "blob:https://www.a.example/1",
+        ] {
+            assert!(!may_be_at(other), "{other}");
         }
     }
 
