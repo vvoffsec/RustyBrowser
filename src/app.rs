@@ -23,7 +23,7 @@ use servo::{
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
+use winit::event::{ElementState, Ime, KeyEvent, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -150,6 +150,8 @@ const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
+/// How long the mouse has to be over something before its tooltip comes.
+const HOVER: Duration = Duration::from_millis(600);
 
 /// The steps of the zoom, as other browsers have them.
 const ZOOMS: [f32; 17] = [
@@ -179,7 +181,8 @@ struct Tooltip {
     id: EmbedderControlId,
     page: WebView,
     text: String,
-    at: egui::Pos2,
+    /// Not before this, because the mouse passes many things on its way.
+    from: Instant,
 }
 
 struct Browser {
@@ -218,6 +221,8 @@ struct Browser {
     is_page_full: Cell<bool>,
     /// The person has given the window the whole screen.
     is_window_full: Cell<bool>,
+    /// How far the wheel was turned for the next step of the zoom.
+    turned: Cell<f64>,
     /// Until when no input goes to pages.
     calm_until: Cell<Option<Instant>>,
     /// The mouse button that went down last.
@@ -350,6 +355,7 @@ impl Browser {
             answered: Cell::new(None),
             is_page_full: Cell::new(false),
             is_window_full: Cell::new(false),
+            turned: Cell::new(0.0),
             calm_until: Cell::new(None),
             last_button: Cell::new(None),
             pointer: Cell::new(DevicePoint::zero()),
@@ -578,14 +584,19 @@ impl Browser {
         self.draw_soon();
     }
 
-    /// Takes the notice away when its time is over. Returns when that is.
+    /// Takes the notice away when its time is over, and shows a tooltip when that has come. Returns
+    /// when it has to do so next.
     fn end_notice(&self) -> Option<Instant> {
         let mut notice = self.notice.borrow_mut();
         let now = Instant::now();
         if notice.take_if(|(_, end)| now >= *end).is_some() {
             self.draw_soon();
         }
-        notice.as_ref().map(|(_, end)| *end)
+        let end = notice.as_ref().map(|(_, end)| *end);
+        let tooltip = self.tooltip.borrow();
+        let from = tooltip.as_ref().map(|tooltip| tooltip.from);
+        // It stays hidden while a notice is there.
+        end.or(from.filter(|from| *from > now))
     }
 
     /// A page has the whole screen, or gives it back.
@@ -928,8 +939,11 @@ impl Browser {
         }
         if let Some(tooltip) = &*self.tooltip.borrow()
             && tooltip.page == page
+            && Instant::now() >= tooltip.from
         {
-            return Some((tooltip.text.clone(), Spot::At(tooltip.at)));
+            let pointer = self.pointer.get();
+            let at = egui::pos2(pointer.x, pointer.y) / self.window.scale_factor() as f32;
+            return Some((tooltip.text.clone(), Spot::At(at)));
         }
         // Pages can put any text here, so it has to be an address.
         let link = Url::parse(&page.status_text()?).ok()?;
@@ -1235,8 +1249,12 @@ impl Browser {
             Part::Bar => self.hear_bar(whole),
             Part::Over => self.hear_over(whole),
             Part::Page if modifiers.control_key() => {
-                if delta.y != 0.0 {
-                    self.zoom(|zoom| next_zoom(zoom, delta.y > 0.0));
+                // A touchpad sends many small movements.
+                let turned = self.turned.get() + delta.y;
+                let steps = (turned / input::PIXELS_PER_LINE).trunc();
+                self.turned.set(turned - steps * input::PIXELS_PER_LINE);
+                for _ in 0..steps.abs().min(ZOOMS.len() as f64) as usize {
+                    self.zoom(|zoom| next_zoom(zoom, steps > 0.0));
                 }
             }
             Part::Page => {
@@ -1555,10 +1573,14 @@ impl WebViewDelegate for Browser {
             EmbedderControl::Tooltip(tooltip) => {
                 let text = shown_text::clean(&tooltip.text, 300);
                 if !text.is_empty() {
-                    let at = pointer;
-                    let tooltip = Tooltip { id, page, text, at };
+                    let from = Instant::now() + HOVER;
+                    let tooltip = Tooltip {
+                        id,
+                        page,
+                        text,
+                        from,
+                    };
                     self.tooltip.replace(Some(tooltip));
-                    self.draw_soon();
                 }
             }
             EmbedderControl::FilePicker(picker) => self.pick_files(page, picker),
@@ -1693,6 +1715,12 @@ impl ApplicationHandler<Wake> for App {
         finish();
     }
 
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: StartCause) {
+        if let (StartCause::ResumeTimeReached { .. }, Some(browser)) = (cause, &self.browser) {
+            browser.draw_soon();
+        }
+    }
+
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let end = self
             .browser
@@ -1735,6 +1763,7 @@ impl ApplicationHandler<Wake> for App {
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 browser.modifiers.set(modifiers.state());
+                browser.turned.set(0.0);
                 browser.bar.borrow_mut().hear(&event);
                 browser.over.borrow_mut().hear(&event);
             }

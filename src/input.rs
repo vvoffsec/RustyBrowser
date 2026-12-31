@@ -10,7 +10,7 @@ use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton, Mous
 use winit::keyboard::{Key as WinitKey, KeyLocation, ModifiersState, PhysicalKey};
 use winit::window::CursorIcon;
 
-const PIXELS_PER_LINE: f64 = 76.0;
+pub const PIXELS_PER_LINE: f64 = 76.0;
 
 pub fn keyboard_event(event: &KeyEvent, modifiers: ModifiersState) -> KeyboardEvent {
     let state = match event.state {

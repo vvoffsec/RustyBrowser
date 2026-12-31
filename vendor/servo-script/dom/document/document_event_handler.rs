@@ -610,7 +610,7 @@ impl DocumentEventHandler {
             self.current_cursor.set(None);
         }
 
-        self.hide_alt_image_tooltip();
+        self.hide_tooltip();
 
         self.current_hover_target.set(None);
         self.most_recent_mousemove_point.set(None);
@@ -921,7 +921,7 @@ impl DocumentEventHandler {
         let previous_hover_target = self.current_hover_target.get();
         self.current_hover_target.set(new_hover_target.as_deref());
 
-        self.update_image_alt_text(cx, new_hover_target.as_deref());
+        self.update_tooltip(cx, new_hover_target.as_deref());
 
         // If the new hover target is an anchor with a status value, inform the embedder
         // of the new value.
@@ -954,45 +954,42 @@ impl DocumentEventHandler {
         }
     }
 
-    /// Notify the embedder about the current image alt text, if found.
-    fn update_image_alt_text(&self, cx: &mut JSContext, current: Option<&Element>) {
-        let alt_text_of = |element: Option<&Element>| {
-            element
-                .filter(|element| element.is::<HTMLImageElement>())
-                .and_then(|image| image.get_attribute_string_ref(&local_name!("alt")))
-                .filter(|alt| !alt.is_empty())
-                .map(|alt| alt.value().to_string())
-        };
-
-        let new_alt_text = alt_text_of(current);
-        let mut last_tooltip = self.last_tooltip.borrow_mut();
-        if last_tooltip.as_deref() == new_alt_text.as_deref() {
+    /// Tell the embedder about the advisory information of what is under the mouse: the `title` of
+    /// the nearest element that has one. <https://html.spec.whatwg.org/multipage/#the-title-attribute>
+    fn update_tooltip(&self, cx: &mut JSContext, current: Option<&Element>) {
+        let titled = current.and_then(|current| {
+            current
+                .upcast::<Node>()
+                .inclusive_ancestors(ShadowIncluding::Yes)
+                .filter_map(DomRoot::downcast::<HTMLElement>)
+                .find_map(|element| {
+                    let title = element
+                        .upcast::<Element>()
+                        .get_attribute_string_value(&local_name!("title"))?;
+                    Some((element, title))
+                })
+        });
+        let titled = titled.filter(|(_, title)| !title.is_empty());
+        let new_title = titled.as_ref().map(|(_, title)| title.as_str());
+        if self.last_tooltip.borrow().as_deref() == new_title {
             return;
         }
 
         let document = self.window.Document();
-        let embedder_controls = document.embedder_controls();
-
-        let (Some(alt_text), Some(image_element), Some(point)) = (
-            new_alt_text,
-            current.and_then(|element| element.downcast::<HTMLImageElement>()),
-            self.most_recent_mousemove_point.get(),
-        ) else {
-            *last_tooltip = None;
-            embedder_controls.hide_tooltip();
+        let (Some((element, title)), Some(point)) =
+            (titled, self.most_recent_mousemove_point.get())
+        else {
+            self.hide_tooltip();
             return;
         };
 
-        *last_tooltip = Some(alt_text.clone());
-        embedder_controls.show_tooltip(
-            cx,
-            alt_text,
-            image_element.upcast::<HTMLElement>(),
-            point.cast_unit(),
-        );
+        *self.last_tooltip.borrow_mut() = Some(title.clone());
+        document
+            .embedder_controls()
+            .show_tooltip(cx, title, &element, point.cast_unit());
     }
 
-    fn hide_alt_image_tooltip(&self) {
+    fn hide_tooltip(&self) {
         *self.last_tooltip.borrow_mut() = None;
         self.window.Document().embedder_controls().hide_tooltip();
     }
@@ -1149,7 +1146,7 @@ impl DocumentEventHandler {
 
         let mouse_button = mouse_button_event.button;
         if mouse_button_event.action == MouseButtonAction::Down {
-            self.hide_alt_image_tooltip();
+            self.hide_tooltip();
             self.button_click_state
                 .safe_borrow_mut(cx.no_gc())
                 .on_mouse_down(mouse_button, hit_test_result.point_in_frame);

@@ -630,6 +630,14 @@ impl IntersectionObserver {
                     return IntersectionObservationOutput::default_skipped();
                 }
             },
+            // > the implicit root is the top-level browsing context's document of the target
+            // A page can hold another window and observe an element there. Its own window must not
+            // be the measure for that, because it could find out where the other one shows a frame.
+            None if target.owner_window().top_level_document_if_local() !=
+                self.owner_doc.window().top_level_document_if_local() =>
+            {
+                return IntersectionObservationOutput::default_skipped();
+            },
             _ => {},
         }
 

@@ -215,10 +215,35 @@ fn is_press(event: &InputEvent) -> bool {
         InputEvent::Keyboard(event) => {
             event.event.state == KeyState::Down
                 && event.event.key != Key::Named(NamedKey::Escape)
+                && !is_modifier(&event.event.key)
                 && !event.event.repeat
         }
         _ => is_choice(event),
     }
+}
+
+/// These come before the browser's own shortcuts, and do nothing by themselves.
+#[expect(deprecated)]
+fn is_modifier(key: &Key) -> bool {
+    use NamedKey::*;
+    matches!(
+        key,
+        Key::Named(
+            Alt | AltGraph
+                | CapsLock
+                | Control
+                | Fn
+                | FnLock
+                | Hyper
+                | Meta
+                | NumLock
+                | ScrollLock
+                | Shift
+                | Super
+                | Symbol
+                | SymbolLock
+        )
+    )
 }
 
 /// Servo's pages show the menu for what is under the mouse when the second button goes down.
@@ -524,6 +549,14 @@ mod tests {
         .into()
     }
 
+    fn named(key: NamedKey) -> InputEventAndId {
+        let mut event = press("a", Modifiers::empty());
+        if let InputEvent::Keyboard(event) = &mut event.event {
+            event.event.key = Key::Named(key);
+        }
+        event
+    }
+
     fn command() -> Modifiers {
         if cfg!(target_os = "macos") {
             Modifiers::META
@@ -662,6 +695,8 @@ mod tests {
         let click = || mouse_down(MouseButton::Primary);
         assert!(press_and_try(click(), list(), start));
         assert!(press_and_try(press(" ", Modifiers::empty()), full(), start));
+        assert!(!press_and_try(named(NamedKey::Control), full(), start));
+        assert!(!press_and_try(named(NamedKey::Escape), full(), start));
         assert!(!press_and_try(click(), right_menu(), start));
         let time = Duration::from_millis(pref!(dom_transient_activation_duration_ms) as u64);
         assert!(!press_and_try(click(), list(), start + time));
@@ -827,13 +862,6 @@ mod tests {
         let touch = |kind| {
             let kind = TouchEvent::new(kind, TouchId(1), point, TouchPointerType::Touch);
             InputEvent::Touch(kind).into()
-        };
-        let named = |key| {
-            let mut event = press("a", Modifiers::empty());
-            if let InputEvent::Keyboard(event) = &mut event.event {
-                event.event.key = Key::Named(key);
-            }
-            event
         };
         assert!(chosen_by(named(NamedKey::Enter), start));
         assert!(chosen_by(mouse(MouseButtonAction::Down), start));
