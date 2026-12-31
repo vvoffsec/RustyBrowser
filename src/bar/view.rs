@@ -474,7 +474,10 @@ impl View {
         };
         // An answer about another page would be a wrong one.
         if !self.asked.as_ref().is_some_and(is_same) {
-            self.asked = None;
+            if self.asked.take().is_some() {
+                // The next page has the keyboard, whether it has a lock or not.
+                ui.memory_mut(|memory| memory.surrender_focus(lock()));
+            }
             self.drawer = Tween::resting(0.0);
         }
         let has_focus = ui.memory(|memory| memory.has_focus(lock()));

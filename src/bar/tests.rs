@@ -248,6 +248,7 @@ fn an_answer_about_another_page_is_gone_at_once() {
         change(&mut stage.shown);
         stage.input(Vec::new());
         assert_eq!(stage.view.heights(), [HEIGHT; 2]);
+        assert!(!stage.view.has_keyboard());
     }
     // A page can change the rest of its address all the time.
     let mut stage = encrypted("https://example.com/", Connection::Encrypted);
