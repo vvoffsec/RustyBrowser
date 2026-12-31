@@ -94,6 +94,17 @@ impl InstantiationStorage {
 
 unsafe impl Send for InstantiationStorage {}
 
+unsafe extern "C" {
+    /// In module_stencil.cpp.
+    fn RustyBrowser_DestroyInstantiationStorage(storage: *mut RawInstantiationStorage);
+}
+
+impl Drop for InstantiationStorage {
+    fn drop(&mut self) {
+        unsafe { RustyBrowser_DestroyInstantiationStorage(&mut self.0) }
+    }
+}
+
 impl Default for InstantiationStorage {
     fn default() -> InstantiationStorage {
         unsafe { std::mem::zeroed() }
