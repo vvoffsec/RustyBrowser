@@ -187,6 +187,8 @@ impl State {
                     time + (samples / f64::from(voice.rate()) * speed * SECOND as f64) as Time
                 })
         };
+        // A slow computer only looks here after the end, and the last sound can have silence behind it.
+        let now = if self.is_read { now.min(self.end) } else { now };
         // The speakers only say from time to time how far they are.
         self.position = self.position.max(now);
         self.position

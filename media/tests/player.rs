@@ -296,9 +296,8 @@ fn a_hole_in_the_sound_is_silent() {
         player.set_playback_rate(16.).unwrap();
         player.play().unwrap();
         let positions = positions(&events, f64::INFINITY);
-        // At this speed, two seconds are only a moment.
         assert!(
-            positions.last().is_some_and(|&at| (at - 28.).abs() < 2.),
+            positions.last().is_some_and(|&at| (at - 28.).abs() < 0.1),
             "{positions:?}"
         );
         let step = positions

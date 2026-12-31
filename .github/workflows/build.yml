@@ -93,7 +93,7 @@ jobs:
 
       - name: Test the decoders
         if: ${{ !cancelled() }}
-        run: cargo test --locked -p rustybrowser-media
+        run: cargo test --locked -p rustybrowser-media --no-fail-fast
 
       - name: Start and end decoder processes
         if: ${{ !cancelled() }}
