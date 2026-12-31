@@ -893,10 +893,9 @@ impl Browser {
             let site = address
                 .map(|url| Address::of(&url).site)
                 .unwrap_or_default();
-            self.tell(
-                format!("{site} fills the whole screen. Press Esc to go back."),
-                LONG,
-            );
+            // This one matters more than any other that is there.
+            let text = format!("{site} fills the whole screen. Press Esc to go back.");
+            self.notice.replace(Some((text, Instant::now() + LONG)));
         } else {
             self.notice.replace(None);
         }
@@ -2562,9 +2561,6 @@ impl ApplicationHandler<Wake> for App {
                 browser.hear_bar(&event);
             }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
-                if browser.document.borrow().is_some() {
-                    browser.waker.wake();
-                }
                 if matches!(event, WindowEvent::CursorLeft { .. })
                     && browser.part.get() == Part::Page
                     && browser.buttons_down.get() == 0

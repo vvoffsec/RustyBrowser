@@ -193,6 +193,10 @@ pub struct LoadData {
     pub has_transient_activation: bool,
     /// If this is to be saved as a file instead of shown, what the page calls it. That can be empty.
     pub download: Option<String>,
+    /// Whether the page that started this belongs to another site than the main page of the tab. Only
+    /// the constellation knows, and it decides once, because a redirect can hide who started it.
+    #[serde(skip)]
+    pub is_foreign: Option<bool>,
 }
 
 impl LoadData {
@@ -239,6 +243,7 @@ impl LoadData {
             is_initial_about_blank: false,
             has_transient_activation: false,
             download: None,
+            is_foreign: None,
         }
     }
 

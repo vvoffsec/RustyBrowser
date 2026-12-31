@@ -4164,9 +4164,22 @@ where
         let is_private = is_private || is_parent_private;
 
         let Some(browsing_context) = self.browsing_contexts.get(&browsing_context_id) else {
-            return warn!(
+            warn!(
                 "{browsing_context_id}: Script loaded url in iframe with closed browsing context",
             );
+            // The page around it would wait forever if it was a frame too many.
+            if let Some(parent) = self.pipelines.get(&parent_pipeline_id) {
+                let _ = parent
+                    .event_loop
+                    .send(ScriptThreadMessage::IFrameLoadFinished {
+                        target: browsing_context_id,
+                        parent: parent_pipeline_id,
+                        child: new_pipeline_id,
+                        aborted: true,
+                        initial_about_blank: false,
+                    });
+            }
+            return;
         };
 
         let replace = if history_entry.is_some() {

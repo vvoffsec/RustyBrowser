@@ -6918,6 +6918,44 @@ fn files_are_saved_after_a_click() {
     });
 }
 
+/// A page can start a file in a frame, also if a server sends that on to another site. The site of a
+/// frame can't bring up the question.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn only_the_main_page_asks_to_save_files_without_a_click() {
+    let html = "Content-Type: text/html";
+    let zip = "Content-Type: application/zip";
+    let pages = vec![
+        (
+            "/",
+            html,
+            r#"<iframe src="FAR/frame"></iframe><script>SAY
+            onload = () => setTimeout(() => {
+                const frame = document.createElement("iframe");
+                frame.hidden = true;
+                frame.src = "/away";
+                document.body.append(frame);
+                say("end");
+            }, 3000);</script>"#,
+        ),
+        (
+            "/frame",
+            html,
+            r#"<script>top.location = "OWN/top.zip";
+            setTimeout(() => location = "/frame.zip", 1000);</script>"#,
+        ),
+        ("/away", "Location: FAR/own.zip", ""),
+        ("/top.zip", zip, "top"),
+        ("/frame.zip", zip, "frame"),
+        ("/own.zip", zip, "own"),
+    ];
+    say_and_look("downloads-frames", pages.leak(), |browser| {
+        let folder = browser.2.join("downloads");
+        wait_for_files(&folder, &["own.zip.part"]);
+    });
+}
+
 /// A program that is there but waits for a yes doesn't hold up the end, and nothing is left of it.
 /// Before that, an editor saves its file each time somebody presses the keys for it.
 #[test]
@@ -7061,6 +7099,9 @@ fn links_can_name_the_files_that_they_save() {
 
 #[cfg(target_os = "linux")]
 const KEY_S: u8 = 39;
+
+#[cfg(target_os = "linux")]
+const KEY_PLUS: u8 = 21;
 
 #[cfg(target_os = "linux")]
 fn press_with_control(browser: &Browser, key: u8) {
@@ -7426,6 +7467,40 @@ fn a_page_in_a_sandbox_cannot_move_or_close_the_tab_that_opened_it() {
         // Without the sandbox, it can.
         after(500, "moved");
     });
+}
+
+/// The browser process has work to do for each of them.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn only_so_many_frames_can_be_inside_each_other() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<body><script>SAY
+        const add = (page, address) => {
+            const frame = page.createElement("iframe");
+            if (address) frame.src = address;
+            page.body.append(frame);
+            return frame;
+        };
+        const first = add(document);
+        let page = first.contentDocument;
+        for (let depth = 1; depth < 103; depth++) {
+            if (depth > 97) add(page, `OWN/say?${depth + 1}`);
+            page = add(page).contentDocument;
+        }
+        // This also comes if some of them can't load.
+        onload = async () => {
+            first.remove();
+            add(document, "OWN/say?after");
+            await wait(1000);
+            say("end");
+        };</script>"#,
+    )];
+    let (mut said, ()) = say_and_look("frames-deep", pages, |_| ());
+    said.sort();
+    assert_eq!(said, ["100", "99", "after"]);
 }
 
 /// The page is back in the history, and its links still lead to pages without an origin.
@@ -9450,6 +9525,57 @@ fn a_page_does_not_take_the_keyboard_from_another_window() {
         );
         let focus = display.get_input_focus().unwrap().reply().unwrap();
         assert_eq!(focus.focus, window);
+    });
+}
+
+/// Otherwise the person may not know that it's a page, or how to leave it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_note_about_the_whole_screen_replaces_any_other() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>html { background: #00f; overflow: hidden }</style><script>SAY
+        onclick = () => document.documentElement.requestFullscreen()
+            .then(() => document.title = "large");
+        onload = () => { document.title = "ready"; say("end"); };</script>"#,
+    )];
+    say_and_look("screen-note", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("ready"));
+        // This brings up a short note.
+        type_keys(browser, &[]);
+        press_with_control(browser, KEY_PLUS);
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("large"));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let size = display.get_geometry(window).unwrap().reply().unwrap();
+        let (width, height) = (size.width, size.height);
+        let end = Instant::now() + Duration::from_secs(3);
+        loop {
+            let format = ImageFormat::Z_PIXMAP;
+            let picture = display.get_image(format, window, 0, 0, width, height, !0);
+            let picture = picture.unwrap().reply().unwrap().data;
+            // How much of the most covered row isn't the page.
+            let covered = picture
+                .chunks_exact(4 * usize::from(width))
+                .map(|row| {
+                    row.as_chunks::<4>()
+                        .0
+                        .iter()
+                        .filter(|dot| dot[..3] != [255, 0, 0])
+                })
+                .map(Iterator::count)
+                .max()
+                .unwrap();
+            if (200..usize::from(width)).contains(&covered) {
+                break;
+            }
+            assert!(Instant::now() < end, "only {covered} dots wide");
+            std::thread::sleep(Duration::from_millis(100));
+        }
     });
 }
 

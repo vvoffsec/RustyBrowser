@@ -6,9 +6,9 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,7 @@ pub struct Download {
     pub state: State,
     arrived: Arc<AtomicU64>,
     result: Receiver<State>,
-    stop: Option<Stop>,
+    stop: StopOnce,
     writer: Option<JoinHandle<()>>,
 }
 
@@ -64,12 +64,36 @@ pub enum State {
     Failed(&'static str),
 }
 
+/// Ends a file from the list or with a no, whatever comes first.
+#[derive(Clone)]
+struct StopOnce(Arc<Mutex<Option<Stop>>>);
+
+impl StopOnce {
+    fn stop(&self) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    }
+}
+
 /// A yes of the person. If this is dropped, the file isn't kept.
-pub struct Keep(Sender<()>);
+pub struct Keep {
+    yes: Option<Sender<()>>,
+    stop: StopOnce,
+}
 
 impl Keep {
-    pub fn yes(self) {
-        let _ = self.0.send(());
+    pub fn yes(mut self) {
+        if let Some(yes) = self.yes.take() {
+            let _ = yes.send(());
+        }
+    }
+}
+
+impl Drop for Keep {
+    fn drop(&mut self) {
+        // The writer may wait for the server, and looks at this once it's stopped.
+        if self.yes.take().is_some() {
+            self.stop.stop();
+        }
     }
 }
 
@@ -104,12 +128,15 @@ impl Downloads {
     /// Begins to save a file. With `asks_first`, it only gets its real name after a yes.
     pub fn save(&mut self, file: NewFile, asks_first: bool) -> Option<Keep> {
         let name = name_of(&file);
-        let (keep, wanted) = channel();
-        let (keep, wanted) = if asks_first {
-            (Some(Keep(keep)), Some(wanted))
-        } else {
-            (None, None)
-        };
+        let stop = StopOnce(Arc::new(Mutex::new(Some(file.stop))));
+        let (keep, wanted) = asks_first
+            .then(|| {
+                let (yes, wanted) = channel();
+                let stop = stop.clone();
+                let yes = Some(yes);
+                (Keep { yes, stop }, wanted)
+            })
+            .unzip();
         let (sender, result) = channel();
         let arrived = Arc::<AtomicU64>::default();
         let job = Job {
@@ -136,7 +163,7 @@ impl Downloads {
             state: State::Arriving,
             arrived,
             result,
-            stop: Some(file.stop),
+            stop,
             writer: Some(writer),
         });
         keep
@@ -152,7 +179,7 @@ impl Downloads {
                     file.name = shown_name(path);
                 }
                 file.state = state;
-                file.stop = None;
+                file.stop.stop();
                 ended.push(file.number);
             }
         }
@@ -171,15 +198,15 @@ impl Downloads {
             if file.number != number {
                 return true;
             }
-            file.stop = None;
+            file.stop.stop();
             file.is_arriving()
         });
     }
 
     /// Ends all, and leaves nothing behind of those that aren't whole.
     pub fn end(&mut self) {
-        for file in &mut self.all {
-            file.stop = None;
+        for file in &self.all {
+            file.stop.stop();
         }
         for file in &mut self.all {
             if let Some(writer) = file.writer.take() {
@@ -416,12 +443,13 @@ impl Job {
         let mut told = Instant::now();
         let mut wanted = self.wanted.as_ref();
         loop {
+            let part = self.parts.next();
             match wanted.map(Receiver::try_recv) {
                 Some(Ok(())) => wanted = None,
                 Some(Err(TryRecvError::Disconnected)) => return State::Refused,
                 Some(Err(TryRecvError::Empty)) | None => {}
             }
-            match self.parts.next() {
+            match part {
                 Part::Bytes(bytes) => {
                     if let Err(error) = file.write_all(&bytes) {
                         return State::Failed(reason(&error));
@@ -795,10 +823,14 @@ mod tests {
         assert_eq!(downloads.iter().count(), 0);
         assert!(files(folder.path()).is_empty());
 
-        // The rest isn't waited for.
+        // The rest isn't waited for, not even if the server says nothing more.
         let (feed, file) = new_file(Some("a.exe"), "https://a.example", None);
-        drop(downloads.save(file, true));
+        let keep = downloads.save(file, true);
         feed.send(Part::Bytes("code".into()));
+        while downloads.all[0].arrived() < 4 {
+            thread::yield_now();
+        }
+        drop(keep);
         let writer = downloads.all[0].writer.take().unwrap();
         writer.join().unwrap();
         assert!(downloads.take_ended().is_empty());

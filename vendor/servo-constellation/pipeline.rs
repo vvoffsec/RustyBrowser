@@ -108,13 +108,14 @@ impl Pipeline {
         constellation: &Constellation<STF, SWF>,
         webview_hidden: bool,
     ) -> Result<Self, SendError> {
+        if new_pipeline_info.load_data.is_foreign.is_none() {
+            new_pipeline_info.load_data.is_foreign =
+                Some(constellation.is_foreign(&new_pipeline_info));
+        }
         event_loop.given_loads().give(
             new_pipeline_info.new_pipeline_id,
             &new_pipeline_info.load_data,
         );
-        if constellation.is_foreign(new_pipeline_info.parent_info, &new_pipeline_info.load_data) {
-            (event_loop.given_loads()).mark_as_foreign(new_pipeline_info.new_pipeline_id);
-        }
         // Only the network gets a password that is part of the address.
         remove_from_address(&mut new_pipeline_info.load_data.url);
         // The rules of the page that started this load can say something about it. The new page's

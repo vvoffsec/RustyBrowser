@@ -23,7 +23,9 @@ use log::{error, warn};
 use net_traits::request::Referrer;
 use net_traits::{CoreResourceThread, NetworkError, ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
-use script_traits::{DiscardBrowsingContext, DocumentActivity, ScriptThreadMessage};
+use script_traits::{
+    DiscardBrowsingContext, DocumentActivity, NewPipelineInfo, ScriptThreadMessage,
+};
 use servo_base::generic_channel::{self, GenericCallback, SendError};
 use servo_base::id::{
     BrowsingContextId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
@@ -39,6 +41,7 @@ use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 
 use super::{Constellation, NeedsToReload, SessionHistoryChange, is_page_sandboxed};
 use crate::blob_tokens;
+use crate::browsingcontext::BrowsingContext;
 use crate::constellation_webview::ConstellationWebView;
 use crate::display_lists::can_exist;
 use crate::embedder::ConstellationToEmbedderMsg;
@@ -53,10 +56,17 @@ use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
 use crate::posted_data;
 use crate::questions::{self, Asker, Print};
-use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name, site_of_origin};
+use crate::site::{Site, is_blank_or_srcdoc, site_of_origin};
 
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
+
+/// How many frames can be inside each other. Some of the constellation's work calls itself for each.
+const MOST_FRAMES_AROUND: usize = 100;
+
+/// How many frames a tab can have, with those of the pages in its history. In Chrome, a page can have
+/// 1,000.
+const MOST_FRAMES: usize = 4000;
 
 /// How many messages to the window can wait for the same page to be shown.
 const MOST_EARLY_MESSAGES: usize = 100;
@@ -365,16 +375,20 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         }
     }
 
-    /// Whether a page inside `parent` or that page itself starts this load, and belongs to another site
-    /// than the main page around them.
-    pub(crate) fn is_foreign(&self, parent: Option<PipelineId>, load_data: &LoadData) -> bool {
-        let (Some(parent), LoadOrigin::Script(origin)) = (parent, &load_data.load_origin) else {
+    /// Whether the page that starts this load belongs to another site than the main page that the tab
+    /// shows.
+    pub(crate) fn is_foreign(&self, new: &NewPipelineInfo) -> bool {
+        let LoadOrigin::Script(origin) = &new.load_data.load_origin else {
             return false;
         };
-        let main_page = self.main_page_around(parent);
-        let main_page = main_page.and_then(|(page, _)| self.pipelines.get(&page));
+        let main_page = match new.parent_info {
+            Some(parent) => self.main_page_around(parent).map(|(page, _)| page),
+            None => (self.browsing_contexts.get(&new.browsing_context_id))
+                .map(|context| context.pipeline_id),
+        };
+        let main_page = main_page.and_then(|page| self.pipelines.get(&page));
         let site = site_of_origin(origin.immutable());
-        main_page.is_none_or(|page| registered_domain_name(&page.url) != site)
+        main_page.is_none_or(|page| page.event_loop.site().data() != site.as_ref())
     }
 
     /// Tells the window who asks, before the question arrives there.
@@ -898,6 +912,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                             .contains_key(&frame.browsing_context_id),
                     "the id for the new frame is taken",
                 )?;
+                ensure(
+                    self.pages_around(frame.parent_pipeline_id).count() < MOST_FRAMES_AROUND,
+                    "too many frames are inside each other",
+                )?;
+                let in_tab = |other: &&BrowsingContext| other.webview_id == frame.webview_id;
+                ensure(
+                    self.browsing_contexts.values().filter(in_tab).count() <= MOST_FRAMES,
+                    "the tab has too many frames",
+                )?;
                 check_load(&load.load_data)
             },
             ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
@@ -1102,7 +1125,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                             .is_some_and(|other| Rc::ptr_eq(group, &other))
                     });
                 (is_near && self.is_shown_or_arrives(page))
-                    || self.is_at_or_around(asked.id, page.id)
+                    || (page.webview_id == asked.webview_id
+                        && self.is_at_or_around(asked.id, page.id))
             })
     }
 

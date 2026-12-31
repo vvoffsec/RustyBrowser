@@ -105,8 +105,9 @@ pub fn check() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Microsoft's C++ runtime, which a release has beside the program. Windows takes it from there if the
-/// computer doesn't have it.
+/// Microsoft's C++ runtime, which a release has beside the program. Sandboxed processes take it from there
+/// if the computer doesn't have it. The browser, the vault and the start program always do, and an update
+/// doesn't change the copy of the start program.
 const RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
 
 /// Sandboxed processes can't read the person's files, so they need a permission for the runtime. Without
