@@ -25,7 +25,6 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_bluetooth_traits::BluetoothRequest;
 use servo_constellation_traits::ScriptToConstellationMessage;
 use stylo_atoms::Atom;
-use timers::TimerScheduler;
 #[cfg(feature = "webgpu")]
 use webgpu_traits::WebGPUMsg;
 
@@ -467,11 +466,11 @@ pub(crate) struct ScriptThreadReceivers {
 
 impl ScriptThreadReceivers {
     /// Block until a message is received by any of the receivers of this [`ScriptThreadReceivers`]
-    /// or the given [`TaskQueue`] or [`TimerScheduler`]. Return the first message received.
+    /// or the given [`TaskQueue`], or until the deadline. Return the first message received.
     pub(crate) fn recv(
         &self,
         task_queue: &TaskQueue<MainThreadScriptMsg>,
-        timer_scheduler: &TimerScheduler,
+        deadline: Option<Instant>,
         fully_active: &FxHashSet<PipelineId>,
     ) -> MixedMessage {
         let mut select = Select::new();
@@ -529,7 +528,7 @@ impl ScriptThreadReceivers {
             }
         };
 
-        if let Some(deadline) = timer_scheduler.next_deadline() {
+        if let Some(deadline) = deadline {
             select
                 .select_deadline(deadline)
                 .map(message_from_operation)

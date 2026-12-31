@@ -157,6 +157,7 @@ use crate::dom::document::accessibility_data::AccessibilityData;
 use crate::dom::document::animation_manager::AnimationManager;
 use crate::dom::document::focus::{DocumentFocusHandler, FocusableArea};
 use crate::dom::document::hiding::{self, Names};
+use crate::dom::document::idledeadline::IdleCallbacks;
 use crate::dom::document::iframe_collection::IFrameCollection;
 use crate::dom::document::tree_ordered_index_map::TreeOrderedIndexMap;
 use crate::dom::document::websocket::WebSocket;
@@ -540,6 +541,7 @@ pub(crate) struct Document {
     /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
     /// sending needless `ChangeRunningAnimationsState` messages to `Paint`.
     running_animation_callbacks: Cell<bool>,
+    idle_callbacks: IdleCallbacks,
     /// Tracks all outstanding loads related to this document.
     loader: DomRefCell<DocumentLoader>,
     /// The current active HTML parser, to allow resuming after interruptions.
@@ -908,6 +910,7 @@ impl Document {
 
             // Step 4.2. Clear window's map of active timers.
             self.timers.clear();
+            self.idle_callbacks.clear();
 
             // Ensure the constellation discards all bfcache information for this document.
             let msg = ScriptToConstellationMessage::DiscardDocument;
@@ -2079,6 +2082,18 @@ impl Document {
     /// registered.
     pub(crate) fn has_active_request_animation_frame_callbacks(&self) -> bool {
         !self.animation_frame_list.borrow().is_empty()
+    }
+
+    /// Whether this `Document` gets one frame after another, even if nothing in it changes.
+    pub(crate) fn expects_frames(&self) -> bool {
+        self.is_fully_active() &&
+            !self.window().throttled() &&
+            (self.animation_manager().running_animation_count() != 0 ||
+                self.has_active_request_animation_frame_callbacks())
+    }
+
+    pub(crate) fn idle_callbacks(&self) -> &IdleCallbacks {
+        &self.idle_callbacks
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-window-requestanimationframe>
@@ -4499,6 +4514,7 @@ impl Document {
             animation_frame_ident: Cell::new(0),
             animation_frame_list: DomRefCell::new(VecDeque::new()),
             running_animation_callbacks: Cell::new(false),
+            idle_callbacks: IdleCallbacks::new(),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),
             base_element: Default::default(),

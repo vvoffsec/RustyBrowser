@@ -5964,6 +5964,87 @@ fn document_all_looks_undefined() {
     assert_eq!(said, expected);
 }
 
+/// Callbacks for idle time wait for the page to be done, and share out short stretches of time.
+#[test]
+#[ignore = "opens a browser window"]
+fn idle_callbacks_run_when_a_page_has_time() {
+    let said = say_in_order(
+        "idle",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<script>SAY
+            let order = [];
+            const sayOrder = () => say(order.splice(0).join("-"));
+            addEventListener("error", () => order.push("error"));
+            onload = async () => {
+                await new Promise(done => {
+                    requestIdleCallback(deadline => {
+                        const left = deadline.timeRemaining();
+                        const end = performance.now() + left;
+                        const coarse = Math.round(left * 10) / 10 === left;
+                        order.push(deadline.didTimeout, left >= 0 && left <= 50 && coarse);
+                        requestIdleCallback(() => {
+                            order.push("inside", performance.now() > end - 1);
+                            done();
+                        });
+                        cancelIdleCallback(unwanted);
+                        throw new Error("no");
+                    });
+                    const cancelled = requestIdleCallback(() => order.push("cancelled"));
+                    requestIdleCallback(() => order.push("second"));
+                    const unwanted = requestIdleCallback(() => order.push("unwanted"));
+                    cancelIdleCallback(cancelled);
+                    cancelIdleCallback(12345);
+                });
+                await sayOrder();
+
+                await new Promise(done => {
+                    const { port1, port2 } = new MessageChannel();
+                    let busy = true;
+                    const work = () => {
+                        if (!busy) return;
+                        port2.postMessage(0);
+                        const end = performance.now() + 10;
+                        while (performance.now() < end);
+                    };
+                    port1.onmessage = () => {
+                        port1.onmessage = work;
+                        work();
+                        requestIdleCallback(deadline => {
+                            order.push("patient", deadline.didTimeout);
+                            done();
+                        });
+                        requestIdleCallback(deadline => {
+                            order.push("late", deadline.didTimeout, deadline.timeRemaining());
+                            busy = false;
+                        }, { timeout: 200 });
+                    };
+                    port2.postMessage(0);
+                });
+                await sayOrder();
+
+                const move = () => requestAnimationFrame(move);
+                move();
+                await wait(200);
+                await new Promise(done => requestIdleCallback(deadline => {
+                    order.push("moving", deadline.timeRemaining() < 17);
+                    done();
+                }));
+                await sayOrder();
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    let expected = [
+        "false-true-error-second-inside-true",
+        "late-true-0-patient-false",
+        "moving-true",
+    ];
+    assert_eq!(said, expected);
+}
+
 /// What comes after a script loads while the page waits for it, and still runs in order.
 #[test]
 #[ignore = "opens a browser window"]

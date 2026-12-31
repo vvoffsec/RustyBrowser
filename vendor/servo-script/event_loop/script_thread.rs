@@ -286,6 +286,9 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+    /// About when the next frame begins, for pages where something moves.
+    #[no_trace]
+    next_frame: Cell<Option<CrossProcessInstant>>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -980,6 +983,7 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    next_frame: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -1111,7 +1115,14 @@ impl ScriptThread {
     ///
     /// Returns true if any reflows produced a new display list.
     pub(crate) fn update_the_rendering(&self, cx: &mut JSContext) -> bool {
-        self.last_render_opportunity_time.set(Some(Instant::now()));
+        let now = Instant::now();
+        let last = self.last_render_opportunity_time.replace(Some(now));
+        // Displays can be faster than 60 frames a second, so this takes the last one as the measure.
+        let longest = Duration::from_micros(16_667);
+        let frame = last.map_or(longest, |last| longest.min(now - last));
+        let frame = time::Duration::nanoseconds(frame.as_nanos() as i64);
+        self.next_frame
+            .set(Some(CrossProcessInstant::now() + frame));
         self.cancel_scheduled_update_the_rendering();
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
@@ -1309,12 +1320,11 @@ impl ScriptThread {
             .borrow()
             .iter()
             .any(|(_, document)| document.needs_rendering_update(no_gc));
-        let running_animations = self.documents.borrow().iter().any(|(_, document)| {
-            document.is_fully_active() &&
-                !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
-                    document.has_active_request_animation_frame_callbacks())
-        });
+        let running_animations = self
+            .documents
+            .borrow()
+            .iter()
+            .any(|(_, document)| document.expects_frames());
 
         // If we are not running animations and no rendering update is
         // necessary, just exit early and schedule the next rendering update
@@ -1383,6 +1393,36 @@ impl ScriptThread {
         }
     }
 
+    pub(crate) fn next_frame() -> Option<CrossProcessInstant> {
+        with_script_thread(|script_thread| script_thread.next_frame.get())
+    }
+
+    /// The document whose idle callbacks have waited the longest, or can run first, and when.
+    fn next_idle_callback(&self) -> Option<(CrossProcessInstant, DomRoot<Document>)> {
+        if !self.can_continue_running_inner() {
+            return None;
+        }
+        self.documents
+            .borrow()
+            .iter()
+            .filter_map(|(_, document)| Some((document.idle_callbacks().due(&document)?, document)))
+            .min_by_key(|(due, _)| *due)
+    }
+
+    /// Only one, so that anything else that happens in the meantime comes before the next.
+    fn run_an_idle_callback(&self, cx: &mut JSContext) {
+        let Some((due, document)) = self.next_idle_callback() else {
+            return;
+        };
+        if due > CrossProcessInstant::now() {
+            return;
+        }
+        let mut realm = enter_auto_realm(cx, &*document);
+        let cx = &mut realm.current_realm();
+        document.idle_callbacks().run_next(cx, &document);
+        self.perform_a_microtask_checkpoint(cx);
+    }
+
     /// Handle incoming messages from other tasks and the task queue.
     fn handle_messages(&self, cx: &mut JSContext) -> ControlFlow<()> {
         // Prioritize rendering tasks and others, and gather all other events as `sequential`.
@@ -1394,9 +1434,14 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
+        let idle_callback = self.next_idle_callback().map(|(due, _)| {
+            let wait = due - CrossProcessInstant::now();
+            Instant::now() + Duration::try_from(wait).unwrap_or_default()
+        });
+        let timer = self.timer_scheduler.borrow().next_deadline();
         let mut event = self.receivers.recv(
             &self.task_queue,
-            &self.timer_scheduler.borrow(),
+            timer.into_iter().chain(idle_callback).min(),
             &fully_active,
         );
 
@@ -1436,6 +1481,10 @@ impl ScriptThread {
             }
         }
 
+        // Waiting ended without a message, and no timer has added one or asked for a frame.
+        let is_idle = matches!(*sequential, [MixedMessage::TimerFired]) &&
+            !self.needs_rendering_update.load(Ordering::Relaxed);
+
         debug!("Processing {} messages", sequential.len());
         for message in sequential.drain(..) {
             let result = match message
@@ -1455,6 +1504,10 @@ impl ScriptThread {
             }
         }
         debug!("Done processing messages");
+
+        if is_idle {
+            self.run_an_idle_callback(cx);
+        }
 
         for (_, doc) in self.documents.borrow().iter() {
             let window = doc.window();
