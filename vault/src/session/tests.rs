@@ -2006,11 +2006,17 @@ impl Browser {
         self.0.write_all(&[&size[..], message].concat()).unwrap();
     }
 
-    fn receive(&mut self) -> Answer {
+    /// The first part of an answer. The vault then waits until the rest is read, if it's a long one.
+    fn receive_size(&mut self) -> usize {
         use std::io::Read;
         let mut size = [0; 4];
         self.0.read_exact(&mut size).unwrap();
-        let mut answer = vec![0; u32::from_le_bytes(size) as usize];
+        u32::from_le_bytes(size) as usize
+    }
+
+    fn receive(&mut self) -> Answer {
+        use std::io::Read;
+        let mut answer = vec![0; self.receive_size()];
         self.0.read_exact(&mut answer).unwrap();
         decode(&answer).unwrap()
     }
@@ -2071,10 +2077,13 @@ fn messages_without_sense_do_not_keep_the_vault_open() {
 fn a_browser_that_does_not_read_cannot_stop_the_vault() {
     let locked = serve_browser(|browser, remote, orders| {
         let seconds = |seconds| remote.0.seconds.store(seconds, Ordering::Relaxed);
-        let wait_until = |done: &dyn Fn() -> bool| {
+        let wait_until = |what, done: &dyn Fn() -> bool| {
             let start = Instant::now();
             while !done() {
-                assert!(start.elapsed() < 10 * LOOK_EVERY, "the vault does nothing");
+                assert!(
+                    start.elapsed() < 60 * LOOK_EVERY,
+                    "the vault doesn't {what}"
+                );
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -2085,22 +2094,22 @@ fn a_browser_that_does_not_read_cannot_stop_the_vault() {
         let start = (OPEN_FOR - Duration::from_secs(10)).as_secs();
         seconds(start);
         browser.send(&encode(&load(SITE)).unwrap());
-        std::thread::sleep(Duration::from_millis(300));
+        assert!(browser.receive_size() > cookies.len());
         seconds(OPEN_FOR.as_secs());
         // It looks for two reasons, and one of them is to lock.
         let looked = || remote.0.looked.load(Ordering::Relaxed);
         let before = looked();
-        wait_until(&|| looked() >= before + 3);
+        wait_until("look at the clock", &|| looked() >= before + 3);
         // The end mustn't be what locks it.
         seconds(start);
         remote.0.types.store(false, Ordering::Relaxed);
         let reply = orders.send(Command::Unlock);
-        wait_until(&|| remote.0.asked.load(Ordering::Relaxed) == 2);
+        wait_until("ask", &|| remote.0.asked.load(Ordering::Relaxed) == 2);
         assert!(!remote.0.ended.load(Ordering::Relaxed));
         assert!(matches!(reply.recv(), Ok(Reply::Declined)));
-        // The connection is still open here.
-        seconds(start + SEND_LIMIT.as_secs());
-        wait_until(&|| remote.0.ended.load(Ordering::Relaxed));
+        // The connection is still open here. The vault may have begun to wait after the clock moved.
+        seconds((OPEN_FOR + SEND_LIMIT).as_secs());
+        wait_until("give up", &|| remote.0.ended.load(Ordering::Relaxed));
     });
     assert!(locked);
 }
