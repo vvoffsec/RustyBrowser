@@ -5774,6 +5774,10 @@ fn a_frame_leaves_room_for_other_pages() {
         .many.gradient {
             background: linear-gradient(to right, var(--colors)); border-radius: 9px; transform: rotate(1deg)
         }
+        .many.border {
+            box-sizing: border-box; width: 6100px; height: 6100px; border: 2030px solid;
+            border-image: linear-gradient(#0f01, #ff01) 33.3% fill
+        }
         </style><body><script>
         const wait = time => new Promise(done => setTimeout(done, time));
         onload = async () => {
@@ -5802,6 +5806,8 @@ fn a_frame_leaves_room_for_other_pages() {
         ("letter", "letter", "8", "15"),
         // Each color of these is a piece of its own.
         ("gradient", "effect", "1", "5"),
+        // And these have nine large ones each.
+        ("border", "effect", "1", "5"),
     ] {
         let [page, frame, other] = [page, frame, other].map(|page| {
             let page = page.replace("STYLE", STYLE).replace("KIND", kind);

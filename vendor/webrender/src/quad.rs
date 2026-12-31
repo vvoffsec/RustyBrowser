@@ -523,6 +523,12 @@ pub fn prepare_border_image_nine_patch(
     let base_indirect_transform = ScaleOffset::from_scale(scales.into());
 
     nine_patch.for_each_segment(local_rect, &mut|dst_rect, src_rect, side, _repeat_h, _repeat_v| {
+        // Each segment needs a texture of its own.
+        let page = frame_state.rg_builder.limit.page;
+        if frame_state.rg_builder.must_skip(page) {
+            return;
+        }
+
         // First find the sub-rect of the source pattern that this segment is using.
         let min_x = local_rect.min.x + stretch_size.width * src_rect.uv0.x;
         let min_y = local_rect.min.y + stretch_size.height * src_rect.uv0.y;
