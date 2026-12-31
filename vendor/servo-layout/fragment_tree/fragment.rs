@@ -544,6 +544,55 @@ impl TextFragment {
             })
     }
 
+    /// From where to where in this fragment these characters go, counted after the text was
+    /// transformed.
+    pub(crate) fn advances(&self, range: &Range<Utf32CodeUnits>) -> (Au, Au) {
+        let mut current_character_index = self.character_range_in_dom_node.start;
+        let mut current_advance = Au::zero();
+        let mut start_advance = None;
+        let mut end_advance = None;
+        for glyph_store in self.glyphs.iter() {
+            let glyph_store_character_count = glyph_store.character_count();
+            if current_character_index + glyph_store_character_count < range.start {
+                current_advance += glyph_store.total_advance() +
+                    (self.justification_adjustment * glyph_store.total_word_separators() as i32);
+                current_character_index += glyph_store_character_count;
+                continue;
+            }
+
+            if current_character_index >= range.end {
+                break;
+            }
+
+            for glyph in glyph_store.glyphs() {
+                if current_character_index >= range.start {
+                    start_advance = start_advance.or(Some(current_advance));
+                }
+
+                current_character_index += glyph.character_count();
+                current_advance += glyph.advance();
+                if glyph.char_is_word_separator() {
+                    current_advance += self.justification_adjustment;
+                }
+
+                if current_character_index <= range.end {
+                    end_advance = Some(current_advance);
+                }
+            }
+        }
+
+        (
+            start_advance.unwrap_or(current_advance),
+            end_advance.unwrap_or(current_advance),
+        )
+    }
+
+    /// The same, if this fragment has any of them.
+    pub(crate) fn advances_of(&self, range: &Range<Utf32CodeUnits>) -> Option<(Au, Au)> {
+        let own = &self.character_range_in_dom_node;
+        (own.start < range.end && range.start < own.end).then(|| self.advances(range))
+    }
+
     /// Like [`Self::character_offset`], but returning the character offset in layout text (after
     /// applying white space collapse and the `text-transform` property), instead of the original DOM
     /// text.

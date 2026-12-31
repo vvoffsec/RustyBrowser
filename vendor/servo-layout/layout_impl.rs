@@ -7,6 +7,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
+use std::ops::Range;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
@@ -19,7 +20,7 @@ use embedder_traits::{
     EmbedderMsg, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails,
 };
 use encoding_rs::ISO_8859_8;
-use euclid::{Point2D, Rect, Scale, Size2D};
+use euclid::{Point2D, Rect, Scale, Size2D, Vector2D};
 use fonts::{FontContext, FontContextWebFontMethods};
 use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
@@ -48,6 +49,7 @@ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
+use script::finding::{PLACE_IN, forget};
 use script::printing::is_printing;
 use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
 use servo_arc::Arc as ServoArc;
@@ -108,6 +110,7 @@ use crate::query::{
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
+use crate::fragment_tree::Fragment;
 use crate::{BoxTree, FragmentTree};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
@@ -280,12 +283,46 @@ pub struct LayoutFactoryImpl();
 
 impl LayoutFactory for LayoutFactoryImpl {
     fn create(&self, config: LayoutConfig) -> Box<dyn Layout> {
+        PLACE_IN.get_or_init(|| place_in);
         Box::new(LayoutThread::new(config))
     }
 }
 
+/// Where a part of a text node is, from the place where the content of this element around it begins.
+fn place_in(
+    element: TrustedNodeAddress,
+    text: OpaqueNode,
+    part: &Range<Utf32CodeUnits>,
+) -> Option<Rect<Au, CSSPixel>> {
+    fn search(
+        fragment: &Fragment,
+        origin: Point2D<Au, CSSPixel>,
+        text: OpaqueNode,
+        part: &Range<Utf32CodeUnits>,
+    ) -> Option<Rect<Au, CSSPixel>> {
+        if let Fragment::Text(fragment) = fragment {
+            let tag = fragment.base.tag.filter(|tag| tag.node == text);
+            let (start, end) = tag.and_then(|_| fragment.advances_of(part))?;
+            let size = Size2D::new(end - start, fragment.base.rect().height());
+            return Some(Rect::new(origin + Vector2D::new(start, Au(0)), size));
+        }
+        fragment.children()?.iter().find_map(|child| {
+            let offset = child.base()?.rect().origin.to_vector();
+            search(child, origin + offset, text, part)
+        })
+    }
+    with_layout_state(|| {
+        let element = unsafe { ServoLayoutNode::new(&element) };
+        match &*element.fragments_for_pseudo(None) {
+            [fragment] => search(fragment, Point2D::zero(), text, part),
+            _ => None,
+        }
+    })
+}
+
 impl Drop for LayoutThread {
     fn drop(&mut self) {
+        forget(self.id);
         let (keys, instance_keys) = self
             .font_context
             .collect_unused_webrender_resources(true /* all */);

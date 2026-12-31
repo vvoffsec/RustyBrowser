@@ -37,4 +37,8 @@ impl HTMLDocumentMethods<crate::DomTypeHolder> for HTMLDocument {
     ) -> Option<NamedPropertyValue> {
         self.document.NamedGetter(cx, name)
     }
+
+    fn ServoFind(&self, cx: &mut JSContext, text: DOMString, step: i32) -> Vec<u32> {
+        self.document.ServoFind(cx, text, step)
+    }
 }

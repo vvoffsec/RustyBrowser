@@ -29,6 +29,7 @@ extern crate script_bindings;
 pub(crate) mod conversions;
 mod css;
 mod fetch;
+pub mod finding;
 #[macro_use]
 mod dom;
 pub(crate) use dom::canvas_context;

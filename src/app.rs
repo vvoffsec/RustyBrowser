@@ -248,6 +248,11 @@ struct Browser {
     printing: RefCell<Option<Job>>,
     /// What to print, once the window has the keyboard.
     document: RefCell<Option<Document>>,
+    /// The page where the words are marked that the person looks for, and what it says about them.
+    searched: RefCell<Option<WebView>>,
+    found: Cell<Option<[u32; 2]>>,
+    /// How high the bar was when the pages got their size.
+    laid_out: Cell<u32>,
     /// What to print, once its sheets are ready, and what other threads say about it.
     printed: (Sender<Printed>, Receiver<Printed>),
     downloads: RefCell<Downloads>,
@@ -436,6 +441,9 @@ impl Browser {
             unwanted: RefCell::default(),
             printing: RefCell::default(),
             document: RefCell::default(),
+            searched: RefCell::default(),
+            found: Cell::default(),
+            laid_out: Cell::default(),
             printed: channel(),
             downloads: RefCell::new(downloads),
             new_files,
@@ -645,6 +653,12 @@ impl Browser {
                 }
             }
             (Order::Print, _) => self.print(),
+            (Order::Search, Some(_)) => {
+                self.leave_full_screen();
+                self.close_lists();
+                self.bar.borrow_mut().search();
+            }
+            (Order::Find(words, step), page) => self.find(page, &words, step),
             (Order::Back, Some(page)) if page.can_go_back() => {
                 self.drop_asks(&page);
                 page.go_back(1);
@@ -673,6 +687,29 @@ impl Browser {
         if is_other {
             self.show_front();
         }
+    }
+
+    /// Marks these words in the page, and no others anywhere else.
+    fn find(&self, page: Option<WebView>, words: &str, step: i32) {
+        let last = self.searched.take();
+        if let Some(last) = last.filter(|last| words.is_empty() || Some(last) != page.as_ref()) {
+            last.evaluate_javascript("document.servoFind('', 0)", |_| {});
+        }
+        // Paper shows no marks.
+        let is_free = !words.is_empty() && self.printing.borrow().is_none();
+        let Some(page) = page.filter(|_| is_free) else {
+            self.found.set(None);
+            return;
+        };
+        let script = format!("document.servoFind('{}', {step})", words.escape_unicode());
+        let this = self.this.clone();
+        page.evaluate_javascript(script, move |answer| {
+            let Some(this) = this.upgrade() else { return };
+            this.found.set(answer.ok().and_then(found));
+            this.is_changed.set(true);
+            this.waker.wake();
+        });
+        self.searched.replace(Some(page));
     }
 
     /// Prints the page in front, once it has drawn all of its sheets.
@@ -1668,6 +1705,12 @@ impl Browser {
             Key::Named(NamedKey::F5) if control || modifiers.shift_key() => self.reload_all(),
             Key::Named(NamedKey::F5) => self.carry_out(Order::Reload),
             Key::Named(NamedKey::F6) => self.edit_address(),
+            Key::Named(NamedKey::F3) if self.page().is_some() => {
+                let by = if modifiers.shift_key() { -1 } else { 1 };
+                self.bar.borrow_mut().step(by);
+                self.is_changed.set(true);
+                self.draw_soon();
+            }
             Key::Named(NamedKey::ArrowLeft) if alt && !moves_in_text => self.carry_out(Order::Back),
             Key::Named(NamedKey::ArrowRight) if alt && !moves_in_text => {
                 self.carry_out(Order::Forward)
@@ -1696,6 +1739,9 @@ impl Browser {
                 }
                 "p" if is_first && self.bar.borrow().has_keyboard() => {
                     self.carry_out(Order::Print);
+                }
+                "f" if is_first && self.bar.borrow().has_keyboard() => {
+                    self.carry_out(Order::Search);
                 }
                 "j" | "l" | "t" | "w" => {}
                 // The last one always is the last tab.
@@ -1794,6 +1840,7 @@ impl Browser {
             Key::Character(text) => match &*text.to_lowercase() {
                 "s" => Some(Order::Save),
                 "p" => Some(Order::Print),
+                "f" => Some(Order::Search),
                 _ => None,
             },
             _ => None,
@@ -1835,6 +1882,10 @@ impl Browser {
         if moves {
             self.go_on();
         }
+        // The strip for a search takes room from the page.
+        if self.laid_out.get() != self.bar_height() {
+            self.resize();
+        }
         self.draw_soon();
     }
 
@@ -1858,6 +1909,7 @@ impl Browser {
             can_save: page.is_some_and(|page| self.logins.borrow().can_save(page.id())),
             has_files: downloads.iter().next().is_some(),
             arriving: downloads.part(),
+            found: self.found.get(),
         }
     }
 
@@ -1999,6 +2051,7 @@ impl Browser {
     }
 
     fn resize(&self) {
+        self.laid_out.set(self.bar_height());
         let size = self.window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
         self.window_context.resize(PhysicalSize::new(width, height));
@@ -2174,6 +2227,17 @@ fn connection(tab: &Tab<WebView>) -> Option<Connection> {
     (answered.as_url().origin() == shown.origin()).then_some(connection)
 }
 
+/// What a page says about the words that the person looks for: two numbers.
+fn found(answer: JSValue) -> Option<[u32; 2]> {
+    let JSValue::Array(values) = answer else {
+        return None;
+    };
+    match values[..] {
+        [JSValue::Number(number), JSValue::Number(count)] => Some([number as u32, count as u32]),
+        _ => None,
+    }
+}
+
 fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
     let title = tab.page.as_ref().and_then(WebView::page_title);
     let title = shown_text::clean(&title.unwrap_or_default(), 100);
@@ -2229,6 +2293,7 @@ impl WebViewDelegate for Browser {
     fn notify_load_status_changed(&self, page: WebView, status: LoadStatus) {
         if status == LoadStatus::Started && self.page().as_ref() == Some(&page) {
             self.end_print();
+            self.found.set(None);
         }
         // The page before can still finish while the tab waits for the next one.
         if status == LoadStatus::Started

@@ -146,4 +146,8 @@ impl XMLDocumentMethods<crate::DomTypeHolder> for XMLDocument {
     ) -> Option<NamedPropertyValue> {
         self.upcast::<Document>().NamedGetter(cx, name)
     }
+
+    fn ServoFind(&self, cx: &mut JSContext, text: DOMString, step: i32) -> Vec<u32> {
+        self.upcast::<Document>().ServoFind(cx, text, step)
+    }
 }

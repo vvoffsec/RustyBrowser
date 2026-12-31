@@ -648,3 +648,39 @@ fn the_button_for_downloads_comes_with_the_first_one() {
         [Order::ShowFiles]
     );
 }
+
+#[test]
+fn words_in_the_page_can_be_looked_for() {
+    let mut stage = Stage::new("https://example.com/");
+    let find = |words: &str, step| Order::Find(words.into(), step);
+    let closed = stage.view.height();
+    stage.view.search();
+    assert!(stage.view.has_keyboard());
+    assert!(stage.view.height() > closed);
+    stage.settle();
+    let write = |text: &str| vec![Event::Text(text.into())];
+    assert_eq!(stage.input(write("two")), [find("two", 0)]);
+    stage.shown.found = Some([1, 2]);
+    super::tests::find(&stage.settle(), "1 of 2");
+    // The field keeps the keyboard, so that Enter goes from one to the next.
+    assert_eq!(stage.press(Key::Enter), [find("two", 1)]);
+    assert_eq!(stage.press(Key::Enter), [find("two", 1)]);
+    stage.view.step(-1);
+    assert_eq!(stage.input(Vec::new()), [find("two", -1)]);
+    stage.shown.found = Some([0, 0]);
+    super::tests::find(&stage.settle(), "Not found");
+
+    // The page gets its room and the keyboard back.
+    assert_eq!(stage.press(Key::Escape), [find("", 0)]);
+    assert!(!stage.view.has_keyboard());
+    assert_eq!(stage.view.height(), closed);
+
+    // The last words are there again, and what the person types replaces them.
+    stage.view.search();
+    assert_eq!(stage.input(Vec::new()), [find("two", 0)]);
+    assert_eq!(stage.input(write("x")), [find("x", 0)]);
+    // They were for this tab only.
+    stage.shown.front = 2;
+    assert_eq!(stage.input(Vec::new()), [find("", 0)]);
+    assert_eq!(stage.view.height(), closed);
+}

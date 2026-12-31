@@ -30,6 +30,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Escape | Stop loading, close a list, leave a page's full screen or stop printing |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0, or Ctrl and the mouse wheel | Zoom |
 | Ctrl+J | List of downloads |
+| Ctrl+F, then Enter, or F3 | Find words in the page, and go to the next place |
 | Ctrl+S | Save the page or the PDF |
 | Ctrl+P | Print the page or the PDF |
 | F11 | Full screen |

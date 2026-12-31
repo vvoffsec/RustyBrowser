@@ -20,6 +20,8 @@ use crate::shown_text::{self, Address};
 
 /// How high the bar is, in points, and the part of it with the tabs.
 pub const HEIGHT: f32 = 84.0;
+/// How high the strip is that comes below it while the person looks for words in a page.
+const STRIP: f32 = 44.0;
 const TABS: f32 = 38.0;
 const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
@@ -47,6 +49,10 @@ pub enum Order {
     /// Saves the page as a file.
     Save,
     Print,
+    /// Lets the person type words to look for in the page.
+    Search,
+    /// Marks these words in the page. After that, it goes on by this many places, or to the nearest.
+    Find(String, i32),
     ShowVault,
     /// Close the browser, and start its newest version.
     Update,
@@ -83,6 +89,9 @@ pub struct Shown {
     pub has_files: bool,
     /// How much of those that arrive now is there, from 0 to 1.
     pub arriving: Option<f32>,
+    /// The number of the place that the page shows, and how many have the words that the person
+    /// looks for.
+    pub found: Option<[u32; 2]>,
 }
 
 pub struct Tab {
@@ -107,6 +116,14 @@ impl Question {
             Self::Blocking => shield(),
         }
     }
+}
+
+struct Search {
+    /// How far the strip has come out.
+    open: Tween,
+    caret: Option<Glide>,
+    /// Goes to the page with the next picture.
+    step: Option<i32>,
 }
 
 pub struct View {
@@ -141,6 +158,9 @@ pub struct View {
     reach: f32,
     /// Where the button for logins was the last time.
     pub login_button: Rect,
+    search: Option<Search>,
+    /// What the person looked for the last time.
+    words: String,
 }
 
 impl View {
@@ -171,6 +191,8 @@ impl View {
             drawer_height: 0.0,
             reach: HEIGHT,
             login_button: Rect::ZERO,
+            search: None,
+            words: String::new(),
         }
     }
 
@@ -188,10 +210,38 @@ impl View {
         self.typed.is_some() || self.context.memory(|memory| memory.focused().is_some())
     }
 
+    /// Without what only lies over the page for a while.
+    pub fn height(&self) -> f32 {
+        HEIGHT + if self.search.is_some() { STRIP } else { 0.0 }
+    }
+
+    /// Lets the person type words to look for, with the last ones selected.
+    pub fn search(&mut self) {
+        let mut state = TextEditState::default();
+        let all = CCursorRange::select_all_str(&self.words);
+        state.cursor.set_char_range(Some(all));
+        state.store(&self.context, words());
+        (self.context).memory_mut(|memory| memory.request_focus(words()));
+        self.typed = None;
+        self.search.get_or_insert(Search {
+            open: Tween::resting(0.0),
+            caret: None,
+            step: (!self.words.is_empty()).then_some(0),
+        });
+    }
+
+    /// Goes to the next place with the words, or to the one before.
+    pub fn step(&mut self, by: i32) {
+        match &mut self.search {
+            Some(search) => search.step = Some(by),
+            None => self.search(),
+        }
+    }
+
     /// How high the picture is, in points, and how much of it can be seen. The rest is still behind
     /// the bar.
     pub fn heights(&self) -> [f32; 2] {
-        [HEIGHT + self.drawer_height, self.reach]
+        [self.height() + self.drawer_height, self.reach]
     }
 
     /// Lets the person type an address, with `text` selected, so that it's replaced.
@@ -229,7 +279,7 @@ impl View {
     pub fn show(&mut self, mut input: RawInput, shown: &Shown) -> (FullOutput, Vec<Order>) {
         let width = input.screen_rect.map_or(0.0, |rect| rect.width());
         let all = Rect::from_min_size(Pos2::ZERO, vec2(width, HEIGHT));
-        input.screen_rect = Some(all.with_max_y(HEIGHT + HIGHEST_DRAWER));
+        input.screen_rect = Some(all.with_max_y(HEIGHT + STRIP + HIGHEST_DRAWER));
         // The picture with all letters starts small, and grows when it's needed.
         input.max_texture_side = Some(2048);
         self.context
@@ -246,6 +296,8 @@ impl View {
             let edge = Stroke::new(1.0, look.line);
             ui.painter().hline(all.x_range(), all.bottom() - 0.5, edge);
             self.show_line(ui, all, shown);
+            self.show_search(ui, all, shown, &mut orders);
+            let all = all.with_max_y(self.height());
             self.show_drawer(ui, all, shown, &mut orders);
         });
         self.front = shown.front;
@@ -453,7 +505,7 @@ impl View {
         }
         let painter = ui.painter_at(inside);
         let Some(address) = address.map(Address::of) else {
-            draw_hint(ui, &painter, inside);
+            draw_hint(ui, &painter, inside, HINT);
             return;
         };
         let text = format!("{}{}{}", address.before, address.site, address.after);
@@ -514,35 +566,8 @@ impl View {
 
     fn show_field(&mut self, ui: &mut Ui, rect: Rect, shown: &Shown, orders: &mut Vec<Order>) {
         let Some(typed) = &mut self.typed else { return };
-        look::field_frame(ui, rect, true, false);
-        let inside = rect.shrink2(vec2(12.0, 0.0));
-        let mut inner = ui.new_child(UiBuilder::new().max_rect(inside));
-        let height = ui.fonts_mut(|fonts| fonts.row_height(&FONT));
-        let above = ((rect.height() - height) / 2.0).round() as i8;
-        let edit = TextEdit::singleline(typed)
-            .id(field())
-            .font(FONT)
-            .frame(Frame::new().inner_margin(Margin::symmetric(0, above)))
-            .char_limit(LONGEST)
-            .desired_width(inside.width());
-        let output = edit.show(&mut inner);
-        let response = output.response.response.accessible_name("Address");
-        if typed.is_empty() {
-            draw_hint(ui, &ui.painter_at(inside), inside);
-        }
-        if let Some(range) = output.cursor_range.filter(|_| response.has_focus()) {
-            let at = output.galley.pos_from_cursor(range.primary).center();
-            let at = output.galley_pos + (at - output.galley.rect.left_top());
-            let painter = ui.painter_at(rect.shrink(2.0));
-            look::caret(ui, &painter, rect.min, at, &mut self.caret);
-        }
-        let (is_entered, is_ended) = ui.input(|input| {
-            let is_pressed = |wanted: Key| {
-                let is_it = |event: &Event| matches!(event, Event::Key { key, pressed: true, .. } if *key == wanted);
-                input.events.iter().any(is_it)
-            };
-            (is_pressed(Key::Enter), is_pressed(Key::Escape))
-        });
+        let response = show_text(ui, rect, field(), typed, &mut self.caret, ["Address", HINT]);
+        let (is_entered, is_ended) = (is_pressed(ui, Key::Enter), is_pressed(ui, Key::Escape));
         // An input method uses the Enter key too, and then the field keeps the keyboard.
         if response.lost_focus() && is_entered && !typed.trim().is_empty() {
             orders.push(Order::Open(std::mem::take(typed)));
@@ -561,6 +586,96 @@ impl View {
                 self.edit(&address);
             }
             ui.request_repaint();
+        }
+    }
+
+    /// The strip below the bar where the person looks for words in the page. The page starts below it,
+    /// so that it covers none of them.
+    fn show_search(&mut self, ui: &mut Ui, bar: Rect, shown: &Shown, orders: &mut Vec<Order>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        let look = Look::of(ui);
+        let all = Rect::from_min_size(bar.left_bottom(), vec2(bar.width(), STRIP));
+        ui.painter().rect_filled(all, 0, look.side);
+        let edge = Stroke::new(1.0, look.line);
+        ui.painter().hline(all.x_range(), all.bottom() - 0.5, edge);
+        let mut inner = ui.new_child(UiBuilder::new().id_salt("search").max_rect(all));
+        inner.set_clip_rect(all.with_max_y(all.bottom() - 1.0));
+        let ui = &mut inner;
+        let open = search.open.follow(ui, 1.0, motion::CHANGE);
+        let row = all.translate(vec2(0.0, (open - 1.0) * STRIP));
+
+        let left = row.left() + 8.0;
+        let buttons = 3.0 * (BUTTON + 2.0);
+        let width = (row.width() - buttons - 120.0).clamp(80.0, 340.0);
+        let field = Rect::from_min_size(pos2(left, row.top() + 5.0), vec2(width, STRIP - 11.0));
+        let before = self.words.clone();
+        let names = ["Words to find in this page", "Find in this page"];
+        let response = show_text(
+            ui,
+            field,
+            words(),
+            &mut self.words,
+            &mut search.caret,
+            names,
+        );
+        if self.words != before {
+            search.step = Some(0);
+        }
+        let mut is_ended = shown.front != self.front;
+        if response.lost_focus() {
+            is_ended |= is_pressed(ui, Key::Escape);
+            if is_pressed(ui, Key::Enter) {
+                let is_back = ui.input(|input| input.modifiers.shift);
+                search.step = Some(if is_back { -1 } else { 1 });
+                response.request_focus();
+            }
+        }
+
+        let count = match shown.found.filter(|_| !self.words.is_empty()) {
+            Some([_, 0]) => "Not found".into(),
+            Some([number, count]) => format!("{number} of {count}"),
+            None => String::new(),
+        };
+        let mut place = pos2(field.right() + 12.0, field.center().y);
+        let font = FontId::proportional(13.5);
+        let galley = ui.painter().layout_no_wrap(count.clone(), font, look.muted);
+        // The buttons stay where they are while the numbers change.
+        let room = galley.size().x.max(78.0);
+        let at = place - vec2(0.0, galley.size().y / 2.0);
+        let count_rect = Rect::from_min_size(at, galley.size());
+        ui.interact(count_rect, words().with("count"), Sense::hover())
+            .widget_info(|| WidgetInfo::labeled(Role::Status, true, &count));
+        ui.painter().galley(at, galley, look.muted);
+        place.x += room + BUTTON / 2.0;
+        let can_step = shown.found.is_some_and(|[_, count]| count > 0);
+        let buttons: [(_, _, Sign, _); 3] = [
+            ("Previous place", can_step, up, Some(-1)),
+            ("Next place", can_step, down, Some(1)),
+            ("Close search", true, cross, None),
+        ];
+        for (name, is_enabled, sign, step) in buttons {
+            if sign_button(ui, place, name, is_enabled, sign).clicked() {
+                match step {
+                    Some(step) => {
+                        search.step = Some(step);
+                        response.request_focus();
+                    }
+                    None => is_ended = true,
+                }
+            }
+            place.x += BUTTON + 2.0;
+        }
+
+        if is_ended {
+            self.search = None;
+            orders.push(Order::Find(String::new(), 0));
+            if self.typed.is_none() {
+                self.leave();
+            }
+        } else if let Some(step) = search.step.take() {
+            orders.push(Order::Find(self.words.clone(), step));
         }
     }
 
@@ -644,7 +759,7 @@ impl View {
             self.asked = None;
         }
         let Some((site, question)) = &self.asked else {
-            (self.drawer_height, self.reach) = (0.0, HEIGHT);
+            (self.drawer_height, self.reach) = (0.0, all.bottom());
             return;
         };
         let (answer, button) = match question {
@@ -685,7 +800,7 @@ impl View {
             }
         }
         // The rest of it is still behind the bar.
-        self.reach = HEIGHT + self.drawer_height * open;
+        self.reach = all.bottom() + self.drawer_height * open;
         let edge = Stroke::new(1.0, look.line);
         painter.hline(all.x_range(), self.reach - 0.5, edge);
     }
@@ -775,8 +890,54 @@ fn shield() -> Id {
     Id::unique("shield")
 }
 
-fn draw_hint(ui: &Ui, painter: &Painter, inside: Rect) {
-    let text = "Search or type an address";
+/// The text field with the words that the person looks for.
+fn words() -> Id {
+    Id::unique("words to find")
+}
+
+const HINT: &str = "Search or type an address";
+
+fn is_pressed(ui: &Ui, wanted: Key) -> bool {
+    let is_it =
+        |event: &Event| matches!(event, Event::Key { key, pressed: true, .. } if *key == wanted);
+    ui.input(|input| input.events.iter().any(is_it))
+}
+
+/// A text field with a caret that glides. It has a name, and a hint while it's empty.
+fn show_text(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    text: &mut String,
+    caret: &mut Option<Glide>,
+    [name, hint]: [&str; 2],
+) -> Response {
+    look::field_frame(ui, rect, ui.memory(|memory| memory.has_focus(id)), false);
+    let inside = rect.shrink2(vec2(12.0, 0.0));
+    let mut inner = ui.new_child(UiBuilder::new().max_rect(inside));
+    let height = ui.fonts_mut(|fonts| fonts.row_height(&FONT));
+    let above = ((rect.height() - height) / 2.0).round() as i8;
+    let edit = TextEdit::singleline(text)
+        .id(id)
+        .font(FONT)
+        .frame(Frame::new().inner_margin(Margin::symmetric(0, above)))
+        .char_limit(LONGEST)
+        .desired_width(inside.width());
+    let output = edit.show(&mut inner);
+    let response = output.response.response.accessible_name(name);
+    if text.is_empty() {
+        draw_hint(ui, &ui.painter_at(inside), inside, hint);
+    }
+    if let Some(range) = output.cursor_range.filter(|_| response.has_focus()) {
+        let at = output.galley.pos_from_cursor(range.primary).center();
+        let at = output.galley_pos + (at - output.galley.rect.left_top());
+        let painter = ui.painter_at(rect.shrink(2.0));
+        look::caret(ui, &painter, rect.min, at, caret);
+    }
+    response
+}
+
+fn draw_hint(ui: &Ui, painter: &Painter, inside: Rect, text: &str) {
     let color = Look::of(ui).muted;
     painter.text(inside.left_center(), Align2::LEFT_CENTER, text, FONT, color);
 }
@@ -1012,6 +1173,24 @@ fn forward(painter: &Painter, center: Pos2, ink: Color32) {
         center,
         ink,
         &[&[(-2.4, -5.2), (2.8, 0.0), (-2.4, 5.2)]],
+    );
+}
+
+fn up(painter: &Painter, center: Pos2, ink: Color32) {
+    draw_lines(
+        painter,
+        center,
+        ink,
+        &[&[(-5.0, 2.6), (0.0, -2.6), (5.0, 2.6)]],
+    );
+}
+
+fn down(painter: &Painter, center: Pos2, ink: Color32) {
+    draw_lines(
+        painter,
+        center,
+        ink,
+        &[&[(-5.0, -2.6), (0.0, 2.6), (5.0, -2.6)]],
     );
 }
 

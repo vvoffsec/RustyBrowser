@@ -14,6 +14,8 @@ use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
+use script::finding::{Found, found_in};
+use script::printing::is_printing;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
@@ -153,6 +155,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// and is the focused frame in the frame tree.
     frame_focused: bool,
 
+    /// The words that the person looks for.
+    found: Option<Arc<Found>>,
+
     /// The text caret in the display list before this one, and in this one.
     last_caret: Option<Caret>,
     caret: &'a mut Option<Caret>,
@@ -245,6 +250,10 @@ impl DisplayListBuilder<'_> {
             .into_srgb_legacy()
         };
 
+        // Marks don't belong on paper.
+        let page = pipeline_id.into();
+        let found = found_in(page).filter(|_| !is_printing(page));
+
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let mut builder = DisplayListBuilder {
             fragment_tree,
@@ -262,6 +271,7 @@ impl DisplayListBuilder<'_> {
             container_timing_enabled: pref!(container_timing_enabled),
             shell_background_color,
             frame_focused,
+            found,
             last_caret: caret.take(),
             caret,
             now,
@@ -1331,6 +1341,47 @@ impl Fragment {
         if !shadows.0.is_empty() {
             builder.wr().pop_all_shadows();
         }
+
+        Self::build_display_list_for_found_words(fragment, builder, state, line_box_rect);
+    }
+
+    /// Covers the words that the person looks for with a color, and draws them on it once more, in
+    /// black, so that they can be read no matter which colors the page has.
+    fn build_display_list_for_found_words(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        line_box_rect: &PhysicalRect<Au>,
+    ) {
+        let (Some(found), Some(tag)) = (builder.found.clone(), fragment.base.tag) else {
+            return;
+        };
+        let origin = fragment.base.rect().origin + state.origin.to_vector();
+        for mark in found.marks_in(tag.node) {
+            let Some((start, end)) = fragment.advances_of(&mark.part) else {
+                continue;
+            };
+            let rect = Rect::new(
+                Point2D::new(origin.x + start, line_box_rect.min_y()),
+                Size2D::new(end - start, line_box_rect.height()),
+            )
+            .to_webrender();
+            let color = if mark.is_current {
+                wr::ColorF::new(1.0, 0.59, 0.2, 1.0)
+            } else {
+                wr::ColorF::new(1.0, 0.95, 0.3, 1.0)
+            };
+            let common = builder.common_properties(state, rect, &fragment.style());
+            builder.wr().push_rect(&common, rect, color);
+            builder.webrender_display_list_builder.push_text(
+                &common,
+                rect,
+                &builder.glyph_buffer,
+                fragment.font_key,
+                wr::ColorF::BLACK,
+                None,
+            );
+        }
     }
 
     fn build_display_list_for_text_decoration_line(
@@ -1540,45 +1591,7 @@ impl Fragment {
             return;
         }
 
-        let mut current_character_index = fragment.character_range_in_dom_node.start;
-        let mut current_advance = Au::zero();
-        let mut start_advance = None;
-        let mut end_advance = None;
-        for glyph_store in fragment.glyphs.iter() {
-            let glyph_store_character_count = glyph_store.character_count();
-            if current_character_index + glyph_store_character_count <
-                selection_character_range.start
-            {
-                current_advance += glyph_store.total_advance() +
-                    (fragment.justification_adjustment *
-                        glyph_store.total_word_separators() as i32);
-                current_character_index += glyph_store_character_count;
-                continue;
-            }
-
-            if current_character_index >= selection_character_range.end {
-                break;
-            }
-
-            for glyph in glyph_store.glyphs() {
-                if current_character_index >= selection_character_range.start {
-                    start_advance = start_advance.or(Some(current_advance));
-                }
-
-                current_character_index += glyph.character_count();
-                current_advance += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    current_advance += fragment.justification_adjustment;
-                }
-
-                if current_character_index <= selection_character_range.end {
-                    end_advance = Some(current_advance);
-                }
-            }
-        }
-
-        let start_x = start_advance.unwrap_or(current_advance);
-        let end_x = end_advance.unwrap_or(current_advance);
+        let (start_x, end_x) = fragment.advances(&selection_character_range);
 
         let fragment_rect = fragment.base.rect();
         let fragment_origin =

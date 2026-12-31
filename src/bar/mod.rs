@@ -75,7 +75,7 @@ impl Bar {
 
     /// In pixels. Pages are only drawn below that.
     pub fn height(&self) -> u32 {
-        self.pixels(view::HEIGHT)
+        self.pixels(self.view.height())
     }
 
     /// Where the bar ends now, which can be further down, over the page.
@@ -99,6 +99,14 @@ impl Bar {
 
     pub fn edit(&mut self, text: &str) {
         self.view.edit(text);
+    }
+
+    pub fn search(&mut self) {
+        self.view.search();
+    }
+
+    pub fn step(&mut self, by: i32) {
+        self.view.step(by);
     }
 
     pub fn leave(&mut self) {

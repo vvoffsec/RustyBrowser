@@ -9817,6 +9817,67 @@ fn drag_files(browser: &Browser, files: &[&Path], places: &[(i16, i16)], drops: 
     std::thread::sleep(Duration::from_millis(200));
 }
 
+/// The words that the person looks for are found as they're shown, the page moves to them, also in
+/// boxes that scroll, and the page can't find out what they are.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn words_can_be_found_in_a_page() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
+        <style>body { margin: 0 } .far { height: 3000px } #box { height: 100px; overflow: auto }</style>
+        <p>One <b>wo</b>rd,   and the wo<p>rd that isn't.</p><p style="text-transform: uppercase">word</p>
+        <p style="display: none">word</p><p style="visibility: hidden">word</p>
+        <div id="box"><div class="far"></div>word</div>
+        <div class="far"></div><p id="last">It’s the last WORD</p><div class="far"></div>
+        <script>SAY
+        let number = 0;
+        const show = text => { document.title = `${++number}: ${text}`; };
+        const find = document.servoFind;
+        try { document.servoFind = () => show("caught"); } catch {}
+        try { Document.prototype.servoFind = () => show("caught"); } catch {}
+        try { Object.defineProperty(document, "servoFind", { value: 1 }); } catch {}
+        const count = (text, step = 0) => document.servoFind(text, step).join("/");
+        const answers = [
+            find == document.servoFind, count("word"), count("word", 1), count("word", 1),
+            count("word", 1), count("word", 1), count("word", -1), count("last word"),
+            count("one word, and"), count("it's"), count("nothing"), count("", 0),
+        ];
+        scrollTo(0, 0);
+        box.scrollTop = 0;
+        const listen = () => {
+            onscroll = () => show(`moved ${last.getBoundingClientRect().top < innerHeight}`);
+            box.onscroll = () => show("box");
+        };
+        onresize = () => show(`size ${innerHeight}`);
+        onkeydown = event => {
+            if (event.key == "f" && event.ctrlKey) show("asked");
+            if (event.key.length == 1 && !event.ctrlKey) show(`heard ${event.key}`);
+        };
+        onload = () => setTimeout(() => { listen(); say(answers.join("_")); say("end"); }, 500);
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let (said, ()) = say_and_look("found-words", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |part: &str| {
+            let seen = titles.wait_for(|title| title.contains(part));
+            let last = seen.last().filter(|title| title.contains(part));
+            last.unwrap_or_else(|| panic!("no {part} in {seen:?}"));
+        };
+        type_keys(browser, &[]);
+        write(browser, CONTROL, "f");
+        next("size");
+        write(browser, &[], "word\n\n");
+        next("box");
+        write(browser, &[], "\n");
+        next("moved true");
+        write(browser, &[], "\x1b");
+        next("size");
+        write(browser, &[], "x");
+        next("heard x");
+    });
+    assert_eq!(said, ["true_1/4_2/4_3/4_4/4_1/4_4/4_1/1_1/1_1/1_0/0_0/0"]);
+}
+
 /// A page only gets files once the person lets go of them over a part that wants them. Others are
 /// opened.
 #[test]
