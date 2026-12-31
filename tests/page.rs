@@ -5619,6 +5619,35 @@ fn drawings_in_a_page_become_valid_xml() {
     assert_eq!(said, expected);
 }
 
+/// An animation that waited goes on, also if it isn't the first one of its element, and to its end.
+#[test]
+#[ignore = "opens a browser window"]
+fn all_animations_of_an_element_go_on() {
+    let said = say_in_order(
+        "animations",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+            @keyframes move { from { transform: translateY(8px) } }
+            @keyframes appear { from { opacity: 0 } }
+            p { animation: move 0.1s both, appear 0.1s both }
+            .waits { animation-play-state: paused }
+            </style><p class="waits">text</p>
+            <script>SAY
+            onload = () => {
+                const text = document.querySelector("p");
+                const opacity = () => getComputedStyle(text).opacity;
+                const before = opacity();
+                text.classList.remove("waits");
+                setTimeout(() => say(`${before}-${opacity()}`).then(() => say("end")), 600);
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["0-1"]);
+}
+
 /// What comes after a script loads while the page waits for it, and still runs in order.
 #[test]
 #[ignore = "opens a browser window"]

@@ -638,22 +638,36 @@ where
         &mut self,
         primary_style: &Arc<ComputedValues>,
     ) -> Option<Arc<ComputedValues>> {
-        let rule_node = primary_style.rules();
-        let without_transition_rules = self
-            .context
-            .shared
-            .stylist
-            .rule_tree()
-            .remove_transition_rule_if_applicable(rule_node);
-        if without_transition_rules == *rule_node {
-            // We don't have transition rule in this case, so return None to let
+        let rule_tree = self.context.shared.stylist.rule_tree();
+        let rules = rule_tree.remove_transition_rule_if_applicable(primary_style.rules());
+        self.style_with_rules(primary_style, rules)
+    }
+
+    /// The style as it would be without animations and transitions, or `None` if it has none.
+    #[cfg(feature = "servo")]
+    pub fn style_without_animations(
+        &mut self,
+        primary_style: &Arc<ComputedValues>,
+    ) -> Option<Arc<ComputedValues>> {
+        let rule_tree = self.context.shared.stylist.rule_tree();
+        let rules = rule_tree.remove_animation_rules(primary_style.rules());
+        self.style_with_rules(primary_style, rules)
+    }
+
+    fn style_with_rules(
+        &mut self,
+        primary_style: &Arc<ComputedValues>,
+        rules: StrongRuleNode,
+    ) -> Option<Arc<ComputedValues>> {
+        if rules == *primary_style.rules() {
+            // Nothing was taken out in this case, so return None to let
             // the caller use the original ComputedValues.
             return None;
         }
 
         // FIXME(bug 868975): We probably need to transition visited style as well.
         let inputs = CascadeInputs {
-            rules: Some(without_transition_rules),
+            rules: Some(rules),
             visited_rules: primary_style.visited_rules().cloned(),
             flags: primary_style.flags.for_cascade_inputs(),
             included_cascade_flags: RuleCascadeFlags::empty(),

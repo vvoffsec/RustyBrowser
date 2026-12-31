@@ -1300,6 +1300,9 @@ impl ElementAnimationSet {
             }
         }
 
+        // Otherwise, a keyframe that isn't specified would get the value that the animation has now.
+        let without_animations = resolver.style_without_animations(new_style);
+        let new_style = without_animations.as_ref().unwrap_or(new_style);
         maybe_start_animations(element, &context, &new_style, self, resolver);
     }
 
@@ -1819,7 +1822,7 @@ pub fn maybe_start_animations<E>(
     E: TElement,
 {
     let style = new_style.get_ui();
-    for (i, name) in style.animation_name_iter().enumerate() {
+    'names: for (i, name) in style.animation_name_iter().enumerate() {
         let name = match name.as_atom() {
             Some(atom) => atom,
             None => continue,
@@ -1924,7 +1927,7 @@ pub fn maybe_start_animations<E>(
             if new_animation.name == existing_animation.name {
                 existing_animation
                     .update_from_other(&new_animation, context.current_time_for_animations);
-                return;
+                continue 'names;
             }
         }
 
