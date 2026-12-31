@@ -6138,6 +6138,34 @@ fn a_script_has_one_address_in_any_encoding() {
     assert_eq!(said, ["early-slow from ", "early?%E4 from ", "ran"]);
 }
 
+/// The server has two versions of the script, and has to confirm both on each page.
+#[test]
+#[ignore = "opens a browser window"]
+fn each_version_of_a_script_is_confirmed() {
+    const SCRIPTS: &str = r#"<script>SAY</script>
+        <script defer src="/early-slow" referrerpolicy="origin"></script>
+        <script defer src="/early-slow" referrerpolicy="no-referrer"></script>"#;
+    let first = format!(r#"{SCRIPTS}<script>onload = () => location = "/again"</script>"#);
+    let second = format!(r#"{SCRIPTS}<script>onload = () => say("end")</script>"#);
+    let mut said = say_in_order(
+        "early-versions",
+        &*vec![
+            ("/", "Content-Type: text/html", &*first.leak()),
+            ("/again", "Content-Type: text/html", &*second.leak()),
+            (
+                "/early-slow",
+                "Content-Type: text/javascript\r\nCache-Control: no-cache\r\nETag: \"1\"\r\n\
+                 Vary: Referer",
+                "",
+            ),
+        ]
+        .leak(),
+    );
+    said.sort();
+    let [plain, hidden] = ["early-slow from ", "early-slow from nowhere"];
+    assert_eq!(said, [plain, plain, hidden, hidden]);
+}
+
 /// Every script makes the parser wait, and looks for others in what follows. That ends at a drawing.
 #[test]
 #[ignore = "opens a browser window"]

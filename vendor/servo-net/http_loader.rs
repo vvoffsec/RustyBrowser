@@ -1650,7 +1650,11 @@ async fn http_network_or_cache_fetch(
                     else {
                         return Response::network_error(NetworkError::LoadCancelled);
                     };
-                    if !revalidating_flag || confirmed.is_ok() {
+                    // The server can have confirmed another version of the file, for a request that
+                    // says something else.
+                    let is_confirmed =
+                        confirmed.is_ok() && *other.borrow() == http_request.headers;
+                    if !revalidating_flag || is_confirmed {
                         // What is stored now arrived or was confirmed in the meantime, so it's new
                         // enough.
                         // shortcut: a `no-store` answer is asked for again only now, remember such

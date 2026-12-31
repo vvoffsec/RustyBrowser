@@ -575,20 +575,21 @@ pub struct HttpCache {
     /// How many bytes have arrived since the last [`Self::make_room`].
     new_bytes: AtomicUsize,
     /// The scripts and style sheets that a server was asked for, and that aren't in `entries` yet.
-    asked: ParkingLotMutex<HashMap<(Option<PipelineId>, CacheKey), watch::Receiver<()>>>,
+    asked: ParkingLotMutex<HashMap<(Option<PipelineId>, CacheKey), watch::Receiver<HeaderMap>>>,
 }
 
 /// Others who want the same file wait until this is dropped.
 pub(crate) struct Asked<'a> {
     cache: &'a HttpCache,
     key: (Option<PipelineId>, CacheKey),
-    sender: watch::Sender<()>,
+    /// What the request says, by which a server can tell it from others for the same address.
+    sender: watch::Sender<HeaderMap>,
 }
 
 impl Asked<'_> {
     /// Tells those who wait that the server has just confirmed what is in the cache.
     pub(crate) fn is_confirmed(&self) {
-        let _ = self.sender.send(());
+        self.sender.send_modify(|_| ());
     }
 }
 
@@ -645,7 +646,10 @@ impl HttpCache {
     /// This returns what to hold until the answer is in the cache, or, as an error, what ends when
     /// the answer for the page's other fetch is there. Other pages don't wait for a server that
     /// doesn't answer this one.
-    pub(crate) fn ask(&self, request: &Request) -> Option<Result<Asked<'_>, watch::Receiver<()>>> {
+    pub(crate) fn ask(
+        &self,
+        request: &Request,
+    ) -> Option<Result<Asked<'_>, watch::Receiver<HeaderMap>>> {
         let key = (request.pipeline_id, CacheKey::new(request));
         if request.cache_mode != CacheMode::Default ||
             !matches!(request.destination, Destination::Script | Destination::Style) ||
@@ -657,7 +661,7 @@ impl HttpCache {
         if let Some(other) = all.get(&key) {
             return Some(Err(other.clone()));
         }
-        let (sender, receiver) = watch::channel(());
+        let (sender, receiver) = watch::channel(request.headers.clone());
         all.insert(key.clone(), receiver);
         Some(Ok(Asked {
             cache: self,
