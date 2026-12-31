@@ -861,6 +861,7 @@ fn without_a_vault_nobody_is_asked() {
         (remove, Answer::Refused(Reason::Locked)),
         (Request::ShowWindow, Answer::Done),
         (Request::SetTheme { is_dark: None }, Answer::Done),
+        (Request::Raise, Answer::Refused(Reason::Invalid)),
     ] {
         assert_eq!(setup.session.handle(request), expected);
     }
@@ -1957,6 +1958,7 @@ struct RemoteState {
     ended: AtomicBool,
     /// How often the vault looked at the clock.
     looked: std::sync::atomic::AtomicUsize,
+    raised: Arc<std::sync::atomic::AtomicU64>,
     /// Doesn't answer until this ends, or the question has to be closed.
     thinks: AtomicBool,
 }
@@ -1983,6 +1985,13 @@ impl Surroundings for Remote {
     }
 
     fn hears_about_backups(&mut self, _: crate::Result<Notices>) {}
+
+    fn raiser(&self) -> Box<dyn Fn() + Send> {
+        let raised = self.0.raised.clone();
+        Box::new(move || {
+            raised.fetch_add(1, Ordering::Relaxed);
+        })
+    }
 
     fn time(&self) -> Time {
         self.0.looked.fetch_add(1, Ordering::Relaxed);
@@ -2038,6 +2047,7 @@ fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &Orders) + Sen
         asked: 0.into(),
         ended: false.into(),
         looked: 0.into(),
+        raised: Arc::default(),
         thinks: false.into(),
     }));
     let device = same_device(&old.device);
@@ -2052,6 +2062,40 @@ fn serve_browser(browser_does: impl FnOnce(&mut Browser, &Remote, &Orders) + Sen
         state.ended.store(true, Ordering::Relaxed);
     });
     session.items.is_none()
+}
+
+#[cfg(unix)]
+#[test]
+fn an_open_question_can_be_raised() {
+    serve_browser(|browser, remote, _| {
+        assert_eq!(browser.ask(&Request::Lock), Answer::Done);
+        remote.0.thinks.store(true, Ordering::Relaxed);
+        let page = page(SITE);
+        browser.send(&encode(&Request::FindLogins { page, ask: true }).unwrap());
+        let start = Instant::now();
+        // The first one asked to open the vault.
+        while remote.0.asked.load(Ordering::Relaxed) < 2 {
+            assert!(start.elapsed() < MINUTE, "the vault doesn't ask");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let first = Instant::now();
+        for _ in 0..1000 {
+            browser.send(&encode(&Request::Raise).unwrap());
+        }
+        let raised = || remote.0.raised.load(Ordering::Relaxed);
+        while raised() == 0 {
+            assert!(first.elapsed() < MINUTE, "the vault doesn't raise it");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        remote.0.thinks.store(false, Ordering::Relaxed);
+        // The next answer is the one to the question.
+        assert!(matches!(browser.receive(), Answer::Logins { .. }));
+        assert!(matches!(
+            browser.ask(&Request::Status),
+            Answer::Status { .. }
+        ));
+        assert!(raised() <= 1 + first.elapsed().as_secs());
+    });
 }
 
 #[cfg(unix)]

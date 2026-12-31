@@ -570,6 +570,69 @@ fn saved_password(mut between: impl FnMut(&mut Stage)) -> String {
 }
 
 #[test]
+fn a_question_comes_back_to_the_front() {
+    let mut stage = Stage::new(overview(None));
+    // Without a question, there is nothing to raise, and no window opens.
+    stage.hear(Message::Raise);
+    assert!(!stage.view.wants_front && stage.view.size().is_none());
+
+    let answers = stage.ask(sign_in());
+    stage.pass(ABOVE_TIME_TO_READ);
+    // The person sees it, so it mustn't start again.
+    stage.hear(Message::Raise);
+    assert!(!stage.view.wants_front);
+    stage.focus(false);
+    stage.hear(Message::Raise);
+    assert!(std::mem::take(&mut stage.view.wants_front));
+
+    stage.focus(true);
+    stage.activate("Sign in");
+    assert!(answers.try_recv().is_err());
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.activate("Sign in");
+    assert!(matches!(answers.try_recv(), Ok(Answer::Yes)));
+
+    // Nobody asks any more.
+    stage.focus(false);
+    stage.hear(Message::Raise);
+    assert!(!stage.view.wants_front);
+}
+
+#[test]
+fn a_question_only_comes_back_some_times() {
+    let mut stage = Stage::new(overview(None));
+    let raised = |stage: &mut Stage| {
+        stage.focus(false);
+        (0..100)
+            .filter(|_| {
+                stage.hear(Message::Raise);
+                std::mem::take(&mut stage.view.wants_front)
+            })
+            .count()
+    };
+    for _ in 0..2 {
+        let _answers = stage.ask(sign_in());
+        assert_eq!(raised(&mut stage), 10);
+    }
+}
+
+#[test]
+fn the_prompt_of_the_system_keeps_the_keyboard() {
+    let mut stage = Stage::new(overview(None));
+    let _answers = stage.ask(What::Unseal {
+        question: Question::UnlockByPerson,
+        method: Method::WindowsHello,
+        was_closed: false,
+    });
+    stage.pass(ABOVE_TIME_TO_READ);
+    stage.click("Use Windows Hello");
+    stage.focus(false);
+    stage.view.wants_front = false;
+    stage.hear(Message::Raise);
+    assert!(!stage.view.wants_front);
+}
+
+#[test]
 fn asking_for_the_window_again_and_again_takes_no_letters() {
     let asked = saved_password(|stage| stage.hear(Message::Show));
     assert_eq!(asked, "made-up 1234");

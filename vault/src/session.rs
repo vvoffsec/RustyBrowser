@@ -226,6 +226,11 @@ pub trait Surroundings {
     /// The person wants to see the vault's window, or so the browser says. Never comes while a
     /// question is open, and doesn't wait for anything.
     fn show_window(&mut self) {}
+    /// Brings the window to the front if it has a question and isn't there. Other threads can call this
+    /// while the question is open.
+    fn raiser(&self) -> Box<dyn Fn() + Send> {
+        Box::new(|| {})
+    }
     /// The person has chosen in the browser whether windows are dark, or leaves it to the system.
     fn set_theme(&mut self, _is_dark: Option<bool>) {}
     fn time(&self) -> Time {
@@ -548,9 +553,21 @@ impl<S: Surroundings> Session<S> {
         let gone = self.browser_gone.clone();
         let events = self.sender.clone();
         let input = connection.clone();
+        let raise = self.surroundings.raiser();
         std::thread::spawn(move || {
+            let to_raise = encode(&Request::Raise).ok();
+            let mut raised = None;
             // Ends on damage too: nobody knows where the next message would begin.
             while let Ok(Some(message)) = input.receive() {
+                // Here, because the session waits for the person while a question is open.
+                if to_raise.as_ref() == Some(&message) {
+                    let now = Instant::now();
+                    if raised.is_none_or(|last| is_over(SHOW_WINDOW_EVERY, last, now)) {
+                        raised = Some(now);
+                        raise();
+                    }
+                    continue;
+                }
                 let fillers = (0..message.len() / BYTES_PER_PLACE).map(|_| Event::Filler);
                 for event in fillers.chain([Event::Message(message)]) {
                     if events.send(event).is_err() {
@@ -739,6 +756,8 @@ impl<S: Surroundings> Session<S> {
                 self.surroundings.set_theme(is_dark);
                 Ok(Answer::Done)
             }
+            // `serve` keeps it, as it has no answer.
+            Request::Raise => Err(Reason::Invalid),
         }
     }
 

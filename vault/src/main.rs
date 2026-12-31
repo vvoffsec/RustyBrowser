@@ -167,6 +167,10 @@ impl Surroundings for Window {
         note(&format!("backups: {found:?}"));
     }
 
+    fn raiser(&self) -> Box<dyn Fn() + Send> {
+        Box::new(|| note("raised"))
+    }
+
     fn time(&self) -> Time {
         Time {
             steady: std::time::Instant::now() + self.read_for,

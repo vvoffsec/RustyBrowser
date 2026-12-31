@@ -155,6 +155,11 @@ pub enum Request {
     SetTheme {
         is_dark: Option<bool>,
     },
+    /// Brings an open question to the front, if its window isn't there. The only request without an
+    /// answer, so it can come at any time, also while the vault still works on another one. At most
+    /// once a second, and ten times for each question. Does nothing while Windows Hello or Touch ID is
+    /// open.
+    Raise,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

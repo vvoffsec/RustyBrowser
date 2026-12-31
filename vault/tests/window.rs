@@ -158,6 +158,16 @@ fn the_window_is_as_dark_as_the_person_wants() {
     );
 }
 
+/// Otherwise nobody knows why the browser doesn't go on.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_question_behind_others_can_be_brought_back() {
+    person::has_a_display(
+        "a_question_behind_others_can_be_brought_back",
+        person::loses_a_question,
+    );
+}
+
 /// Imitates a person with a keyboard and a mouse, at a display of their own.
 #[cfg(target_os = "linux")]
 mod person {
@@ -171,9 +181,11 @@ mod person {
     use rustybrowser_vault::setup::Places;
     use x11rb::NONE;
     use x11rb::connection::Connection;
+    use x11rb::protocol::Event;
     use x11rb::protocol::xproto::{
-        AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt, ImageFormat, InputFocus,
-        KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, MapState, Window,
+        AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeWindowAttributesAux,
+        ConnectionExt, EventMask, ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+        MOTION_NOTIFY_EVENT, MapState, Window,
     };
     use x11rb::protocol::xtest::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
@@ -325,18 +337,58 @@ mod person {
         }
     }
 
-    pub fn asks_while_it_hangs(folder: &Path) {
-        // Asks for the master password, whatever is in the file.
+    /// Asks for the master password, whatever is in the file.
+    fn start_with_question(folder: &Path) -> Vault {
         let places = Places::standard().unwrap();
         device::create(&places.folder).unwrap();
         fs::write(places.vault(), "made up").unwrap();
-        let mut vault = launch::start(&folder.join("vault.exe")).unwrap();
-        let mut person = Person::new();
+        let vault = launch::start(&folder.join("vault.exe")).unwrap();
         let page = Origins {
             from_the_tab: vec!["https://example.com".into()],
         };
         let request = encode(&Request::FindLogins { page, ask: true }).unwrap();
         vault.connection.send(&request).unwrap();
+        vault
+    }
+
+    pub fn loses_a_question(folder: &Path) {
+        let mut person = Person::new();
+        // As a window manager, which is who gets asked for this.
+        let listens = ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+        let display = &person.display;
+        let set = display.change_window_attributes(person.root, &listens);
+        set.unwrap().check().unwrap();
+        let name = display.intern_atom(false, b"_NET_ACTIVE_WINDOW").unwrap();
+        let to_front = name.reply().unwrap().atom;
+
+        let mut vault = start_with_question(folder);
+        person.find(TITLE);
+        let was_asked = || {
+            let events = std::iter::from_fn(|| person.display.poll_for_event().unwrap());
+            let is_it = |event: &Event| {
+                matches!(event, Event::ClientMessage(it)
+                    if (it.type_, it.window) == (to_front, person.window))
+            };
+            // Takes all of them, so that none is left for the next time.
+            events.filter(is_it).count() > 0
+        };
+        let raise = || (vault.connection).send(&encode(&Request::Raise).unwrap());
+        wait_for("the question", was_asked);
+        person.focus(person.window);
+        person.still_picture();
+        was_asked();
+        person.focus(NONE);
+        wait_for("the question again", || {
+            raise().unwrap();
+            was_asked()
+        });
+        drop(vault.connection);
+        assert!(vault.child.wait(PLENTY).unwrap());
+    }
+
+    pub fn asks_while_it_hangs(folder: &Path) {
+        let mut vault = start_with_question(folder);
+        let mut person = Person::new();
         person.find(TITLE);
         // The question looks different in front. The display has to hang after the vault has begun to
         // draw that, and before it's there. While one program holds it, it does nothing for others.

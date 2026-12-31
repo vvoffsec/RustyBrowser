@@ -18,6 +18,8 @@ pub struct Card {
     password: SecretField,
     /// The system's own prompt is open.
     pub is_waiting: bool,
+    /// How often the browser has brought this question to the front.
+    pub raised: usize,
     /// The last question has run out, and the person hasn't said yet that they know. What they do
     /// next may be meant for that one.
     is_hidden: bool,
@@ -48,6 +50,7 @@ impl Card {
             ask,
             password,
             is_waiting: false,
+            raised: 0,
             is_hidden,
         }
     }

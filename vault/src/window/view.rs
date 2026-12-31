@@ -28,6 +28,9 @@ const LINGER: Duration = Duration::from_millis(300);
 const LINGER_FOR_PASSWORD: Duration = Duration::from_secs(4);
 /// About as high as the line at the bottom, if it takes two.
 const FOOTER: f32 = 48.0;
+/// The browser can bring a question to the front this many times. A hacked one could keep the person
+/// from using anything else otherwise.
+const MOST_RAISES: usize = 10;
 /// egui needs a second look when things have changed their places.
 const MOST_PASSES: usize = 4;
 /// How long it takes in seconds until everything behind a question is dark.
@@ -462,6 +465,20 @@ impl View {
                 self.wants_front = true;
                 // The person is doing something in the browser, and may click just now.
                 self.guard();
+            }
+            Message::Raise => {
+                let card = self.top.as_mut().and_then(|top| top.card.as_mut());
+                // The system's own prompt may have the keyboard, and mustn't lose it. As with `Show`,
+                // nothing changes for a person who is there already.
+                if let Some(card) = card
+                    && !card.is_waiting
+                    && !self.gate.is_in_front()
+                    && card.raised < MOST_RAISES
+                {
+                    card.raised += 1;
+                    self.wants_front = true;
+                    self.guard();
+                }
             }
             // It's drawn once the system's side calls `set_dark`, however often the browser sends it.
             Message::Theme(is_dark) => self.chosen_dark = is_dark,

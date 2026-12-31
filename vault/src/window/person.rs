@@ -26,6 +26,8 @@ pub enum Message {
     Locked,
     /// Open the window with everything that is in the vault, or bring it to the front.
     Show,
+    /// Bring an open question to the front.
+    Raise,
     /// Whether the person wants dark windows. Otherwise the system decides.
     Theme(Option<bool>),
     /// What was in the clipboard, if it was text, with the number of the request.
@@ -233,6 +235,11 @@ impl Surroundings for Person {
 
     fn show_window(&mut self) {
         self.0.send(Message::Show);
+    }
+
+    fn raiser(&self) -> Box<dyn Fn() + Send> {
+        let opener = self.0.clone();
+        Box::new(move || opener.send(Message::Raise))
     }
 
     fn set_theme(&mut self, is_dark: Option<bool>) {
