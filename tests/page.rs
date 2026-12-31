@@ -7248,6 +7248,54 @@ fn colors_at(browser: &Browser, places: &[(usize, usize)], expected: &[[u8; 3]])
     }
 }
 
+/// Text far from the window isn't drawn. Each column brings text into view in another way.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn text_is_drawn_wherever_it_comes_into_view() {
+    const STYLE: &str = "<style>body { margin: 0; height: 40000px }
+        i { position: absolute; width: 50px; height: 50px; font: 40px/50px sans-serif; color: lime;
+            text-decoration: underline 50px; text-underline-offset: -40px; overflow: hidden }</style>";
+    let page = format!(
+        r#"{STYLE}<body>
+        <i style="top: 20000px; left: 0">mm</i>
+        <i style="position: fixed; top: 0; left: 60px">mm</i>
+        <div style="position: absolute; left: 120px; height: 40000px">
+            <i style="position: sticky; display: block; top: 0">mm</i></div>
+        <i style="top: 0; left: 180px; overflow: visible; color: red; text-decoration-color: red;
+            text-shadow: 0 20000px lime">m</i>
+        <i style="top: 0; left: 240px; transform: translateY(20000px)">mm</i>
+        <i id="moved" style="top: 0; left: 300px">mm</i>
+        <div style="position: absolute; top: 30000px; left: 360px">
+            <i style="top: -10000px; left: 0">mm</i></div>
+        <iframe src="/frame" style="position: absolute; border: 0; top: 12000px; left: 420px;
+            width: 50px; height: 50px"></iframe>
+        <div style="position: absolute; top: 20000px; left: 480px; width: 50px; height: 50px;
+            overflow: hidden"><div id="inner" style="height: 9000px">
+            <i style="position: relative; display: block; top: 8000px">mm</i></div></div>
+        <script>SAY
+        onload = () => setTimeout(() => {{
+            scrollTo(0, 20000);
+            setTimeout(() => {{
+                moved.style.top = "20000px";
+                document.querySelector("iframe").style.height = "9000px";
+                inner.parentNode.scrollTop = 8000;
+                say(scrollY);
+                say("end");
+            }}, 500);
+        }}, 500);</script>"#
+    );
+    let frame = format!(r#"{STYLE}<body><i style="top: 8000px; left: 0">mm</i>"#);
+    let html = "Content-Type: text/html";
+    let pages = vec![("/", html, &*page.leak()), ("/frame", html, &*frame.leak())];
+    let places: Vec<_> = (0..9).map(|i| (i * 60 + 25, 25)).collect();
+    let (said, colors) = say_and_look("far-text", pages.leak(), |browser| {
+        colors_at(browser, &places, &[LIME; 9])
+    });
+    assert_eq!(said, ["20000"]);
+    assert_eq!(colors, [LIME; 9]);
+}
+
 /// Each color needs a picture of 4 MB, and a page process may have four of them.
 #[test]
 #[ignore = "opens a browser window"]

@@ -97,7 +97,7 @@ use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, Accessi
 use crate::context::{ImageResolver, LayoutContext, ResolvedImageEntry};
 use crate::display_list::{
     Caret, DisplayListBuilder, HitTest, MaskTiles, PaintTimingHandler, StackingContextTree,
-    TopLayerContents,
+    TopLayerContents, distance_drawn,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -193,6 +193,13 @@ pub struct LayoutThread {
     /// layout requests a display list, it is produced unconditionally, even when the
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
+
+    /// Where the page was scrolled to when its display list was built. Text far from there isn't in it.
+    drawn_scroll_offset: Cell<LayoutVector2D>,
+
+    /// Where a script scrolled the page to, if the display list doesn't have the text there. The
+    /// renderer learns it right after the next display list.
+    held_scroll_offset: Cell<Option<LayoutVector2D>>,
 
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
@@ -852,6 +859,23 @@ impl Layout for LayoutThread {
             .scroll_tree
             .set_all_scroll_offsets(scroll_states);
 
+        let paint_info = &mut stacking_context_tree.paint_info;
+        let root = self.id.root_scroll_id();
+        if let Some(offset) = self.held_scroll_offset.get() {
+            // The renderer doesn't know yet that the page is somewhere else.
+            paint_info
+                .scroll_tree
+                .set_scroll_offset_for_node_with_external_scroll_id(
+                    root,
+                    offset,
+                    ScrollType::Script,
+                );
+        } else if let Some(offset) = paint_info.scroll_tree.scroll_offset(root) &&
+            self.is_far_from_drawn_text(paint_info, offset)
+        {
+            self.need_new_display_list.set(true);
+        }
+
         // Accessibility node bounds are relative to the viewport origin, so a renderer scroll
         // makes every one of them stale without any reflow occurring. Requesting an accessibility
         // update schedules a rendering update and prevents that update's reflow from being skipped,
@@ -997,6 +1021,8 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            drawn_scroll_offset: Cell::default(),
+            held_scroll_offset: Cell::default(),
             need_new_stacking_context_tree: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
@@ -1752,6 +1778,16 @@ impl LayoutThread {
             *caret = None;
         }
         let now = reflow_request.animation_timeline_value;
+        let root = self.id.root_scroll_id();
+        let scroll_offset = stacking_context_tree
+            .paint_info
+            .scroll_tree
+            .scroll_offset(root)
+            .unwrap_or_default();
+        // Until the renderer has scrolled, it still shows the place before.
+        let held_scroll_offset = self.held_scroll_offset.take();
+        let scroll_offsets = [scroll_offset, self.drawn_scroll_offset.replace(scroll_offset)];
+        let scroll_offsets = &scroll_offsets[..1 + held_scroll_offset.is_some() as usize];
         let started = Instant::now();
         let built_display_list = DisplayListBuilder::build(
             stacking_context_tree,
@@ -1765,6 +1801,7 @@ impl LayoutThread {
             reflow_request.frame_focused,
             &mut caret,
             now,
+            scroll_offsets,
         );
         *self.shown_vector_images.borrow_mut() =
             std::mem::take(&mut *image_resolver.shown_vector_images.lock());
@@ -1805,6 +1842,14 @@ impl LayoutThread {
             &stacking_context_tree.paint_info,
             built_display_list,
         );
+        if held_scroll_offset.is_some() {
+            self.paint_api.scroll_node_by_delta(
+                self.webview_id,
+                self.id.into(),
+                scroll_offset,
+                root,
+            );
+        }
         let has_room_for_masks = self.mask_tiles.lock().drop_unused();
 
         let (keys, instance_keys) = self
@@ -1841,12 +1886,20 @@ impl LayoutThread {
                 ScrollType::Script,
             )
         {
-            self.paint_api.scroll_node_by_delta(
-                self.webview_id,
-                self.id.into(),
-                offset,
-                external_scroll_id,
-            );
+            if external_scroll_id == self.id.root_scroll_id() &&
+                (self.held_scroll_offset.get().is_some() ||
+                    self.is_far_from_drawn_text(&stacking_context_tree.paint_info, offset))
+            {
+                self.held_scroll_offset.set(Some(offset));
+                self.need_new_display_list.set(true);
+            } else {
+                self.paint_api.scroll_node_by_delta(
+                    self.webview_id,
+                    self.id.into(),
+                    offset,
+                    external_scroll_id,
+                );
+            }
 
             if self.accessibility_active() &&
                 let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
@@ -1861,6 +1914,16 @@ impl LayoutThread {
         } else {
             false
         }
+    }
+
+    fn is_far_from_drawn_text(
+        &self,
+        paint_info: &PaintDisplayListInfo,
+        offset: LayoutVector2D,
+    ) -> bool {
+        let distance = distance_drawn(paint_info.viewport_details.layout_size());
+        let moved = (offset - self.drawn_scroll_offset.get()).abs();
+        moved.x > distance.width / 2.0 || moved.y > distance.height / 2.0
     }
 
     /// Returns profiling information which is passed to the time profiler.

@@ -112,7 +112,19 @@ const DARK_CANVAS: wr::ColorF = wr::ColorF {
     a: 1.,
 };
 
+/// How far outside of the window the page's text is still drawn, so that it's there when the page
+/// scrolls. A page needs a new display list once it scrolled half of that.
+pub(crate) fn distance_drawn(window: LayoutSize) -> LayoutSize {
+    LayoutSize::new(
+        (window.width * 3.0).max(4000.0),
+        (window.height * 3.0).max(4000.0),
+    )
+}
+
 pub(crate) struct DisplayListBuilder<'a> {
+    /// Text that scrolls with the page is only drawn in these places. On paper there is all of it.
+    text_areas: Option<Vec<LayoutRect>>,
+
     /// The [`FragmentTree`] that we are building a display list for.
     fragment_tree: &'a FragmentTree,
 
@@ -238,6 +250,7 @@ impl DisplayListBuilder<'_> {
         frame_focused: bool,
         caret: &mut Option<Caret>,
         now: f64,
+        scroll_offsets: &[LayoutVector2D],
     ) -> BuiltDisplayList {
         // Build the rest of the display list which inclues all of the WebRender primitives.
         let paint_info = &mut stacking_context_tree.paint_info;
@@ -270,8 +283,16 @@ impl DisplayListBuilder<'_> {
         let page = pipeline_id.into();
         let found = found_in(page).filter(|_| !is_printing(page));
 
+        let window = paint_info.viewport_details.layout_size();
+        let distance = distance_drawn(window);
+        let text_areas = scroll_offsets.iter().map(|offset| {
+            LayoutRect::from_origin_and_size(offset.to_point(), window)
+                .inflate(distance.width, distance.height)
+        });
+
         let _span = profile_traits::trace_span!("DisplayListBuilder::build").entered();
         let mut builder = DisplayListBuilder {
+            text_areas: (!is_printing(page)).then(|| text_areas.collect()),
             fragment_tree,
             current_reference_frame_scroll_node_id: paint_info.root_reference_frame_id,
             webrender_display_list_builder: &mut webrender_display_list_builder,
@@ -1242,6 +1263,19 @@ impl Fragment {
         // NB: The order of painting text components (CSS Text Decoration Module Level 3) is:
         // shadows, underline, overline, text, text-emphasis, and then line-through.
         let rect = fragment.base.rect().translate(state.origin.to_vector());
+        // Shadows and filters may show text far away from its own place.
+        if state.spatial_id == builder.paint_info.root_scroll_node_id &&
+            !state.is_filtered &&
+            fragment.style().get_inherited_text().text_shadow.0.is_empty() &&
+            builder.text_areas.as_ref().is_some_and(|areas| {
+                !areas
+                    .iter()
+                    .any(|area| area.intersects(&rect.to_webrender()))
+            })
+        {
+            return;
+        }
+
         let mut baseline_origin = rect.origin;
         baseline_origin.y += fragment.font_metrics.ascent;
 

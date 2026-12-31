@@ -578,6 +578,8 @@ pub(crate) struct TraversalState {
     pub text_decorations: Rc<Vec<FragmentTextDecoration>>,
     /// The product of the used opacity of the fragments visited.
     pub accumulated_opacity: f32,
+    /// Whether a filter around this may show its content in another place.
+    pub is_filtered: bool,
     /// <https://www.w3.org/TR/paint-timing/#sec-modifications-dom>:
     ///
     /// The tag of the nearest ancestor box that determines the containing block of
@@ -597,6 +599,7 @@ impl Default for TraversalState {
             origin: Default::default(),
             text_decorations: Default::default(),
             accumulated_opacity: 1.0,
+            is_filtered: false,
             containing_element_tag: Default::default(),
             container_timing_roots: Default::default(),
         }
@@ -647,6 +650,7 @@ impl TraversalState {
             clip_id: box_fragment.generated_clip_id().unwrap_or(self.clip_id),
             text_decorations,
             accumulated_opacity: self.accumulated_opacity * style.slow_clone_opacity(),
+            is_filtered: self.is_filtered,
             container_timing_roots: self.container_timing_roots_including(box_fragment),
             // From <https://www.w3.org/TR/paint-timing/#sec-modifications-dom>:
             // > Let element be the Element which determines the containing block of text.
@@ -695,6 +699,7 @@ impl TraversalState {
             text_decorations: self.text_decorations.clone(),
             accumulated_opacity: self.accumulated_opacity *
                 positioning_fragment.style.borrow().slow_clone_opacity(),
+            is_filtered: self.is_filtered,
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: self.container_timing_roots.clone(),
         }
@@ -710,6 +715,10 @@ impl TraversalState {
                 stacking_context
                     .fragment()
                     .map_or(1.0, |fragment| fragment.style().slow_clone_opacity()),
+            is_filtered: self.is_filtered ||
+                stacking_context.fragment().is_some_and(|fragment| {
+                    !fragment.style().get_effects().filter.0.is_empty()
+                }),
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: stacking_context.container_timing_roots.clone(),
         }
