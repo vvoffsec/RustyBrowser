@@ -68,15 +68,13 @@ pub fn unseal(protection: Protection, sealed: &[u8]) -> Result<Key> {
     }
 }
 
-/// Removes the chip's key that sealed this, if there is one. Then nothing opens it any more.
+/// Removes the chip's key that sealed this with [`seal_with_chip`]. Then nothing opens it any more.
 pub fn forget(protection: Protection, sealed: &[u8]) {
-    // A key that stays does no harm.
-    let _ = match protection {
-        Protection::Chip => dpapi(Direction::Unprotect, sealed)
-            .and_then(|once| delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once)),
-        Protection::ChipAlone => delete_key(MS_PLATFORM_CRYPTO_PROVIDER, sealed),
-        Protection::Account | Protection::FileOnly => Ok(()),
-    };
+    if protection == Protection::Chip {
+        // A key that stays does no harm.
+        let _ = dpapi(Direction::Unprotect, sealed)
+            .and_then(|once| delete_key(MS_PLATFORM_CRYPTO_PROVIDER, &once));
+    }
 }
 
 /// Since the last start of Windows. Shutting down with its fast startup doesn't end this time, so
@@ -435,11 +433,16 @@ mod tests {
         let key = Key::random();
         let sealed = dpapi(Direction::Protect, key.bytes()).unwrap();
         std::fs::write(&path, encode(Protection::Account, &sealed)).unwrap();
-        if let Err(error) = upgrade(folder.path()) {
-            eprintln!("SKIPPED, no chip: {error}");
-            assert!(load(folder.path()).unwrap().key == key);
-            return;
+        match seal_with_chip(&key) {
+            Ok((protection, sealed)) => forget(protection, &sealed),
+            Err(error) => {
+                eprintln!("SKIPPED, no chip: {error}");
+                assert!(upgrade(folder.path()).is_err());
+                assert!(load(folder.path()).unwrap().key == key);
+                return;
+            }
         }
+        upgrade(folder.path()).unwrap();
         let with_chip = load(folder.path());
         let data = std::fs::read(&path).unwrap();
         let (protection, sealed) = decode(&data).unwrap();

@@ -200,7 +200,8 @@ pub fn upgrade(folder: &Path) -> Result<()> {
 /// before that, nobody knows whether the chip's key is safely on the disk. If the clock was changed in
 /// between, it can go too early, which only matters if a power cut comes right then.
 ///
-/// `forget` gets what nothing needs any more.
+/// `forget` gets a new file that didn't open. The chip keeps the key of an old file, because the person
+/// may have a copy of the folder from before.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(Protection, &[u8])) -> Result<()> {
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
@@ -212,28 +213,17 @@ fn settle(folder: &Path, uptime: Duration, forget: impl FnOnce(Protection, &[u8]
     };
     let path = folder.join(FILE_NAME);
     let data = files::read(&path, LARGEST_FILE)?;
-    let before = kept_for(folder, &data);
-    let opens = open(&data).is_ok();
-    if !opens {
-        open(before.as_ref().map_err(|_| Error::WrongKey)?)?;
-    }
-    // Only if they belong together. Otherwise the file in place may still need the same key.
-    let Ok(before) = before else {
+    if open(&data).is_ok() {
         if is_from_earlier_start {
             fs::remove_file(&kept)?;
         }
         return Ok(());
-    };
-    let unused = if !opens {
-        files::replace(&path, &before)?;
-        data
-    } else if is_from_earlier_start {
-        fs::remove_file(&kept)?;
-        before
-    } else {
-        return Ok(());
-    };
-    let (protection, sealed) = decode(&unused)?;
+    }
+    // Only if they belong together.
+    let before = kept_for(folder, &data).map_err(|_| Error::WrongKey)?;
+    open(&before)?;
+    files::replace(&path, &before)?;
+    let (protection, sealed) = decode(&data)?;
     forget(protection, sealed);
     Ok(())
 }
@@ -498,10 +488,25 @@ mod tests {
         let mut loaded = load_or_create(folder, true).unwrap();
         assert_eq!(loaded.key, first.key);
         put_back(folder, &mut loaded).unwrap();
-        // The same bytes as before, and not a new key of the chip.
+        // The same bytes as before, and not a new key of the chip. Only Windows can show that, as other
+        // systems always write the same.
         assert_eq!(sealed_in(&folder.join(FILE_NAME)), before);
         fs::remove_file(folder.join(KEPT)).unwrap();
         assert_eq!(load(folder).unwrap().key, first.key);
+    }
+
+    #[test]
+    fn a_kept_file_with_another_secret_is_not_put_back() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        create(folder).unwrap();
+        let other = fs::read(folder.join(FILE_NAME)).unwrap();
+        let mut secret = create(folder).unwrap();
+        let own = load(folder).unwrap();
+        fs::write(folder.join(KEPT), [&sha256(b"")[..], &other].concat()).unwrap();
+        fs::remove_file(folder.join(FILE_NAME)).unwrap();
+        put_back(folder, &mut secret).unwrap();
+        assert_eq!(load(folder).unwrap().key, own.key);
     }
 
     #[test]
@@ -509,7 +514,6 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
         let first = create(folder).unwrap();
-        let before = sealed_in(&folder.join(FILE_NAME));
         let forgotten = Forgotten::default();
         settle(folder, HOUR, forgotten.add()).unwrap();
         seal_again(folder, &[first.protection], system::seal, forgotten.add()).unwrap();
@@ -519,7 +523,8 @@ mod tests {
         assert!(folder.join(KEPT).exists() && forgotten.0.borrow().is_empty());
         settle(folder, HOUR, forgotten.add()).unwrap();
         assert!(!folder.join(KEPT).exists());
-        assert_eq!(*forgotten.0.borrow(), [before]);
+        // A copy of the old file still opens.
+        assert!(forgotten.0.borrow().is_empty());
         assert_eq!(load(folder).unwrap().key, first.key);
     }
 
