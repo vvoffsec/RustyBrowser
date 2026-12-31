@@ -28,6 +28,7 @@ mod font_messages;
 pub mod dates;
 mod gate;
 mod given_loads;
+pub mod icons;
 mod logging;
 pub mod logins;
 pub mod passkeys;

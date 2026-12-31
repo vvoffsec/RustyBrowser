@@ -33,6 +33,7 @@ fn tab(number: u64, name: &str) -> Tab {
         number,
         name: name.into(),
         is_loading: false,
+        icon: None,
     }
 }
 

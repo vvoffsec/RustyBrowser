@@ -4,13 +4,16 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use constellation::connections::Connection;
+use constellation::icons::Icon as SiteIcon;
 use egui::accesskit::Role;
+use egui::emath::GuiRounding as _;
 use egui::text_selection::CCursorRange;
 use egui::widgets::text_edit::TextEditState;
 use egui::{
-    Align2, Color32, CornerRadius, Event, FontId, Frame, FullOutput, Galley, Id, Key, Margin,
-    Painter, PointerButton, Pos2, RawInput, Rect, Response, Sense, Shape, Stroke, StrokeKind,
-    TextEdit, Ui, UiBuilder, Vec2, WidgetInfo, pos2, vec2,
+    Align2, Color32, ColorImage, CornerRadius, Event, FontId, Frame, FullOutput, Galley, Id, Key,
+    Margin, Painter, PointerButton, Pos2, RawInput, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, TextEdit, TextureHandle, TextureOptions, Ui, UiBuilder, Vec2, WidgetInfo, pos2,
+    vec2,
 };
 use url::Url;
 
@@ -28,6 +31,8 @@ const EDGE: f32 = 6.0;
 const TABS: f32 = 38.0;
 const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
+/// How wide and high the icon of a website is.
+const ICON: f32 = 16.0;
 const BUTTON: f32 = 32.0;
 const HIGHEST_DRAWER: f32 = 240.0;
 /// How high a suggested page is in the list below the address.
@@ -136,6 +141,7 @@ pub struct Tab {
     pub number: u64,
     pub name: String,
     pub is_loading: bool,
+    pub icon: Option<Arc<SiteIcon>>,
 }
 
 /// What the person asked about by clicking a sign beside the address.
@@ -177,6 +183,7 @@ pub struct View {
     width: f32,
     /// Where each tab begins and how wide it is.
     places: HashMap<u64, Glide>,
+    icons: HashMap<u64, Drawn>,
     /// The same for the plate behind the tab in front.
     plate: Option<Glide>,
     caret: Option<Glide>,
@@ -230,6 +237,7 @@ impl View {
             front: 0,
             width: 0.0,
             places: HashMap::new(),
+            icons: HashMap::new(),
             plate: None,
             caret: None,
             line: Tween::resting(1.0),
@@ -415,8 +423,18 @@ impl View {
 
         let mut inner = ui.new_child(UiBuilder::new().max_rect(all));
         inner.set_clip_rect(all.with_max_x(8.0 + room).with_min_x(8.0));
+        let icons = std::mem::take(&mut self.icons);
         for (tab, rect) in shown.tabs.iter().zip(places) {
-            show_tab(&mut inner, rect, tab, tab.number == shown.front, orders);
+            let icon = tab.icon.as_ref().map(|icon| {
+                let last = icons.get(&tab.number).cloned();
+                last.filter(|last| last.fits(ui, icon))
+                    .unwrap_or_else(|| Drawn::new(ui, icon))
+            });
+            let is_front = tab.number == shown.front;
+            show_tab(&mut inner, rect, tab, is_front, icon.as_ref(), orders);
+            if let Some(icon) = icon {
+                self.icons.insert(tab.number, icon);
+            }
         }
         let end = 8.0 + (count * width).min(room);
         let place = pos2(end + 4.0 + BUTTON / 2.0, all.center().y + 2.0);
@@ -1200,7 +1218,60 @@ fn draw_hint(ui: &Ui, painter: &Painter, inside: Rect, text: &str) {
     painter.text(inside.left_center(), Align2::LEFT_CENTER, text, FONT, color);
 }
 
-fn show_tab(ui: &mut Ui, rect: Rect, tab: &Tab, is_front: bool, orders: &mut Vec<Order>) {
+/// An icon with as many pixels as it takes on this screen.
+#[derive(Clone)]
+struct Drawn {
+    icon: Arc<SiteIcon>,
+    side: usize,
+    picture: TextureHandle,
+}
+
+impl Drawn {
+    fn side(ui: &Ui) -> usize {
+        (ICON * ui.pixels_per_point()).round() as usize
+    }
+
+    fn new(ui: &Ui, icon: &Arc<SiteIcon>) -> Self {
+        let side = Self::side(ui);
+        let pixels = icon.with_side(side).into_iter().map(|[r, g, b, a]| {
+            // Nothing can be brighter than its alpha, whatever the page says.
+            Color32::from_rgba_premultiplied(r.min(a), g.min(a), b.min(a), a)
+        });
+        let picture = ColorImage::new([side, side], pixels.collect());
+        Self {
+            icon: icon.clone(),
+            side,
+            picture: ui.load_texture("icon", picture, TextureOptions::NEAREST),
+        }
+    }
+
+    fn fits(&self, ui: &Ui, icon: &Arc<SiteIcon>) -> bool {
+        self.side == Self::side(ui) && Arc::ptr_eq(&self.icon, icon)
+    }
+
+    fn show(&self, painter: &Painter, middle: Pos2, ink: f32) {
+        let scale = painter.pixels_per_point();
+        let side = Vec2::splat(self.side as f32 / scale);
+        let corner = (middle - side / 2.0).round_to_pixels(scale);
+        let all = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let ink = Color32::WHITE.gamma_multiply(ink);
+        painter.image(
+            self.picture.id(),
+            Rect::from_min_size(corner, side),
+            all,
+            ink,
+        );
+    }
+}
+
+fn show_tab(
+    ui: &mut Ui,
+    rect: Rect,
+    tab: &Tab,
+    is_front: bool,
+    icon: Option<&Drawn>,
+    orders: &mut Vec<Order>,
+) {
     let look = Look::of(ui);
     let id = Id::unique(("tab", tab.number));
     let response = ui.interact(rect, id, Sense::click());
@@ -1218,18 +1289,24 @@ fn show_tab(ui: &mut Ui, rect: Rect, tab: &Tab, is_front: bool, orders: &mut Vec
     let middle = rect.center().y;
     let clip = rect.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(clip);
-    let ink = if is_front { look.accent } else { look.iron };
-    look::pin(
-        &painter,
-        pos2(rect.left() + 15.0, middle + 1.0),
-        0.55 * up,
-        ink,
-    );
+    let left = match icon {
+        // It fades while the next page is on its way.
+        Some(icon) => {
+            icon.show(&painter, pos2(rect.left() + 18.0, middle), 1.0 - 0.6 * up);
+            32.0
+        }
+        None => {
+            let ink = if is_front { look.accent } else { look.iron };
+            let place = pos2(rect.left() + 15.0, middle + 1.0);
+            look::pin(&painter, place, 0.55 * up, ink);
+            25.0
+        }
+    };
 
     let has_cross = is_front || is_hovered || rect.width() > 110.0;
     let right = if has_cross { 30.0 } else { 8.0 };
     let text = Rect::from_min_max(
-        pos2(rect.left() + 25.0, rect.top()),
+        pos2(rect.left() + left, rect.top()),
         pos2(rect.right() - right, rect.bottom()),
     );
     let color = if is_front { look.text } else { look.muted };

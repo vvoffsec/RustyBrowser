@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
@@ -34,7 +35,7 @@ use servo_base::id::{
 use servo_config::pref;
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
-    DateRequest, PasskeyAnswer, PasskeyRequest,
+    DateRequest, Icon, PasskeyAnswer, PasskeyRequest,
     ScriptToConstellationMessage,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -53,6 +54,7 @@ use crate::font_messages;
 use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer};
 use crate::dates;
 use crate::given_loads::GivenLoads;
+use crate::icons;
 use crate::logins::{self, Field, Sent};
 use crate::passkeys;
 use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rules_ask_for};
@@ -1075,6 +1077,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::TitleChanged(pipeline_id, _) => {
                 ensure(owns(*pipeline_id), OTHER_PAGE)
             },
+            ScriptToConstellationMessage::IconChanged(pipeline_id, icon) => {
+                ensure(owns(*pipeline_id), OTHER_PAGE)?;
+                ensure(icon.fits(), "all icons have the same size")
+            },
             ScriptToConstellationMessage::MediaSessionEvent(pipeline_id, _) => {
                 ensure(page.is_some() && *pipeline_id == source, OTHER_PAGE)
             },
@@ -1313,6 +1319,25 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             self.embedder_proxy
                 .send(EmbedderMsg::ChangePageTitle(webview_id, title));
         }
+    }
+
+    pub(super) fn handle_icon_changed(&mut self, page: PipelineId, icon: Icon) {
+        let Some(pipeline) = self.pipelines.get_mut(&page) else {
+            return;
+        };
+        pipeline.icon = Some(Arc::new(icon));
+        let webview_id = pipeline.webview_id;
+        self.show_icon(webview_id);
+    }
+
+    /// Only the main page has an icon, and none if there's an error in its place.
+    pub(super) fn show_icon(&self, webview_id: WebViewId) {
+        let shown = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+            .and_then(|tab| self.pipelines.get(&tab.pipeline_id))
+            .filter(|page| !page.event_loop.given_loads().has_failed(page.id));
+        icons::show(webview_id, shown.and_then(|page| page.icon.clone()));
     }
 
     /// The origin of a page, and those of the pages around it as it may know them:

@@ -357,7 +357,7 @@ pub(crate) fn check(
         // Some kinds of workers don't know their tab.
         EmbedderMsg::ShowConsoleApiMessage(None, ..) => {}
 
-        EmbedderMsg::SetFavicon(tab, _) | EmbedderMsg::NotifyLoadStatusChanged(tab, _) => {
+        EmbedderMsg::NotifyLoadStatusChanged(tab, _) => {
             return main_page(*tab);
         }
 
@@ -433,6 +433,7 @@ pub(crate) fn check(
 
         // Pages also send it to the constellation, which knows whether they are shown.
         EmbedderMsg::ChangePageTitle(..) => return Err("the title comes from the constellation"),
+        EmbedderMsg::SetFavicon(..) => return Err("the icon comes from the constellation"),
 
         // The time until the window's thread answers would tell what other sites do. The window gives
         // no permissions yet. Once it does, the rules have to be like those for dialogs.
@@ -674,20 +675,15 @@ mod tests {
 
     #[test]
     fn only_the_main_page_speaks_for_the_tab() {
-        let messages: [fn(WebViewId) -> EmbedderMsg; 2] = [
-            |tab| EmbedderMsg::SetFavicon(tab, None),
-            |tab| EmbedderMsg::NotifyLoadStatusChanged(tab, LoadStatus::Complete),
-        ];
-        for message in messages {
-            assert_eq!(decide(&MAIN, message(TEST_WEBVIEW_ID)), Ok(Decision::Pass));
-            assert!(decide(&FRAME, message(TEST_WEBVIEW_ID)).is_err());
-            assert!(decide(&MAIN, message(other_tab())).is_err());
-            // The tab still shows another page.
-            assert_eq!(
-                decide(&LOADING, message(TEST_WEBVIEW_ID)),
-                Ok(Decision::WaitFor(TEST_PIPELINE_ID))
-            );
-        }
+        let message = |tab| EmbedderMsg::NotifyLoadStatusChanged(tab, LoadStatus::Complete);
+        assert_eq!(decide(&MAIN, message(TEST_WEBVIEW_ID)), Ok(Decision::Pass));
+        assert!(decide(&FRAME, message(TEST_WEBVIEW_ID)).is_err());
+        assert!(decide(&MAIN, message(other_tab())).is_err());
+        // The tab still shows another page.
+        assert_eq!(
+            decide(&LOADING, message(TEST_WEBVIEW_ID)),
+            Ok(Decision::WaitFor(TEST_PIPELINE_ID))
+        );
     }
 
     #[test]
@@ -885,6 +881,7 @@ mod tests {
         assert!(decide(&MAIN, started).is_err());
         let title = EmbedderMsg::ChangePageTitle(TEST_WEBVIEW_ID, Some("Hello".to_owned()));
         assert!(decide(&MAIN, title).is_err());
+        assert!(decide(&MAIN, EmbedderMsg::SetFavicon(TEST_WEBVIEW_ID, None)).is_err());
     }
 
     #[test]

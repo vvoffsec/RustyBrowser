@@ -10,11 +10,11 @@ use js::context::JSContext;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::{
     Image, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, ImageResponse, PendingImageId,
-    RasterizationResult,
+    RasterizationResult, VectorImage,
 };
 use net_traits::request::{Destination, RequestId};
 use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
-use pixels::PixelFormat;
+use pixels::{ImageMetadata, PixelFormat};
 use servo_base::generic_channel::GenericSharedMemory;
 use servo_url::ServoUrl;
 use webrender_api::units::DeviceIntSize;
@@ -152,6 +152,8 @@ impl Document {
             return;
         }
 
+        // Whatever is still being drawn is older than this one.
+        self.undrawn_icon().take();
         // TODO: Include the size attribute here
         let window = self.window();
 
@@ -182,8 +184,11 @@ impl Document {
         match image {
             Image::Raster(raster_image) => send_rasterized_favicon_to_embedder(&raster_image),
             Image::Vector(vector_image) => {
-                // This size is completely arbitrary.
-                let size = DeviceIntSize::new(250, 250);
+                // More than a tab needs, in the shape of the picture.
+                let ImageMetadata { width, height } = vector_image.metadata;
+                let scale = 250.0 / width.max(height).max(1) as f32;
+                let part = |length: u32| ((length as f32 * scale) as i32).max(1);
+                let size = DeviceIntSize::new(part(width), part(height));
 
                 let image_cache = window.image_cache();
                 match image_cache.rasterize_vector_image(vector_image.id, size, None) {
@@ -191,18 +196,27 @@ impl Document {
                         send_rasterized_favicon_to_embedder(&raster_image);
                     },
                     RasterizationResult::PendingRasterization => {
-                        // The rasterization callback will end up calling "process_favicon_image" again,
-                        // but this time with a raster image.
+                        // `icon_is_drawn` calls this again.
                         image_cache.add_rasterization_complete_listener(
                             window.pipeline_id(),
                             vector_image.id,
                             size,
                             window.image_cache_response_callback(),
                         );
+                        *self.undrawn_icon().borrow_mut() = Some((vector_image, is_fallback));
                     },
                     RasterizationResult::InvalidSvgParameters => {},
                 }
             },
+        }
+    }
+
+    /// Servo doesn't do this: a picture has been drawn, which may be the icon.
+    pub(crate) fn icon_is_drawn(&self, id: PendingImageId) {
+        let is_icon = |icon: &mut (VectorImage, bool)| icon.0.id == id;
+        let icon = self.undrawn_icon().borrow_mut().take_if(is_icon);
+        if let Some((icon, is_fallback)) = icon {
+            self.process_favicon_image(Image::Vector(icon), is_fallback);
         }
     }
 

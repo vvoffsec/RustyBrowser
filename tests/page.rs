@@ -10843,6 +10843,65 @@ fn the_loading_line_ends_when_a_load_is_given_up() {
     });
 }
 
+/// The icon of a page is there as long as the page, and comes back with it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_tab_shows_the_icon_of_its_page() {
+    let html = "Content-Type: text/html";
+    let first = r#"<link rel="icon" href="/red"><script>SAY
+        onpageshow = () => setTimeout(() => say("end"), 100);</script>
+        <iframe srcdoc="<link rel='icon' href='/blue'>"></iframe>
+        <a href="/bare" style="position: fixed; inset: 0"></a>"#;
+    let picture = "Content-Type: image/svg+xml";
+    let red = r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <rect width="32" height="32" fill="red" /></svg>"#;
+    let blue = r#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+        <rect width="32" height="32" fill="blue" /></svg>"#;
+    let pages = vec![
+        ("/", html, first),
+        ("/red", picture, red),
+        ("/blue", picture, blue),
+        ("/bare", html, "<title>bare</title>"),
+    ];
+    say_and_look("tab-icon", pages.leak(), |browser| {
+        wait_for_icon(browser, true);
+        // Below the frame.
+        click(browser, 300, 400);
+        wait_for_icon(browser, false);
+        write(browser, &[64], "←");
+        wait_for_icon(browser, true);
+    });
+
+    // Without a link, a website can have its icon in the place where all browsers look.
+    let page = r#"<script>SAY
+        onload = () => setTimeout(() => say("end"), 100);</script>"#;
+    let pages = vec![("/", html, page), ("/favicon.ico", picture, red)];
+    say_and_look("tab-icon-without-link", pages.leak(), |browser| {
+        wait_for_icon(browser, true);
+    });
+}
+
+/// Whether the only tab has a red icon, which is a square of 16 dots. There's never a blue one.
+#[cfg(target_os = "linux")]
+fn wait_for_icon(browser: &Browser, is_there: bool) {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let strip = display.get_image(ImageFormat::Z_PIXMAP, window, 0, 0, 100, 38, !0);
+        let strip = strip.unwrap().reply().unwrap().data;
+        let dots = |color: [u8; 3]| strip.chunks(4).filter(|dot| dot[..3] == color).count();
+        assert_eq!(dots([255, 0, 0]), 0);
+        let red = dots([0, 0, 255]);
+        if red == if is_there { 256 } else { 0 } {
+            return;
+        }
+        assert!(Instant::now() < end, "{is_there}: {red}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What the page area shows now, as blue, green and red.
 #[cfg(target_os = "linux")]
 fn color(browser: &Browser) -> [u8; 3] {

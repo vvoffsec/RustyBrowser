@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use embedder_traits::{AnimationState, FocusSequenceNumber};
 use layout_api::ScriptThreadFactory;
@@ -16,7 +17,7 @@ use script_traits::{
 use servo_base::generic_channel::SendError;
 use servo_base::id::{BrowsingContextId, HistoryStateId, PipelineId, WebViewId, WorkerId};
 use servo_constellation_traits::{
-    LoadData, ServiceWorkerManagerFactory, TargetSnapshotParams,
+    Icon, LoadData, ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
 use servo_url::ServoUrl;
 
@@ -84,6 +85,9 @@ pub struct Pipeline {
 
     /// The title of this pipeline's document.
     pub title: String,
+
+    /// The icon that it says it has.
+    pub icon: Option<Arc<Icon>>,
 
     /// The [`FocusSequenceNumber`] of this [`Pipeline`].
     pub focus_sequence: FocusSequenceNumber,
@@ -187,6 +191,7 @@ impl Pipeline {
             completely_loaded: false,
             load_finished: false,
             title: String::new(),
+            icon: None,
             focus_sequence: FocusSequenceNumber::default(),
             // Assume that every new Pipeline has an active document until told otherwise.
             has_active_document: true,

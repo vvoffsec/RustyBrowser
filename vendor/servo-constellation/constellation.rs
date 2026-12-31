@@ -195,6 +195,7 @@ use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversal
 use crate::embedder_messages::PersonInput;
 use crate::event_loop::EventLoop;
 use crate::gate::GateMessage;
+use crate::icons;
 use crate::logins;
 use crate::paint_messages::PaintRules;
 use crate::pipeline::Pipeline;
@@ -2345,6 +2346,9 @@ where
             ScriptToConstellationMessage::TitleChanged(pipeline_id, title) => {
                 self.handle_title_changed(pipeline_id, &title);
             },
+            ScriptToConstellationMessage::IconChanged(pipeline_id, icon) => {
+                self.handle_icon_changed(pipeline_id, icon);
+            },
             ScriptToConstellationMessage::IFrameSizes(iframe_sizes) => {
                 self.handle_iframe_size_msg(webview_id, iframe_sizes)
             },
@@ -4076,6 +4080,7 @@ where
         connections::show(webview_id, None);
         self.note_shown_page(webview_id);
         logins::forget_tab(webview_id);
+        icons::show(webview_id, None);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
@@ -6444,6 +6449,7 @@ where
         }
         // First, so that the window never has a new address with an old title.
         self.notify_title(webview_id);
+        self.show_icon(webview_id);
 
         let tab = self
             .browsing_contexts

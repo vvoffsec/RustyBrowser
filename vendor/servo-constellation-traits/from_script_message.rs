@@ -49,6 +49,7 @@ use strum::IntoStaticStr;
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 use zeroize::Zeroize;
 
+use crate::icon::Icon;
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
@@ -900,6 +901,8 @@ pub enum ScriptToConstellationMessage {
     GetWebGPUChan(GenericSender<Option<WebGPU>>),
     /// Notify the constellation of a pipeline's document's title.
     TitleChanged(PipelineId, String),
+    /// The icon of this page has arrived, or another one has taken its place.
+    IconChanged(PipelineId, Icon),
     /// Notify the constellation that the size of some `<iframe>`s has changed.
     IFrameSizes(Vec<IFrameSizeMsg>),
     /// Request results from the memory reporter.

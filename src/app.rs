@@ -17,6 +17,7 @@ use constellation::FAILED;
 use constellation::connections::{self, Connection};
 use constellation::dates;
 use constellation::downloads::NewFile;
+use constellation::icons;
 use constellation::logins::{Field as LoginField, field_in, fill};
 use constellation::questions::{self, Asker, Print};
 use euclid::{Point2D, Rect, Scale, Size2D};
@@ -431,6 +432,8 @@ impl Browser {
         let passkeys = Passkeys::new(vault, move || wake.wake());
         let wake = waker.clone();
         dates::ASKED.listen(move || wake.wake());
+        let wake = waker.clone();
+        icons::CHANGED.listen(move || wake.wake());
         let wake = waker.clone();
         vault.listen_for_questions(move || wake.wake());
         let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
@@ -2635,6 +2638,9 @@ impl Browser {
         self.look_at_passkeys();
         self.look_at_dates();
         self.look_at_files();
+        if icons::CHANGED.take().is_some() {
+            self.is_changed.set(true);
+        }
         let found = self.memory.borrow_mut().load();
         if let Some(last) = found {
             self.follow_settings(&Settings::default());
@@ -2772,6 +2778,7 @@ fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
     bar::Tab {
         number: tab.number,
         name,
+        icon: (tab.page.as_ref()).and_then(|page| icons::icon_in(page.id())),
         is_loading: tab.is_waiting || tab.page.as_ref().is_some_and(|page| !is_done(page)),
     }
 }

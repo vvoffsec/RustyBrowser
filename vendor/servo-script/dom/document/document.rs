@@ -28,6 +28,7 @@ use devtools_traits::ScriptToDevtoolsControlMsg;
 use dom_struct::dom_struct;
 use embedder_traits::{
     AllowOrDeny, AnimationState, CustomHandlersAutomationMode, EmbedderMsg, Image, LoadStatus,
+    PixelFormat,
     Theme,
 };
 use encoding_rs::{Encoding, UTF_8};
@@ -48,7 +49,7 @@ use malloc_size_of::MallocSizeOfOps;
 use metrics::{InteractiveFlag, InteractiveWindow, ProgressiveWebMetrics};
 use net_traits::CookieSource::NonHTTP;
 use net_traits::CoreResourceMsg::{GetCookieStringForUrl, SetCookiesForUrl};
-use net_traits::image_cache::ImageCache;
+use net_traits::image_cache::{ImageCache, VectorImage};
 use net_traits::policy_container::PolicyContainer;
 use net_traits::pub_domains::{Site, is_pub_domain};
 use net_traits::request::{
@@ -78,7 +79,7 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, WebViewId};
 use servo_base::{Epoch, generic_channel};
 use servo_config::pref;
 use servo_constellation_traits::{
-    NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
+    Icon, NavigationHistoryBehavior, PaintMetricEvent, ScriptToConstellationMessage,
 };
 use servo_media::{ClientContextId, ServoMedia};
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
@@ -767,6 +768,9 @@ pub(crate) struct Document {
     /// The cached favicon for that document.
     #[no_trace]
     favicon: RefCell<Option<Image>>,
+    /// An icon that has arrived and still has to be drawn, and whether it's only the fallback.
+    #[no_trace]
+    undrawn_icon: RefCell<Option<(VectorImage, bool)>>,
     /// Whether an explicit `<link rel="icon">` was ever found in this [`Document`].
     ever_had_favicon_link: Cell<bool>,
 
@@ -1242,7 +1246,6 @@ impl Document {
         }
 
         self.title_changed();
-        self.notify_embedder_favicon();
         self.dirty_all_nodes(cx.no_gc());
         self.window().resume(cx);
         media.resume(&client_context_id);
@@ -1685,7 +1688,6 @@ impl Document {
                 LoadStatus::Started,
             ));
             self.send_to_embedder(EmbedderMsg::Status(webview_id, None));
-            self.send_to_embedder(EmbedderMsg::SetFavicon(webview_id, None));
         }
 
         self.ready_state.set(DocumentReadyState::Loading);
@@ -4656,6 +4658,7 @@ impl Document {
             active_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             creation_sandboxing_flag_set: Cell::new(creation_sandboxing_flag_set),
             favicon: RefCell::new(None),
+            undrawn_icon: RefCell::new(None),
             ever_had_favicon_link: Cell::new(false),
             websockets: DOMTracker::new(),
             active_media_elements: Default::default(),
@@ -5786,19 +5789,28 @@ impl Document {
             .expect("We should always have a ScrollingBox for the Viewport")
     }
 
-    pub(crate) fn notify_embedder_favicon(&self) {
-        if !self.window.is_top_level() {
-            return;
+    pub(crate) fn set_favicon(&self, favicon: Image) {
+        let (width, height) = (favicon.width as usize, favicon.height as usize);
+        let (pixels, _) = favicon.data().as_chunks::<4>();
+        let is_whole = width.checked_mul(height) == Some(pixels.len());
+        let order = match favicon.format {
+            PixelFormat::RGBA8 => Some([0, 1, 2, 3]),
+            PixelFormat::BGRA8 => Some([2, 1, 0, 3]),
+            _ => None,
+        };
+        let icon = order.filter(|_| is_whole && self.window.is_top_level());
+        let icon = icon.and_then(|order| {
+            Icon::new(width, height, |place| order.map(|part| pixels[place][part]))
+        });
+        if let Some(icon) = icon {
+            let message = ScriptToConstellationMessage::IconChanged(self.window.pipeline_id(), icon);
+            self.window.send_to_constellation(message);
         }
-        self.send_to_embedder(EmbedderMsg::SetFavicon(
-            self.webview_id(),
-            self.favicon.borrow().clone(),
-        ));
+        *self.favicon.borrow_mut() = Some(favicon);
     }
 
-    pub(crate) fn set_favicon(&self, favicon: Image) {
-        *self.favicon.borrow_mut() = Some(favicon);
-        self.notify_embedder_favicon();
+    pub(super) fn undrawn_icon(&self) -> &RefCell<Option<(VectorImage, bool)>> {
+        &self.undrawn_icon
     }
 
     pub(crate) fn favicon(&self) -> Option<Image> {

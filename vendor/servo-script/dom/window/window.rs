@@ -939,6 +939,7 @@ impl Window {
         no_gc: &NoGC,
         response: RasterizationCompleteResponse,
     ) {
+        self.Document().icon_is_drawn(response.image_id);
         let mut images = self.pending_images_for_rasterization.borrow_mut();
         let nodes = images.entry((response.image_id, response.requested_size));
         let nodes = match nodes {
