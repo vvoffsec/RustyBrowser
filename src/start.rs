@@ -33,7 +33,7 @@ pub struct StartPage {
 }
 
 impl StartPage {
-    pub fn new(window: Rc<Window>, context: &WindowRenderingContext) -> Result<Self, String> {
+    pub fn new(window: Rc<Window>, context: &Rc<WindowRenderingContext>) -> Result<Self, String> {
         Ok(Self {
             over: Over::new(window, context)?,
             what: What::Start(Start::default()),

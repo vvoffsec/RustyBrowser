@@ -80,6 +80,7 @@ pub enum Then {
     /// The page may ask once more.
     MayAskAgain,
     OpenTab(Url),
+    OpenWindow(Url),
     OpenPrivate(Url),
     /// Get the file at this address.
     Fetch(Url),
@@ -714,8 +715,9 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 15] = [
+const BROWSER: [(&str, Option<Order>); 16] = [
     ("New tab", Some(Order::NewTab)),
+    ("New window", Some(Order::OpenWindow)),
     ("New private window", Some(Order::OpenPrivate)),
     ("Reopen closed tab", Some(Order::Reopen)),
     ("Search tabs", Some(Order::ShowTabs)),
@@ -733,11 +735,12 @@ const BROWSER: [(&str, Option<Order>); 15] = [
 ];
 
 /// All that can be in the menu, in the browser's own words. The key of a line is its place here.
-const MENU: [(Action, &str); 16] = [
+const MENU: [(Action, &str); 17] = [
     (
         Action::Page(ContextMenuAction::OpenLinkInNewWebView),
         "Open link in new tab",
     ),
+    (Action::OpenWindow, "Open link in new window"),
     (Action::OpenPrivate, "Open link in private window"),
     (Action::SaveLink, "Save link"),
     (
@@ -768,6 +771,7 @@ const MENU: [(Action, &str); 16] = [
 enum Action {
     /// Servo has these too.
     Page(ContextMenuAction),
+    OpenWindow,
     OpenPrivate,
     SaveLink,
     SaveImage,
@@ -783,7 +787,7 @@ fn menu_lines(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) -> Ve
         Action::Page(wanted) => menu.items().iter().any(|item| {
             matches!(item, ContextMenuItem::Item { action, enabled: true, .. } if *action == wanted)
         }),
-        Action::OpenPrivate | Action::SaveLink => is_there(&info.link_url),
+        Action::OpenWindow | Action::OpenPrivate | Action::SaveLink => is_there(&info.link_url),
         Action::SaveImage => is_there(&info.image_url),
         Action::SavePage | Action::Print => true,
     }
@@ -839,6 +843,7 @@ fn pick(menu: ContextMenu, action: Action) -> Then {
         Action::Page(ContextMenuAction::GoBack) => Then::Do(Order::Back),
         Action::Page(ContextMenuAction::GoForward) => Then::Do(Order::Forward),
         Action::Page(ContextMenuAction::Reload) => Then::Do(Order::Reload),
+        Action::OpenWindow => go(&info.link_url, Then::OpenWindow),
         Action::OpenPrivate => go(&info.link_url, Then::OpenPrivate),
         Action::SaveLink => go(&info.link_url, Then::Fetch),
         Action::SaveImage => go(&info.image_url, Then::Fetch),
@@ -916,7 +921,9 @@ mod tests {
         use ContextMenuAction::*;
         let offers = |action| match action {
             Action::Page(action) => offered.contains(&action),
-            Action::OpenPrivate | Action::SaveLink => offered.contains(&CopyLink),
+            Action::OpenWindow | Action::OpenPrivate | Action::SaveLink => {
+                offered.contains(&CopyLink)
+            }
             Action::SaveImage => offered.contains(&CopyImageLink),
             Action::SavePage | Action::Print => true,
         };

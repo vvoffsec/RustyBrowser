@@ -17,6 +17,13 @@ const PAUSE: Duration = Duration::from_secs(5);
 /// How many closed tabs can come back.
 const MOST_CLOSED: usize = 50;
 
+/// What has been closed.
+pub enum Closed {
+    Tab(Session),
+    /// The one that the person used last comes first.
+    Windows(Vec<Session>),
+}
+
 /// The tabs of a window.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Session {
@@ -54,11 +61,12 @@ pub struct Memory {
     disk: Disk,
     /// What was on the disk, once it's read.
     found: Arc<Mutex<Option<Result<Found, String>>>>,
-    /// What was closed, one tab or a whole window at a time. The last one comes back first.
-    closed: Vec<Session>,
-    /// The tabs as they are now, and as they are on the disk.
-    tabs: Session,
-    kept_tabs: Session,
+    /// The last one comes back first.
+    closed: Vec<Closed>,
+    /// The tabs of each window as they are now, and as they are on the disk. The window that the
+    /// person used last comes first.
+    tabs: Vec<Session>,
+    kept_tabs: Vec<Session>,
     has_news: bool,
     /// The person has forgotten something before the disk was read, so its tabs are gone too.
     has_forgotten: bool,
@@ -102,8 +110,8 @@ impl Memory {
             disk: Disk::Waits,
             found,
             closed: Vec::new(),
-            tabs: Session::default(),
-            kept_tabs: Session::default(),
+            tabs: Vec::new(),
+            kept_tabs: Vec::new(),
             has_news: false,
             has_forgotten: false,
             next: Instant::now(),
@@ -112,7 +120,7 @@ impl Memory {
 
     /// Takes in what was on the disk, once it's there. Returns the tabs that have to come back now, if
     /// there are any.
-    pub fn load(&mut self) -> Option<Option<Session>> {
+    pub fn load(&mut self) -> Option<Vec<Session>> {
         let found = self
             .found
             .lock()
@@ -151,17 +159,19 @@ impl Memory {
         self.has_news = true;
         if self.has_forgotten {
             self.write_tabs();
-            return Some(None);
+            return Some(Vec::new());
         }
-        let last = tabs.last().and_then(|it| postcard::from_bytes(it).ok());
-        self.kept_tabs = last.clone().unwrap_or_default();
-        let comes_back = |last: &Session| last.goes_on || self.settings.brings_tabs_back;
-        if last.as_ref().is_some_and(comes_back) {
+        let last = tabs.last().map_or_else(Vec::new, |it| read_tabs(it));
+        self.kept_tabs.clone_from(&last);
+        let Some(first) = last.first() else {
+            return Some(last);
+        };
+        if first.goes_on || self.settings.brings_tabs_back {
             return Some(last);
         }
         // Whatever was closed since the start comes back first.
-        self.closed.splice(0..0, last);
-        Some(None)
+        self.closed.insert(0, Closed::Windows(last));
+        Some(Vec::new())
     }
 
     /// Returns those from before.
@@ -233,7 +243,7 @@ impl Memory {
         count
     }
 
-    pub fn set_tabs(&mut self, tabs: Session) {
+    pub fn set_tabs(&mut self, tabs: Vec<Session>) {
         if self.tabs != tabs {
             self.tabs = tabs;
             self.has_news = true;
@@ -244,16 +254,27 @@ impl Memory {
         let Some(address) = address.and_then(places::to_keep) else {
             return;
         };
+        self.push_closed(Closed::Tab(Session {
+            addresses: vec![address],
+            ..Session::default()
+        }));
+    }
+
+    /// One of several windows closes.
+    pub fn close_window(&mut self, tabs: Session) {
+        if !tabs.addresses.is_empty() {
+            self.push_closed(Closed::Windows(vec![tabs]));
+        }
+    }
+
+    fn push_closed(&mut self, closed: Closed) {
         if self.closed.len() == MOST_CLOSED {
             self.closed.remove(0);
         }
-        self.closed.push(Session {
-            addresses: vec![address],
-            ..Session::default()
-        });
+        self.closed.push(closed);
     }
 
-    pub fn reopen(&mut self) -> Option<Session> {
+    pub fn reopen(&mut self) -> Option<Closed> {
         self.closed.pop()
     }
 
@@ -311,7 +332,7 @@ impl Memory {
             self.keeper.replace(Name::Settings, self.settings.write());
         }
         // Without any page there is nothing to come back to, and the last ones still can.
-        if self.tabs != self.kept_tabs && !self.tabs.addresses.is_empty() {
+        if self.tabs != self.kept_tabs && !self.tabs.is_empty() {
             self.kept_tabs = self.tabs.clone();
             self.write_tabs();
         }
@@ -320,20 +341,42 @@ impl Memory {
     }
 
     fn write_tabs(&self) {
-        let tabs = postcard::to_allocvec(&self.kept_tabs).expect("this can always be written");
-        self.keeper.replace(Name::Tabs, tabs);
+        self.keeper
+            .replace(Name::Tabs, encode_tabs(&self.kept_tabs));
     }
 
     /// The browser ends. If it only starts again, the tabs come back then.
     pub fn finish(&mut self, goes_on: bool) {
         if self.works() {
-            self.tabs.goes_on = goes_on;
+            if let Some(first) = self.tabs.first_mut() {
+                first.goes_on = goes_on;
+            }
             self.write();
         }
         if self.works() || self.has_forgotten {
             self.keeper.finish();
         }
     }
+}
+
+/// Older versions only know the first window, and read no further.
+fn encode_tabs(windows: &[Session]) -> Vec<u8> {
+    let (first, others) = match windows {
+        [first, others @ ..] => (first, others),
+        [] => (&Session::default(), windows),
+    };
+    postcard::to_allocvec(&(first, others)).expect("this can always be written")
+}
+
+/// Older versions have written only one window.
+fn read_tabs(written: &[u8]) -> Vec<Session> {
+    let Ok((first, others)) = postcard::take_from_bytes::<Session>(written) else {
+        return Vec::new();
+    };
+    let mut windows = vec![first];
+    windows.extend(postcard::from_bytes::<Vec<_>>(others).unwrap_or_default());
+    windows.retain(|window| !window.addresses.is_empty());
+    windows
 }
 
 #[cfg(test)]
@@ -416,6 +459,23 @@ mod tests {
         };
         assert_eq!(memory.settings, expected);
         assert_eq!(memory.history.list("").len(), 1);
+    }
+
+    #[test]
+    fn older_versions_and_this_one_read_the_tabs_of_each_other() {
+        let window = |address: &str| Session {
+            addresses: vec![address.into()],
+            goes_on: true,
+            ..Session::default()
+        };
+        let old = postcard::to_allocvec(&window("a")).unwrap();
+        assert_eq!(read_tabs(&old), [window("a")]);
+        let windows = [window("a"), window("b"), window("c")];
+        let new = encode_tabs(&windows);
+        assert_eq!(read_tabs(&new), windows);
+        assert_eq!(postcard::from_bytes::<Session>(&new), Ok(window("a")));
+        assert_eq!(read_tabs(&encode_tabs(&[])), []);
+        assert_eq!(read_tabs(&[]), []);
     }
 
     #[test]

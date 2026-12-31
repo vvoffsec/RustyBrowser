@@ -27,7 +27,8 @@ use x11rb::protocol::xproto::{
     AtomEnum, AutoRepeatMode, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeKeyboardControlAux,
     ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
     GetPropertyReply, ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    MOTION_NOTIFY_EVENT, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, WindowClass,
+    MOTION_NOTIFY_EVENT, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, StackMode,
+    WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -2160,9 +2161,13 @@ fn a_browser_that_runs_gets_the_addresses_of_the_next_ones() {
 #[cfg(target_os = "linux")]
 fn close_window(browser: &Browser) {
     let (display, root) = browser.1.connect();
-    let window = window_of(&display, root, browser.0.id()).unwrap();
+    close(&display, window_of(&display, root, browser.0.id()).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+fn close(display: &impl Connection, window: u32) {
     let [protocols, close] =
-        [&b"WM_PROTOCOLS"[..], b"WM_DELETE_WINDOW"].map(|name| atom(&display, name).unwrap());
+        [&b"WM_PROTOCOLS"[..], b"WM_DELETE_WINDOW"].map(|name| atom(display, name).unwrap());
     let event = ClientMessageEvent::new(32, window, protocols, [close, 0, 0, 0, 0]);
     display
         .send_event(false, window, EventMask::NO_EVENT, event)
@@ -2400,17 +2405,27 @@ fn property(display: &impl Connection, window: u32, name: u32) -> Option<GetProp
 }
 
 #[cfg(target_os = "linux")]
-fn window_of(display: &impl Connection, root: u32, process: u32) -> Option<u32> {
+fn windows_of(display: &impl Connection, root: u32, process: u32) -> Option<Vec<u32>> {
     let process_id = atom(display, b"_NET_WM_PID")?;
-    let windows = display.query_tree(root).ok()?.reply().ok()?.children;
-    windows.into_iter().find(|window| {
+    let mut windows = display.query_tree(root).ok()?.reply().ok()?.children;
+    windows.retain(|window| {
         property(display, *window, process_id).and_then(|id| id.value32()?.next()) == Some(process)
-    })
+    });
+    Some(windows)
+}
+
+#[cfg(target_os = "linux")]
+fn window_of(display: &impl Connection, root: u32, process: u32) -> Option<u32> {
+    windows_of(display, root, process)?.first().copied()
 }
 
 #[cfg(target_os = "linux")]
 fn title_of_window(display: &impl Connection, root: u32, process: u32) -> Option<String> {
-    let window = window_of(display, root, process)?;
+    title_in(display, window_of(display, root, process)?)
+}
+
+#[cfg(target_os = "linux")]
+fn title_in(display: &impl Connection, window: u32) -> Option<String> {
     String::from_utf8(property(display, window, atom(display, b"_NET_WM_NAME")?)?.value).ok()
 }
 
@@ -10107,6 +10122,13 @@ fn the_next_page_does_not_wait_for_old_pictures() {
 /// Presses the keys for this text on an English keyboard, while others are held down.
 #[cfg(target_os = "linux")]
 fn write(browser: &Browser, held: &[u8], text: &str) {
+    give_keyboard(browser);
+    write_in_front(browser, held, text);
+}
+
+/// The same for the window that has the keyboard.
+#[cfg(target_os = "linux")]
+fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
     const ROWS: [(u8, &str); 9] = [
         (9, "\x1b1234567890-"),
         (23, "\tqwertyuiop"),
@@ -10119,9 +10141,6 @@ fn write(browser: &Browser, held: &[u8], text: &str) {
         (117, "⇟"),
     ];
     let (display, root) = browser.1.connect();
-    let window = window_of(&display, root, browser.0.id()).unwrap();
-    let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-    focus.unwrap().check().unwrap();
     let send = |event, key| {
         let input = display.xtest_fake_input(event, key, 0, root, 0, 0, 0);
         input.unwrap().check().unwrap();
@@ -11315,6 +11334,123 @@ fn tabs_can_be_moved_and_pinned() {
     });
 }
 
+/// They have the same cookies, and each one draws its own page and gets its own keys. Tabs can move
+/// between them, and a closed window comes back with all of its tabs.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn several_windows_work_side_by_side() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html\r\nSet-Cookie: is=shared",
+            r#"<title>first</title><body style="margin: 0; background: red">
+            <a href="/linked" style="display: block; height: 100vh"></a><script>SAY
+            onload = () => say("end"); onkeydown = event => document.title += event.key;
+            </script>"#,
+        ),
+        (
+            "/linked",
+            "Content-Type: text/html",
+            r#"<body style="background: blue"><script>
+            document.title = `linked ${document.cookie}`;
+            onkeydown = event => document.title += event.key;</script>"#,
+        ),
+    ];
+    say_and_look("windows", pages, |browser| {
+        const BLUE: [u8; 3] = [255, 0, 0];
+        const WAIT: Duration = Duration::from_millis(700);
+        let (display, root) = browser.1.connect();
+        let windows = || windows_of(&display, root, browser.0.id()).unwrap_or_default();
+        let title = |window| title_in(&display, window).unwrap_or_default();
+        let wait_until = |what: &str, is_it: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while !is_it() {
+                let titles: Vec<_> = windows().into_iter().map(title).collect();
+                assert!(Instant::now() < end, "{what}: {titles:?}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            std::thread::sleep(WAIT);
+        };
+        // A window manager would do that.
+        let to_front = |window| {
+            let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+            display
+                .configure_window(window, &above)
+                .unwrap()
+                .check()
+                .unwrap();
+            let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+            focus.unwrap().check().unwrap();
+            std::thread::sleep(WAIT);
+        };
+        let shows = |window, expected: [u8; 3]| {
+            let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 300, 300, 1, 1, !0);
+            pixel.unwrap().reply().unwrap().data[..3] == expected
+        };
+        // The window that isn't one of these.
+        let new = |known: &[u32]| {
+            let is_there = || windows().len() == known.len() + 1;
+            wait_until("no new window", &is_there);
+            let window = windows()
+                .into_iter()
+                .find(|it| !known.contains(it))
+                .unwrap();
+            to_front(window);
+            window
+        };
+
+        let first = window_of(&display, root, browser.0.id()).unwrap();
+        wait_until("no first page", &|| title(first).contains("] first"));
+        click_with(browser, 3, 300, 200);
+        std::thread::sleep(WAIT);
+        // The second line of the menu.
+        click(browser, 340, 250);
+        let second = new(&[first]);
+        wait_until("no page from the link", &|| {
+            title(second).contains("] linked is=shared")
+        });
+        wait_until("no picture of the second", &|| shows(second, BLUE));
+        write_in_front(browser, &[], "a");
+        wait_until("no key in the second", &|| {
+            title(second).contains("shareda")
+        });
+        to_front(first);
+        wait_until("no picture of the first", &|| shows(first, RED));
+        write_in_front(browser, &[], "b");
+        wait_until("no key in the first", &|| title(first).contains("firstb"));
+
+        write_in_front(browser, CONTROL, "n");
+        let third = new(&[first, second]);
+        assert_eq!(title(third), "RustyBrowser");
+        // Lists of one window are drawn right after another one.
+        write_in_front(browser, &[CONTROL[0], SHIFT[0]], "a");
+        std::thread::sleep(WAIT);
+        write_in_front(browser, &[], "\x1b");
+        write_in_front(browser, CONTROL, "l");
+        write_in_front(browser, &[], "127.0.0.1:1\n");
+        wait_until("no page in the empty one", &|| {
+            title(third).contains("Error")
+        });
+        close(&display, third);
+        wait_until("the third one stays", &|| windows().len() == 2);
+
+        // Without the first window, the others go on.
+        to_front(first);
+        close(&display, first);
+        wait_until("the first one stays", &|| windows() == [second]);
+        to_front(second);
+        write_in_front(browser, &[], "c");
+        wait_until("it stopped with the first one", &|| {
+            title(second).contains("sharedac")
+        });
+        write_in_front(browser, &[CONTROL[0], SHIFT[0]], "t");
+        let again = new(&[second]);
+        wait_until("it didn't come back", &|| title(again).contains("] first"));
+        wait_until("no picture after that", &|| shows(again, RED));
+    });
+}
+
 /// It gets nothing from the window that opened it, stays when that one closes, and writes nothing about
 /// its pages on the disk, not even when it's stopped by force.
 #[test]
@@ -11363,8 +11499,8 @@ fn a_private_window_knows_nothing_and_leaves_nothing() {
         std::thread::sleep(Duration::from_secs(1));
         click_with(browser, 3, 300, 200);
         std::thread::sleep(Duration::from_secs(1));
-        // The second line of the menu.
-        click(browser, 340, 250);
+        // The third line of the menu.
+        click(browser, 340, 280);
         wait_until("no window from the link", &|| windows().len() == 1);
         let from_link = windows().remove(0);
         let is_loaded = || title(&from_link).is_some_and(|title| title.contains("second"));

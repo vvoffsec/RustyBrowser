@@ -49,7 +49,7 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn new(window: Rc<Window>, context: &WindowRenderingContext) -> Result<Self, String> {
+    pub fn new(window: Rc<Window>, context: &Rc<WindowRenderingContext>) -> Result<Self, String> {
         let theme = window.theme();
         let view = View::new(theme == Some(Theme::Dark), wants_less_motion());
         let scale = Some(window.scale_factor() as f32);

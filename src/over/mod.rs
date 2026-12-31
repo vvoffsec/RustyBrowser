@@ -45,7 +45,7 @@ struct Sheet {
 }
 
 impl Sheet {
-    fn new(window: Rc<Window>, context: &WindowRenderingContext) -> Result<Self, String> {
+    fn new(window: Rc<Window>, context: &Rc<WindowRenderingContext>) -> Result<Self, String> {
         Ok(Self {
             window,
             textures: Textures::default(),
@@ -127,7 +127,7 @@ pub struct Over {
 }
 
 impl Over {
-    pub fn new(window: Rc<Window>, context: &WindowRenderingContext) -> Result<Self, String> {
+    pub fn new(window: Rc<Window>, context: &Rc<WindowRenderingContext>) -> Result<Self, String> {
         let theme = window.theme();
         let egui = view::new_context(theme == Some(Theme::Dark));
         let scale = Some(window.scale_factor() as f32);
@@ -277,7 +277,7 @@ pub struct Note {
 }
 
 impl Note {
-    pub fn new(window: Rc<Window>, context: &WindowRenderingContext) -> Result<Self, String> {
+    pub fn new(window: Rc<Window>, context: &Rc<WindowRenderingContext>) -> Result<Self, String> {
         Ok(Self {
             context: view::new_context(window.theme() == Some(Theme::Dark)),
             sheet: Sheet::new(window, context)?,

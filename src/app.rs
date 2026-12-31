@@ -54,7 +54,7 @@ use crate::drag::{self, Drag};
 use crate::folders::Sorted;
 use crate::import;
 use crate::logins::{self, Logins};
-use crate::memory::{Memory, Session};
+use crate::memory::{Closed, Memory, Session};
 use crate::over::{
     self, Answer, Bookmark, Choices, Collection, Deed, Note, Over, Places, Row, Spot, What, Wish,
 };
@@ -172,7 +172,9 @@ pub struct App {
     updates: Option<&'static Updates>,
     /// Private windows have none.
     door: Option<Door>,
-    browser: Option<Rc<Browser>>,
+    all: Option<Rc<Common>>,
+    /// The oldest first.
+    windows: Vec<Rc<Browser>>,
 }
 
 type DefaultNews = (Option<bool>, Option<String>);
@@ -277,8 +279,23 @@ struct Tooltip {
     is_shown: bool,
 }
 
+/// What a new window shows.
+enum Start {
+    Empty,
+    /// What the person has typed, or what another program wants to open.
+    Text(String),
+    Page(Url),
+    /// Tabs that were in another window. They load once the person looks at them. False if the window
+    /// stays behind the others.
+    Tabs(Session, bool),
+}
+
 /// What all windows share.
 struct Common {
+    /// The one that the person used last comes last.
+    windows: RefCell<Vec<Weak<Browser>>>,
+    /// The windows to open next.
+    wanted: RefCell<Vec<Start>>,
     waker: Waker,
     servo: Servo,
     vault: &'static Vault,
@@ -346,6 +363,8 @@ struct Browser {
     printed: (Sender<Printed>, Receiver<Printed>),
     /// What to search for once it's known where, and the tab for it.
     search: RefCell<Option<(u64, String, Cause)>>,
+    /// What is remembered of the tabs here.
+    session: RefCell<Session>,
     /// A page has another address or title, or there are other tabs.
     has_moved: Cell<bool>,
     /// What the person may want to open when they've typed this.
@@ -429,8 +448,19 @@ impl App {
             vault,
             updates,
             door,
-            browser: None,
+            all: None,
+            windows: Vec::new(),
         }
+    }
+
+    fn open(&mut self, event_loop: &ActiveEventLoop, all: &Rc<Common>, start: Start) {
+        let is_behind = matches!(start, Start::Tabs(_, false));
+        let window = Browser::open(event_loop, all.clone(), start);
+        let mut windows = all.windows.borrow_mut();
+        let place = if is_behind { 0 } else { windows.len() };
+        windows.insert(place, Rc::downgrade(&window));
+        drop(windows);
+        self.windows.push(window);
     }
 }
 
@@ -505,6 +535,8 @@ impl Common {
             None => Memory::new(move || wake.wake()),
         };
         Self {
+            windows: RefCell::default(),
+            wanted: RefCell::default(),
             waker,
             servo,
             vault,
@@ -525,11 +557,119 @@ impl Common {
     }
 }
 
+impl Common {
+    /// The one that the person used last comes last.
+    fn windows(&self) -> Vec<Rc<Browser>> {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    fn window_of(&self, tab: WebViewId) -> Option<Rc<Browser>> {
+        let has_it = |window: &Rc<Browser>| window.pages().contains(&tab);
+        self.windows().into_iter().find(has_it)
+    }
+
+    fn open_window(&self, start: Start) {
+        self.wanted.borrow_mut().push(start);
+        self.waker.wake();
+    }
+
+    /// Lets Servo handle everything that waits, and shows the result.
+    fn spin_event_loop(&self) {
+        self.servo.spin_event_loop();
+        let windows = self.windows();
+        // Servo reads what there is to draw first, and hears of a new address right after the new
+        // page. So the page may only be there now. The old one is never drawn after that.
+        let have_moved = windows
+            .iter()
+            .filter(|window| window.has_new_address.take());
+        if have_moved.count() > 0 {
+            self.servo.spin_event_loop();
+        }
+        self.look_at_changes(&windows);
+        self.look_at_files(&windows);
+        // What the person has to see comes up where they are.
+        if let Some(last) = windows.last() {
+            last.look_at_all();
+        }
+        for (tab, (print, asker)) in questions::take_prints() {
+            if let Some(window) = self.window_of(tab) {
+                window.begin_print(tab, print, asker);
+            }
+        }
+        let has_asked = self.vault.has_asked();
+        for window in windows {
+            window.go_on_with(has_asked);
+        }
+    }
+
+    /// Looks for what every window shows.
+    fn look_at_changes(&self, windows: &[Rc<Browser>]) {
+        let has_update = self.updates.is_some_and(Updates::has_news);
+        // A test can't press the button on every system.
+        #[cfg(feature = "test-updates")]
+        if has_update && let Some(window) = windows.last() {
+            window.update();
+        }
+        // All look, so that nothing stays behind.
+        let has_icon = icons::CHANGED.take().is_some();
+        let has_sound = sounds::CHANGED.take().is_some();
+        if has_update || has_icon || has_sound {
+            windows
+                .iter()
+                .for_each(|window| window.is_changed.set(true));
+        }
+    }
+
+    /// Looks at the files that have come, and at those that have ended.
+    fn look_at_files(&self, windows: &[Rc<Browser>]) {
+        let new = {
+            let mut new = self.new_files.lock();
+            let new = new.as_deref_mut().map(std::mem::take);
+            new.unwrap_or_default()
+        };
+        for file in new {
+            if let Some(window) = file.tab.and_then(|tab| self.window_of(tab)) {
+                window.judge_file(file);
+            }
+        }
+        if !self.has_file_news.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mut downloads = self.downloads.borrow_mut();
+        for file in downloads.take_ended() {
+            let text = match &file.state {
+                FileState::Saved(_) => format!("“{}” is in your Downloads folder.", file.name),
+                FileState::Failed(reason) => format!("“{}”: {reason}.", file.name),
+                _ => continue,
+            };
+            if let Some(window) = windows.last() {
+                window.tell(text, LONG);
+            }
+        }
+        windows
+            .iter()
+            .for_each(|window| window.is_changed.set(true));
+    }
+}
+
 impl Browser {
-    fn open(event_loop: &ActiveEventLoop, all: Rc<Common>, start: Option<String>) -> Rc<Self> {
-        let attributes = Window::default_attributes()
+    fn open(event_loop: &ActiveEventLoop, all: Rc<Common>, start: Start) -> Rc<Self> {
+        let mut attributes = Window::default_attributes()
             .with_title("RustyBrowser")
-            .with_min_inner_size(LogicalSize::new(400.0, 240.0));
+            .with_min_inner_size(LogicalSize::new(400.0, 240.0))
+            .with_active(!matches!(start, Start::Tabs(_, false)));
+        if let Some(last) = all.windows().last() {
+            let is_large = last.window.is_maximized() || last.window.fullscreen().is_some();
+            attributes = if is_large {
+                attributes.with_maximized(true)
+            } else {
+                attributes.with_inner_size(last.window.inner_size())
+            };
+        }
         let window = event_loop
             .create_window(attributes)
             .expect("could not create the window");
@@ -544,7 +684,6 @@ impl Browser {
             )
             .expect("could not set up drawing for the window"),
         );
-        let _ = window_context.make_current();
         let bar = Bar::new(window.clone(), &window_context).expect("could not set up the bar");
         let over = Over::new(window.clone(), &window_context).expect("could not set up lists");
         let start_page =
@@ -581,6 +720,7 @@ impl Browser {
             laid_out: Cell::default(),
             printed: channel(),
             search: RefCell::default(),
+            session: RefCell::default(),
             has_moved: Cell::new(true),
             suggested: RefCell::default(),
             closed_list: Cell::new(None),
@@ -611,12 +751,13 @@ impl Browser {
             has_new_address: Cell::new(false),
             is_over: Cell::new(false),
         });
-        if browser.is_private() {
-            // Those of any other window come from the disk.
-            browser.follow_settings(&Settings::default());
-        }
-        if let Some(text) = start {
-            browser.open_text(text, Cause::Page);
+        // Those of the first window come from the disk later.
+        browser.follow_settings(&Settings::default());
+        match start {
+            Start::Empty => {}
+            Start::Text(text) => browser.open_text(text, Cause::Page),
+            Start::Page(url) => browser.load(url),
+            Start::Tabs(tabs, _) => browser.restore(&tabs, true),
         }
         if browser.page().is_none() {
             browser.show_front();
@@ -695,7 +836,9 @@ impl Browser {
     /// Does what the person has chosen in the settings.
     fn set(&self, settings: Settings) {
         let before = self.all.memory.borrow_mut().choose(settings);
-        self.follow_settings(&before);
+        for window in self.all.windows() {
+            window.follow_settings(&before);
+        }
     }
 
     fn follow_settings(&self, before: &Settings) {
@@ -780,6 +923,54 @@ impl Browser {
         if is_new {
             self.show_front();
         }
+    }
+
+    fn pages(&self) -> Vec<WebViewId> {
+        let tabs = self.tabs.borrow();
+        let pages = tabs.iter().filter_map(|tab| tab.page.as_ref());
+        pages.map(WebView::id).collect()
+    }
+
+    /// The window closes, and others stay.
+    fn leave(&self) {
+        self.has_moved.set(true);
+        self.remember();
+        let session = self.session.take();
+        self.all.memory.borrow_mut().close_window(session);
+        let mut windows = self.all.windows.borrow_mut();
+        windows.retain(|window| !window.ptr_eq(&self.this));
+        drop(windows);
+        let tabs = self.tabs.replace(Tabs::new());
+        for page in tabs.iter().filter_map(|tab| tab.page.as_ref()) {
+            self.drop_all_asks(page);
+        }
+        drop(self.asks.take());
+        // They remember without this one's tabs.
+        for window in self.all.windows() {
+            window.has_moved.set(true);
+        }
+    }
+
+    /// Returns when this window has something to do again.
+    fn prepare_to_wait(&self) -> Option<Instant> {
+        // The person can also end it with the button of the system.
+        if cfg!(target_os = "macos")
+            && self.is_page_full.get()
+            && self.window.fullscreen().is_none()
+        {
+            self.leave_full_screen();
+        }
+        if self.gets_small.get() && self.has_keyboard() {
+            self.gets_small.set(false);
+            self.window.set_fullscreen(None);
+        }
+        let ends = [
+            self.follow_files(),
+            self.end_notice(),
+            self.end_offers(),
+            self.remember(),
+        ];
+        ends.into_iter().flatten().min()
     }
 
     /// Any page can draw what all of them have ready.
@@ -876,6 +1067,7 @@ impl Browser {
                 self.tabs.borrow_mut().open();
                 self.show_front();
             }
+            (Order::OpenWindow, _) => self.all.open_window(Start::Empty),
             (Order::OpenPrivate, _) => self.open_private(None),
             (Order::ShowTab(number), _) => self.go_to(|tabs| tabs.show(number)),
             (Order::CloseTab(number), _) => self.close(number),
@@ -895,15 +1087,23 @@ impl Browser {
                 }
             }
             (Order::CopyTab(number), _) => {
-                let address = (self.tabs.borrow().iter())
-                    .find(|tab| tab.number == number)
-                    .and_then(address);
-                if let Some(address) = address {
+                if let Some(address) = self.address_in(number) {
                     self.go_to(|tabs| {
                         tabs.show(number);
                         tabs.open();
                     });
                     self.load(address);
+                }
+            }
+            (Order::MoveToWindow(number), _) => {
+                if let Some(address) = self.address_in(number)
+                    && self.drop_tab(number)
+                {
+                    let tabs = Session {
+                        addresses: vec![address.into()],
+                        ..Session::default()
+                    };
+                    self.all.open_window(Start::Tabs(tabs, true));
                 }
             }
             (Order::CloseOthers(number, only_after), _) => {
@@ -955,8 +1155,14 @@ impl Browser {
             (Order::Set(settings), _) => self.set(settings),
             (Order::Reopen, _) => {
                 let last = self.all.memory.borrow_mut().reopen();
-                if let Some(last) = last {
-                    self.restore(&last, true);
+                match last {
+                    Some(Closed::Tab(tab)) => self.restore(&tab, true),
+                    Some(Closed::Windows(windows)) => {
+                        let is_free =
+                            self.page().is_none() && self.tabs.borrow().iter().count() == 1;
+                        self.bring_back(windows, is_free, true);
+                    }
+                    None => {}
                 }
             }
             (Order::Suggest(text), _) => {
@@ -1139,36 +1345,6 @@ impl Browser {
                 waker.wake();
             });
         }
-        for (tab, (print, asker)) in questions::take_prints() {
-            let page = self.tabs.borrow().iter().find_map(|it| {
-                let page = it.page.clone();
-                page.filter(|page| page.id() == tab)
-            });
-            let Some(page) = page.filter(|_| questions::is_shown(tab, &asker)) else {
-                continue;
-            };
-            let is_front = self.page().as_ref() == Some(&page);
-            match print {
-                Print::Now
-                    if is_front
-                        && self.has_keyboard()
-                        && !self.is_page_held()
-                        && self.printing.borrow().is_none() =>
-                {
-                    self.print();
-                }
-                Print::Now | Print::Ask => {
-                    // A page that another one wrote into has no address.
-                    let site = match &asker.address {
-                        Some(url) if url.scheme() != "about" => address_of(&asker).site,
-                        _ => "The page in this tab".into(),
-                    };
-                    self.ask(Ask::print(self.next_ask(), page, &site).by(asker));
-                }
-                Print::No => page.evaluate_javascript(printing::DONE, |_| {}),
-                Print::Part => self.tell("Only whole pages can be printed so far.".into(), LONG),
-            }
-        }
         let mut printing = self.printing.borrow_mut();
         let Some(job) = &mut *printing else { return };
         let number = job.number();
@@ -1194,6 +1370,38 @@ impl Browser {
                 self.end_print();
                 self.tell(reason.into(), LONG);
             }
+        }
+    }
+
+    /// A page wants to be printed.
+    fn begin_print(&self, tab: WebViewId, print: Print, asker: Asker) {
+        let page = self.tabs.borrow().iter().find_map(|it| {
+            let page = it.page.clone();
+            page.filter(|page| page.id() == tab)
+        });
+        let Some(page) = page.filter(|_| questions::is_shown(tab, &asker)) else {
+            return;
+        };
+        let is_front = self.page().as_ref() == Some(&page);
+        match print {
+            Print::Now
+                if is_front
+                    && self.has_keyboard()
+                    && !self.is_page_held()
+                    && self.printing.borrow().is_none() =>
+            {
+                self.print();
+            }
+            Print::Now | Print::Ask => {
+                // A page that another one wrote into has no address.
+                let site = match &asker.address {
+                    Some(url) if url.scheme() != "about" => address_of(&asker).site,
+                    _ => "The page in this tab".into(),
+                };
+                self.ask(Ask::print(self.next_ask(), page, &site).by(asker));
+            }
+            Print::No => page.evaluate_javascript(printing::DONE, |_| {}),
+            Print::Part => self.tell("Only whole pages can be printed so far.".into(), LONG),
         }
     }
 
@@ -1467,31 +1675,6 @@ impl Browser {
         self.take_asks(|ask| ask.page.as_ref() == Some(page));
     }
 
-    /// Looks at the files that have come, and at those that have ended.
-    fn look_at_files(&self) {
-        let new = {
-            let mut new = self.all.new_files.lock();
-            let new = new.as_deref_mut().map(std::mem::take);
-            new.unwrap_or_default()
-        };
-        for file in new {
-            self.judge_file(file);
-        }
-        if !self.all.has_file_news.swap(false, Ordering::Relaxed) {
-            return;
-        }
-        let mut downloads = self.all.downloads.borrow_mut();
-        for file in downloads.take_ended() {
-            let text = match &file.state {
-                FileState::Saved(_) => format!("“{}” is in your Downloads folder.", file.name),
-                FileState::Failed(reason) => format!("“{}”: {reason}.", file.name),
-                _ => continue,
-            };
-            self.tell(text, LONG);
-        }
-        self.is_changed.set(true);
-    }
-
     /// A tab got a file in the place of a page.
     fn judge_file(&self, file: NewFile) {
         let mut tabs = self.tabs.borrow_mut();
@@ -1632,6 +1815,11 @@ impl Browser {
         let lines = vec![
             Some(("Reload tab", Order::ReloadTab(number), tab.page.is_some())),
             Some(("Duplicate tab", Order::CopyTab(number), has_address)),
+            Some((
+                "Move to new window",
+                Order::MoveToWindow(number),
+                has_address && tabs.iter().count() > 1,
+            )),
             Some((pin, Order::PinTab(number, !is_pinned), true)),
             Some((mute, Order::MuteTab(number, !is_muted), true)),
             None,
@@ -2038,13 +2226,15 @@ impl Browser {
             // Websites can recognize the browser by a file that only it has.
             self.all.servo.network_manager().clear_cache();
             let is_one = |url: Url| site.is_none() || registered(&url) == site;
-            let tabs = self.tabs.borrow();
-            let pages = (tabs.iter()).filter(|tab| address(tab).is_some_and(is_one));
-            let pages: Vec<_> = pages.filter_map(|tab| tab.page.clone()).collect();
-            drop(tabs);
-            for page in pages {
-                self.drop_asks(&page);
-                page.reload();
+            for window in self.all.windows() {
+                let tabs = window.tabs.borrow();
+                let pages = (tabs.iter()).filter(|tab| address(tab).is_some_and(is_one));
+                let pages: Vec<_> = pages.filter_map(|tab| tab.page.clone()).collect();
+                drop(tabs);
+                for page in pages {
+                    window.drop_asks(&page);
+                    page.reload();
+                }
             }
             let text = if is_gone {
                 "The data is deleted."
@@ -2159,6 +2349,20 @@ impl Browser {
         self.edit_mark(&address, is_new);
     }
 
+    /// Opens windows again. The first one's tabs can come here. `is_wanted` says whether the person has
+    /// asked for them just now.
+    fn bring_back(&self, windows: Vec<Session>, is_here: bool, is_wanted: bool) {
+        let mut windows = windows.into_iter();
+        if is_here && let Some(first) = windows.next() {
+            self.restore(&first, is_wanted);
+        }
+        let mut is_active = is_wanted && !is_here;
+        for window in windows {
+            let start = Start::Tabs(window, std::mem::take(&mut is_active));
+            self.all.open_window(start);
+        }
+    }
+
     fn restore(&self, last: &Session, is_wanted: bool) {
         let addresses = last.addresses.iter().filter_map(|it| Url::parse(it).ok());
         let addresses = addresses.filter(policy::may_open);
@@ -2208,7 +2412,11 @@ impl Browser {
                     session.addresses.push(address);
                 }
             }
-            memory.set_tabs(session);
+            self.session.replace(session);
+            let windows = self.all.windows().into_iter().rev();
+            let mut all: Vec<_> = windows.map(|it| it.session.borrow().clone()).collect();
+            all.retain(|window| !window.addresses.is_empty());
+            memory.set_tabs(all);
         }
         memory.follow()
     }
@@ -2252,7 +2460,8 @@ impl Browser {
     /// The person wants to close the window, or to start the browser again for an update.
     fn finish(&self, updates: bool) {
         let was_asked = self.asks.borrow().iter().any(Ask::is_about_closing);
-        if was_asked || !self.all.downloads.borrow().are_arriving() {
+        let is_last = updates || self.all.windows().len() == 1;
+        if was_asked || !is_last || !self.all.downloads.borrow().are_arriving() {
             self.end(updates);
         } else {
             self.ask(Ask::close(self.next_ask(), updates));
@@ -2376,12 +2585,13 @@ impl Browser {
     /// Hears what has changed in the fields for logins, and does what comes of an answer of the vault.
     fn look_at_logins(&self) {
         let mut logins = self.all.logins.borrow_mut();
-        let tabs = self.tabs.borrow();
-        let pages = tabs.iter().filter_map(|tab| tab.page.as_ref());
-        if logins.look(pages.map(WebView::id)) {
-            self.is_changed.set(true);
+        let windows = self.all.windows();
+        let pages = windows.iter().flat_map(|window| window.pages());
+        if logins.look(pages) {
+            windows
+                .iter()
+                .for_each(|window| window.is_changed.set(true));
         }
-        drop(tabs);
         if !logins.is_waiting() {
             return;
         }
@@ -2735,6 +2945,11 @@ impl Browser {
                         self.load_behind(url);
                     }
                 }
+                Then::OpenWindow(url) => {
+                    if policy::page_may_navigate_to(&url, None) {
+                        self.all.open_window(Start::Page(url));
+                    }
+                }
                 Then::OpenPrivate(url) => self.open_private(Some(url)),
                 Then::Fetch(url) => {
                     if let Some(page) = page {
@@ -2848,22 +3063,30 @@ impl Browser {
     }
 
     fn close(&self, number: u64) {
-        let page = {
-            let tabs = self.tabs.borrow();
-            let tab = tabs.iter().find(|tab| tab.number == number);
-            let address = tab.and_then(address);
+        let address = self.address_in(number);
+        if self.drop_tab(number) {
             self.all.memory.borrow_mut().close(address.as_ref());
-            tab.and_then(|tab| tab.page.clone())
-        };
-        self.has_moved.set(true);
-        if let Some(page) = page {
-            self.drop_all_asks(&page);
-        }
-        let mut is_last = false;
-        self.go_to(|tabs| is_last = !tabs.close(number));
-        if is_last {
+        } else {
+            // It comes back with its window.
             self.finish(false);
         }
+    }
+
+    /// Takes a tab away. False if it's the only one, which stays.
+    fn drop_tab(&self, number: u64) -> bool {
+        self.has_moved.set(true);
+        if let Some(page) = self.page_in(number) {
+            self.drop_all_asks(&page);
+        }
+        let mut was_dropped = false;
+        self.go_to(|tabs| was_dropped = tabs.close(number));
+        was_dropped
+    }
+
+    fn address_in(&self, number: u64) -> Option<Url> {
+        let tabs = self.tabs.borrow();
+        let tab = tabs.iter().find(|tab| tab.number == number);
+        tab.and_then(address)
     }
 
     /// Whether the keys are down that make a shortcut out of a letter.
@@ -2940,6 +3163,7 @@ impl Browser {
                 "t" if is_first && modifiers.shift_key() => self.carry_out(Order::Reopen),
                 "a" if is_first && modifiers.shift_key() => self.carry_out(Order::ShowTabs),
                 "n" if is_first && modifiers.shift_key() => self.carry_out(Order::OpenPrivate),
+                "n" if is_first => self.carry_out(Order::OpenWindow),
                 "t" if is_first => self.carry_out(Order::NewTab),
                 "j" if is_first => self.carry_out(Order::ShowFiles),
                 "w" if is_first => {
@@ -3523,51 +3747,37 @@ impl Browser {
         }
     }
 
-    /// Lets Servo handle everything that waits, and shows the result.
-    fn spin_event_loop(&self) {
-        self.all.servo.spin_event_loop();
-        // Servo reads what there is to draw first, and hears of a new address right after the new
-        // page. So the page may only be there now. The old one is never drawn after that.
-        if self.has_new_address.take() {
-            self.all.servo.spin_event_loop();
-        }
-        if self.all.updates.is_some_and(Updates::has_news) {
-            self.is_changed.set(true);
-            // A test can't press the button on every system.
-            #[cfg(feature = "test-updates")]
-            self.update();
-        }
-        // Otherwise the next page could look like the whole browser, or this one like the vault once
-        // that has its answer.
-        let page = self.page();
-        if self.all.vault.has_asked() || !page.is_some_and(|page| questions::is_filling(page.id()))
-        {
-            self.leave_full_screen();
-        }
-        self.look_for_files();
+    /// Looks at what comes for all windows, while the person uses this one.
+    fn look_at_all(&self) {
         self.look_at_logins();
         self.look_at_passkeys();
         self.look_at_forgotten();
         self.look_at_visits();
         self.look_at_default();
         self.look_at_dates();
-        self.look_at_files();
-        // Both look, so that neither stays behind.
-        if icons::CHANGED.take().is_some() | sounds::CHANGED.take().is_some() {
-            self.is_changed.set(true);
-        }
         let found = self.all.memory.borrow_mut().load();
         if let Some(last) = found {
-            self.follow_settings(&Settings::default());
-            if let Some(last) = last {
-                self.restore(&last, false);
+            for window in self.all.windows() {
+                window.follow_settings(&Settings::default());
             }
+            self.bring_back(last, true, false);
             if self.all.memory.borrow().has_lost_settings() {
                 self.ask(Ask::lost_settings(self.next_ask()));
             }
         }
         // It waits until the disk has been read.
         self.look_at_import();
+    }
+
+    /// `has_asked` says whether the vault may have asked the person since the last time.
+    fn go_on_with(&self, has_asked: bool) {
+        // Otherwise the next page could look like the whole browser, or this one like the vault once
+        // that has its answer.
+        let page = self.page();
+        if has_asked || !page.is_some_and(|page| questions::is_filling(page.id())) {
+            self.leave_full_screen();
+        }
+        self.look_for_files();
         self.start_search();
         self.go_on_printing();
         if self.pace.is_due() {
@@ -3975,18 +4185,19 @@ pub fn log(line: &str) {
 
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.browser.is_none() {
+        if self.all.is_none() {
             let (waker, private) = (self.waker.clone(), self.private.take());
-            let all = Common::new(waker, private, self.vault, self.updates);
-            let browser = Browser::open(event_loop, Rc::new(all), self.start.take());
+            let all = Rc::new(Common::new(waker, private, self.vault, self.updates));
+            let start = self.start.take().map_or(Start::Empty, Start::Text);
+            self.open(event_loop, &all, start);
             if let Some(door) = &self.door {
-                let (sender, waker) = (browser.all.visits.0.clone(), self.waker.clone());
+                let (sender, waker) = (all.visits.0.clone(), self.waker.clone());
                 door.open(move |text| {
                     let _ = sender.send(text);
                     waker.wake();
                 });
             }
-            self.browser = Some(browser);
+            self.all = Some(all);
         }
     }
 
@@ -4007,62 +4218,63 @@ impl ApplicationHandler<Wake> for App {
         if let Some(door) = &self.door {
             door.close();
         }
-        if let Some(browser) = &self.browser {
+        for window in &self.windows {
             // A file can wait for an answer, which won't come any more.
-            drop(browser.asks.take());
-            browser.all.downloads.borrow_mut().end();
-            browser.remember();
-            let goes_on = browser.all.starts_again.get();
-            browser.all.memory.borrow_mut().finish(goes_on);
+            drop(window.asks.take());
+            window.remember();
+        }
+        if let Some(all) = &self.all {
+            all.downloads.borrow_mut().end();
+            all.memory.borrow_mut().finish(all.starts_again.get());
         }
         if let Some(updates) = updates {
             updates.works();
         }
-        if let Some(browser) = self.browser.take() {
-            // The pages and the browser refer to each other, so release the pages first. Otherwise
+        for window in self.windows.drain(..) {
+            // The pages and the window refer to each other, so release the pages first. Otherwise
             // Servo never gets to shut down.
-            drop(browser.tabs.replace(Tabs::new()));
+            drop(window.tabs.replace(Tabs::new()));
             drop((
-                browser.searched.take(),
-                browser.printing.take(),
-                browser.drag.take(),
+                window.searched.take(),
+                window.printing.take(),
+                window.drag.take(),
             ));
         }
+        self.all = None;
         // Servo has shut down now, so no more cookies come.
         finish();
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let Some(browser) = &self.browser else { return };
-        // The person can also end it with the button of the system.
-        if cfg!(target_os = "macos")
-            && browser.is_page_full.get()
-            && browser.window.fullscreen().is_none()
-        {
-            browser.leave_full_screen();
+        let Some(all) = self.all.clone() else { return };
+        for start in all.wanted.take() {
+            self.open(event_loop, &all, start);
         }
-        if browser.gets_small.get() && browser.has_keyboard() {
-            browser.gets_small.set(false);
-            browser.window.set_fullscreen(None);
-        }
-        let ends = [
-            browser.follow_files(),
-            browser.end_notice(),
-            browser.end_offers(),
-            browser.remember(),
-        ];
-        let end = ends.into_iter().flatten().min();
+        let ends = self
+            .windows
+            .iter()
+            .filter_map(|window| window.prepare_to_wait());
+        let end = ends.min();
         event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
-        if let Some(browser) = &self.browser {
-            self.waker.run(|| browser.spin_event_loop());
+        if let Some(all) = &self.all {
+            self.waker.run(|| all.spin_event_loop());
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        let Some(browser) = &self.browser else { return };
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let browser = self.windows.iter().find(|window| window.window.id() == id);
+        let Some(browser) = browser else { return };
+        if matches!(event, WindowEvent::Focused(true)) {
+            // The one that the person used last comes last.
+            let is_it = |window: &Weak<Browser>| window.ptr_eq(&browser.this);
+            let mut windows = browser.all.windows.borrow_mut();
+            windows.retain(|window| !is_it(window));
+            windows.push(browser.this.clone());
+            browser.has_moved.set(true);
+        }
 
         if let Some(is_hidden) = hides(&event)
             && browser.is_hidden.replace(is_hidden) != is_hidden
@@ -4186,10 +4398,21 @@ impl ApplicationHandler<Wake> for App {
             _ => {}
         }
         if browser.is_over.get() {
-            event_loop.exit();
-            return;
+            if self.windows.len() == 1 || browser.all.starts_again.get() {
+                event_loop.exit();
+                return;
+            }
+            browser.leave();
+            self.windows.retain(|window| !window.is_over.get());
         }
         self.waker.wake();
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        // What belongs to its pictures is deleted now, and another window may have been drawn last.
+        let _ = self.window_context.make_current();
     }
 }
 

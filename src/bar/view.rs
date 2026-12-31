@@ -61,6 +61,7 @@ pub enum Order {
     NewTab,
     /// Opens a window that keeps nothing.
     OpenPrivate,
+    OpenWindow,
     ShowTab(u64),
     CloseTab(u64),
     /// Puts a tab in another place.
@@ -74,6 +75,8 @@ pub enum Order {
     ReloadTab(u64),
     /// Opens its address once more, beside it.
     CopyTab(u64),
+    /// Opens its address in a window of its own instead.
+    MoveToWindow(u64),
     /// Closes all others that aren't pinned, or only those after it.
     CloseOthers(u64, bool),
     Back,

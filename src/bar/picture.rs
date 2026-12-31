@@ -1,15 +1,17 @@
 //! Puts the bar's pixels, which are drawn in ordinary memory, into the window.
 
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use egui::Color32;
 use glow::HasContext;
-use servo::RenderingContext;
+use servo::{RenderingContext, WindowRenderingContext};
 use winit::dpi::PhysicalSize;
 
 /// The bar as the graphics card has it.
 pub struct Picture {
+    window: Rc<WindowRenderingContext>,
     gl: Arc<glow::Context>,
     texture: glow::Texture,
     framebuffer: glow::Framebuffer,
@@ -17,7 +19,8 @@ pub struct Picture {
 }
 
 impl Picture {
-    pub fn new(window: &impl RenderingContext) -> Result<Self, String> {
+    pub fn new(window: &Rc<WindowRenderingContext>) -> Result<Self, String> {
+        let _ = window.make_current();
         let gl = window.glow_gl_api();
         // SAFETY: the window's context is the current one. The new objects are bound and set up
         // before anything uses them.
@@ -38,6 +41,7 @@ impl Picture {
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
             Ok(Self {
+                window: window.clone(),
                 gl,
                 texture,
                 framebuffer,
@@ -49,6 +53,8 @@ impl Picture {
     /// Every row has to be set after this.
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         self.size = size;
+        // Another window may have been drawn last.
+        let _ = self.window.make_current();
         // SAFETY: as in `new`. There are no pixels to read yet.
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
@@ -72,6 +78,7 @@ impl Picture {
     pub fn set(&mut self, pixels: &[u32], rows: Range<u32>) {
         assert_eq!(pixels.len(), self.size.width as usize * rows.len());
         assert!(rows.end <= self.size.height);
+        let _ = self.window.make_current();
         let bytes: Vec<u8> = pixels
             .iter()
             .flat_map(|pixel| {
