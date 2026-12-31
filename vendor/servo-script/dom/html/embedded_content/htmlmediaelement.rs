@@ -22,6 +22,8 @@ use js::context::{JSContext, NoGC};
 use js::realm::CurrentRealm;
 use layout_api::MediaFrame;
 use net_traits::fetch::fetch_controller::FetchController;
+use net_traits::policy_container::PolicyContainer;
+use net_traits::pub_domains::is_same_site;
 use net_traits::request::{Destination, RequestId};
 use net_traits::{CoreResourceThread, FetchMetadata, Metadata, NetworkError, ResourceFetchTiming};
 use pixels::{CorsStatus, RasterImage};
@@ -236,10 +238,9 @@ pub(crate) struct HTMLMediaElement {
     wire: DomRefCell<Option<Wire>>,
     /// Whether any answer for the current media resource was CORS-cross-origin.
     is_foreign: Cell<bool>,
-    /// Where the first part of the current file came from in the end, and whether pages may not
-    /// read it. The other parts have to come from there too.
+    /// The answer with the first part of the current file.
     #[no_trace]
-    first_answer: DomRefCell<Option<(ServoUrl, bool)>>,
+    first_answer: DomRefCell<Option<FirstAnswer>>,
     #[conditional_malloc_size_of]
     #[no_trace]
     event_handler: RefCell<Option<Arc<Mutex<HTMLMediaElementEventHandler>>>>,
@@ -1664,8 +1665,10 @@ impl HTMLMediaElement {
 
         let cors_setting = cors_setting_for_element(self.upcast());
         let global = self.global();
-        let url_with_blob_claim = ensure_blob_referenced_by_url_is_kept_alive(&global, url.clone());
-        let request = create_a_potential_cors_request_with_claim(
+        let address = self.address_of_rest(&url);
+        let has_moved = address != url;
+        let url_with_blob_claim = ensure_blob_referenced_by_url_is_kept_alive(&global, address);
+        let mut request = create_a_potential_cors_request_with_claim(
             Some(document.webview_id()),
             url_with_blob_claim,
             destination,
@@ -1676,6 +1679,15 @@ impl HTMLMediaElement {
         .with_global_scope(&global)
         .headers(headers)
         .referrer_policy(referrer_policy_for_element(self.upcast()));
+        if has_moved {
+            // The rules of the page allowed the first request to get there. They don't look at the
+            // path after a redirect, because that would tell the page where it led.
+            let rules = PolicyContainer {
+                csp_list: None,
+                ..(*global.policy_container()).clone()
+            };
+            request = request.policy_container(Arc::new(rules));
+        }
 
         let mut current_fetch_context = self.current_fetch_context.borrow_mut();
         if let Some(ref mut current_fetch_context) = *current_fetch_context {
@@ -3319,17 +3331,41 @@ impl HTMLMediaElement {
         }
     }
 
-    /// A page must not read the sound of another site's file, unless that allows it.
-    /// Whether an answer from here can be a part of the current file. The first one decides that.
-    fn belongs_to_file(&self, url: &ServoUrl, is_foreign: bool) -> bool {
-        let mut first_answer = self.first_answer.borrow_mut();
-        let (first_url, first_is_foreign) =
-            first_answer.get_or_insert_with(|| (url.clone(), is_foreign));
-        // Some addresses have a new origin each time they're asked.
-        let is_same_place = first_url == url || first_url.origin() == url.origin();
-        is_same_place && *first_is_foreign == is_foreign
+    /// Where to load a part of the current file. After the first one, that's the address which it
+    /// came from in the end, as in other browsers, so that all parts are from the same file.
+    fn address_of_rest(&self, url: &ServoUrl) -> ServoUrl {
+        let first_answer = self.first_answer.borrow();
+        let Some(first) = &*first_answer else {
+            return url.clone();
+        };
+        let global = self.global();
+        let page = global.origin().immutable().clone();
+        let closeness = |url: &ServoUrl| {
+            let origin = url.origin();
+            (page == origin, is_same_site(&page, &origin))
+        };
+        // If other sites led back to the page's own one, a request without them would get cookies
+        // that the first one didn't.
+        let now = closeness(&first.url);
+        let is_detour = now > closeness(url) || now.0 && first.is_foreign;
+        if is_detour { url.clone() } else { first.url.clone() }
     }
 
+    /// Whether this answer is about the current file. The first one decides which that is.
+    fn belongs_to_file(&self, metadata: &Metadata, is_foreign: bool) -> bool {
+        let size = size_of_file(metadata);
+        let mut first_answer = self.first_answer.borrow_mut();
+        let first = first_answer.get_or_insert_with(|| FirstAnswer {
+            url: metadata.final_url.clone(),
+            is_foreign,
+            size,
+        });
+        first.url == metadata.final_url &&
+            first.is_foreign == is_foreign &&
+            (first.size.is_none() || size.is_none() || first.size == size)
+    }
+
+    /// A page must not read the sound of another site's file, unless that allows it.
     fn set_foreign(&self, is_foreign: bool) {
         self.is_foreign.set(is_foreign);
         if let Some(wire) = &*self.wire.borrow() {
@@ -4120,6 +4156,26 @@ enum DataBuffer {
 }
 
 #[derive(MallocSizeOf)]
+struct FirstAnswer {
+    /// After all redirects.
+    url: ServoUrl,
+    /// Whether pages may not read it.
+    is_foreign: bool,
+    /// Of the whole file.
+    size: Option<u64>,
+}
+
+/// For range requests we get the size of the media asset from the Content-Range header. Otherwise,
+/// we get it from the Content-Length header.
+fn size_of_file(metadata: &Metadata) -> Option<u64> {
+    let headers = metadata.headers.as_ref()?;
+    match headers.typed_get::<ContentRange>() {
+        Some(range) => range.bytes_len(),
+        None => headers.typed_get::<ContentLength>().map(|length| length.0),
+    }
+}
+
+#[derive(MallocSizeOf)]
 struct BufferedDataSource {
     /// During initial setup and seeking (including clearing the buffer queue
     /// and resetting the end-of-stream state), the data source should be locked and
@@ -4309,7 +4365,7 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
         let is_foreign = cors_status != CorsStatus::Safe;
         let belongs_to_file = metadata
             .as_ref()
-            .is_none_or(|metadata| element.belongs_to_file(&metadata.final_url, is_foreign));
+            .is_none_or(|metadata| element.belongs_to_file(metadata, is_foreign));
 
         // <https://html.spec.whatwg.org/multipage/#media-data-processing-steps-list>
         if !status_is_success || !belongs_to_file {
@@ -4331,25 +4387,8 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
             element.set_foreign(true);
         }
 
-        if let Some(metadata) = metadata.as_ref() &&
-            let Some(headers) = metadata.headers.as_ref()
-        {
-            // For range requests we get the size of the media asset from the Content-Range
-            // header. Otherwise, we get it from the Content-Length header.
-            let content_length = if let Some(content_range) = headers.typed_get::<ContentRange>() {
-                content_range.bytes_len()
-            } else {
-                headers
-                    .typed_get::<ContentLength>()
-                    .map(|content_length| content_length.0)
-            };
-
-            // We only set the expected input size if it changes.
-            if content_length != self.expected_content_length &&
-                let Some(content_length) = content_length
-            {
-                self.expected_content_length = Some(content_length);
-            }
+        if let Some(size) = metadata.as_ref().and_then(size_of_file) {
+            self.expected_content_length = Some(size);
         }
 
         // Explicit media player initialization with live/seekable source.

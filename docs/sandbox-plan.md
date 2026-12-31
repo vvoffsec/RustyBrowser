@@ -105,7 +105,7 @@ Known limits:
 
 ## Video and sound
 
-The crate in `media` plays video and sound. Reading files and decoding most formats happens in the content process, in Rust and in the same sandbox as the rest of the page. All parts of a file have to come from the same origin, also after redirects.
+The crate in `media` plays video and sound. Reading files and decoding most formats happens in the content process, in Rust and in the same sandbox as the rest of the page. All parts of a file have to come from the same address, so after a redirect, the browser asks for the rest where the first part came from.
 
 H.264 and AAC are different, because they belong to large C libraries of the system. The browser process starts a decoder process for a content process that needs one (`media/src/decoders.rs`). It's this program again, and enters the same sandbox before it gets anything from the page. On macOS, it may also reach the three system services that the decoders there need. One of them decodes H.264 in a process of its own, which belongs to macOS. The content process can only send it packets and gets pictures and samples back, with at most 16 decoders at once. If a page has more videos, those that play take the decoders of those that don't. A decoder that nobody uses ends after 30 seconds, and so does a process without any. A page gets another process when it needs one again, but not after five crashes. The process also ends with its page process, whoever still has their channels open. On Linux, AAC is decoded in Rust in the content process, and only H.264 needs the other process.
 

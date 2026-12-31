@@ -17,8 +17,11 @@ use url::Url;
 const LONG: Duration = Duration::from_secs(300);
 
 /// The quarters of each video have a color each, and the last one gets brighter. The page reports the
-/// colors of a late picture, and the length and loudness of a sound.
+/// colors of a late picture, and the length and loudness of a sound. Its rules name one address of
+/// the other site, but don't count for the path that a redirect leads to.
 const PAGE: &str = r#"<!DOCTYPE html>
+<meta http-equiv="Content-Security-Policy"
+    content="media-src 'self' blob: http://localhost:*/vp9.webm">
 <canvas width=320 height=180></canvas>
 <script>
 const context = document.querySelector("canvas").getContext("2d");
@@ -106,7 +109,7 @@ const getLoud = async (beSilent, beLoud) => {
     results.set("other site, then an object", await readOther(async video => {
         video.srcObject = await (await fetch("sound.mp3")).blob();
     }).catch(String));
-    for (const src of ["mixed/part", "mixed/whole", "moved/part"])
+    for (const src of ["mixed/part", "mixed/whole", "switched/part", "grown/part", "moved/part"])
         results.set(src, await join(src).catch(String));
     results.set("loud by attribute", await getLoud(
         audio => audio.setAttribute("muted", ""), audio => audio.removeAttribute("muted")).catch(String));
@@ -150,10 +153,10 @@ fn videos_show_their_pictures() {
     for (name, result) in &results {
         println!("{name}: {result}");
     }
-    assert_eq!(results.len(), 14);
+    assert_eq!(results.len(), 16);
     for (name, result) in results {
         let expected = match &*name {
-            "mixed/part" | "mixed/whole" => "fails, 0",
+            "mixed/part" | "mixed/whole" | "switched/part" | "grown/part" => "fails, 0",
             "moved/part" => "plays, 320",
             name if name.starts_with("other site") => "nothing",
             name if name.starts_with("loud") => "played, paused",
@@ -180,13 +183,10 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
     let report = path
         .starts_with("/report?")
         .then(|| Url::parse("http://127.0.0.1").unwrap().join(path));
-    if let Some(name) = path
-        .strip_prefix("/mixed/")
-        .or(path.strip_prefix("/moved/"))
-    {
+    let kinds = ["/mixed/", "/switched/", "/grown/", "/moved/"];
+    if kinds.iter().any(|kind| path.starts_with(kind)) {
         let start = header("range: bytes=")?.strip_suffix('-')?.parse().ok()?;
-        let host = header("host: ")?;
-        answer_part(&mut connection, path, name, start, host);
+        answer_part(&mut connection, path, start, header("host: ")?);
         return None;
     }
     let body = match path {
@@ -208,26 +208,33 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
     report?.ok()
 }
 
-/// Gives out the start of a video, and the rest after the next request. For `/mixed/`, only that
-/// request is led to the other site, for `/moved/` each one.
-fn answer_part(connection: &mut TcpStream, path: &str, name: &str, start: usize, host: &str) {
+/// Gives out the start of a video, and the rest after the next request:
+///
+/// - `mixed`: that request is led to another site.
+/// - `switched`: it's led to another address of the same site.
+/// - `grown`: the file has another size then.
+/// - `moved`: the first request is led to another site, which has all of the file.
+fn answer_part(connection: &mut TcpStream, path: &str, start: usize, host: &str) {
     /// Ends before the size of the picture.
     const FIRST: usize = 64;
     let video = fs::read("tests/videos/vp9.webm").unwrap();
+    let (kind, name) = path[1..].split_once('/').unwrap();
     let is_other_site = host.starts_with("localhost");
-    let (status, body) = if !is_other_site && (start > 0 || path.starts_with("/moved/")) {
-        let host = host.replace("127.0.0.1", "localhost");
-        (
-            format!("302 Found\r\nLocation: http://{host}{path}"),
-            &[][..],
-        )
-    } else if name == "whole" && is_other_site {
-        ("200 OK".to_owned(), &video[..])
-    } else {
-        let end = if start == 0 { FIRST } else { video.len() };
-        let range = format!("bytes {start}-{}/{}", end - 1, video.len());
-        let status = format!("206 Partial Content\r\nContent-Range: {range}");
-        (status, &video[start..end])
+    let other_site = host.replace("127.0.0.1", "localhost");
+    let redirect = |to: String| (format!("302 Found\r\nLocation: http://{to}"), &[][..]);
+    let (status, body) = match (kind, name) {
+        ("mixed", _) if start > 0 && !is_other_site => redirect(format!("{other_site}{path}")),
+        ("switched", "part") if start > 0 => redirect(format!("{host}/switched/other")),
+        ("moved", _) if start == 0 && !is_other_site => redirect(format!("{other_site}{path}")),
+        ("moved", _) if !is_other_site => ("404 Not Found".to_owned(), &[][..]),
+        (_, "whole") if is_other_site => ("200 OK".to_owned(), &video[..]),
+        _ => {
+            let end = if start == 0 { FIRST } else { video.len() };
+            let size = video.len() + usize::from(kind == "grown" && start > 0);
+            let range = format!("bytes {start}-{}/{size}", end - 1);
+            let status = format!("206 Partial Content\r\nContent-Range: {range}");
+            (status, &video[start..end])
+        }
     };
     let head = format!(
         "HTTP/1.1 {status}\r\nContent-Type: video/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
