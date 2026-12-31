@@ -2024,19 +2024,26 @@ impl WindowOrDissimilarOriginWindow {
         id: HandleId,
     ) -> Option<DomRoot<WindowProxy>> {
         // TODO: We cannot yet enumerate cross-origin child navigable target names.
-        let Self::Window(window) = &self else {
+        if let Self::DissimilarOriginWindow(_) = self {
             return None;
-        };
+        }
 
         let name = jsid_to_string(cx, id)?;
         if name.is_empty() {
             return None;
         }
-        window
-            .Document()
-            .iframes()
-            .iter()
-            .filter_map(|iframe| iframe.GetContentWindow())
-            .find(|window_proxy| window_proxy.get_name() == name)
+        // Frames of the origin that asks are always in this process. Unlike in the steps above, others
+        // don't hide later ones. Otherwise it could find out their names by taking them itself.
+        let origin = GlobalScope::from_current_realm(cx).origin();
+        let children = ScriptThread::window_proxies().children_of(&self.window_proxy());
+        children
+            .into_iter()
+            .filter(|child| {
+                let document = child.document();
+                child.get_name() == name &&
+                    document.is_some_and(|document| document.origin().same_origin(&origin))
+            })
+            // The page around them numbers them in the order that it makes them.
+            .min_by_key(|child| child.browsing_context_id())
     }
 }

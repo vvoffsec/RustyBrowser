@@ -41,6 +41,16 @@ impl ScriptWindowProxies {
             .collect()
     }
 
+    /// The frames in a page that this process has or had documents for.
+    pub(crate) fn children_of(&self, parent: &WindowProxy) -> Vec<DomRoot<WindowProxy>> {
+        self.map
+            .borrow()
+            .values()
+            .filter(|proxy| proxy.parent().is_some_and(|own| std::ptr::eq(own, parent)))
+            .map(|proxy| proxy.as_rooted())
+            .collect()
+    }
+
     pub(crate) fn insert(&self, id: BrowsingContextId, proxy: &WindowProxy) {
         self.map.borrow_mut().insert(id, Dom::from_ref(proxy));
     }

@@ -797,6 +797,67 @@ for (const to of ["_parent", "_top"])
     open(`javascript:void fetch("/report/${name}-to-${to}?ran")`, to);
 </script>"#;
 
+/// The first frame looks for the others by their names, before and after two of them go to other
+/// origins.
+const PAGE_WITH_NAMED_FRAMES: &str = r#"<!DOCTYPE html>
+<iframe name="asks" src="OWN/asks_for_names"></iframe>
+<iframe name="same" src="OWN/named"></iframe>
+<iframe name="near" src="NEAR/named"></iframe>
+<iframe name="far" src="FAR/named"></iframe>
+<iframe name="twice" src="NEAR/named"></iframe>
+<iframe name="twice" src="OWN/named"></iframe>
+<iframe name="former" src="OWN/named?renamed"></iframe>
+<iframe name="goes_near" src="OWN/named"></iframe>
+<iframe name="goes_far" src="OWN/named"></iframe>
+<iframe name="boxed" src="OWN/named" sandbox="allow-scripts"></iframe>
+<iframe name="empty"></iframe>
+<script>
+const go = (name, address) => new Promise(done => {
+    const frame = document.querySelector(`[name=${name}]`);
+    frame.onload = done;
+    frame.src = address;
+});
+onload = () => frames[0].postMessage("before", "*");
+onmessage = async () => {
+    await Promise.all([go("goes_near", "NEAR/named"), go("goes_far", "FAR/named")]);
+    frames[0].postMessage("after", "*");
+};
+</script>
+"#;
+
+const NAMED: &str = r#"<body><script>
+window.answer = 42;
+if (location.search) name = location.search.slice(1);
+</script>"#;
+
+/// Every way to ask has to give the same answer, and the same one for every name that isn't found.
+const ASKS_FOR_NAMES: &str = r#"<body><script>
+const look = name => {
+    const ways = [
+        () => parent[name].answer,
+        () => name in parent && 42,
+        () => Object.getOwnPropertyDescriptor(parent, name).value.answer,
+    ].map(way => {
+        try {
+            return String(way());
+        } catch (error) {
+            return String(error);
+        }
+    });
+    return [...new Set(ways)].join(" or ");
+};
+onmessage = async ({ data }) => {
+    const names = ["same", "near", "far", "twice", "former", "renamed", "goes_near", "goes_far",
+        "boxed", "empty"];
+    const refused = look("nothing");
+    const answers = names.map(name => [name, look(name)]).filter(([, answer]) => answer !== refused);
+    const found = answers.map(([name, answer]) => answer === "42" ? name : `${name}: ${answer}`);
+    const listed = Object.getOwnPropertyNames(parent).filter(name => names.includes(name));
+    await fetch(`/report/${data}?${refused.split(":")[0]},${found},${listed}`);
+    parent.postMessage("", "*");
+};
+</script>"#;
+
 /// Tries to share a cookie and its origin with everyone who has a name under the same domain.
 const PAGE_ON_SHARED_DOMAIN: &str = r#"<body><script>
 const shared = location.hostname.split(".").slice(1).join(".");
@@ -1864,6 +1925,33 @@ fn scripts_for_other_pages_only_run_in_the_same_origin() {
     ]
     .map(|(name, report)| (name.to_owned(), report.to_owned()));
     assert_eq!(results, BTreeMap::from(expected));
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_find_others_of_their_origin_by_name() {
+    let expected = [
+        (
+            "before",
+            "SecurityError,same,twice,renamed,goes_near,goes_far,",
+        ),
+        ("after", "SecurityError,same,twice,renamed,"),
+    ]
+    .map(|(name, report)| (name.to_owned(), report.to_owned()));
+    let expected = BTreeMap::from(expected);
+    // The page around them is in the same process, with another origin.
+    for (own, near, far) in [("localhost", "localhost", "127.0.0.1")] {
+        let (port, _reports) = serve();
+        let (own_port, reports) = serve();
+        let temporary = temporary_folder("named");
+        let servers = format!("{own}:{own_port},{near}:{port},{far}:{port}");
+        let address = format!("http://localhost:{port}/named_frames?{servers}");
+        let browser = Browser::open(&address, &temporary);
+        let results = wait_for_reports(&reports, 2);
+        drop(browser);
+        let _ = std::fs::remove_dir_all(&temporary);
+        assert_eq!(results, expected, "around {own}");
+    }
 }
 
 #[test]
@@ -3014,6 +3102,18 @@ fn answer(mut connection: TcpStream, port: u16, reports: &Sender<(String, String
     }
     if path == "/script_for_parent" {
         body = SCRIPT_FOR_PARENT.to_owned();
+    }
+    if let Some(servers) = path.strip_prefix("/named_frames?") {
+        body = PAGE_WITH_NAMED_FRAMES.to_owned();
+        for (name, server) in ["OWN", "NEAR", "FAR"].iter().zip(servers.split(',')) {
+            body = body.replace(name, &format!("http://{server}"));
+        }
+    }
+    if path == "/named" || path.starts_with("/named?") {
+        body = NAMED.to_owned();
+    }
+    if path == "/asks_for_names" {
+        body = ASKS_FOR_NAMES.to_owned();
     }
     if path.starts_with("/says_referrer?") {
         body = "<body><script>fetch('/report/' + location.search.slice(1) + '?' + document.referrer)</script>"
