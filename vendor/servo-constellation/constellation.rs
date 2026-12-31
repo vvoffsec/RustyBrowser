@@ -274,7 +274,7 @@ struct WebRenderWGPU {
 /// A browsing context group.
 ///
 /// <https://html.spec.whatwg.org/multipage/#browsing-context-group>
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct BrowsingContextGroup {
     /// The set of all event loops in this BrowsingContextGroup.
     /// We store the event loops in a map
@@ -4068,9 +4068,14 @@ where
     fn join_group_of(&mut self, page: PipelineId) {
         if let Some(page) = self.pipelines.get(&page)
             && page.browsing_context_id == page.webview_id
-            && let Some(webview) = self.webviews.get_mut(&page.webview_id)
         {
-            webview.set_browsing_context_group(page.group.clone());
+            self.join_group(page.webview_id, page.group.clone());
+        }
+    }
+
+    fn join_group(&mut self, webview_id: WebViewId, group: Rc<RefCell<BrowsingContextGroup>>) {
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            webview.set_browsing_context_group(group);
         }
     }
 
@@ -5256,6 +5261,15 @@ where
             // They would wait forever for the step that ends here.
             self.drop_waiting_steps(webview_id);
             self.return_to_shown_page(webview_id);
+            let is_leaving = self.webviews.get(&webview_id).is_some_and(|webview| {
+                let mut changes = webview.pending_changes.iter();
+                changes.any(|change| change.browsing_context_id == webview_id)
+            });
+            if !is_leaving &&
+                let Some(context) = self.browsing_contexts.get(&change.browsing_context_id)
+            {
+                self.join_group_of(context.pipeline_id);
+            }
         }
         // Instead of a page that is gone there would be nothing at all. But if this was the attempt
         // to open it again, the next one wouldn't help either.
@@ -5831,8 +5845,7 @@ where
                         webview_id,
                         WebDriverLoadStatus::NavigationStart,
                     );
-                    // The group of the page that was closed isn't kept.
-                    self.leave_group(webview_id);
+                    self.join_group(webview_id, closed.group.clone());
                 }
                 self.new_pipeline(
                     new_pipeline_id,
@@ -6078,8 +6091,10 @@ where
         let Some(mut load_data) = self.refresh_load_data(pipeline_id) else {
             return warn!("{pipeline_id}: Got reload event after closure");
         };
-        if load_data.crash.take().is_some() {
-            load_data.js_eval_result = None;
+        load_data.crash = None;
+        // The website may have something else by now than what a script has put in its place.
+        if load_data.js_eval_result.take().is_some() {
+            load_data.headers.clear();
         }
         take_out_form(&mut load_data);
         load_data.reload_navigation = true;
@@ -6091,6 +6106,10 @@ where
         };
         self.forget_choices_in(webview_id);
         self.join_group_of(pipeline_id);
+        if let Some(pipeline) = self.pipelines.get(&pipeline_id) {
+            let message = ScriptThreadMessage::Reload(pipeline_id);
+            let _ = pipeline.event_loop.send(message);
+        }
         self.load_url(
             webview_id,
             pipeline_id,
@@ -7280,6 +7299,7 @@ where
             load_data: Arc::new(pipeline.load_data.clone()),
             url: pipeline.url.clone(),
             is_sandboxed: is_page_sandboxed(pipeline),
+            group: pipeline.group.clone(),
         })
     }
 

@@ -10558,6 +10558,75 @@ fn reloading_a_page_says_who_sent_the_person() {
     }
 }
 
+/// The website may have changed what it shows since then. A page can also have something to save.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn reloading_shows_what_the_website_has() {
+    let html = r#"<body style="background: red"><script>SAY
+        sessionStorage.loads = 1 + ~~sessionStorage.loads;
+        document.title = `load ${sessionStorage.loads} after ${sessionStorage.asked ?? 'nothing'}`;
+        onbeforeunload = () => { sessionStorage.asked = `load ${sessionStorage.loads}`; };
+        onclick = () => { location = "javascript:'<title>from a script</title>'"; };
+        onload = () => say("end");</script>"#;
+    let pages = vec![("/", "Content-Type: text/html", html)];
+    say_and_look("reload-script", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
+        click(browser, 300, 300);
+        for title in [
+            "from a script",
+            "load 2 after nothing",
+            "load 3 after load 2",
+        ] {
+            let seen = titles.wait_for(|seen| seen.contains(title));
+            assert!(seen.last().unwrap().contains(title), "{seen:?}");
+            type_keys(browser, &[71]);
+        }
+    });
+}
+
+/// It wasn't kept, so it's loaded again.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_comes_back_still_reaches_its_opener() {
+    let html = "Content-Type: text/html";
+    let first = r#"<body style="background: red"><iframe></iframe><script>SAY
+        onclick = () => open("FAR/opened");
+        onload = () => say("end");</script>"#;
+    let opened = r#"<body style="background: blue"><script>
+        sessionStorage.loads = 1 + ~~sessionStorage.loads;
+        onunload = () => {};
+        onclick = () => { location = "/next"; };
+        setInterval(() => {
+            document.title = `load ${sessionStorage.loads} sees ${opener.length} frame`;
+        }, 100);</script>"#;
+    let pages = vec![
+        ("/", html, first),
+        ("/opened", html, opened),
+        ("/next", html, "<title>next page</title>"),
+    ];
+    say_and_look("opener", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        let next = |title: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(title));
+            let is_there = seen.last().is_some_and(|last| last.contains(title));
+            assert!(is_there, "{title} isn't in {seen:?}");
+        };
+        wait_for_color(browser, RED);
+        click(browser, 300, 400);
+        next("load 1 sees 1 frame");
+        wait_for_color(browser, [255, 0, 0]);
+        // A click that was meant for the page before doesn't count.
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 400);
+        next("next page");
+        write(browser, &[64], "←");
+        next("load 2 sees 1 frame");
+    });
+}
+
 /// The browser remembers the field, but that must not keep the page.
 #[test]
 #[ignore = "opens a browser window"]

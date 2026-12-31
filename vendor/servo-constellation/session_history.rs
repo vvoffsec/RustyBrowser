@@ -2,9 +2,11 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::cmp::PartialEq;
 use std::collections::HashSet;
 use std::fmt;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use embedder_traits::ViewportDetails;
@@ -14,6 +16,7 @@ use servo_constellation_traits::{LoadData, TraversalDirection};
 use servo_url::ServoUrl;
 
 use crate::browsingcontext::NewBrowsingContextInfo;
+use crate::constellation::BrowsingContextGroup;
 
 /// Represents the joint session history
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
@@ -258,6 +261,8 @@ pub struct ClosedPage {
     pub url: ServoUrl,
     /// Whether it had an origin of its own and not that of its address, like every sandboxed page.
     pub is_sandboxed: bool,
+    /// The pages that it could reach, and can again.
+    pub group: Rc<RefCell<BrowsingContextGroup>>,
 }
 
 impl fmt::Display for NeedsToReload {
@@ -550,6 +555,7 @@ mod tests {
             load_data: Arc::new(LoadData::new_for_new_unrelated_webview(url("/3"))),
             url: url("/3"),
             is_sandboxed: false,
+            group: Rc::default(),
         };
         let replaced = NeedsToReload::No(old);
         history.replace_document(TEST_BROWSING_CONTEXT_ID, &replaced, &closed, new);

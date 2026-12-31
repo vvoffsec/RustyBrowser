@@ -1972,7 +1972,9 @@ impl ScriptThread {
             ScriptThreadMessage::ReportCSSError(pipeline_id, filename, line, column, msg) => {
                 self.handle_css_error_reporting(pipeline_id, filename, line, column, msg)
             },
-            ScriptThreadMessage::Reload(pipeline_id) => self.handle_reload(cx, pipeline_id),
+            ScriptThreadMessage::Reload(pipeline_id) => {
+                self.handle_reload_by_person(cx, pipeline_id);
+            },
             ScriptThreadMessage::Resize(id, size, size_type) => {
                 self.handle_resize_message(id, size, size_type);
             },
@@ -4654,6 +4656,14 @@ impl ScriptThread {
                     ),
                 ))
                 .unwrap();
+        }
+    }
+
+    /// The page only hears that it's about to go. The browser itself loads it again.
+    fn handle_reload_by_person(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
+        let document = self.documents.borrow().find_document(pipeline_id);
+        if let Some(document) = document {
+            document.check_if_unloading_is_cancelled(cx, false);
         }
     }
 

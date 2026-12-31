@@ -62,3 +62,8 @@ mod browsingcontext {
     #[derive(Clone, Debug)]
     pub struct NewBrowsingContextInfo;
 }
+
+mod constellation {
+    #[derive(Debug, Default)]
+    pub struct BrowsingContextGroup;
+}
