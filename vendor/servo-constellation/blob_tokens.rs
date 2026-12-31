@@ -15,6 +15,7 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
+use std::io::ErrorKind;
 use std::thread;
 
 use log::warn;
@@ -41,6 +42,11 @@ pub(crate) fn start(network: CoreResourceThread) -> Result<CoreResourceThread, S
                 match receiver.recv() {
                     Ok(message) => tokens.handle(message),
                     Err(ReceiveError::Disconnected) => return,
+                    // Unlike a message that can't be read, other errors would come again and again.
+                    Err(ReceiveError::Io(error)) if error.kind() != ErrorKind::InvalidData => {
+                        warn!("The channel for blob tokens is broken: {error}");
+                        return;
+                    }
                     Err(error) => warn!("Bad message on the channel for blob tokens: {error}"),
                 }
             }
