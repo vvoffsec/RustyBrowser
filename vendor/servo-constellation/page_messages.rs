@@ -1032,6 +1032,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     .is_some_and(|shown| shown.pipeline_id == source),
                 "only the main page of a tab can close it",
             ),
+            // It may not be shown yet.
+            ScriptToConstellationMessage::DisownOpener => ensure(
+                page.is_none_or(|page| page.browsing_context_id == page.webview_id),
+                "only the main page of a tab can let go of its opener",
+            ),
 
             ScriptToConstellationMessage::GetTopForBrowsingContext(frame, _)
             | ScriptToConstellationMessage::GetChildBrowsingContextCount(frame, _)

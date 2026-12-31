@@ -15,7 +15,7 @@ use bytes::{Bytes, BytesMut};
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
 use net_traits::pub_domains::Site;
-use net_traits::request::{Destination, Origin, Request};
+use net_traits::request::{Destination, Origin, Request, RequestMode};
 use servo_base::id::WebViewId;
 use url::{Host, Url};
 
@@ -72,7 +72,7 @@ pub(crate) fn blocks(request: &Request) -> bool {
 fn ask<T>(request: &Request, question: impl FnOnce(&dyn Blocker, &Load) -> T) -> Option<T> {
     let blocker = BLOCKER.get()?;
     let url = request.current_url();
-    if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
+    if !matches!(url.scheme(), "http" | "https") {
         return None;
     }
     // The checkpoint sets this for every page, which has no say in it. Without it, the browser itself
@@ -92,7 +92,8 @@ fn ask<T>(request: &Request, question: impl FnOnce(&dyn Blocker, &Load) -> T) ->
         from: from.or(top_site),
         url: url.as_url(),
         destination: request.destination,
-        is_web_socket: matches!(url.scheme(), "ws" | "wss"),
+        // Its address has been changed to `http` or `https` by now.
+        is_web_socket: matches!(request.mode, RequestMode::WebSocket { .. }),
     };
     Some(question(*blocker, &load))
 }
