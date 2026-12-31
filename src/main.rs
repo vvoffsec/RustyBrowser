@@ -104,6 +104,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     } else {
         vault::start()
     };
+    #[cfg(unix)]
+    if private.is_some() && std::env::var_os("RUST_LOG").is_none() {
+        private::print_nothing()?;
+    }
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();

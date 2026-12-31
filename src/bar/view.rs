@@ -1454,14 +1454,10 @@ fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool, is
     let inside = rect
         .with_min_x(rect.left() + 36.0)
         .with_max_x(rect.right() - 12.0);
-    // The title is the page's own words, so there is always room for the address.
-    let mut parts = vec![(address, look.muted, inside.width())];
-    if !title.is_empty() {
-        parts.insert(0, (title, look.text, inside.width() * 0.55));
-    }
-    let mut left = inside.left();
-    for (text, color, room) in parts {
-        let galley = ui.painter().layout_no_wrap(text, FONT, color);
+    let lay_out = |text: String, color| ui.painter().layout_no_wrap(text, FONT, color);
+    // Returns where the next one begins.
+    let show = |text: String, color, left: f32, room: f32| {
+        let galley = lay_out(text, color);
         let end = (left + galley.size().x.min(room)).min(inside.right());
         let part = Rect::from_x_y_ranges(left..=end, rect.y_range());
         let painter = ui.painter_at(part);
@@ -1471,8 +1467,17 @@ fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool, is
         if is_cut {
             fade_out(&painter, part, ground);
         }
-        left = end + 12.0;
-    }
+        end + 12.0
+    };
+    // The title is the page's own words, so there is always room for the address.
+    let left = if title.is_empty() {
+        inside.left()
+    } else {
+        show(title, look.text, inside.left(), inside.width() * 0.55)
+    };
+    let room = inside.right() - left;
+    let fits = |text: &str| lay_out(text.into(), look.muted).size().x <= room;
+    show(shown_text::fit_link(&address, fits), look.muted, left, room);
 }
 
 /// The text field with the words that the person looks for.

@@ -199,6 +199,8 @@ const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
+/// How the note about an open question of the vault begins.
+const VAULT_ASKS: &str = "The vault has a question";
 const SEARCH_WAITS: &str = "The search starts once your system has opened the settings.";
 const EMPTY_START: [&str; 2] = [
     "Your websites will be here",
@@ -767,6 +769,9 @@ impl Browser {
 
     /// Opens an address from the page in front in another tab, which stays behind it.
     fn load_behind(&self, url: Url) {
+        if !policy::may_open(&url) {
+            return;
+        }
         let front = self.tabs.borrow().front().number;
         self.vault.person_opens(url.host_str());
         let page = WebViewBuilder::new(&self.servo, self.page_context.clone());
@@ -873,6 +878,9 @@ impl Browser {
             }
             (Order::ShowVault, _) => {
                 self.leave_full_screen();
+                if self.vault.is_asking() {
+                    self.say_vault_asks();
+                }
                 self.vault.show_window();
             }
             (Order::Update, _) => self.update(),
@@ -1188,6 +1196,17 @@ impl Browser {
             self.notice.replace(Some((text, Instant::now() + time)));
         }
         self.draw_soon();
+    }
+
+    /// Without this, nobody would know why the pages do nothing. The vault's window can be behind this one.
+    fn say_vault_asks(&self) {
+        let passkeys = self.passkeys.borrow();
+        let about = passkeys
+            .site()
+            .map(|site| format!(" about a passkey for {site}"));
+        let about = about.unwrap_or_default();
+        let text = format!("{VAULT_ASKS}{about}. Its window may be behind this one.");
+        self.tell(text, LONG);
     }
 
     /// Takes the notice away when its time is over, and shows a tooltip when that has come. Returns
@@ -1720,6 +1739,8 @@ impl Browser {
             rows: Vec::new(),
             count: 0,
             is_sure: false,
+            has_imported: false,
+            removes_imported: false,
             imported: None,
             has_bar: self.memory.borrow().settings.shows_bookmarks,
             beside: self.corner(),
@@ -1769,6 +1790,7 @@ impl Browser {
             return;
         }
         list.state = state;
+        list.has_imported = list.are_marked && all.has_imported();
         let (found, now) = (all.list(&list.words), now());
         list.count = found.len();
         list.rows = (found.into_iter().take(MOST))
@@ -1822,6 +1844,13 @@ impl Browser {
                 self.set(settings);
             }
             Wish::Import => self.import_bookmarks(),
+            Wish::RemoveImported => {
+                let mut memory = self.memory.borrow_mut();
+                let removed = memory.bookmarks.remove_imported();
+                memory.has_changed();
+                drop(memory);
+                self.say_in_bookmarks(import::removed(removed));
+            }
         }
     }
 
@@ -1846,8 +1875,11 @@ impl Browser {
         self.importing.replace(Some(imported));
     }
 
-    /// Adds the bookmarks from the file, once they are there.
+    /// Adds the bookmarks from the file, once they are there and also those that the person has already.
     fn look_at_import(&self) {
+        if !self.memory.borrow().is_ready() {
+            return;
+        }
         let imported = match self.importing.borrow().as_ref().map(Receiver::try_recv) {
             None | Some(Err(TryRecvError::Empty)) => return,
             Some(imported) => imported.ok().flatten(),
@@ -1866,6 +1898,11 @@ impl Browser {
                 "This file couldn't be read.".into()
             }
         };
+        self.say_in_bookmarks(text);
+    }
+
+    /// Says something in the list of bookmarks, or over the page if that isn't open.
+    fn say_in_bookmarks(&self, text: String) {
         let mut asks = self.asks.borrow_mut();
         let list = asks.iter_mut().find_map(|ask| match &mut ask.what {
             What::Places(list) if list.are_marked => Some(list),
@@ -1922,6 +1959,7 @@ impl Browser {
 
     fn restore(&self, last: &Session, is_wanted: bool) {
         let addresses = last.addresses.iter().filter_map(|it| Url::parse(it).ok());
+        let addresses = addresses.filter(policy::may_open);
         // The person can already have begun something else.
         let is_free = is_wanted || self.page().is_none() && self.search.borrow().is_none();
         let front = is_free.then_some(last.front);
@@ -2188,6 +2226,9 @@ impl Browser {
             self.leave_full_screen();
         }
         if waits != was_waiting {
+            self.notice
+                .borrow_mut()
+                .take_if(|(text, _)| text.starts_with(VAULT_ASKS));
             self.is_changed.set(true);
         }
         if let Some(mut refusal) = refusal {
@@ -2773,6 +2814,9 @@ impl Browser {
             }
             if !marked.repeat {
                 self.keys.borrow_mut().remove(&key);
+                if !is_asked && is_held {
+                    self.say_vault_asks();
+                }
             }
             if is_shortcut || has_bar || is_asked || is_held || self.is_calm() {
                 self.keys.borrow_mut().insert(key);
@@ -3101,6 +3145,9 @@ impl Browser {
                     self.last_button.set(Some(button));
                 }
                 let front = self.page().map(|page| page.id());
+                if is_down && !self.is_asked() && self.is_page_held() {
+                    self.say_vault_asks();
+                }
                 if self.is_asked()
                     || self.is_page_held()
                     || (is_down && self.is_calm())

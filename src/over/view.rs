@@ -14,6 +14,7 @@ use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
 use crate::folders;
 use crate::settings::{Colors, Search, Settings, ZOOMS};
+use crate::shown_text;
 use crate::versions::Version;
 
 /// How round the corners are, in points.
@@ -85,7 +86,10 @@ pub struct Places {
     pub count: usize,
     /// The person has already asked once to forget everything, or to import bookmarks.
     pub is_sure: bool,
-    /// What came of the import.
+    /// Some came from a file, and whether the person has already asked once to remove those.
+    pub has_imported: bool,
+    pub removes_imported: bool,
+    /// What came of the import, or of removing it.
     pub imported: Option<String>,
     /// The bookmark bar is there.
     pub has_bar: bool,
@@ -114,6 +118,8 @@ pub enum Wish {
     ForgetAll,
     /// Adds bookmarks from a file.
     Import,
+    /// Removes all that came from one.
+    RemoveImported,
 }
 
 /// What the person can choose for the browser.
@@ -603,6 +609,8 @@ impl Places {
         }
         let edit = TextEdit::singleline(&mut self.words).hint_text("Search");
         let field = look::edit_field(ui, "Search", edit, 14);
+        // A link has the keyboard otherwise.
+        let is_entered = field.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
         if ui.memory(|memory| memory.focused().is_none()) {
             field.request_focus();
         }
@@ -646,6 +654,19 @@ impl Places {
                         answer = Some(Answer::Do(Order::SwitchMarks));
                     }
                 });
+                if self.has_imported {
+                    let remove = if self.removes_imported {
+                        "Click again to remove all that came from a file"
+                    } else {
+                        "Remove imported bookmarks"
+                    };
+                    if look::link(ui, remove).clicked() {
+                        if self.removes_imported {
+                            answer = Some(Answer::Page(Wish::RemoveImported));
+                        }
+                        self.removes_imported = !self.removes_imported;
+                    }
+                }
             } else {
                 look::small(
                     ui,
@@ -680,9 +701,7 @@ impl Places {
         }
         if ui.input(|input| input.key_pressed(Key::Escape)) {
             answer = Some(Answer::No);
-        } else if ui.input(|input| input.key_pressed(Key::Enter))
-            && let [page] = &*self.rows
-        {
+        } else if is_entered && let [page] = &*self.rows {
             answer = Some(Answer::Page(Wish::Open(page.address.clone())));
         }
         answer.filter(|_| ready >= 1.0)
@@ -884,12 +903,11 @@ impl Page {
 
         let inside = rect.with_max_x(rect.right() - if is_marked { 62.0 } else { 34.0 });
         let title = if self.title.is_empty() {
-            &self.link
+            fit_link(ui, &self.link, FONT, inside.width())
         } else {
-            &self.title
+            let title = look::readable(ui, &self.title).into_owned();
+            shorten(ui, title, inside.width())
         };
-        let title = look::readable(ui, title).into_owned();
-        let title = shorten(ui, title, inside.width());
         let painter = ui.painter_at(inside);
         painter.text(
             inside.min + vec2(0.0, 7.0),
@@ -907,7 +925,7 @@ impl Page {
         painter.text(
             pos2(link.left(), low),
             Align2::LEFT_TOP,
-            &self.link,
+            fit_link(ui, &self.link, small.clone(), link.width()),
             small,
             look.muted,
         );
@@ -976,13 +994,16 @@ impl Page {
         look::focus_ring(ui, rect, &response, ROUND as u8);
         let name = (self.link.split_once("://")).map_or(&*self.link, |(_, name)| name);
         look::letter_mark(ui, rect.left_center() + vec2(30.0, 0.0), 34.0, name);
-        let title = if self.title.is_empty() {
-            &self.link
-        } else {
-            &self.title
-        };
         let inside = rect.with_max_x(rect.right() - if can_go { 14.0 } else { 0.0 });
-        look::two_lines(ui, inside, 58.0, title, &self.link);
+        // A little less than there is, because this one adds up the letters.
+        let room = inside.width() - 58.0 - 13.0;
+        let link = fit_link(ui, &self.link, FontId::proportional(13.0), room);
+        let title = if self.title.is_empty() {
+            fit_link(ui, &self.link, look::strong(14.5), room)
+        } else {
+            self.title.clone()
+        };
+        look::two_lines(ui, inside, 58.0, &title, &link);
         let name = format!("{}, {}", self.title, self.link);
         response
             .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, &name));
@@ -1123,12 +1144,18 @@ impl Row {
     }
 }
 
+fn fits(ui: &Ui, text: &str, font: FontId, width: f32) -> bool {
+    let galley = (ui.painter()).layout_no_wrap(text.to_owned(), font, Color32::BLACK);
+    galley.size().x <= width
+}
+
+fn fit_link(ui: &Ui, link: &str, font: FontId, width: f32) -> String {
+    shown_text::fit_link(link, |text| fits(ui, text, font.clone(), width))
+}
+
 /// Takes letters out of the middle until it fits.
 fn shorten(ui: &Ui, text: String, width: f32) -> String {
-    let fits = |text: &str| {
-        let galley = (ui.painter()).layout_no_wrap(text.to_owned(), FONT, Color32::BLACK);
-        galley.size().x <= width
-    };
+    let fits = |text: &str| fits(ui, text, FONT, width);
     if fits(&text) {
         return text;
     }
@@ -1449,6 +1476,11 @@ pub fn show_note(
         };
         let text = look::readable(ui, text).into_owned();
         let width = width.min(room.width() - 2.0 * around.x - 8.0);
+        let text = if spot == Spot::Corner {
+            fit_link(ui, &text, font.clone(), width)
+        } else {
+            text
+        };
         let mut job = egui::text::LayoutJob::simple(text, font, look.text, width);
         if spot == Spot::Corner {
             job.wrap.max_rows = 1;

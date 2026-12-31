@@ -411,7 +411,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let bookmark = |name: &str, folder: &str| {
             let url = Url::parse(&format!("https://{name}.test")).unwrap();
-            (Place::marked(&url, name, 5).unwrap(), folder.to_owned())
+            (Place::imported(&url, name, 5).unwrap(), folder.to_owned())
         };
         let (mut memory, read) = start(folder.path());
         read(&mut memory);

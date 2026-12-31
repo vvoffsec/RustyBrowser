@@ -79,6 +79,23 @@ pub fn link(url: &Url) -> String {
     clean(&whole, 300)
 }
 
+/// As much of what [`link`] says as fits. What is before the site is cut off at its start, and the site
+/// too if it's very long, because the rest can look like the name of another site. What comes after
+/// the site can still be too long.
+pub fn fit_link(link: &str, fits: impl Fn(&str) -> bool) -> String {
+    let start = if link.starts_with("http://") { 7 } else { 0 };
+    let end = link[start..].find('/').map_or(link.len(), |it| start + it);
+    let (site, after) = link.split_at(end);
+    if fits(site) {
+        return link.into();
+    }
+    let places = site.char_indices().map(|(place, _)| place);
+    let places: Vec<_> = places.skip(start).collect();
+    let first = places.partition_point(|place| !fits(&format!("…{}", &site[*place..])));
+    let first = places.get(first).copied().unwrap_or(end);
+    format!("…{}{after}", &site[first..])
+}
+
 /// What the person gets to edit. A name and a password in front of the site could look like another
 /// site, and push the real one out of sight.
 pub fn to_edit(url: Option<&Url>) -> String {
@@ -210,6 +227,19 @@ mod tests {
             let expected = format!("[{site}] Hello - RustyBrowser");
             assert_eq!(title(address, "Hello"), expected);
         }
+    }
+
+    #[test]
+    fn the_site_of_a_link_stays_in_sight() {
+        let cut = |link: &str, most| fit_link(link, |text| text.chars().count() <= most);
+        let long = "http://bank.test.www.evil.example/page/with/more";
+        assert_eq!(cut(long, 33), long);
+        assert_eq!(cut(long, 32), "…bank.test.www.evil.example/page/with/more");
+        assert_eq!(cut(long, 14), "….evil.example/page/with/more");
+        assert_eq!(cut(long, 5), "…mple/page/with/more");
+        assert_eq!(cut(long, 0), "…/page/with/more");
+        assert_eq!(cut("a.evil.example", 13), "…evil.example");
+        assert_eq!(cut("", 5), "");
     }
 
     #[test]

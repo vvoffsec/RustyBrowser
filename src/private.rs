@@ -1,6 +1,8 @@
 //! Private windows. Each one is a browser of its own, so nothing that another window has can get there,
 //! such as cookies, sign-ins or the history. It writes nothing down and forgets all when it closes.
 
+#[cfg(unix)]
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -48,6 +50,20 @@ impl Start {
     }
 }
 
+/// Throws away what this program prints from now on, and what its pages do. Many desktops keep that, and
+/// it can hold addresses. On Windows, nobody keeps it.
+#[cfg(unix)]
+pub fn print_nothing() -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+
+    let nowhere = File::options().write(true).open("/dev/null")?;
+    // SAFETY: both are open, and the standard library allows others to replace this one.
+    if unsafe { libc::dup2(nowhere.as_raw_fd(), libc::STDERR_FILENO) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Opens a private window that stays when this one closes.
 pub fn open(settings: Settings, address: Option<Url>) -> io::Result<()> {
     let start = Start {
@@ -57,7 +73,7 @@ pub fn open(settings: Settings, address: Option<Url>) -> io::Result<()> {
     let start = serde_json::to_vec(&start)?;
     let mut command = Command::new(std::env::current_exe()?);
     command.args([FLAG, HANDED_OVER]).stdin(Stdio::piped());
-    // Many desktops keep what programs print, and it can hold addresses.
+    // As in `print_nothing`, but from the start.
     command.stdout(Stdio::null()).stderr(Stdio::null());
     let mut window = lifetime::start_outliving_browser(&mut command)?;
     // It may take its time to read. Unix also keeps ended programs until somebody asks how they ended.

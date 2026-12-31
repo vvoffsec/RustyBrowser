@@ -2,19 +2,21 @@
 //! which once was Netscape's: a list of links as HTML. The person chooses it, but it can come from
 //! anywhere, so nothing in it is taken for granted.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::Path;
 
 use url::Url;
 
 use crate::folders;
-use crate::places::Place;
+use crate::places::{LONGEST_ADDRESS, LONGEST_TITLE, MOST, Place};
 
 /// In bytes. The icons of the websites are in there too.
 const LARGEST: u64 = 128 * 1024 * 1024;
 /// An entity such as `&quot;` isn't longer.
 const LONGEST_ENTITY: usize = 10;
+/// In letters, with the space around it.
+const LONGEST_TEXT: usize = 50 * LONGEST_TITLE;
 /// How many folders can be inside each other. Deeper ones count as the last of these.
 const DEEPEST: usize = 50;
 /// Where bookmarks go that the other browser doesn't show on its bar.
@@ -30,6 +32,10 @@ pub struct Found {
 }
 
 pub fn read(path: &Path, now: u64) -> io::Result<Found> {
+    // Others can have no end, or wait for somebody forever.
+    if !fs::metadata(path)?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let mut file = File::open(path)?.take(LARGEST + 1);
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
@@ -50,6 +56,9 @@ fn find(html: &str, now: u64) -> Found {
     let mut has_bar = false;
     let mut rest = html;
     while let Some((_, tag)) = rest.split_once('<') {
+        if found.len() + others == MOST {
+            break;
+        }
         let end = tag.find(|letter: char| letter.is_ascii_whitespace() || "<>".contains(letter));
         let (name, inside) = tag.split_at(end.unwrap_or(tag.len()));
         rest = inside;
@@ -91,10 +100,14 @@ fn find(html: &str, now: u64) -> Found {
                     }
                 }
                 let Some(address) = address else { continue };
-                let place = Url::parse(&decode(address)).ok().and_then(|address| {
+                let is_short = address.len() <= LONGEST_ENTITY * LONGEST_ADDRESS;
+                let address = is_short.then(|| Url::parse(&decode(address)).ok());
+                // A website can't open files either, and anybody can have written this one.
+                let is_website = |address: &Url| matches!(address.scheme(), "http" | "https");
+                let place = address.flatten().filter(is_website).and_then(|address| {
                     // Safari doesn't say when it was, and others can be wrong.
                     let time = time.unwrap_or(now).min(now);
-                    Place::marked(&address, &text(rest), time)
+                    Place::imported(&address, &text(rest), time)
                 });
                 match place {
                     Some(place) => found.push((place, around)),
@@ -118,6 +131,7 @@ fn find(html: &str, now: u64) -> Found {
 fn text(rest: &str) -> String {
     let text = rest.trim_start().strip_prefix('>').unwrap_or(rest);
     let text = text.split('<').next().unwrap_or("");
+    let text: String = text.chars().take(LONGEST_TEXT).collect();
     let words: Vec<_> = text.split_whitespace().collect();
     decode(&words.join(" "))
 }
@@ -178,13 +192,21 @@ fn entity(name: &str) -> Option<char> {
     })
 }
 
+fn count(count: usize) -> String {
+    match count {
+        1 => "1 bookmark".into(),
+        count => format!("{count} bookmarks"),
+    }
+}
+
+/// Tells the person how many of the bookmarks from files are gone.
+pub fn removed(number: usize) -> String {
+    format!("Removed {}.", count(number))
+}
+
 /// Tells the person what came of it. `added` is how many of them are new, and `is_full` whether there
 /// is no room for more.
 pub fn result(found: &Found, added: usize, is_full: bool) -> String {
-    let count = |count: usize| match count {
-        1 => "1 bookmark".into(),
-        count => format!("{count} bookmarks"),
-    };
     if found.places.is_empty() {
         return "There are no bookmarks in this file.".into();
     }
@@ -237,6 +259,8 @@ mod tests {
     </DL><p>
     <DT><A HREF="javascript:alert(1)" ADD_DATE="1700000003">Script</A>
     <DT><A HREF="place:sort=8&amp;maxResults=10" ADD_DATE="1700000004">Most visited</A>
+    <DT><A HREF="file:///a">File</A>
+    <DT><A HREF="file://server/a">File elsewhere</A>
     <DT><A HREF="https://three.example">Three</A>
 </DL><p>
 "#;
@@ -252,7 +276,7 @@ mod tests {
                 link("https://three.example/", "Three", NOW),
             ]
         );
-        assert_eq!(find(html, NOW).others, 2);
+        assert_eq!(find(html, NOW).others, 4);
     }
 
     #[test]

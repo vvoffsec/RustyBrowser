@@ -57,6 +57,8 @@ struct State {
     is_asking: bool,
     /// It did so since the window last looked. The person can answer before that.
     has_asked: bool,
+    /// How many requests for a passkey have no answer yet.
+    holds: usize,
     /// Called when `has_asked` begins.
     on_question: Option<Box<dyn Fn() + Send>>,
     /// The websites that the vault was asked about because of pages that the person didn't choose, and
@@ -112,6 +114,7 @@ impl Vault {
                 is_closing: false,
                 is_asking: false,
                 has_asked: false,
+                holds: 0,
                 on_question: None,
                 led: vec![],
                 clicked: vec![],
@@ -236,6 +239,13 @@ impl Vault {
         self.turn_after(asks)?.ask_person(request, asks)
     }
 
+    /// Until this is dropped, no page gets a saved sign-in that it doesn't have yet. While the vault asks
+    /// about a passkey, it can't give out any, and a page mustn't see whether it asks.
+    pub fn hold(&'static self) -> Hold {
+        self.state().holds += 1;
+        Hold(self)
+    }
+
     /// Whether its program is there, or may still start.
     pub fn is_there(&self) -> bool {
         !self.state().is_gone
@@ -276,6 +286,10 @@ impl SignIns for &'static Vault {
         let Some(mut turn) = self.turn() else {
             return Load::Locked;
         };
+        // It may have waited for its turn until the vault had looked for a passkey.
+        if self.state().holds > 0 {
+            return Load::Locked;
+        }
         let Some(Answer::Status {
             exists,
             sign_ins_open,
@@ -310,6 +324,15 @@ impl SignIns for &'static Vault {
             Some(Answer::SignIn(None)) => Load::Nothing,
             _ => Load::Locked,
         }
+    }
+}
+
+/// See [`Vault::hold`].
+pub struct Hold(&'static Vault);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.state().holds -= 1;
     }
 }
 

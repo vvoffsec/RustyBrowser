@@ -8,19 +8,20 @@ use serde::{Deserialize, Serialize};
 use url::{Position, Url};
 
 use crate::keep::{Keeper, Name};
+use crate::policy;
 use crate::shown_text::Address;
 
 const DAY: u64 = 24 * 60 * 60;
 const YEAR: u64 = 365 * DAY;
 /// How long the browser remembers a page after the last visit, in seconds.
 const LONGEST: u64 = 90 * DAY;
-/// How many pages it remembers or takes from another browser, and how many of them from one site. A page can give itself any
-/// number of addresses, and mustn't push out all others.
-const MOST: usize = 20_000;
+/// How many pages it remembers or takes from another browser, and how many of them from one site. A
+/// page can give itself any number of addresses, and mustn't push out all others.
+pub const MOST: usize = 20_000;
 const MOST_OF_ONE: usize = 2_000;
 /// In letters.
-const LONGEST_ADDRESS: usize = 2_000;
-const LONGEST_TITLE: usize = 200;
+pub const LONGEST_ADDRESS: usize = 2_000;
+pub const LONGEST_TITLE: usize = 200;
 /// After so many pieces, the file is written anew, without what was replaced since then.
 const MOST_PIECES: usize = 1_000;
 /// The same for what the pieces after the first one have together.
@@ -36,7 +37,8 @@ pub struct Place {
     pub title: String,
     /// When it was visited or marked last, in seconds since 1970.
     pub time: u64,
-    /// Only those that the person caused.
+    /// Only those that the person caused. A bookmark has none if it came from a file, and the person
+    /// hasn't changed it since then.
     pub visits: u32,
     /// The person has typed the address, or picked it from a list.
     pub is_typed: bool,
@@ -55,13 +57,13 @@ pub enum Cause {
 }
 
 impl Place {
-    /// A bookmark for this address, if there can be one.
-    pub fn marked(address: &Url, title: &str, time: u64) -> Option<Self> {
+    /// A bookmark from a file, if there can be one for this address.
+    pub fn imported(address: &Url, title: &str, time: u64) -> Option<Self> {
         Some(Self {
             address: whole(address)?,
             title: title.chars().take(LONGEST_TITLE).collect(),
             time,
-            visits: 1,
+            visits: 0,
             is_typed: false,
         })
     }
@@ -219,15 +221,30 @@ impl Places {
         true
     }
 
-    /// The person calls it like this from now on. The page has no say in that.
+    /// The person calls it like this from now on. The page has no say in that. It's their own bookmark
+    /// then, also if it came from a file.
     pub fn rename(&mut self, address: &str, title: &str) {
         let title: String = title.trim().chars().take(LONGEST_TITLE).collect();
         let place = self.all.get_mut(address);
-        if let Some(place) = place.filter(|place| place.title != title) {
+        if let Some(place) = place.filter(|place| place.title != title || place.visits == 0) {
             place.title = title;
+            place.visits = place.visits.max(1);
             self.changed.insert(address.into());
             self.version += 1;
         }
+    }
+
+    /// Whether some of these bookmarks came from a file.
+    pub fn has_imported(&self) -> bool {
+        self.all.values().any(|place| place.visits == 0)
+    }
+
+    /// Removes the bookmarks that came from a file, and returns how many there were.
+    pub fn remove_imported(&mut self) -> usize {
+        let count = self.all.len();
+        self.keep_only(|place| place.visits > 0);
+        self.version += 1;
+        count - self.all.len()
     }
 
     /// Whether there is no room for other bookmarks from elsewhere.
@@ -404,13 +421,14 @@ pub fn suggest(
         )
         .filter(|place| place.has(&words))
         .map(|place| {
-            let is_marked = bookmarks.all.contains_key(&place.address);
+            let mark = bookmarks.get(&place.address);
             let weight = place.weight(now);
-            // A page can't get here by itself, no matter what it calls itself.
-            let is_chosen = is_marked || place.is_typed;
+            // A page can't get here by itself, no matter what it calls itself. Whoever wrote a file
+            // with bookmarks has chosen those, and not the person.
+            let is_chosen = place.is_typed || mark.is_some_and(|mark| mark.visits > 0);
             // Whoever types the start of an address mostly wants that one, and the shortest first.
             let begins = !start.is_empty() && place.short().to_lowercase().starts_with(start);
-            ((is_chosen, begins, weight), place, is_marked)
+            ((is_chosen, begins, weight), place, mark.is_some())
         })
         .collect();
     found.sort_unstable_by(|(one, first, _), (other, second, _)| {
@@ -457,7 +475,7 @@ pub fn whole(address: &Url) -> Option<String> {
 }
 
 fn up_to(address: &Url, end: Position) -> Option<String> {
-    if !matches!(address.scheme(), "http" | "https" | "file") {
+    if !matches!(address.scheme(), "http" | "https" | "file") || !policy::may_open(address) {
         return None;
     }
     // Names and passwords don't belong in here.
@@ -549,7 +567,7 @@ mod tests {
         let mut bookmarks = Places::new(Name::Bookmarks);
         bookmarks.load(&[], NOW);
         bookmarks.visit(&url("https://a.example"), "Own", NOW, Cause::Person);
-        let marked = |address: &str, time| Place::marked(&url(address), "New", time);
+        let marked = |address: &str, time| Place::imported(&url(address), "New", time);
         let new = [
             "https://a.example",
             "https://b.example",
@@ -571,11 +589,18 @@ mod tests {
         assert!(bookmarks.is_full());
 
         let version = bookmarks.version;
-        bookmarks.rename("https://b.example/", "New ");
+        bookmarks.rename("https://a.example/", "Own ");
         assert_eq!(bookmarks.version, version);
-        bookmarks.rename("https://b.example/", "Newer");
+        bookmarks.rename("https://b.example/", "New ");
         assert_ne!(bookmarks.version, version);
+        bookmarks.rename("https://b.example/", "Newer");
         assert_eq!(bookmarks.get("https://b.example/").unwrap().title, "Newer");
+
+        // What the person has marked or changed isn't from the file any more.
+        assert!(bookmarks.has_imported());
+        assert_eq!(bookmarks.remove_imported(), MOST - 2);
+        assert!(!bookmarks.has_imported() && !bookmarks.is_full() && bookmarks.has_less);
+        assert_eq!(bookmarks.list("").len(), 2);
     }
 
     #[test]
@@ -643,6 +668,33 @@ mod tests {
         assert!(suggest(&history, " ").is_empty());
         history.remove("https://www.weather.test/today");
         assert_eq!(suggest(&history, "today"), []);
+    }
+
+    /// Whoever writes a file with bookmarks can guess the bank.
+    #[test]
+    fn bookmarks_from_a_file_come_after_those_that_the_person_chose() {
+        let mut history = history(&[]);
+        let bank = "https://online.mybank.test/";
+        history.visit(&url(bank), "My Bank", NOW - 40 * DAY, Cause::Address);
+        let mut bookmarks = Places::new(Name::Bookmarks);
+        for number in 0..6 {
+            let address = url(&format!("https://mybank.test.a{number}.evil.test/"));
+            bookmarks.add(Place::imported(&address, "My Bank", NOW).unwrap());
+        }
+        let found = |history: &Places, bookmarks: &Places| {
+            let found = suggest(history, bookmarks, "mybank", 6, NOW).into_iter();
+            found.map(|(it, _)| it.address).collect::<Vec<_>>()
+        };
+        let suggested = found(&history, &bookmarks);
+        assert_eq!(suggested[0], bank);
+        assert_eq!(suggested.len(), 1 + SUGGESTED_OF_ONE);
+        // Once the person has opened or changed one, it's theirs.
+        let own = "https://mybank.test.a3.evil.test/";
+        history.visit(&url(own), "My Bank", NOW, Cause::Address);
+        assert_eq!(found(&history, &bookmarks)[0], own);
+        history.remove(own);
+        bookmarks.rename(own, "My Bank");
+        assert_eq!(found(&history, &bookmarks)[0], own);
     }
 
     #[test]

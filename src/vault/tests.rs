@@ -260,6 +260,33 @@ fn pages_that_nobody_chose_leave_room_for_the_person() {
     assert_eq!(page.join().unwrap(), "nothing");
 }
 
+/// A page could tell from its saved sign-ins at other websites whether the vault asks the person about a
+/// passkey, or has none.
+#[test]
+fn a_request_for_a_passkey_holds_back_sign_ins() {
+    let (vault, other_end) = MadeUpVault::start();
+    let first = loading(vault, "one.example");
+    other_end.gets(&Request::Status);
+    let waits = loading(vault, "two.example");
+    thread::sleep(MOMENT);
+    let holds = [vault.hold(), vault.hold()];
+    other_end.says(&status(true, true).1);
+    other_end.plays(&[(might("one.example"), Answer::MightHaveSignIn(false))]);
+    assert_eq!(first.join().unwrap(), "nothing");
+    assert_eq!(waits.join().unwrap(), "locked");
+    for hold in holds {
+        assert_eq!(loading(vault, "two.example").join().unwrap(), "locked");
+        drop(hold);
+    }
+    other_end.got_nothing_else();
+    let page = loading(vault, "two.example");
+    other_end.plays(&[
+        status(true, true),
+        (might("two.example"), Answer::MightHaveSignIn(false)),
+    ]);
+    assert_eq!(page.join().unwrap(), "nothing");
+}
+
 /// The page decides where a click leads.
 #[test]
 fn clicks_leave_room_for_addresses_that_are_typed() {

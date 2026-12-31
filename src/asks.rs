@@ -2,7 +2,6 @@
 
 use constellation::dates;
 use constellation::logins::Field as LoginField;
-use constellation::passkeys::Reply;
 use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
 use rustybrowser_vault::protocol::{ItemId, Offer};
@@ -20,7 +19,7 @@ use crate::over::{
     Answer, Bookmark, Calendar, Choices, Color, Field, Files, Line, List, Places, Question, Row,
     What,
 };
-use crate::passkeys::Refusal;
+use crate::passkeys::{Held, Refusal};
 use crate::printing;
 use crate::shown_text::{self, Address};
 
@@ -64,7 +63,7 @@ enum From {
     Print,
     /// Dropping it is the answer to the page.
     Passkey {
-        _reply: Reply,
+        _reply: Held,
     },
     Close {
         updates: bool,

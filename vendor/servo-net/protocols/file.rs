@@ -43,7 +43,10 @@ impl ProtocolHandler for FileProtocolHander {
                 });
             }
 
-            if let Ok(file) = File::open(&file_path) {
+            // Others, such as devices, can have no end, or wait for somebody forever.
+            if file_path.is_file() &&
+                let Ok(file) = File::open(&file_path)
+            {
                 // Get range bounds (if any) and try to seek to the requested offset.
                 // If seeking fails, bail out with a NetworkError.
                 let file_size = match file.metadata() {

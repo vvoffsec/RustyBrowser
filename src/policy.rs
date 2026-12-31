@@ -17,6 +17,12 @@ pub fn destination(input: &str, search: Search) -> Option<Url> {
     })
 }
 
+/// Whether this may be opened, wherever it comes from. Windows would send the person's name and a form of
+/// their password to the computer that a file is on.
+pub fn may_open(url: &Url) -> bool {
+    url.scheme() != "file" || !url.has_host()
+}
+
 /// Whether the search engine gets this.
 pub fn is_search(input: &str) -> bool {
     address(input).is_none()
@@ -31,8 +37,7 @@ fn address(input: &str) -> Option<Option<Url>> {
         } else {
             Url::parse(input).ok()
         };
-        // As in `parse_address`.
-        return Some(url.filter(|url| url.scheme() == "file" && !url.has_host()));
+        return Some(url.filter(|url| url.scheme() == "file" && may_open(url)));
     }
     let url = parse_address(input).ok();
     url.filter(|url| is_address(input, url)).map(Some)
@@ -80,10 +85,7 @@ fn is_address(input: &str, url: &Url) -> bool {
 fn parse_address(input: &str) -> Result<Url, url::ParseError> {
     let input = input.trim();
     match Url::parse(input) {
-        // Windows would send the person's name and a form of their password to that computer.
-        Ok(url) if url.scheme() == "file" && url.has_host() => {
-            Err(url::ParseError::InvalidDomainCharacter)
-        }
+        Ok(url) if !may_open(&url) => Err(url::ParseError::InvalidDomainCharacter),
         // `localhost:8000` and `example.com:8080` parse as a scheme followed by a path.
         Ok(url) if url.has_host() || matches!(url.scheme(), "about" | "data" | "file") => Ok(url),
         // Its scheme isn't the name of a server.

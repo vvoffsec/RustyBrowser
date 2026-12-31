@@ -535,6 +535,8 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
         rows: vec![page("news.test", "News"), page("net.test", "")],
         count: 5,
         is_sure: false,
+        has_imported: false,
+        removes_imported: false,
         imported: None,
         has_bar: false,
         beside: Rect::from_min_max(corner, corner),
@@ -583,6 +585,8 @@ fn bookmarks_can_come_from_another_browser() {
             rows: Vec::new(),
             count: 0,
             is_sure: false,
+            has_imported: false,
+            removes_imported: false,
             imported: None,
             has_bar: false,
             beside: Rect::from_min_max(corner, corner),
@@ -606,6 +610,22 @@ fn bookmarks_can_come_from_another_browser() {
         about: "Work, just now".into(),
     }];
     stage.find("Added 2 bookmarks.");
+    // The keyboard is on the link then, and not in the field.
+    for _ in 0..4 {
+        stage.key(Key::Tab);
+    }
+    assert_eq!(stage.key(Key::Enter), None);
+    stage.find("Choose the exported file");
+    let What::Places(places) = &mut stage.what else {
+        unreachable!()
+    };
+    places.is_sure = false;
+    places.has_imported = true;
+    assert_eq!(stage.click("Remove imported bookmarks"), None);
+    let remove = Some(Answer::Page(Wish::RemoveImported));
+    let sure = "Click again to remove all that came from a file";
+    assert_eq!(stage.click(sure), remove);
+    stage.find("Remove imported bookmarks");
     let row = stage.find("news.test").y;
     for (away, wish) in [
         (60.0, Wish::Edit("https://news.test/".into())),
@@ -618,6 +638,39 @@ fn bookmarks_can_come_from_another_browser() {
         let texts = list(are_marked, is_private).pass(vec![]).1;
         assert!(!texts.iter().any(|(text, _)| text.starts_with("Import")));
     }
+}
+
+/// Whoever has a website can put any names in front of it.
+#[test]
+fn the_website_of_a_page_stays_in_sight() {
+    let corner = pos2(990.0, 94.0);
+    let page = |title: &str| Page {
+        address: format!("https://{title}.example/"),
+        link: format!(
+            "http://mybank.example.{}evil.example/a",
+            "sign-in.".repeat(20)
+        ),
+        title: title.into(),
+        about: "Just now".into(),
+    };
+    let mut stage = Stage::new(What::Places(Places {
+        are_marked: true,
+        is_private: false,
+        warning: None,
+        words: String::new(),
+        state: None,
+        rows: vec![page("Bank"), page("")],
+        count: 2,
+        is_sure: false,
+        has_imported: true,
+        removes_imported: false,
+        imported: None,
+        has_bar: false,
+        beside: Rect::from_min_max(corner, corner),
+    }));
+    let texts = stage.pass(vec![]).1;
+    let cut = |text: &str| text.starts_with('…') && text.ends_with("sign-in.evil.example/a");
+    assert_eq!(texts.iter().filter(|(text, _)| cut(text)).count(), 3);
 }
 
 #[test]

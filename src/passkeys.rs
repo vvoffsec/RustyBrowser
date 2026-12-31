@@ -15,7 +15,7 @@ use servo_constellation_traits::{NewPasskey, PasskeyAnswer, PasskeySignature, Pa
 use url::Url;
 
 use crate::shown_text::Address;
-use crate::vault::Vault;
+use crate::vault::{Hold, Vault};
 
 pub struct Passkeys {
     vault: &'static Vault,
@@ -35,7 +35,21 @@ struct Waiting {
 struct From {
     /// The website, as the person knows it.
     site: String,
+    reply: Held,
+}
+
+/// How the page gets its answer. Until then, all pages do without the sign-ins that they would have to
+/// wait for, whether there is a passkey or not. That ends first, so that it's the same for each answer.
+pub struct Held {
+    hold: Hold,
     reply: Reply,
+}
+
+impl Held {
+    fn send(self, answer: PasskeyAnswer) {
+        drop(self.hold);
+        self.reply.send(answer);
+    }
 }
 
 /// Why there is no passkey, if the person doesn't know it yet. The page only hears of it once they
@@ -43,7 +57,7 @@ struct From {
 pub struct Refusal {
     pub title: String,
     pub text: &'static str,
-    pub reply: Reply,
+    pub reply: Held,
 }
 
 impl Passkeys {
@@ -62,6 +76,12 @@ impl Passkeys {
     /// Whether the vault works on something. The page that asked for it can be gone by now.
     pub fn is_waiting(&self) -> bool {
         self.waiting.is_some()
+    }
+
+    /// The website that the vault asks about.
+    pub fn site(&self) -> Option<&str> {
+        let (waiting, _) = self.waiting.as_ref()?;
+        Some(&waiting.from.site)
     }
 
     /// Asks the vault for what a page wants, if the person sees that page and isn't busy, and passes
@@ -92,7 +112,10 @@ impl Passkeys {
         let site = Address::of(&Url::parse(origin).ok()?).site;
         let from = From {
             site,
-            reply: asked.answer,
+            reply: Held {
+                hold: self.vault.hold(),
+                reply: asked.answer,
+            },
         };
         let creates = matches!(asked.request.wish, PasskeyWish::Create { .. });
         let challenge = BASE64_URL_SAFE_NO_PAD.encode(&asked.request.challenge);

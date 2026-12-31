@@ -11238,6 +11238,49 @@ fn a_private_window_knows_nothing_and_leaves_nothing() {
     });
 }
 
+/// Many desktops keep what programs print. An ordinary window says which script is missing.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_private_window_prints_no_addresses() {
+    const PAGE: &str = "data:text/html,<script src='http://unusualname.invalid/'></script>
+        <script>onload = () => document.title = 'end'</script>";
+    let printed = |name: &str, arguments: &[&str]| {
+        let temporary = temporary_folder(name);
+        let mut command = Browser::command(arguments[0], &temporary);
+        command.args(&arguments[1..]).env_remove("RUST_LOG");
+        let mut browser = Browser::start(&mut command);
+        let titles = Titles::new(&browser).wait_for(|title| title.contains("] end"));
+        let mut errors = browser.0.stderr.take().unwrap();
+        drop(browser);
+        let _ = std::fs::remove_dir_all(&temporary);
+        assert!(titles.last().unwrap().contains("] end"), "{titles:?}");
+        let mut printed = String::new();
+        errors.read_to_string(&mut printed).unwrap();
+        printed
+    };
+    assert!(printed("prints", &[PAGE]).contains("unusualname"));
+    assert_eq!(printed("prints-nothing", &["--private", PAGE]), "");
+}
+
+/// Some never end, and others wait for somebody to write into them.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn only_ordinary_files_are_opened() {
+    let temporary = temporary_folder("devices");
+    let pipe = temporary.join("pipe");
+    let made = Command::new("mkfifo").arg(&pipe).status();
+    assert!(made.unwrap().success());
+    let is_error = |title: &str| title.contains("Error loading");
+    for file in [Path::new("/dev/zero"), &pipe] {
+        let browser = Browser::open(file.to_str().unwrap(), &temporary);
+        let titles = Titles::new(&browser).wait_for(is_error);
+        assert!(is_error(titles.last().unwrap()), "{file:?} {titles:?}");
+    }
+    let _ = std::fs::remove_dir_all(&temporary);
+}
+
 /// The person exports them there first, and then chooses the file here.
 #[test]
 #[ignore = "opens a browser window"]
