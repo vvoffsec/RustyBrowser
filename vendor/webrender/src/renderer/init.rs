@@ -739,6 +739,13 @@ pub fn create_webrender_instance(
 
     info!("using {:?}", debug_method);
 
+    // Without this, preparing a program would keep the window waiting.
+    let steps_to_prepare = if device.supports_extension("GL_KHR_parallel_shader_compile") {
+        shaders.borrow().steps_to_prepare()
+    } else {
+        Default::default()
+    };
+
     let gpu_profiler = GpuProfiler::new(Rc::clone(device.rc_gl()), debug_method);
     #[cfg(feature = "capture")]
     let read_fbo = device.create_fbo();
@@ -752,6 +759,7 @@ pub fn create_webrender_instance(
         pending_texture_cache_updates: false,
         pending_native_surface_updates: Vec::new(),
         pending_shader_updates: Vec::new(),
+        steps_to_prepare,
         shaders,
         debug: debug::LazyInitializedDebugRenderer::new(),
         debug_flags: DebugFlags::empty(),

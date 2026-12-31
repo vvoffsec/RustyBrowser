@@ -60,16 +60,21 @@ impl WebContentAnimator {
             return;
         };
 
+        self.wake_after(caret_blink_time, &self.need_update);
+        self.timer_scheduled.set(true);
+    }
+
+    /// Sets the flag after this time and wakes the event loop.
+    pub(crate) fn wake_after(&self, time: Duration, flag: &Arc<AtomicBool>) {
         let event_loop_waker = self.event_loop_waker.clone();
-        let need_update = self.need_update.clone();
+        let flag = flag.clone();
         self.timer_refresh_driver.queue_timer(
-            caret_blink_time,
+            time,
             Box::new(move || {
-                need_update.store(true, Ordering::Relaxed);
+                flag.store(true, Ordering::Relaxed);
                 event_loop_waker.wake();
             }),
         );
-        self.timer_scheduled.set(true);
     }
 
     /// Trigger a potential update to this [`WebContentAnimator`], returning `true` if

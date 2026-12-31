@@ -643,6 +643,9 @@ pub struct Program {
     u_texture_size: gl::GLint,
     source_info: ProgramSourceInfo,
     is_initialized: bool,
+    /// The compiled shaders, until the program is linked and done with them.
+    open_shaders: Option<(gl::GLuint, gl::GLuint)>,
+    is_linking: bool,
 }
 
 impl Program {
@@ -2221,6 +2224,7 @@ impl Device {
         name: &str,
         shader_type: gl::GLenum,
         source: &String,
+        waits: bool,
     ) -> Result<gl::GLuint, ShaderError> {
         debug!("compile {}", name);
         let id = self.gl.create_shader(shader_type);
@@ -2234,6 +2238,9 @@ impl Device {
 
         self.gl.shader_source(id, &[new_source.as_bytes()]);
         self.gl.compile_shader(id);
+        if !waits {
+            return Ok(id);
+        }
         let log = self.gl.get_shader_info_log(id);
         let mut status = [0];
         unsafe {
@@ -2514,6 +2521,80 @@ impl Device {
         }
     }
 
+    /// Lets the driver do the next step for this program in the background, if it can. Nothing here
+    /// may ask for a result, as that would wait for it. `link_program` does so later.
+    pub fn prepare_program(
+        &self,
+        program: &mut Program,
+        descriptor: &VertexDescriptor,
+    ) -> Result<(), ShaderError> {
+        if program.is_initialized() || program.is_linking {
+            return Ok(());
+        }
+        if program.open_shaders.is_none() {
+            return self.compile_program(program, descriptor, false);
+        }
+        self.gl.link_program(program.id);
+        program.is_linking = true;
+        Ok(())
+    }
+
+    fn compile_program(
+        &self,
+        program: &mut Program,
+        descriptor: &VertexDescriptor,
+        waits: bool,
+    ) -> Result<(), ShaderError> {
+        let info = &program.source_info;
+
+        // Compile the vertex shader
+        let vs_source = info.compute_source(self, ShaderKind::Vertex);
+        let vs_id = match self.compile_shader(&info.full_name(), gl::VERTEX_SHADER, &vs_source, waits) {
+                Ok(vs_id) => vs_id,
+                Err(err) => return Err(err),
+            };
+
+        // Compile the fragment shader
+        let fs_source = info.compute_source(self, ShaderKind::Fragment);
+        let fs_id =
+            match self.compile_shader(&info.full_name(), gl::FRAGMENT_SHADER, &fs_source, waits) {
+                Ok(fs_id) => fs_id,
+                Err(err) => {
+                    self.gl.delete_shader(vs_id);
+                    return Err(err);
+                }
+            };
+
+        // Check if shader source should be dumped
+        if Some(info.base_filename) == self.dump_shader_source.as_ref().map(String::as_ref) {
+            let path = std::path::Path::new(info.base_filename);
+            std::fs::write(path.with_extension("vert"), vs_source).unwrap();
+            std::fs::write(path.with_extension("frag"), fs_source).unwrap();
+        }
+
+        // Attach shaders
+        self.gl.attach_shader(program.id, vs_id);
+        self.gl.attach_shader(program.id, fs_id);
+
+        // Bind vertex attributes
+        for (i, attr) in descriptor
+            .vertex_attributes
+            .iter()
+            .chain(descriptor.instance_attributes.iter())
+            .enumerate()
+        {
+            self.gl
+                .bind_attrib_location(program.id, i as gl::GLuint, attr.name);
+        }
+
+        if self.cached_programs.is_some() {
+            self.gl.program_parameter_i(program.id, gl::PROGRAM_BINARY_RETRIEVABLE_HINT, gl::TRUE as gl::GLint);
+        }
+
+        program.open_shaders = Some((vs_id, fs_id));
+        Ok(())
+    }
+
     /// Link a program, attaching the supplied vertex format.
     ///
     /// If `create_program()` finds a binary shader on disk, it will kick
@@ -2579,67 +2660,36 @@ impl Device {
 
         // If not, we need to do a normal compile + link pass.
         if build_program {
-            // Compile the vertex shader
-            let vs_source = info.compute_source(self, ShaderKind::Vertex);
-            let vs_id = match self.compile_shader(&info.full_name(), gl::VERTEX_SHADER, &vs_source) {
-                    Ok(vs_id) => vs_id,
-                    Err(err) => return Err(err),
-                };
-
-            // Compile the fragment shader
-            let fs_source = info.compute_source(self, ShaderKind::Fragment);
-            let fs_id =
-                match self.compile_shader(&info.full_name(), gl::FRAGMENT_SHADER, &fs_source) {
-                    Ok(fs_id) => fs_id,
-                    Err(err) => {
-                        self.gl.delete_shader(vs_id);
-                        return Err(err);
-                    }
-                };
-
-            // Check if shader source should be dumped
-            if Some(info.base_filename) == self.dump_shader_source.as_ref().map(String::as_ref) {
-                let path = std::path::Path::new(info.base_filename);
-                std::fs::write(path.with_extension("vert"), vs_source).unwrap();
-                std::fs::write(path.with_extension("frag"), fs_source).unwrap();
+            if program.open_shaders.is_none() {
+                self.compile_program(program, descriptor, true)?;
             }
-
-            // Attach shaders
-            self.gl.attach_shader(program.id, vs_id);
-            self.gl.attach_shader(program.id, fs_id);
-
-            // Bind vertex attributes
-            for (i, attr) in descriptor
-                .vertex_attributes
-                .iter()
-                .chain(descriptor.instance_attributes.iter())
-                .enumerate()
-            {
-                self.gl
-                    .bind_attrib_location(program.id, i as gl::GLuint, attr.name);
-            }
-
-            if self.cached_programs.is_some() {
-                self.gl.program_parameter_i(program.id, gl::PROGRAM_BINARY_RETRIEVABLE_HINT, gl::TRUE as gl::GLint);
-            }
+            let (vs_id, fs_id) = program.open_shaders.take().unwrap();
+            let info = &program.source_info;
 
             // Link!
-            self.gl.link_program(program.id);
+            if !program.is_linking {
+                self.gl.link_program(program.id);
+            }
 
             // GL recommends detaching and deleting shaders once the link
             // is complete (whether successful or not). This allows the driver
             // to free any memory associated with the parsing and compilation.
             self.gl.detach_shader(program.id, vs_id);
             self.gl.detach_shader(program.id, fs_id);
-            self.gl.delete_shader(vs_id);
-            self.gl.delete_shader(fs_id);
 
             let mut link_status = [0];
             unsafe {
                 self.gl.get_program_iv(program.id, gl::LINK_STATUS, &mut link_status);
             }
+            let compile_log = if link_status[0] == 0 {
+                self.gl.get_shader_info_log(vs_id) + &self.gl.get_shader_info_log(fs_id)
+            } else {
+                String::new()
+            };
+            self.gl.delete_shader(vs_id);
+            self.gl.delete_shader(fs_id);
             if link_status[0] == 0 {
-                let error_log = self.gl.get_program_info_log(program.id);
+                let error_log = self.gl.get_program_info_log(program.id) + &compile_log;
                 error!(
                     "Failed to link shader program: {}\n{}",
                     &info.base_filename,
@@ -3128,6 +3178,10 @@ impl Device {
     }
 
     pub fn delete_program(&mut self, mut program: Program) {
+        if let Some((vs_id, fs_id)) = program.open_shaders {
+            self.gl.delete_shader(vs_id);
+            self.gl.delete_shader(fs_id);
+        }
         self.gl.delete_program(program.id);
         program.id = 0;
     }
@@ -3175,6 +3229,8 @@ impl Device {
             u_texture_size: 0,
             source_info,
             is_initialized: false,
+            open_shaders: None,
+            is_linking: false,
         };
 
         Ok(program)

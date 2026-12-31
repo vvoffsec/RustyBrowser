@@ -5,7 +5,7 @@
 use api::{ImageBufferKind, units::DeviceSize};
 use crate::batch::{BatchKey, BatchKind, BrushBatchKind, BatchFeatures};
 use crate::composite::{CompositeFeatures, CompositeSurfaceFormat};
-use crate::device::{Device, Program, ShaderError};
+use crate::device::{Device, Program, ShaderError, VertexDescriptor};
 use crate::pattern::PatternKind;
 use crate::telemetry::Telemetry;
 use euclid::default::Transform3D;
@@ -80,6 +80,55 @@ pub(crate) enum ShaderKind {
     Composite,
     Clear,
     Copy,
+}
+
+/// The programs that at least a third of 22 well-known pages needed, the most used ones first.
+const COMMON_SHADERS: [(&str, &str); 18] = [
+    ("composite", "FAST_PATH,TEXTURE_2D"),
+    ("ps_clear", ""),
+    ("ps_quad_textured", "TEXTURE_2D"),
+    ("brush_image", "ALPHA_PASS,TEXTURE_2D"),
+    ("cs_border_solid", ""),
+    ("ps_quad_mask", "FAST_PATH"),
+    ("ps_text_run", "ALPHA_PASS,DUAL_SOURCE_BLENDING,GLYPH_TRANSFORM,TEXTURE_2D"),
+    ("ps_quad_box_shadow", ""),
+    ("cs_clip_rectangle", ""),
+    ("cs_blur", "COLOR_TARGET"),
+    ("ps_quad_gradient", "DITHERING"),
+    ("ps_text_run", "ALPHA_PASS,GLYPH_TRANSFORM,TEXTURE_2D"),
+    ("brush_opacity", "ALPHA_PASS"),
+    ("ps_text_run", "ALPHA_PASS,DUAL_SOURCE_BLENDING,TEXTURE_2D"),
+    ("cs_clip_rectangle", "FAST_PATH"),
+    ("brush_solid", "ALPHA_PASS"),
+    ("ps_text_run", "ALPHA_PASS,TEXTURE_2D"),
+    ("composite", "TEXTURE_2D"),
+];
+
+fn vertex_descriptor(kind: &ShaderKind) -> &'static VertexDescriptor {
+    let vertex_format = match *kind {
+        ShaderKind::Primitive |
+        ShaderKind::Brush |
+        ShaderKind::Text => VertexArrayKind::Primitive,
+        ShaderKind::Cache(format) => format,
+        ShaderKind::ClipCache(format) => format,
+        ShaderKind::Composite => VertexArrayKind::Composite,
+        ShaderKind::Clear => VertexArrayKind::Clear,
+        ShaderKind::Copy => VertexArrayKind::Copy,
+    };
+
+    match vertex_format {
+        VertexArrayKind::Primitive => &desc::PRIM_INSTANCES,
+        VertexArrayKind::LineDecoration => &desc::LINE,
+        VertexArrayKind::Blur => &desc::BLUR,
+        VertexArrayKind::ClipRect => &desc::CLIP_RECT,
+        VertexArrayKind::Border => &desc::BORDER,
+        VertexArrayKind::Scale => &desc::SCALE,
+        VertexArrayKind::SvgFilterNode => &desc::SVG_FILTER_NODE,
+        VertexArrayKind::Composite => &desc::COMPOSITE,
+        VertexArrayKind::Clear => &desc::CLEAR,
+        VertexArrayKind::Copy => &desc::COPY,
+        VertexArrayKind::Mask => &desc::MASK,
+    }
 }
 
 pub struct LazilyCompiledShader {
@@ -224,32 +273,7 @@ impl LazilyCompiledShader {
         if precache_flags.contains(ShaderPrecacheFlags::FULL_COMPILE) && !program.is_initialized() {
             let start_time = zeitstempel::now();
 
-            let vertex_format = match self.kind {
-                ShaderKind::Primitive |
-                ShaderKind::Brush |
-                ShaderKind::Text => VertexArrayKind::Primitive,
-                ShaderKind::Cache(format) => format,
-                ShaderKind::ClipCache(format) => format,
-                ShaderKind::Composite => VertexArrayKind::Composite,
-                ShaderKind::Clear => VertexArrayKind::Clear,
-                ShaderKind::Copy => VertexArrayKind::Copy,
-            };
-
-            let vertex_descriptor = match vertex_format {
-                VertexArrayKind::Primitive => &desc::PRIM_INSTANCES,
-                VertexArrayKind::LineDecoration => &desc::LINE,
-                VertexArrayKind::Blur => &desc::BLUR,
-                VertexArrayKind::ClipRect => &desc::CLIP_RECT,
-                VertexArrayKind::Border => &desc::BORDER,
-                VertexArrayKind::Scale => &desc::SCALE,
-                VertexArrayKind::SvgFilterNode => &desc::SVG_FILTER_NODE,
-                VertexArrayKind::Composite => &desc::COMPOSITE,
-                VertexArrayKind::Clear => &desc::CLEAR,
-                VertexArrayKind::Copy => &desc::COPY,
-                VertexArrayKind::Mask => &desc::MASK,
-            };
-
-            device.link_program(program, vertex_descriptor)?;
+            device.link_program(program, vertex_descriptor(&self.kind))?;
             device.bind_program(program);
             match self.kind {
                 ShaderKind::ClipCache(..) => {
@@ -293,6 +317,13 @@ impl LazilyCompiledShader {
         }
 
         Ok(program)
+    }
+
+    /// Lets the driver do the next step of the work in the background.
+    fn prepare(&mut self, device: &mut Device) -> Result<(), ShaderError> {
+        let kind = vertex_descriptor(&self.kind);
+        let program = self.get_internal(device, ShaderPrecacheFlags::empty(), None)?;
+        device.prepare_program(program, kind)
     }
 
     fn deinit(self, device: &mut Device) {
@@ -560,6 +591,17 @@ impl ShaderLoader {
         }
 
         self.shaders[shader.0].precache(device, flags)
+    }
+
+    /// Every common program twice, as they take two steps: all compile before the first one links.
+    pub fn steps_to_prepare(&self) -> VecDeque<ShaderHandle> {
+        let common = COMMON_SHADERS.iter().filter_map(|(name, features)| {
+            let is_it = |shader: &LazilyCompiledShader| {
+                shader.name == *name && shader.features.join(",") == *features
+            };
+            self.shaders.iter().position(is_it).map(ShaderHandle)
+        });
+        common.clone().chain(common).collect()
     }
 
     pub fn all_handles(&self) -> Vec<ShaderHandle> {
@@ -1060,6 +1102,14 @@ impl Shaders {
             ps_copy,
             composite,
         })
+    }
+
+    pub fn steps_to_prepare(&self) -> VecDeque<ShaderHandle> {
+        self.loader.steps_to_prepare()
+    }
+
+    pub fn prepare(&mut self, shader: ShaderHandle, device: &mut Device) -> Result<(), ShaderError> {
+        self.loader.get(shader).prepare(device)
     }
 
     #[must_use]

@@ -126,6 +126,7 @@ use composite::LayerCompositorFrameState;
 
 pub use debug::DebugRenderer;
 pub use shade::{PendingShadersToPrecache, Shaders, SharedShaders};
+use shade::ShaderHandle;
 pub use vertex::{desc, VertexArrayKind, MAX_VERTEX_TEXTURE_WIDTH};
 pub use gpu_buffer::{GpuBuffer, GpuBufferF, GpuBufferBuilderF, GpuBufferI, GpuBufferBuilderI};
 pub use gpu_buffer::{GpuBufferHandle, GpuBufferAddress, GpuBufferBuilder, GpuBufferWriterF};
@@ -764,6 +765,8 @@ pub struct Renderer {
     active_documents: FastHashMap<DocumentId, RenderedDocument>,
 
     shaders: Rc<RefCell<Shaders>>,
+    /// Programs that the driver can prepare before a page needs them, one step after the other.
+    steps_to_prepare: VecDeque<ShaderHandle>,
 
     max_recorded_profiles: usize,
 
@@ -974,6 +977,18 @@ impl Renderer {
         }
 
         self.pending_result_msg.take()
+    }
+
+    /// Lets the driver prepare the programs that most pages need, one short step for each call.
+    /// Returns whether there is more to do.
+    pub fn prepare_shaders(&mut self) -> bool {
+        if let Some(shader) = self.steps_to_prepare.pop_front() {
+            self.device.begin_frame();
+            // If it fails, it fails again once a page needs it, and is reported then.
+            let _ = self.shaders.borrow_mut().prepare(shader, &mut self.device);
+            self.device.end_frame();
+        }
+        !self.steps_to_prepare.is_empty()
     }
 
     /// Processes the result queue.

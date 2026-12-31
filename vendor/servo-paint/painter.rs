@@ -6,6 +6,8 @@ use std::cell::{Cell, LazyCell};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crossbeam_channel::Sender;
 use dpi::PhysicalSize;
@@ -139,9 +141,15 @@ pub(crate) struct Painter {
     /// manages blinking caret animations.
     web_content_animator: WebContentAnimator,
 
+    /// Whether it's time for the next step of preparing the graphics programs that most pages need.
+    /// `None` until the window has shown its first frame.
+    prepares_shaders: Option<Arc<AtomicBool>>,
+
     /// A counter used to generate new property binding keys for [`WebView`]s.
     property_binding_key_counter: Cell<u64>,
 }
+
+const PAUSE_BETWEEN_SHADERS: Duration = Duration::from_millis(16);
 
 impl Drop for Painter {
     fn drop(&mut self) {
@@ -306,6 +314,7 @@ impl Painter {
                 paint.event_loop_waker.clone_box(),
                 (*timer_refresh_driver).clone(),
             ),
+            prepares_shaders: None,
             property_binding_key_counter: Default::default(),
         };
         painter.assert_gl_framebuffer_complete();
@@ -320,7 +329,26 @@ impl Painter {
         PropertyBindingKey::<T>::new(value)
     }
 
+    /// Lets the driver prepare graphics programs in short steps, so that input never waits for them.
+    fn prepare_shaders(&mut self) {
+        let Some(is_time) = &self.prepares_shaders else {
+            return;
+        };
+        if !is_time.swap(false, Ordering::Relaxed) || self.rendering_context.make_current().is_err()
+        {
+            return;
+        }
+        if let Some(renderer) = &mut self.webrender_renderer &&
+            renderer.prepare_shaders()
+        {
+            self.web_content_animator
+                .wake_after(PAUSE_BETWEEN_SHADERS, is_time);
+        }
+        self.assert_no_gl_error();
+    }
+
     pub(crate) fn perform_updates(&mut self) {
+        self.prepare_shaders();
         let mut need_zoom = false;
         let scroll_offset_updates: Vec<_> = self
             .webview_renderers
@@ -467,6 +495,13 @@ impl Painter {
 
         if !notified_refresh_driver_observers {
             self.set_needs_repaint(RepaintReason::FrameStart);
+        }
+
+        if self.prepares_shaders.is_none() {
+            let is_time = Arc::default();
+            self.web_content_animator
+                .wake_after(PAUSE_BETWEEN_SHADERS, &is_time);
+            self.prepares_shaders = Some(is_time);
         }
 
         self.screenshot_taker.maybe_take_screenshots(self);
