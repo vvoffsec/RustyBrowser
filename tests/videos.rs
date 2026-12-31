@@ -65,17 +65,24 @@ const listen = async src => {
 };
 // Shows a video from another site, and then has a file without pictures in the same element. The page
 // may show the other site's picture, but not read it.
-const readOther = async () => {
+const readOther = async change => {
     const video = document.createElement("video");
     video.muted = true;
     video.src = `http://localhost:${location.port}/vp9.webm`;
     await event(video, "loadeddata");
     context.drawImage(video, 0, 0);
-    video.src = "sound.mp3";
+    await change(video);
     await event(video, "loadeddata");
     const canvas = Object.assign(document.createElement("canvas"), { width: 320, height: 180 }).getContext("2d");
     canvas.drawImage(video, 0, 0);
     return canvas.getImageData(0, 0, 320, 180).data.some(value => value) ? "a picture" : "nothing";
+};
+// How a file ends whose parts come from different addresses.
+const join = async src => {
+    const video = document.createElement("video");
+    video.src = src;
+    const error = await event(video, "loadeddata").then(() => "plays", () => "fails");
+    return `${error}, ${video.videoWidth}`;
 };
 // Nobody has used this page, so an element that was silent has to stop when that ends.
 const getLoud = async (beSilent, beLoud) => {
@@ -94,7 +101,13 @@ const getLoud = async (beSilent, beLoud) => {
         results.set(src, await play(src).catch(String));
     for (const src of ["h264.mp4", "vp9.webm"])
         results.set("sound of " + src, await listen(src).catch(String));
-    results.set("other site", await readOther().catch(String));
+    results.set("other site", await readOther(
+        video => { video.src = "sound.mp3"; }).catch(String));
+    results.set("other site, then an object", await readOther(async video => {
+        video.srcObject = await (await fetch("sound.mp3")).blob();
+    }).catch(String));
+    for (const src of ["mixed/part", "mixed/whole", "moved/part"])
+        results.set(src, await join(src).catch(String));
     results.set("loud by attribute", await getLoud(
         audio => audio.setAttribute("muted", ""), audio => audio.removeAttribute("muted")).catch(String));
     results.set("loud by direction", await getLoud(
@@ -137,10 +150,12 @@ fn videos_show_their_pictures() {
     for (name, result) in &results {
         println!("{name}: {result}");
     }
-    assert_eq!(results.len(), 10);
+    assert_eq!(results.len(), 14);
     for (name, result) in results {
         let expected = match &*name {
-            "other site" => "nothing",
+            "mixed/part" | "mixed/whole" => "fails, 0",
+            "moved/part" => "plays, 320",
+            name if name.starts_with("other site") => "nothing",
             name if name.starts_with("loud") => "played, paused",
             name if name.starts_with("sound") => "0.5 s, loud",
             _ => "r,g,b,rgb",
@@ -156,11 +171,21 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
         .map_while(Result::ok);
     let request = lines.next()?;
     // Closing with unread data would cut the answer off.
-    lines.take_while(|line| !line.is_empty()).for_each(drop);
+    let headers: Vec<_> = lines
+        .take_while(|line| !line.is_empty())
+        .map(|line| line.to_lowercase())
+        .collect();
+    let header = |name| headers.iter().find_map(|line| line.strip_prefix(name));
     let path = request.split(' ').nth(1)?;
     let report = path
         .starts_with("/report?")
         .then(|| Url::parse("http://127.0.0.1").unwrap().join(path));
+    if let Some(name) = path.strip_prefix("/mixed/").or(path.strip_prefix("/moved/")) {
+        let start = header("range: bytes=")?.strip_suffix('-')?.parse().ok()?;
+        let host = header("host: ")?;
+        answer_part(&mut connection, path, name, start, host);
+        return None;
+    }
     let body = match path {
         "/" => PAGE.into(),
         _ => fs::read(Path::new("tests/videos").join(&path[1..])).unwrap_or_default(),
@@ -178,4 +203,31 @@ fn answer(mut connection: TcpStream) -> Option<Url> {
         .write_all(head.as_bytes())
         .and_then(|()| connection.write_all(&body));
     report?.ok()
+}
+
+/// Gives out the start of a video, and the rest after the next request. For `/mixed/`, only that
+/// request is led to the other site, for `/moved/` each one.
+fn answer_part(connection: &mut TcpStream, path: &str, name: &str, start: usize, host: &str) {
+    /// Ends before the size of the picture.
+    const FIRST: usize = 64;
+    let video = fs::read("tests/videos/vp9.webm").unwrap();
+    let is_other_site = host.starts_with("localhost");
+    let (status, body) = if !is_other_site && (start > 0 || path.starts_with("/moved/")) {
+        let host = host.replace("127.0.0.1", "localhost");
+        (format!("302 Found\r\nLocation: http://{host}{path}"), &[][..])
+    } else if name == "whole" && is_other_site {
+        ("200 OK".to_owned(), &video[..])
+    } else {
+        let end = if start == 0 { FIRST } else { video.len() };
+        let range = format!("bytes {start}-{}/{}", end - 1, video.len());
+        let status = format!("206 Partial Content\r\nContent-Range: {range}");
+        (status, &video[start..end])
+    };
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: video/webm\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = connection
+        .write_all(head.as_bytes())
+        .and_then(|()| connection.write_all(body));
 }

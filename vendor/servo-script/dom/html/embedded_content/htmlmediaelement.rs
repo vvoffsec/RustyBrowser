@@ -236,6 +236,10 @@ pub(crate) struct HTMLMediaElement {
     wire: DomRefCell<Option<Wire>>,
     /// Whether any answer for the current media resource was CORS-cross-origin.
     is_foreign: Cell<bool>,
+    /// Where the first part of the current file came from in the end, and whether pages may not
+    /// read it. The other parts have to come from there too.
+    #[no_trace]
+    first_answer: DomRefCell<Option<(ServoUrl, bool)>>,
     #[conditional_malloc_size_of]
     #[no_trace]
     event_handler: RefCell<Option<Arc<Mutex<HTMLMediaElementEventHandler>>>>,
@@ -457,6 +461,7 @@ impl HTMLMediaElement {
             ))),
             wire: Default::default(),
             is_foreign: Cell::new(false),
+            first_answer: DomRefCell::new(None),
             event_handler: Default::default(),
             show_poster: Cell::new(true),
             duration: Cell::new(f64::NAN),
@@ -1724,6 +1729,11 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
     fn resource_fetch_algorithm(&self, cx: &JSContext, resource: Resource) {
+        // What was loaded before this doesn't count any more.
+        *self.resource_url.borrow_mut() = None;
+        *self.blob_url.borrow_mut() = None;
+        *self.first_answer.borrow_mut() = None;
+
         let mut buffers = None;
         if let Resource::MediaSource(ref source) = resource {
             // <https://www.w3.org/TR/media-source-2/#mediasource-attach>
@@ -1819,9 +1829,7 @@ impl HTMLMediaElement {
                 }
             },
             Resource::MediaSource(_) => {
-                // The page adds the data, so nothing is loaded here. What was loaded before this
-                // doesn't count any more.
-                *self.resource_url.borrow_mut() = None;
+                // The page adds the data, so nothing is loaded here.
                 self.player_is_ready.set(false);
                 // Set the media element's delaying-the-load-event-flag to false.
                 self.queue_end_of_load_event_delay();
@@ -3312,6 +3320,16 @@ impl HTMLMediaElement {
     }
 
     /// A page must not read the sound of another site's file, unless that allows it.
+    /// Whether an answer from here can be a part of the current file. The first one decides that.
+    fn belongs_to_file(&self, url: &ServoUrl, is_foreign: bool) -> bool {
+        let mut first_answer = self.first_answer.borrow_mut();
+        let (first_url, first_is_foreign) =
+            first_answer.get_or_insert_with(|| (url.clone(), is_foreign));
+        // Some addresses have a new origin each time they're asked.
+        let is_same_place = first_url == url || first_url.origin() == url.origin();
+        is_same_place && *first_is_foreign == is_foreign
+    }
+
     fn set_foreign(&self, is_foreign: bool) {
         self.is_foreign.set(is_foreign);
         if let Some(wire) = &*self.wire.borrow() {
@@ -3330,22 +3348,7 @@ impl HTMLMediaElement {
 
     /// <https://html.spec.whatwg.org/multipage/#concept-media-load-resource>
     pub(crate) fn origin_is_clean(&self) -> bool {
-        // Step 5.local (media provider object).
-        if self.src_object.borrow().is_some() {
-            // The resource described by the current media resource, if any,
-            // contains the media data. It is CORS-same-origin.
-            return true;
-        }
-
-        // Step 5.remote (URL record).
-        if self.resource_url.borrow().is_some() {
-            // Update the media data with the contents
-            // of response's unsafe response obtained in this fashion.
-            // Response can be CORS-same-origin or CORS-cross-origin;
-            return !self.is_foreign.get();
-        }
-
-        true
+        !self.is_foreign.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#list-of-newly-introduced-cues>
@@ -4303,8 +4306,13 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
                     (status.is_success(), *status == StatusCode::PARTIAL_CONTENT)
                 });
 
+        let is_foreign = cors_status != CorsStatus::Safe;
+        let belongs_to_file = metadata
+            .as_ref()
+            .is_none_or(|metadata| element.belongs_to_file(&metadata.final_url, is_foreign));
+
         // <https://html.spec.whatwg.org/multipage/#media-data-processing-steps-list>
-        if !status_is_success {
+        if !status_is_success || !belongs_to_file {
             if element.ready_state.get() == ReadyState::HaveNothing {
                 // => "If the media data cannot be fetched at all, due to network errors..."
                 element.media_data_processing_failure_steps(cx);
@@ -4319,7 +4327,7 @@ impl FetchResponseListener for HTMLMediaElementFetchListener {
             current_fetch_context.set_seekable(is_seekable);
         }
         // The answer to a later request for the same file can't take this back.
-        if cors_status != CorsStatus::Safe {
+        if is_foreign {
             element.set_foreign(true);
         }
 
