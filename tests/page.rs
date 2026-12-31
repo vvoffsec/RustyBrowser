@@ -9588,6 +9588,19 @@ fn wait_for_color(browser: &Browser, expected: [u8; 3]) {
     }
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn an_emptied_page_does_not_show_what_was_there() {
+    let page = r#"<body style="background: red"><script>SAY
+        onload = () => setTimeout(() => {
+            document.open();
+            setTimeout(() => say("end"), 1000);
+        }, 500);</script>"#;
+    let pages = Vec::from([("/", "Content-Type: text/html", page)]).leak();
+    assert_ne!(say_and_look("emptied", pages, color).1, RED);
+}
+
 /// The circle is as wide as its box, which is twice as high.
 #[test]
 #[ignore = "opens a browser window"]

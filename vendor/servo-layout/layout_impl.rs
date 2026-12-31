@@ -90,8 +90,8 @@ use style::{Zero, driver};
 use style_traits::{CSSPixel, SpeculativePainter};
 use stylo_atoms::Atom;
 use url::Url;
-use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutRect, LayoutVector2D};
+use webrender_api::{ExternalScrollId, SpatialId};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{ImageResolver, LayoutContext, ResolvedImageEntry};
@@ -1875,7 +1875,7 @@ impl LayoutThread {
         }
 
         // Send empty display list.
-        let paint_info = PaintDisplayListInfo::new(
+        let mut paint_info = PaintDisplayListInfo::new(
             reflow_request.viewport_details,
             LayoutRect::zero(),
             self.id.into(),
@@ -1886,6 +1886,11 @@ impl LayoutThread {
             },
             !self.have_ever_generated_display_list.get(),
         );
+        // The display list has these two by itself, see `add_all_spatial_nodes`.
+        paint_info.scroll_tree.update_mapping(vec![
+            SpatialId::root_reference_frame(paint_info.pipeline_id),
+            SpatialId::root_scroll_node(paint_info.pipeline_id),
+        ]);
         let mut builder = webrender_api::DisplayListBuilder::new(paint_info.pipeline_id);
         builder.begin();
         let (_, empty_display_list) = builder.end();
