@@ -97,18 +97,21 @@ impl Process {
 
 type ProcessReceiver = Receiver<Result<(), SendError>>;
 
+struct Entry {
+    process: PageProcess,
+    receiver: ProcessReceiver,
+    /// Processes for service workers don't have one.
+    event_loop_id: Option<ScriptEventLoopId>,
+    /// When to end it, because it has no open pages.
+    end: Option<Instant>,
+    /// Ends its sounds and decoders when it's dropped, also if other processes keep the channels of
+    /// this one open.
+    ending: Option<Ending>,
+}
+
 pub(crate) struct ProcessManager {
     pub(crate) starts: Arc<ProcessStarts>,
-    /// Processes for service workers don't have an event loop. The next value is when to end a
-    /// process that has no open pages. The last one ends its sounds and decoders when it's dropped,
-    /// also if other processes keep the channels of this one open.
-    processes: Vec<(
-        PageProcess,
-        ProcessReceiver,
-        Option<ScriptEventLoopId>,
-        Option<Instant>,
-        Option<Ending>,
-    )>,
+    processes: Vec<Entry>,
 }
 
 impl ProcessManager {
@@ -127,16 +130,21 @@ impl ProcessManager {
     ) {
         let (event_loop_id, ending) = event_loop.unzip();
         debug!("Adding a process for {event_loop_id:?}");
-        self.processes
-            .push((process, receiver, event_loop_id, None, ending));
+        self.processes.push(Entry {
+            process,
+            receiver,
+            event_loop_id,
+            end: None,
+            ending,
+        });
     }
 
     /// Ends the process of an event loop. Its channel closes, so it's removed afterwards.
     pub fn kill(&mut self, event_loop_id: ScriptEventLoopId) {
-        for (process, _, id, _, ending) in &mut self.processes {
-            if *id == Some(event_loop_id) {
-                process.kill();
-                *ending = None;
+        for entry in &mut self.processes {
+            if entry.event_loop_id == Some(event_loop_id) {
+                entry.process.kill();
+                entry.ending = None;
             }
         }
         self.starts.forget_unwanted();
@@ -144,9 +152,9 @@ impl ProcessManager {
 
     /// Another page gets into this process, which may still wait for its start.
     pub(crate) fn add_purpose(&self, event_loop_id: ScriptEventLoopId, purpose: Purpose) {
-        for (process, _, id, ..) in &self.processes {
-            if *id == Some(event_loop_id) {
-                self.starts.add_purpose(process, purpose);
+        for entry in &self.processes {
+            if entry.event_loop_id == Some(event_loop_id) {
+                self.starts.add_purpose(&entry.process, purpose);
             }
         }
     }
@@ -154,16 +162,16 @@ impl ProcessManager {
     /// Gives the processes of all other event loops a few seconds to end by themselves. Those that
     /// still wait for their start have nothing to end.
     pub fn keep_only(&mut self, used: &HashSet<ScriptEventLoopId>) {
-        for (process, _, id, end, _) in &mut self.processes {
-            if id.is_some_and(|id| !used.contains(&id)) {
-                let time = if process.is_waiting() {
+        for entry in &mut self.processes {
+            if entry.event_loop_id.is_some_and(|id| !used.contains(&id)) {
+                let time = if entry.process.is_waiting() {
                     Duration::ZERO
                 } else {
                     TIME_TO_END
                 };
-                end.get_or_insert_with(|| Instant::now() + time);
+                entry.end.get_or_insert_with(|| Instant::now() + time);
             } else {
-                *end = None;
+                entry.end = None;
             }
         }
     }
@@ -173,38 +181,37 @@ impl ProcessManager {
     pub fn kill_unused(&mut self) -> (Vec<ScriptEventLoopId>, Option<Instant>) {
         let now = Instant::now();
         let mut killed = vec![];
-        for (process, _, id, end, ending) in &mut self.processes {
-            if end.is_some_and(|end| end <= now) {
-                *end = None;
-                process.kill();
-                *ending = None;
-                killed.extend(*id);
+        for entry in &mut self.processes {
+            if entry.end.is_some_and(|end| end <= now) {
+                entry.end = None;
+                entry.process.kill();
+                entry.ending = None;
+                killed.extend(entry.event_loop_id);
             }
         }
         if !killed.is_empty() {
             self.starts.forget_unwanted();
         }
-        let next_end = self.processes.iter().filter_map(|process| process.3).min();
+        let next_end = self.processes.iter().filter_map(|entry| entry.end).min();
         (killed, next_end)
     }
 
     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
-        for (_, receiver, ..) in &self.processes {
-            select.recv(receiver);
+        for entry in &self.processes {
+            select.recv(&entry.receiver);
         }
     }
 
     pub fn receiver_at(&self, index: usize) -> &ProcessReceiver {
-        let (_, receiver, ..) = &self.processes[index];
-        receiver
+        &self.processes[index].receiver
     }
 
     /// Returns the event loop that the process was for.
     pub fn remove(&mut self, index: usize) -> Option<ScriptEventLoopId> {
-        let (mut process, _, event_loop_id, ..) = self.processes.swap_remove(index);
-        debug!("Removing the process for {event_loop_id:?}");
-        process.wait();
-        event_loop_id
+        let mut entry = self.processes.swap_remove(index);
+        debug!("Removing the process for {:?}", entry.event_loop_id);
+        entry.process.wait();
+        entry.event_loop_id
     }
 }
 
@@ -282,7 +289,7 @@ mod tests {
         processes.keep_only(&HashSet::from([id]));
         assert_eq!(processes.kill_unused(), (vec![], None));
 
-        processes.processes[0].3 = Some(Instant::now());
+        processes.processes[0].end = Some(Instant::now());
         assert_eq!(processes.kill_unused(), (vec![id], None));
         processes.remove(0);
     }
