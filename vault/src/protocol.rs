@@ -102,6 +102,13 @@ pub enum Request {
         /// Passkeys that the site knows already, and doesn't want a second time.
         excluded: Vec<Vec<u8>>,
     },
+    /// The passkeys of a website, for a login field that takes one too. To sign in with the one that
+    /// the person picks, send `SignWithPasskey` with only that one allowed. Never asks the person
+    /// anything, so send `FindLogins` with `ask` first.
+    FindPasskeys {
+        page: Origins,
+        rp_id: String,
+    },
     SignWithPasskey {
         page: Origins,
         rp_id: String,
@@ -181,6 +188,12 @@ pub enum Answer {
         public_key_der: Vec<u8>,
         backed_up: bool,
     },
+    Passkeys {
+        /// The newest first.
+        offers: Vec<PasskeyOffer>,
+        /// There are more, but too many to offer.
+        more: bool,
+    },
     PasskeySignature {
         credential_id: Vec<u8>,
         authenticator_data: Vec<u8>,
@@ -206,6 +219,16 @@ pub struct Offer {
     pub username: String,
     /// It was saved for a related website. The vault asks the person before it fills it here.
     pub from_related_site: bool,
+}
+
+/// A passkey that the person can sign in with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyOffer {
+    pub credential_id: Vec<u8>,
+    /// Cleaned and shortened to be shown.
+    pub username: String,
+    /// There is a newer one for the same account. The website may not take this one any more.
+    pub is_replaced: bool,
 }
 
 /// Why there is no answer. The browser must not tell pages which one it was: they could find out
