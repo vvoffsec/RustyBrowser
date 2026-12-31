@@ -196,6 +196,60 @@ fn close_window(process: u32) {
     sent.unwrap().check().unwrap();
 }
 
+/// Moves the mouse and presses keys.
+#[cfg(target_os = "linux")]
+pub struct Person {
+    display: x11rb::rust_connection::RustConnection,
+    root: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl Person {
+    /// The browser gets the keyboard.
+    pub fn at(browser: &Browser) -> Self {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{ConnectionExt, InputFocus};
+
+        let (display, screen) = x11rb::connect(None).unwrap();
+        let root = display.setup().roots[screen].root;
+        let window = window_of(&display, root, browser.process.id()).expect("there is no window");
+        let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        focus.unwrap().check().unwrap();
+        Self { display, root }
+    }
+
+    pub fn does(&self, event: u8, detail: u8, (x, y): (i16, i16)) {
+        use x11rb::protocol::xtest::ConnectionExt;
+
+        let input = (self.display).xtest_fake_input(event, detail, 0, self.root, x, y, 0);
+        input.unwrap().check().unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    pub fn click(&self, place: (i16, i16)) {
+        use x11rb::protocol::xproto::{
+            BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
+        };
+
+        self.does(MOTION_NOTIFY_EVENT, 0, place);
+        self.does(BUTTON_PRESS_EVENT, 1, place);
+        self.does(BUTTON_RELEASE_EVENT, 1, place);
+    }
+}
+
+/// Tries again and again, and waits longer each time, because a slow computer needs longer.
+#[cfg(target_os = "linux")]
+pub fn repeat_until<T>(mut act: impl FnMut(Duration) -> Option<T>) -> T {
+    let (start, mut pause) = (Instant::now(), Duration::from_millis(500));
+    loop {
+        if let Some(done) = act(pause) {
+            return done;
+        }
+        assert!(start.elapsed() < LONG, "nothing came of it");
+        pause = pause * 3 / 2;
+    }
+}
+
 /// Without `/F`, this closes the windows of the program.
 #[cfg(windows)]
 fn close_window(process: u32) {

@@ -14,16 +14,10 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
-use std::time::{Duration, Instant};
 
-use x11rb::connection::Connection;
-use x11rb::protocol::xproto::{
-    BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ConnectionExt as _, InputFocus, KEY_PRESS_EVENT,
-    KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT,
-};
-use x11rb::protocol::xtest::ConnectionExt as _;
+use x11rb::protocol::xproto::{KEY_PRESS_EVENT, KEY_RELEASE_EVENT};
 
-use programs::{Browser, Computer, LONG, has, window_of};
+use programs::{Browser, Computer, LONG, Person, has, repeat_until};
 
 const USERNAME: &str = "somebody";
 const SECRET: &str = "madeuponlyfortests";
@@ -99,35 +93,7 @@ fn answer(mut connection: TcpStream, seen: &Sender<String>) {
     );
 }
 
-/// Moves the mouse and presses keys.
-struct Person {
-    display: x11rb::rust_connection::RustConnection,
-    root: u32,
-}
-
 impl Person {
-    /// The browser gets the keyboard.
-    fn at(browser: &Browser) -> Self {
-        let (display, screen) = x11rb::connect(None).unwrap();
-        let root = display.setup().roots[screen].root;
-        let window = window_of(&display, root, browser.process.id()).expect("there is no window");
-        let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-        focus.unwrap().check().unwrap();
-        Self { display, root }
-    }
-
-    fn does(&self, event: u8, detail: u8, (x, y): (i16, i16)) {
-        let input = (self.display).xtest_fake_input(event, detail, 0, self.root, x, y, 0);
-        input.unwrap().check().unwrap();
-        thread::sleep(Duration::from_millis(20));
-    }
-
-    fn click(&self, place: (i16, i16)) {
-        self.does(MOTION_NOTIFY_EVENT, 0, place);
-        self.does(BUTTON_PRESS_EVENT, 1, place);
-        self.does(BUTTON_RELEASE_EVENT, 1, place);
-    }
-
     /// Small letters and the Tab key on an English keyboard.
     fn write(&self, text: &str) {
         const ROWS: [(u8, &str); 3] = [(23, "\tqwertyuiop"), (38, "asdfghjkl"), (52, "zxcvbnm")];
@@ -140,18 +106,6 @@ impl Person {
                 self.does(event, key.unwrap(), (0, 0));
             }
         }
-    }
-}
-
-/// Tries again and again, and waits longer each time, because a slow computer needs longer.
-fn repeat_until<T>(mut act: impl FnMut(Duration) -> Option<T>) -> T {
-    let (start, mut pause) = (Instant::now(), Duration::from_millis(500));
-    loop {
-        if let Some(done) = act(pause) {
-            return done;
-        }
-        assert!(start.elapsed() < LONG, "nothing came of it");
-        pause = pause * 3 / 2;
     }
 }
 

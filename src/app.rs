@@ -385,6 +385,8 @@ impl Browser {
             Logins::new(vault, move || waker.wake())
         };
         logins.listen();
+        let wake = waker.clone();
+        vault.listen_for_questions(move || wake.wake());
         let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
         let (files, wake) = (new_files.clone(), waker.clone());
         constellation::downloads::listen(move |file| {
@@ -601,7 +603,10 @@ impl Browser {
             }
             (Order::ShowTab(number), _) => self.go_to(|tabs| tabs.show(number)),
             (Order::CloseTab(number), _) => self.close(number),
-            (Order::ShowVault, _) => self.vault.show_window(),
+            (Order::ShowVault, _) => {
+                self.leave_full_screen();
+                self.vault.show_window();
+            }
             (Order::Update, _) => self.update(),
             (Order::FindLogins, Some(page)) => {
                 // The list that comes gets the keys.
@@ -2007,9 +2012,10 @@ impl Browser {
             #[cfg(feature = "test-updates")]
             self.update();
         }
-        // Otherwise the next page could look like the whole browser.
+        // Otherwise the next page could look like the whole browser, or this one like the vault once
+        // that has its answer.
         let page = self.page();
-        if !page.is_some_and(|page| questions::is_filling(page.id())) {
+        if self.vault.has_asked() || !page.is_some_and(|page| questions::is_filling(page.id())) {
             self.leave_full_screen();
         }
         self.look_for_files();

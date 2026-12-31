@@ -26,6 +26,16 @@ const PAGE: &str = "<!DOCTYPE html><script>fetch('/after')</script>";
 const LEADS: &str =
     "<!DOCTYPE html><script>location = `http://localhost:${location.port}/`</script>";
 
+/// The upper part fills the screen, and the rest leads to the website.
+#[cfg(target_os = "linux")]
+const LARGE: &str = r#"<!DOCTYPE html><html style="height: 100%"><script>
+onclick = ({ clientY }) => {
+    if (clientY < 200) document.documentElement.requestFullscreen();
+    else location = `http://localhost:${location.port}/nothing`;
+};
+document.onfullscreenchange = () => fetch(document.fullscreenElement ? "/large" : "/small");
+</script>"#;
+
 fn saved(computer: &Computer) -> Vec<u8> {
     fs::read(computer.vault_folder.join("sign-ins")).unwrap_or_default()
 }
@@ -54,7 +64,7 @@ fn close(browser: Browser, computer: &Computer, before: Option<&[u8]>) {
 /// The path of a request, and whether it has the cookie.
 type Seen = (String, bool);
 
-/// `/sign_in`, `/sign_out` and `/lead` do what they say. Everything else only shows a page.
+/// `/sign_in`, `/sign_out`, `/lead` and `/nothing` do what they say. Most others only show a page.
 fn serve() -> (u16, Receiver<Seen>) {
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
@@ -88,10 +98,20 @@ fn answer(mut connection: std::net::TcpStream, seen: &Sender<Seen>) {
         "/sign_out" => "Set-Cookie: id=; HttpOnly; Max-Age=0\r\n".into(),
         _ => String::new(),
     };
-    let page = if path == "/lead" { LEADS } else { PAGE };
+    let page = match path {
+        "/lead" => LEADS,
+        #[cfg(target_os = "linux")]
+        "/open" => LARGE,
+        _ => PAGE,
+    };
+    let status = if path == "/nothing" {
+        "204 No Content"
+    } else {
+        "200 OK"
+    };
     let _ = write!(
         connection,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{cookie}Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
         page.len()
     );
 }
@@ -134,6 +154,25 @@ fn people_stay_signed_in() {
     let browser = open("/");
     assert_eq!(next_two(), [true, true]);
     close(browser, &computer, None);
+
+    // The vault asks while a page fills the screen. The page could look like the vault afterwards.
+    #[cfg(target_os = "linux")]
+    {
+        let browser = Browser::open(&computer, &format!("http://127.0.0.1:{port}/open"));
+        assert_eq!(seen.recv_timeout(LONG).unwrap().0, "/open");
+        let person = programs::Person::at(&browser);
+        programs::repeat_until(|pause| {
+            person.click((100, 184));
+            seen.recv_timeout(pause)
+                .ok()
+                .filter(|said| said.0 == "/large")
+        });
+        person.click((100, 400));
+        let mut next = [(); 2].map(|()| seen.recv_timeout(LONG).unwrap());
+        next.sort();
+        assert_eq!(next, [("/nothing".into(), true), ("/small".into(), false)]);
+        close(browser, &computer, None);
+    }
 
     let before = saved(&computer);
     let browser = open("/sign_out");

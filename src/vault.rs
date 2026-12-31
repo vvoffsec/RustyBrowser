@@ -55,6 +55,10 @@ struct State {
     is_closing: bool,
     /// The vault may have asked the person something. Until they answer, it does nothing else.
     is_asking: bool,
+    /// It did so since the window last looked. The person can answer before that.
+    has_asked: bool,
+    /// Called when `has_asked` begins.
+    on_question: Option<Box<dyn Fn() + Send>>,
     /// The websites that the vault was asked about because of pages that the person didn't choose, and
     /// when.
     led: Vec<(String, Instant)>,
@@ -105,6 +109,8 @@ impl Vault {
                 may_ask_to_save: true,
                 is_closing: false,
                 is_asking: false,
+                has_asked: false,
+                on_question: None,
                 led: vec![],
                 clicked: vec![],
                 opened: None,
@@ -219,6 +225,16 @@ impl Vault {
         !self.state().is_gone
     }
 
+    /// Calls this from any thread whenever the person may have to type the master password.
+    pub fn listen_for_questions(&self, listener: impl Fn() + Send + 'static) {
+        self.state().on_question = Some(Box::new(listener));
+    }
+
+    /// Whether the person may have been asked for the master password since the last call.
+    pub fn has_asked(&self) -> bool {
+        take(&mut self.state().has_asked)
+    }
+
     /// Whether the person may be typing the master password.
     pub fn is_asking(&self) -> bool {
         self.state().is_asking
@@ -307,6 +323,10 @@ impl Turn {
                 return None;
             }
             state.is_asking = asks;
+            state.has_asked |= asks;
+            if asks && let Some(tell) = &state.on_question {
+                tell();
+            }
             // Nobody else waits for the person.
             self.vault.changed.notify_all();
         }
