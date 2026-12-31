@@ -3464,6 +3464,7 @@ fn answer_for_site(
 /// Each page has a path, headers and a body. `OWN` stands for the origin of the first one, `NEAR`
 /// for another origin of the same site, and `FAR` for another site. All of them have all pages.
 /// Pages with `slow` in their path take a second. Who asks for a path with `early` in it is said too.
+/// The first request for a path with `fails-at-first` in it gets no answer.
 /// What comes after `PAUSE` in a page arrives later.
 fn visit(name: &str, pages: &'static [(&str, &str, &str)]) -> Vec<String> {
     let mut said = say_in_order(name, pages);
@@ -3514,6 +3515,11 @@ fn say_and_look<T>(
             if path.contains("slow") {
                 let seconds = if path.contains("slower") { 4 } else { 1 };
                 std::thread::sleep(Duration::from_secs(seconds));
+            }
+            if path.contains("fails-at-first") && !heard.lock().unwrap().contains(path) {
+                heard.lock().unwrap().push_str(path);
+                std::thread::sleep(Duration::from_secs(2));
+                return;
             }
             if path == "/only-once" && heard.lock().unwrap().contains("only-once") {
                 std::thread::sleep(Duration::from_secs(60));
@@ -6225,6 +6231,28 @@ fn a_script_is_only_confirmed_once_for_a_page() {
         "ran",
     ];
     assert_eq!(said, expected);
+}
+
+/// The second request for the script waits for the first one, which gets no answer.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_script_still_runs_if_its_early_load_fails() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<script src="/slow.js"></script><script src="/fails-at-first-early.js"></script>
+            <script>say("end")</script>"#,
+        ),
+        ("/slow.js", "Content-Type: text/javascript", "SAY"),
+        (
+            "/fails-at-first-early.js",
+            "Content-Type: text/javascript",
+            "say('ran');",
+        ),
+    ];
+    let early = "fails-at-first-early.js from ";
+    assert_eq!(say_in_order("early-fails", pages), [early, early, "ran"]);
 }
 
 #[test]
