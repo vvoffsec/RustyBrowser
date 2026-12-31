@@ -36,6 +36,42 @@ pub struct Repetition {
     pub edge_flags: EdgeMask,
 }
 
+/// Sizes can also be negative, or not a number.
+fn has_area(size: LayoutSize) -> bool {
+    size.width > 0.0 && size.height > 0.0
+}
+
+/// How many tiles of an image a primitive can show at most, with all of its repetitions, and how many
+/// of these differ.
+pub fn count_tiles(
+    prim_rect: &LayoutRect,
+    visible_rect: &LayoutRect,
+    stretch_size: LayoutSize,
+    stride: LayoutSize,
+    image_size: DeviceIntSize,
+    tile_size: i32,
+) -> (i64, i64) {
+    if !has_area(stretch_size) {
+        return (0, 0);
+    }
+    // Far from zero, sizes alone give another number of repetitions than places do.
+    let repetitions = repetitions(prim_rect, visible_rect, stride);
+    let count = |repetitions: i32, visible: f32, stretch: f32, image: i32| {
+        let tiles = (i64::from(image) + i64::from(tile_size) - 1) / i64::from(tile_size);
+        // Both ends of what is visible can cut a tile. Repetitions can lie on each other.
+        let shown = visible.min(stretch) / (stretch / image as f32 * tile_size as f32);
+        let shown = (shown.ceil() as i64).saturating_add(1).min(tiles);
+        (i64::from(repetitions).saturating_mul(shown), tiles)
+    };
+    let visible = prim_rect.intersection_unchecked(visible_rect).size();
+    let (x, tiles_x) =
+        count(repetitions.x_count, visible.width, stretch_size.width, image_size.width);
+    let (y, tiles_y) =
+        count(repetitions.y_count, visible.height, stretch_size.height, image_size.height);
+    let all = x.saturating_mul(y);
+    (all, all.min(tiles_x.saturating_mul(tiles_y)))
+}
+
 pub struct RepetitionIterator {
     current_x: i32,
     x_count: i32,
@@ -93,7 +129,7 @@ pub fn repetitions(
     visible_rect: &LayoutRect,
     stride: LayoutSize,
 ) -> RepetitionIterator {
-    let visible_rect = match prim_rect.intersection(&visible_rect) {
+    let visible_rect = match prim_rect.intersection(&visible_rect).filter(|_| has_area(stride)) {
         Some(rect) => rect,
         None => {
             return RepetitionIterator {
@@ -108,9 +144,6 @@ pub fn repetitions(
             }
         }
     };
-
-    assert!(stride.width > 0.0);
-    assert!(stride.height > 0.0);
 
     let nx = if visible_rect.min.x > prim_rect.min.x {
         f32::floor((visible_rect.min.x - prim_rect.min.x) / stride.width)
@@ -137,7 +170,10 @@ pub fn repetitions(
     // to run indefinitely.
     let valid = x_count.is_finite()
         & y_count.is_finite()
-        & stride.is_finite();
+        & stride.is_finite()
+        // What is visible can end before it begins, after rounding.
+        & (x_count >= 1.0)
+        & (y_count >= 1.0);
 
     if !valid {
         x_count = 0.0;

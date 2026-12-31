@@ -4799,10 +4799,8 @@ fn process_repeat_size(
 /// If prim_size isn't finite-positive on both axes we fall back to a uniform
 /// (1.0, 1.0) ratio, not per-axis. A per-axis fallback can mix a sentinel
 /// 1.0 (NaN axis) with a real ratio (finite axis), which at prep produces a
-/// partially-NaN stretch_size — that breaks downstream invariants like
-/// image_tiling::repetitions's `stride > 0` assertion (NaN width passes the
-/// finite-height needs_repetition check and reaches the assert before the
-/// NaN-aware intersection short-circuit fires).
+/// partially-NaN stretch_size, and image_tiling::repetitions returns nothing
+/// for that.
 fn compute_stretch_ratio(stretch_size: LayoutSize, prim_size: LayoutSize) -> LayoutSize {
     let prim_ok = prim_size.width.is_finite()
         && prim_size.width > 0.0

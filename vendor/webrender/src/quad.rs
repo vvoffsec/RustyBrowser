@@ -18,6 +18,7 @@ use crate::gpu_types::{PrimitiveInstanceData, QuadHeader, QuadInstance, QuadPrim
 use crate::intern::DataStore;
 use crate::internal_types::TextureSource;
 use crate::pattern::{Pattern, PatternBuilder, PatternBuilderContext, PatternBuilderState, PatternKind, PatternShaderInput};
+use crate::prim_store::image::has_room_for_tiles;
 use crate::prim_store::{NinePatchDescriptor, PrimitiveInstanceIndex, PrimitiveScratchBuffer};
 use crate::render_task::{RenderTask, RenderTaskAddress, RenderTaskKind};
 use crate::render_task_cache::{RenderTaskCacheKey, RenderTaskCacheKeyKind, RenderTaskParent};
@@ -440,6 +441,11 @@ pub fn prepare_repeatable_quad(
     ).intersection_unchecked(local_clip_rect);
 
     let stride = stretch_size + tile_spacing;
+    // Each repetition is one tile.
+    let one = DeviceIntSize::new(1, 1);
+    if !has_room_for_tiles(local_rect, &visible_rect, stretch_size, stride, one, 1, frame_state) {
+        return;
+    }
     let repetitions = crate::image_tiling::repetitions(&local_rect, &visible_rect, stride);
     for tile in repetitions {
         let tile_rect = LayoutRect::from_origin_and_size(tile.origin, stretch_size);

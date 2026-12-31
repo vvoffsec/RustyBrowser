@@ -54,6 +54,9 @@ const MOST_CLOSED_FRAMES: usize = 64;
 const MOST_WAITING_CANVASES: usize = 100;
 const MOST_IMAGES: usize = 200_000;
 const MOST_ENDED_IMAGES: usize = 100_000;
+/// WebRender cuts large images into tiles of this many pixels on each side.
+const SIDE_OF_TILE: i64 = 512;
+const MOST_TILES: i64 = 2048;
 const MOST_FONTS: usize = 20_000;
 pub(crate) const MOST_FONT_VARIATIONS: usize = 100;
 /// For the images and the web fonts of all processes together, by the memory of the computer. The
@@ -240,7 +243,8 @@ impl Process {
                 let length = check_image(descriptor, data)?;
                 // shortcut: a still picture that is refused stays away until the page is loaded again,
                 // ask the process for it once there's room when people with many tabs notice.
-                ensure(self.bytes + length as u64 <= most_bytes, TOO_MANY)?;
+                let has_room = self.bytes + length as u64 <= most_bytes;
+                ensure(has_room && has_few_tiles(descriptor), TOO_MANY)?;
                 image.exists = true;
                 image.animated = is_animated.then_some(length);
                 length as u64
@@ -253,7 +257,7 @@ impl Process {
                 let length = check_image(descriptor, data)? as u64;
                 // The limit can get lower, but what is there stays.
                 let has_room = self.bytes - image.bytes + length <= most_bytes;
-                if !has_room && length > image.bytes {
+                if !has_few_tiles(descriptor) || !has_room && length > image.bytes {
                     ensure(image.exists, TOO_MANY)?;
                     // Nothing is better than something old, which could be wrong by now. An image
                     // that is removed and added again could still look like the old one, because
@@ -276,6 +280,7 @@ impl Process {
             }
             ImageUpdate::UpdateImageForAnimation(_, descriptor) => {
                 let length = image.animated.ok_or(OTHER_IMAGE)?;
+                ensure(has_few_tiles(descriptor), TOO_MANY)?;
                 return check_image_size(descriptor, length);
             }
             ImageUpdate::DeleteImage(_) => {
@@ -313,6 +318,12 @@ fn check_image(
     };
     check_image_size(descriptor, data.len())?;
     Ok(data.len())
+}
+
+/// See [`MOST_TILES`].
+fn has_few_tiles(descriptor: &ImageDescriptor) -> bool {
+    let tiles = |side: i32| (i64::from(side) + SIDE_OF_TILE - 1) / SIDE_OF_TILE;
+    tiles(descriptor.size.width) * tiles(descriptor.size.height) <= MOST_TILES
 }
 
 fn check_image_size(descriptor: &ImageDescriptor, length: usize) -> Result<(), Refused> {

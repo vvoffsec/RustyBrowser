@@ -3,7 +3,7 @@
  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
 
 use api::{
-    AlphaType, ColorDepth, ColorF, ColorRange, ColorU, ExternalImageData, ExternalImageType, ImageBufferKind, ImageKey as ApiImageKey, ImageRendering, PremultipliedColorF, RasterSpace, Shadow, YuvColorSpace, YuvFormat
+    AlphaType, ColorDepth, ColorF, ColorRange, ColorU, ExternalImageData, ExternalImageType, ImageBufferKind, ImageKey as ApiImageKey, ImageRendering, PremultipliedColorF, RasterSpace, Shadow, TileSize, YuvColorSpace, YuvFormat
 };
 use api::units::*;
 use euclid::point2;
@@ -507,6 +507,44 @@ impl ImageData {
     }
 }
 
+/// Counts the tiles of an image for the limit of this frame. Returns whether there are any, and room
+/// for them.
+pub fn has_room_for_tiles(
+    prim_rect: &LayoutRect,
+    visible_rect: &LayoutRect,
+    stretch_size: LayoutSize,
+    stride: LayoutSize,
+    image_size: DeviceIntSize,
+    tile_size: TileSize,
+    frame_state: &mut FrameBuildingState,
+) -> bool {
+    // A different tile takes room in the textures that images share.
+    const PIXELS_OF_TILE: i64 = 10 * 1024;
+    // Drawing it again takes no more of that.
+    const PIXELS_OF_REPETITION: i64 = 1024;
+
+    let (all, different) = image_tiling::count_tiles(
+        prim_rect,
+        visible_rect,
+        stretch_size,
+        stride,
+        image_size,
+        tile_size as i32,
+    );
+    if all == 0 {
+        return false;
+    }
+    let pixels = different
+        .saturating_mul(PIXELS_OF_TILE)
+        .saturating_add(all.saturating_mul(PIXELS_OF_REPETITION));
+    let page = frame_state.rg_builder.limit.page;
+    let has_room = !frame_state.rg_builder.must_skip(page, pixels);
+    if has_room {
+        frame_state.rg_builder.limit.count(pixels);
+    }
+    has_room
+}
+
 pub fn prepare_image_quads(
     prim_rect: &LayoutRect,
     common_data: &PrimTemplateCommonData,
@@ -643,10 +681,25 @@ pub fn prepare_image_quads(
                 frame_state.current_dirty_region().visibility_spatial_node,
                 quad_transform.prim_spatial_node_index(),
                 frame_context.spatial_tree,
-            );
+            )
+            // If they are rotated, this is a box around the visible part, however little of it the
+            // clip leaves.
+            .intersection_unchecked(&tight_clip_rect);
 
             let effective_stretch_size = image_data.stretch_size.resolve(prim_rect);
             let stride = effective_stretch_size + image_data.tile_spacing;
+
+            if !has_room_for_tiles(
+                prim_rect,
+                &visible_rect,
+                effective_stretch_size,
+                stride,
+                active_rect.size(),
+                tile_size,
+                frame_state,
+            ) {
+                return;
+            }
 
             let repetitions = image_tiling::repetitions(
                 prim_rect,
