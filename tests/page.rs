@@ -5675,6 +5675,31 @@ fn scripts_find_elements_with_has() {
     assert_eq!(said, expected);
 }
 
+/// Pages stop if they can't ask for it.
+#[test]
+#[ignore = "opens a browser window"]
+fn the_screen_has_an_orientation() {
+    let said = say_in_order(
+        "orientation",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"
+            <script>SAY
+            addEventListener("unhandledrejection", () => say("end"));
+            onload = async () => {
+                const { type, angle } = screen.orientation;
+                await say(`${type}-${angle}-${screen.orientation === screen.orientation}`);
+                await say(await screen.orientation.lock("any").catch(error => error.name));
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    let expected = ["landscape-primary-0-true", "NotSupportedError"];
+    assert_eq!(said, expected);
+}
+
 /// What comes after a script loads while the page waits for it, and still runs in order.
 #[test]
 #[ignore = "opens a browser window"]
