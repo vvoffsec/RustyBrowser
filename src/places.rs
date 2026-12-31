@@ -90,14 +90,8 @@ impl Place {
         self.short().split(['/', '?', '#']).next().unwrap_or("")
     }
 
-    /// Whoever has a site can make up any number of servers in it, and use all of their ports.
-    pub fn site(&self) -> String {
-        let Ok(mut url) = Url::parse(&self.address) else {
-            return String::new();
-        };
-        // An address without a server has none.
-        let _ = url.set_port(None);
-        Address::of(&url).site
+    fn site(&self) -> String {
+        site(&self.address)
     }
 
     fn has(&self, words: &[String]) -> bool {
@@ -140,6 +134,10 @@ impl Places {
             is_loaded: false,
             version: 0,
         }
+    }
+
+    pub fn sites(&self) -> BTreeSet<String> {
+        self.all.values().map(Place::site).collect()
     }
 
     /// Forgets what is new since the start, because it shouldn't have been kept.
@@ -366,6 +364,16 @@ impl Places {
         });
         found
     }
+}
+
+/// Whoever has a site can make up any number of servers in it, and use all of their ports.
+pub fn site(address: &str) -> String {
+    let Ok(mut url) = Url::parse(address) else {
+        return String::new();
+    };
+    // An address without a server has none.
+    let _ = url.set_port(None);
+    Address::of(&url).site
 }
 
 /// The websites that the person opens most, each with the page that they open most there. Those in

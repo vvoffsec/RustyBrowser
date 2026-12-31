@@ -139,7 +139,7 @@ fn text(rest: &str) -> String {
 /// The next name and value in a tag, and what comes after them. Nothing at its end.
 fn attribute(tag: &str) -> Option<(&str, &str, &str)> {
     let tag = tag.trim_start();
-    let end = tag.find(|letter: char| letter.is_ascii_whitespace() || "=>".contains(letter))?;
+    let end = tag.find(|letter: char| letter.is_ascii_whitespace() || "<=>".contains(letter))?;
     let (name, rest) = tag.split_at(end);
     let Some(value) = rest.trim_start().strip_prefix('=') else {
         return (!name.is_empty()).then_some((name, "", rest));
@@ -382,6 +382,8 @@ mod tests {
         let html = format!("<a href='https://a.example/{long}'>b</a>{link}<a href=//a>b</a>");
         let found = find(&html, NOW);
         assert_eq!((found.places.len(), found.others), (1, 2));
+        // This would take minutes if each of them looked through all others.
+        assert_eq!(links(&"<a".repeat(LONGEST_TEXT * 500)).len(), 0);
         let html = format!("<a href=https://a.example>{}{long}</a>", " ".repeat(99));
         assert_eq!(links(&html)[0].1.len(), LONGEST_TITLE);
     }

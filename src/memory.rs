@@ -143,6 +143,9 @@ impl Memory {
             self.history.drop_new();
         }
         self.history.load(&history, now());
+        if self.has_forgotten {
+            self.forget_sites();
+        }
         self.bookmarks.load(&bookmarks, now());
         self.folders.load(&folders);
         self.has_news = true;
@@ -265,6 +268,7 @@ impl Memory {
             self.keeper.forget();
         }
         self.history.forget_since(time);
+        self.forget_sites();
         self.closed.clear();
         self.kept_tabs = self.tabs.clone();
         if self.works() {
@@ -273,6 +277,14 @@ impl Memory {
             self.has_forgotten = true;
         }
         self.has_news = true;
+    }
+
+    /// The websites that aren't on the start page tell where the person was, too. So only those stay
+    /// that are still in the history.
+    pub fn forget_sites(&mut self) {
+        let sites = self.history.sites();
+        let left_out = &mut self.settings.not_at_start;
+        left_out.retain(|site| sites.contains(site));
     }
 
     /// Writes what is new, if it's time for that. Returns when it's time next.
@@ -404,6 +416,31 @@ mod tests {
         };
         assert_eq!(memory.settings, expected);
         assert_eq!(memory.history.list("").len(), 1);
+    }
+
+    #[test]
+    fn forgetting_leaves_no_names_of_websites() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        visit(&mut memory, "http://a.test:8080/");
+        change(&mut memory, |settings| {
+            let sites = ["http://a.test:8080/", "https://gone.test/"].map(places::site);
+            settings.not_at_start.extend(sites);
+        });
+        memory.forget_since(now() + 9);
+        assert_eq!(memory.settings.not_at_start, ["a.test".into()].into());
+        memory.finish(false);
+
+        // Before the disk has been read.
+        let (mut memory, read) = start(folder.path());
+        memory.forget_since(0);
+        read(&mut memory);
+        assert!(memory.settings.not_at_start.is_empty());
+        memory.finish(false);
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        assert!(memory.settings.not_at_start.is_empty());
     }
 
     #[test]

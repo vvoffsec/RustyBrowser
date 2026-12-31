@@ -1830,6 +1830,7 @@ impl Browser {
                     memory.bookmarks.remove(&address);
                 } else {
                     memory.history.remove(&address);
+                    memory.forget_sites();
                 }
                 memory.has_changed();
             }
@@ -1837,13 +1838,7 @@ impl Browser {
                 let start = now().saturating_sub(HOUR);
                 self.memory.borrow_mut().forget_since(start);
             }
-            Wish::ForgetAll => {
-                self.memory.borrow_mut().forget_since(0);
-                // These tell where the person was, too.
-                let mut settings = self.memory.borrow().settings.clone();
-                settings.not_at_start.clear();
-                self.set(settings);
-            }
+            Wish::ForgetAll => self.memory.borrow_mut().forget_since(0),
             Wish::Import => self.import_bookmarks(),
             Wish::RemoveImported => {
                 let mut memory = self.memory.borrow_mut();
@@ -2937,8 +2932,7 @@ impl Browser {
         match answer {
             Some(Answer::Page(Wish::Remove(address))) => {
                 let mut settings = self.memory.borrow().settings.clone();
-                let site = Url::parse(&address).map(|url| Address::of(&url).site);
-                settings.not_at_start.extend(site);
+                settings.not_at_start.insert(places::site(&address));
                 self.set(settings);
             }
             Some(Answer::Page(wish)) => self.do_with_place(wish),
@@ -3318,7 +3312,6 @@ impl Browser {
         self.look_for_files();
         self.look_at_logins();
         self.look_at_passkeys();
-        self.look_at_import();
         self.look_at_dates();
         self.look_at_files();
         if icons::CHANGED.take().is_some() {
@@ -3334,6 +3327,8 @@ impl Browser {
                 self.ask(Ask::lost_settings(self.next_ask()));
             }
         }
+        // It waits until the disk has been read.
+        self.look_at_import();
         self.start_search();
         self.go_on_printing();
         if self.pace.is_due() {
