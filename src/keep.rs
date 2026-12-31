@@ -51,9 +51,11 @@ pub enum Name {
 pub type Found = [Vec<Vec<u8>>; NAMES.len()];
 
 enum Order {
+    /// The system has answered.
+    Open(Result<Key, String>),
     Add(Name, Vec<u8>),
     Replace(Name, Vec<u8>),
-    ForgetOld(Name),
+    Forget,
     End,
 }
 
@@ -67,23 +69,30 @@ impl Keeper {
     /// Calls `tell` with what is there. If the system can't keep a key or another window of the
     /// browser has the files, it says why, and nothing is kept.
     pub fn start(tell: impl FnOnce(Result<Found, String>) + Send + 'static) -> Self {
+        let folder = data_folder::local().map(|it| it.join("RustyBrowser").join("Places"));
+        Self::start_in(folder, system::key, tell)
+    }
+
+    fn start_in(
+        folder: Option<PathBuf>,
+        ask: impl FnOnce(&Path) -> Result<Key, String> + Send + 'static,
+        tell: impl FnOnce(Result<Found, String>) + Send + 'static,
+    ) -> Self {
         let (orders, new_orders) = channel();
         let (is_done, done) = channel();
+        let sender = orders.clone();
         thread::spawn(move || {
-            match open() {
-                Ok((mut files, found, _lock)) => {
-                    tell(Ok(found));
-                    for order in new_orders {
-                        let result = match order {
-                            Order::Add(name, piece) => files[name as usize].add(&piece),
-                            Order::Replace(name, all) => files[name as usize].replace(&all),
-                            Order::ForgetOld(name) => files[name as usize].forget_old(),
-                            Order::End => break,
-                        };
-                        if let Err(error) = result {
-                            eprintln!("Couldn't write what the browser keeps: {error}");
-                        }
-                    }
+            let folder = folder.ok_or("there is no folder for it".to_owned());
+            let locked = folder.and_then(|folder| {
+                let lock = lock(&folder).map_err(|error| error.to_string())?;
+                Ok((folder, lock))
+            });
+            match locked {
+                Ok((folder, _lock)) => {
+                    let place = folder.clone();
+                    // The person can take long to answer the system, and forget something meanwhile.
+                    thread::spawn(move || sender.send(Order::Open(ask(&place))));
+                    carry_out(&folder, new_orders, tell);
                 }
                 Err(reason) => tell(Err(reason)),
             }
@@ -101,9 +110,10 @@ impl Keeper {
         let _ = self.orders.send(Order::Replace(name, all));
     }
 
-    /// Deletes what was written with other keys. Nobody knows what is in there.
-    pub fn forget_old(&self, name: Name) {
-        let _ = self.orders.send(Order::ForgetOld(name));
+    /// Deletes the history and the tabs, also those that were written with other keys, and also if the
+    /// system doesn't give the key.
+    pub fn forget(&self) {
+        let _ = self.orders.send(Order::Forget);
     }
 
     /// Waits until all is written.
@@ -113,18 +123,69 @@ impl Keeper {
     }
 }
 
-fn open() -> Result<([Kept; NAMES.len()], Found, File), String> {
-    let folder = data_folder::local().ok_or("there is no folder for it")?;
-    let folder = folder.join("RustyBrowser").join("Places");
-    let lock = lock(&folder).map_err(|error| error.to_string())?;
-    let key = system::key(&folder)?;
+/// Does what it's told until the browser ends. Only for whoever has the lock.
+fn carry_out(folder: &Path, orders: Receiver<Order>, tell: impl FnOnce(Result<Found, String>)) {
+    let mut tell = Some(tell);
+    let mut files = None;
+    for order in orders {
+        let result = match (order, &mut files) {
+            (Order::Open(key), _) => {
+                let opened = key.and_then(|key| open(folder, &key));
+                let found = opened.map(|(opened, found)| {
+                    files = Some(opened);
+                    found
+                });
+                if let Some(tell) = tell.take() {
+                    tell(found);
+                }
+                Ok(())
+            }
+            (Order::Add(name, piece), Some(files)) => files[name as usize].add(&piece),
+            (Order::Replace(name, all), Some(files)) => files[name as usize].replace(&all),
+            (Order::Add(..) | Order::Replace(..), None) => Ok(()),
+            (Order::Forget, files) => {
+                // One that can't be deleted doesn't keep the other.
+                let deleted = [Name::History, Name::Tabs].map(|name| {
+                    if let Some(files) = files {
+                        (files[name as usize].count, files[name as usize].length) = (0, 0);
+                    }
+                    delete(&folder.join(NAMES[name as usize]))
+                });
+                deleted.into_iter().collect()
+            }
+            (Order::End, _) => break,
+        };
+        if let Err(error) = result {
+            eprintln!("Couldn't write what the browser keeps: {error}");
+        }
+    }
+}
+
+fn open(folder: &Path, key: &Key) -> Result<([Kept; NAMES.len()], Found), String> {
     let mut found = Found::default();
-    let mut files = NAMES.map(|name| Kept::new(&folder, name, &key));
+    let mut files = NAMES.map(|name| Kept::new(folder, name, key));
     for (file, found) in files.iter_mut().zip(&mut found) {
         // Without the old contents, the next ones would take their place.
         *found = file.read().map_err(|error| error.to_string())?;
     }
-    Ok((files, found, lock))
+    Ok((files, found))
+}
+
+/// The files with this name that were written with other keys.
+fn old(path: &Path) -> impl Iterator<Item = PathBuf> {
+    // One more, so that two files can always change places.
+    (1..=MOST_OLD + 1).map(|number| path.with_extension(format!("old{number}")))
+}
+
+/// Deletes a file, and the old ones with its name.
+fn delete(path: &Path) -> io::Result<()> {
+    let paths = old(path).chain([path.to_owned(), path.with_extension("new")]);
+    let deleted = paths.map(|path| match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    });
+    // All are tried before the first error counts.
+    deleted.collect::<Vec<_>>().into_iter().collect()
 }
 
 /// Only one browser at a time can write there. One that starts again after an update waits for the
@@ -198,12 +259,6 @@ impl Kept {
         Aad::from([name.as_encoded_bytes(), b" ", &place.to_le_bytes()].concat())
     }
 
-    /// The files that were written with other keys.
-    fn old(&self) -> impl Iterator<Item = PathBuf> {
-        // One more, so that two files can always change places.
-        (1..=MOST_OLD + 1).map(|number| self.path.with_extension(format!("old{number}")))
-    }
-
     /// Reads all pieces up to the first that isn't whole, such as after a power cut.
     ///
     /// If none of them opens, the system has given another key, for example because the person signed
@@ -213,7 +268,7 @@ impl Kept {
         let (mut pieces, mut length) = self.open(&bytes);
         if pieces.is_empty() {
             let mut own = None;
-            for path in self.old() {
+            for path in old(&self.path) {
                 let (old, end) = self.open(&read_all(&path)?);
                 if !old.is_empty() {
                     (pieces, length) = (old, end);
@@ -222,7 +277,7 @@ impl Kept {
                 }
             }
             if !bytes.is_empty() {
-                let mut free = self.old().filter(|path| !path.exists());
+                let mut free = old(&self.path).filter(|path| !path.exists());
                 let first = free.next();
                 let has_room = own.is_some() || free.next().is_some();
                 let first = first.filter(|_| has_room);
@@ -237,13 +292,6 @@ impl Kept {
         self.count = pieces.len() as u64;
         self.length = length as u64;
         Ok(pieces)
-    }
-
-    fn forget_old(&self) -> io::Result<()> {
-        for path in self.old().filter(|path| path.exists()) {
-            fs::remove_file(path)?;
-        }
-        Ok(())
     }
 
     /// The pieces, and where they end.
@@ -356,11 +404,8 @@ mod tests {
         for (key, piece) in [(1, &[1][..]), (3, &[3]), (2, b"all")] {
             assert_eq!(kept(folder, "bookmarks", key).read().unwrap(), [piece]);
         }
-        file.forget_old().unwrap();
-        assert!(kept(folder, "bookmarks", 1).read().unwrap().is_empty());
-        assert_eq!(kept(folder, "bookmarks", 2).read().unwrap(), [b"all"]);
 
-        for key in 3..=MOST_OLD as u8 + 2 {
+        for key in 4..=MOST_OLD as u8 + 1 {
             let mut file = kept(folder, "bookmarks", key);
             assert!(file.read().unwrap().is_empty());
             file.add(&[key]).unwrap();
@@ -368,6 +413,75 @@ mod tests {
         // Nothing is lost when there's no room any more.
         assert!(kept(folder, "bookmarks", 99).read().is_err());
         assert_eq!(kept(folder, "bookmarks", 2).read().unwrap(), [b"all"]);
+    }
+
+    #[test]
+    fn everything_can_be_forgotten_without_the_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let write = || {
+            for name in ["history", "history.old1", "tabs", "tabs.old10", "bookmarks"] {
+                fs::write(folder.join(name), "something").unwrap();
+            }
+        };
+        let left = || {
+            let files = fs::read_dir(folder).unwrap();
+            let names = files.map(|it| it.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<_> = names.filter(|name| name != "lock").collect();
+            names.sort();
+            names
+        };
+        let start = |ask: fn(&Path) -> Result<Key, String>| {
+            let (tell, told) = channel();
+            let keeper = Keeper::start_in(Some(folder.into()), ask, move |found| {
+                let _ = tell.send(found.map(|_| ()));
+            });
+            (keeper, told)
+        };
+        // The person has closed the question of the system.
+        write();
+        let (keeper, told) = start(|_| Err("no".into()));
+        assert_eq!(told.recv().unwrap(), Err("no".into()));
+        assert_eq!(left().len(), 5);
+        keeper.forget();
+        keeper.finish();
+        assert_eq!(left(), ["bookmarks"]);
+        // It's still there when the browser ends.
+        write();
+        let (keeper, told) = start(|_| {
+            loop {
+                thread::park();
+            }
+        });
+        keeper.forget();
+        keeper.finish();
+        assert!(told.try_recv().is_err());
+        assert_eq!(left(), ["bookmarks"]);
+        // Another window uses the files.
+        write();
+        let _lock = lock(folder).unwrap();
+        let (keeper, told) = start(|_| Ok(Zeroizing::new([1; KEY_LENGTH])));
+        keeper.forget();
+        assert!(told.recv().unwrap().is_err());
+        keeper.finish();
+        assert_eq!(left().len(), 5);
+    }
+
+    #[test]
+    fn what_comes_after_forgetting_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        kept(folder, "history", 1).add(b"one").unwrap();
+        let ask = |_: &Path| Ok(Zeroizing::new([1; KEY_LENGTH]));
+        let (tell, told) = channel();
+        let keeper = Keeper::start_in(Some(folder.into()), ask, move |found| {
+            let _ = tell.send(found);
+        });
+        assert_eq!(told.recv().unwrap().unwrap()[0], [b"one"]);
+        keeper.forget();
+        keeper.add(Name::History, b"two".into());
+        keeper.finish();
+        assert_eq!(kept(folder, "history", 1).read().unwrap(), [b"two"]);
     }
 
     #[test]

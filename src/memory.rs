@@ -169,6 +169,10 @@ impl Memory {
 
     /// Forgets where the person was since then, and all tabs that aren't open any more.
     pub fn forget_since(&mut self, time: u64) {
+        if time == 0 {
+            // Before anything new is written.
+            self.keeper.forget();
+        }
         self.history.forget_since(time);
         self.closed.clear();
         self.kept_tabs = self.tabs.clone();
@@ -176,11 +180,6 @@ impl Memory {
             self.write_tabs();
         } else {
             self.has_forgotten = true;
-        }
-        if time == 0 {
-            // This comes in time even if the disk isn't read yet.
-            self.keeper.forget_old(Name::History);
-            self.keeper.forget_old(Name::Tabs);
         }
         self.has_news = true;
     }
@@ -223,6 +222,8 @@ impl Memory {
         if self.works() {
             self.tabs.goes_on = goes_on;
             self.write();
+        }
+        if self.works() || self.has_forgotten {
             self.keeper.finish();
         }
     }

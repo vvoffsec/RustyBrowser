@@ -3,6 +3,7 @@
 use url::Url;
 
 use crate::places::Cause;
+use crate::shown_text::Address;
 
 /// There is always at least one tab.
 pub struct Tabs<Page> {
@@ -70,6 +71,21 @@ impl<Page> Tab<Page> {
         if self.cause == Cause::Page {
             self.cause = Cause::Person;
         }
+    }
+
+    /// Who this new address comes from. What the person did before counts only once.
+    pub fn take_cause(&mut self, url: &Url) -> Cause {
+        let site = |url: &Url| Address::of(url).site;
+        let is_of = |other: &Option<Url>| other.as_ref().is_some_and(|it| site(it) == site(url));
+        if self.cause == Cause::Address && !is_of(&self.opened) {
+            // The page before can still change its own address until the typed one arrives.
+            if is_of(&self.visited) {
+                return Cause::Page;
+            }
+            // What another site makes of the way there isn't what the person typed.
+            self.cause = Cause::Person;
+        }
+        std::mem::take(&mut self.cause)
     }
 
     fn new(number: u64) -> Self {
@@ -295,5 +311,25 @@ mod tests {
         assert_eq!(tabs.front().number, 1);
         tabs.show_place(8);
         assert_eq!(tabs.front().number, 3);
+    }
+
+    #[test]
+    fn a_typed_address_counts_when_it_arrives() {
+        let url = |text| Url::parse(text).unwrap();
+        let mut tab = Tab::<()>::new(1);
+        tab.visited = Some(url("https://old.test/"));
+        tab.opened = Some(url("https://bank.test/"));
+        tab.cause = Cause::Address;
+        // The page before still changes its own.
+        let own = url("https://old.test/#2");
+        assert_eq!(tab.take_cause(&own), Cause::Page);
+        tab.visited = Some(own);
+        let arrived = url("https://www.bank.test/start");
+        assert_eq!(tab.take_cause(&arrived), Cause::Address);
+        assert_eq!(tab.take_cause(&arrived), Cause::Page);
+        // The server sends the browser to another site.
+        tab.cause = Cause::Address;
+        assert_eq!(tab.take_cause(&url("https://other.test/")), Cause::Person);
+        assert_eq!(tab.take_cause(&url("https://bank.test/")), Cause::Page);
     }
 }

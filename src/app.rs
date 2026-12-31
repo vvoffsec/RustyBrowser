@@ -1484,14 +1484,7 @@ impl Browser {
                     if tab.visited.as_ref() == Some(url) {
                         memory.history.call(url, &title);
                     } else {
-                        // What another site makes of the way there isn't what the person typed.
-                        let site = |url: &Url| Address::of(url).site;
-                        let cause = match std::mem::take(&mut tab.cause) {
-                            Cause::Address if tab.opened.as_ref().map(site) != Some(site(url)) => {
-                                Cause::Person
-                            }
-                            cause => cause,
-                        };
+                        let cause = tab.take_cause(url);
                         memory.history.visit(url, &title, now(), cause);
                         tab.visited = Some(url.clone());
                     }
