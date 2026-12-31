@@ -1556,6 +1556,8 @@ fn all_sites_together_cannot_keep_too_much_that_is_still_arriving() {
         last("last-small", HASH),
     ];
     let while_full = asked.swap(0, Ordering::Relaxed);
+    // The rest of the first one may still arrive. It has to end before there's room for it.
+    std::thread::sleep(Duration::from_secs(1));
     drop(servers);
     for answer in answers {
         assert!(answer.recv_timeout(LONG).unwrap().is_ok);
