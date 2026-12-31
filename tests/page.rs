@@ -1062,9 +1062,6 @@ impl Drop for Browser {
         // Content processes notice that the browser is gone, and end too.
         let _ = self.0.kill();
         let _ = self.0.wait();
-        // Private windows stay, and what they print would never end.
-        #[cfg(target_os = "linux")]
-        let _ = self.1.server.kill();
         // Why a page crashed, for example.
         if std::thread::panicking()
             && let Some(errors) = self.0.stderr.take()
@@ -8149,7 +8146,7 @@ fn a_list_closes_after_a_click_elsewhere_or_a_choice() {
     let pages = &[(
         "/",
         "Content-Type: text/html",
-        r#"<body style="margin: 0"><select style="width: 100vw; height: 100vh"><option>a
+        r#"<body style="margin: 0"><select style="width: 100vw; height: 100vh; background: red"><option>a
         <option selected>b</select><script>SAY
         const list = document.querySelector("select");
         setInterval(() => {
@@ -8165,6 +8162,8 @@ fn a_list_closes_after_a_click_elsewhere_or_a_choice() {
             assert!(is_there, "{state} never came: {seen:?}");
         };
         wait_for("list: false b");
+        wait_for_color(browser, RED);
+        give_keyboard(browser);
         click(browser, 300, 300);
         wait_for("list: true b");
         click(browser, 300, 300);
@@ -8185,7 +8184,7 @@ fn a_calendar_fills_in_a_date() {
     let pages = &[(
         "/",
         "Content-Type: text/html",
-        r#"<style>* { margin: 0 } input { display: block; width: 300px; height: 50px; border: 0 }</style>
+        r#"<style>* { margin: 0 } html { background: red } input { display: block; width: 300px; height: 50px; border: 0 }</style>
         <input type="date" value="2026-12-30" min="2026-12-01"><input type="time">
         <input type="date" onclick="event.preventDefault()"><script>SAY
         const fields = [...document.querySelectorAll("input")];
@@ -8207,11 +8206,24 @@ fn a_calendar_fills_in_a_date() {
             let is_there = seen.last().is_some_and(|seen| seen.contains(state));
             assert!(is_there, "{state} never came: {seen:?}");
         };
+        // Below the first field, and not on the others.
+        let wait_for_calendar = |is_open: bool| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while (color_at(browser, 100, 84 + 200) != RED) != is_open {
+                assert!(Instant::now() < end, "it never got there: {is_open}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
         let choose = |keys: &[u8]| {
+            wait_for_calendar(true);
+            // What the person does right after it opened wasn't meant for it.
             std::thread::sleep(Duration::from_millis(700));
             type_keys(browser, keys);
+            wait_for_calendar(false);
         };
         wait_for("2026-12-30,,||-1|NotAllowedError|false");
+        wait_for_color(browser, RED);
+        give_keyboard(browser);
         click(browser, 100, 84 + 25);
         wait_for("2026-12-30,,||0|");
         // Right and Enter.
@@ -9740,13 +9752,20 @@ fn paste_slowly(browser: &Browser, pause: Duration) {
     });
 }
 
-/// Presses the keys with these numbers, one after the other.
+/// A window ignores the keys that are down when it hears of this.
 #[cfg(target_os = "linux")]
-fn type_keys(browser: &Browser, keys: &[u8]) {
+fn give_keyboard(browser: &Browser) {
     let (display, root) = browser.1.connect();
     let window = window_of(&display, root, browser.0.id()).unwrap();
     let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
     focus.unwrap().check().unwrap();
+}
+
+/// Presses the keys with these numbers, one after the other.
+#[cfg(target_os = "linux")]
+fn type_keys(browser: &Browser, keys: &[u8]) {
+    let (display, root) = browser.1.connect();
+    give_keyboard(browser);
     std::thread::sleep(Duration::from_millis(200));
     for key in keys {
         for event in [KEY_PRESS_EVENT, KEY_RELEASE_EVENT] {
@@ -11166,9 +11185,14 @@ fn wait_for_icon(browser: &Browser, is_there: bool) {
 /// What the page area shows now, as blue, green and red.
 #[cfg(target_os = "linux")]
 fn color(browser: &Browser) -> [u8; 3] {
+    color_at(browser, 300, 300)
+}
+
+#[cfg(target_os = "linux")]
+fn color_at(browser: &Browser, x: i16, y: i16) -> [u8; 3] {
     let (display, root) = browser.1.connect();
     let window = window_of(&display, root, browser.0.id()).unwrap();
-    let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, 300, 300, 1, 1, !0);
+    let pixel = display.get_image(ImageFormat::Z_PIXMAP, window, x, y, 1, 1, !0);
     pixel.unwrap().reply().unwrap().data[..3]
         .try_into()
         .unwrap()
