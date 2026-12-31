@@ -143,6 +143,7 @@ servo-layout = { path = "vendor/servo-layout" }
 servo-media-audio = { path = "vendor/servo-media-audio" }
 servo-net = { path = "vendor/servo-net" }
 servo-paint = { path = "vendor/servo-paint" }
+servo-pixels = { path = "vendor/servo-pixels" }
 servo-script = { path = "vendor/servo-script" }
 servo-script-bindings = { path = "vendor/servo-script-bindings" }
 stylo = { path = "vendor/stylo" }
