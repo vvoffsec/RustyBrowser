@@ -206,7 +206,7 @@ pub(crate) struct Ports {
     routers: HashMap<MessagePortRouterId, ScriptEventLoopId>,
     /// Closed ports stay here for a while, because pages can still send them on.
     ports: HashMap<MessagePortId, Port>,
-    /// An ended process stays until nothing from it waits any more.
+    /// An ended process stays until nothing from it waits any more, not even an empty list.
     held: HashMap<ScriptEventLoopId, Held>,
     /// To make room, what waits for these ports from these processes has to go. It isn't counted
     /// any more.
@@ -338,7 +338,7 @@ impl Ports {
         }
         self.limit_left(running);
         self.held
-            .retain(|process, held| running.contains(process) || held.waiting > 0);
+            .retain(|process, held| running.contains(process) || !held.waiting_for.is_empty());
         Gone {
             ports,
             routers: self
@@ -1701,6 +1701,30 @@ mod tests {
         assert!(!ports.held.contains_key(&small.1));
         ports.keep_only(&HashSet::new());
         assert!(ports.held.is_empty());
+    }
+
+    #[test]
+    fn late_messages_of_ended_processes_have_a_limit() {
+        let b = process(1, B);
+        let mut ports = ports(&[&b]);
+        let running = HashSet::from([b.id]);
+        for number in 2..4 {
+            let a = process(number, A);
+            ports.add_namespace(a.namespace, a.id);
+            let callback = GenericCallback::new(|_| {}).unwrap();
+            let router = ScriptToConstellationMessage::NewMessagePortRouter(id(&a, 1), callback);
+            ports.send(&a, router).unwrap();
+            let returned = on_its_way(&mut ports, &a, &b);
+            let given = on_its_way_from(&mut ports, &a, &b, 20);
+            // It returns a port that no messages came with, and ends.
+            ports.count_waiting(returned, 0).unwrap();
+            ports.keep_only(&running);
+            send_waiting(&mut ports, &a, given, megabytes(60)).unwrap();
+            ports.stop_waiting(returned);
+        }
+        ports.keep_only(&running);
+        let waiting: usize = ports.held.values().map(|held| held.waiting).sum();
+        assert_eq!((waiting >> 20, ports.given_up.len()), (60, 1));
     }
 
     #[test]
