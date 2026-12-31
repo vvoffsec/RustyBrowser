@@ -1763,6 +1763,43 @@ fn a_page_waits_for_its_own_early_scripts_only() {
     }
 }
 
+/// A stored copy that has to be checked first still is, after a page waited for its early script.
+#[test]
+fn an_older_copy_is_not_what_a_page_waited_for() {
+    let (arrived, arrivals) = channel();
+    let (may_answer, go_on) = channel::<()>();
+    let go_on = Mutex::new(go_on);
+    let number = AtomicUsize::new(0);
+    let (port, _requests) = serve_with(move |head, connection| {
+        let is_check = head.iter().any(|line| line.starts_with("if-none-match:"));
+        arrived.send(is_check).unwrap();
+        match number.fetch_add(1, Ordering::Relaxed) {
+            0 => {
+                let headers = "Cache-Control: no-cache\r\nETag: \"1\"\r\n";
+                connection.write_all(&answer_with(headers, "old"))
+            }
+            1 => {
+                let _ = go_on.lock().unwrap().recv();
+                connection.write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n")
+            }
+            _ => connection.write_all(&answer_with("Cache-Control: no-store\r\n", "newer")),
+        }
+    });
+    let script = || {
+        let request = get(port, "", "http://older.example").pipeline_id(Some(TEST_PIPELINE_ID));
+        start(request.destination(Destination::Script))
+    };
+    assert_eq!(script().recv_timeout(LONG).unwrap().length, 3);
+    let early = script();
+    let checks = [(); 2].map(|()| arrivals.recv_timeout(LONG).unwrap());
+    let again = script();
+    std::thread::sleep(Duration::from_millis(300));
+    may_answer.send(()).unwrap();
+    assert_eq!(early.recv_timeout(LONG).unwrap().length, 0);
+    assert_eq!(again.recv_timeout(LONG).unwrap().length, 5);
+    assert_eq!((checks, arrivals.try_recv()), ([false, true], Ok(true)));
+}
+
 /// Each of the wrong ones starts with the right text.
 #[test]
 fn a_body_with_a_hash_comes_after_its_head_or_not_at_all() {
