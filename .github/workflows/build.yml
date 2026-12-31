@@ -56,7 +56,19 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang cmake libclang-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libharfbuzz-dev libudev-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-0 llvm-dev nasm pkg-config xvfb
+          sudo apt-get install -y clang cmake libasound2-dev libclang-dev libdbus-1-dev libegl1-mesa-dev libfontconfig1-dev libfreetype-dev libgl1-mesa-dev libharfbuzz-dev libudev-dev libx11-dev libx11-xcb-dev libxkbcommon-dev libxkbcommon-x11-0 llvm-dev nasm pkg-config xvfb
+
+      # The decoder of AV1 has parts in assembly for Intel and AMD processors.
+      - name: Install NASM on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          choco install nasm --version=2.16.3 --no-progress -y
+          echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+
+      - name: Install NASM on Intel Macs
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: brew install nasm
 
       - name: Test
         env:
@@ -78,6 +90,18 @@ jobs:
       - name: Open a page
         if: ${{ !cancelled() }}
         run: cargo test --locked --test page -- --ignored
+
+      - name: Test the decoders
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p rustybrowser-media
+
+      - name: Start and end decoder processes
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --test decoders -- --ignored
+
+      - name: Play videos
+        if: ${{ !cancelled() }}
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --test videos -- --ignored
 
       # Not the vault that people use: this one answers its own questions.
       - name: Build the vault for the next test

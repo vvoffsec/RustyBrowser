@@ -49,6 +49,7 @@ impl UnprivilegedContent {
                 // runs there before the page's.
                 let paint_api = &content.initial_script_state.cross_process_paint_api;
                 content.canvases.start(paint_api.clone());
+                content.sounds.start();
                 &content.prefs
             },
             UnprivilegedContent::ServiceWorker(content) => &content.prefs,

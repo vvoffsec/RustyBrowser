@@ -55,8 +55,20 @@ fn main() -> Result<(), Box<dyn Error>> {
         let token = args.next().ok_or("--content-process needs a token")?;
         sandbox::enter(&token)?;
         lifetime::exit_with_browser()?;
+        rustybrowser_media::init();
         servo::run_content_process(token);
         return Ok(());
+    }
+
+    if first.as_deref() == Some(rustybrowser_media::decoders::ARGUMENT) {
+        let token = args.next().ok_or("a decoder process needs a token")?;
+        // This starts the process again, so it comes first.
+        #[cfg(unix)]
+        sandbox::clean_environment()?;
+        rustybrowser_media::system::prepare();
+        sandbox::enter(&token)?;
+        lifetime::exit_with_browser()?;
+        return rustybrowser_media::decoders::run(token);
     }
 
     // SAFETY: the browser has no other threads yet.

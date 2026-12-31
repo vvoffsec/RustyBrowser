@@ -17,6 +17,7 @@ use layout_api::ScriptThreadFactory;
 use log::error;
 use media::WindowGLContext;
 use profile_traits::{mem, time};
+use rustybrowser_media::sounds::Sounds;
 use script_traits::{InitialScriptState, ScriptThreadMessage};
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{GenericReceiver, GenericSender, SendError};
@@ -260,6 +261,8 @@ impl EventLoop {
         let (lifeline_sender, lifeline_receiver) =
             servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
 
+        let (sounds, ending) = Sounds::new().ok_or(SendError::Disconnected)?;
+
         let content =
             crate::UnprivilegedContent::ScriptEventLoop(NewScriptEventLoopProcessInfo {
                 initial_script_state,
@@ -270,6 +273,7 @@ impl EventLoop {
                 prefs: Box::new(prefs::get().clone()),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
                 canvases,
+                sounds,
             });
         let process = constellation.process_manager.starts.add(
             purpose,
@@ -281,7 +285,7 @@ impl EventLoop {
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation
             .process_manager
-            .add(crossbeam_receiver, process, Some(id));
+            .add(crossbeam_receiver, process, Some((id, ending)));
 
         Ok(Self {
             script_chan,
@@ -341,4 +345,5 @@ pub struct NewScriptEventLoopProcessInfo {
     /// The broken image icon data that is used to create an image to show in place of broken images.
     pub broken_image_icon_data: ResourceBytes,
     pub canvases: Canvases,
+    pub sounds: Sounds,
 }

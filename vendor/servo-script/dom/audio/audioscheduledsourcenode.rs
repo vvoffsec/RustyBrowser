@@ -12,6 +12,7 @@ use servo_media::audio::graph::NodeId;
 
 use crate::dom::audio::audionode::{AudioNode, UnwrappedAudioNodeOptions};
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
+use crate::dom::bindings::codegen::Bindings::AudioNodeBinding::AudioNodeMethods;
 use crate::dom::bindings::codegen::Bindings::AudioScheduledSourceNodeBinding::AudioScheduledSourceNodeMethods;
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::inheritance::Castable;
@@ -98,6 +99,7 @@ impl AudioScheduledSourceNodeMethods<crate::DomTypeHolder> for AudioScheduledSou
             .message(AudioNodeMessage::AudioScheduledSourceNode(
                 AudioScheduledSourceNodeMessage::Start(*when),
             ));
+        self.node.Context().start_if_waiting();
         Ok(())
     }
 

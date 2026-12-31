@@ -74,12 +74,17 @@ pub fn check() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// The first part of [`enter`], for a process that has something to do before the rest.
+pub fn clean_environment() -> std::io::Result<()> {
+    environment::clean(ALLOWED_ENVIRONMENT)
+}
+
 /// Called in a content process before anything else, while it still has only one thread.
 ///
 /// The lock-down is complete once the process makes its first `connect` call. If any part of it
 /// can't be applied, this returns an error or ends the process.
 pub fn enter(_token: &str) -> Result<(), Box<dyn Error>> {
-    environment::clean(ALLOWED_ENVIRONMENT)?;
+    clean_environment()?;
     // If the memory is full, the system ends a page and not the browser. Without it, all still works.
     let _ = std::fs::write("/proc/self/oom_score_adj", "500");
     restrict_files()?;

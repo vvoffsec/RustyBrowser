@@ -27,8 +27,8 @@ mod tests;
 mod windows;
 
 #[cfg(target_os = "linux")]
-pub use linux::{check, enter};
+pub use linux::{check, clean_environment, enter};
 #[cfg(target_os = "macos")]
-pub use macos::{check, enter};
+pub use macos::{check, clean_environment, enter};
 #[cfg(windows)]
 pub use windows::{check, enter, load_only_trusted_libraries};

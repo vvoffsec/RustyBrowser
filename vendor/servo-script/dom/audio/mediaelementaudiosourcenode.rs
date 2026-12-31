@@ -2,20 +2,19 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::sync::mpsc;
-
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
+use rustybrowser_media::graph::Wire;
 use script_bindings::reflector::reflect_dom_object_with_proto;
-use servo_media::audio::audio_node::{AudioNodeInit, AudioNodeMessage};
+use servo_media::audio::audio_node::AudioNodeInit;
 use servo_media::audio::graph::NodeId;
-use servo_media::audio::media_element_source_node::MediaElementSourceNodeMessage;
 
 use crate::dom::audio::audiocontext::AudioContext;
 use crate::dom::audio::audionode::AudioNode;
 use crate::dom::audio::baseaudiocontext::BaseAudioContext;
 use crate::dom::audionode::UnwrappedAudioNodeOptions;
+use crate::dom::bindings::codegen::Bindings::BaseAudioContextBinding::BaseAudioContextMethods;
 use crate::dom::bindings::codegen::Bindings::MediaElementAudioSourceNodeBinding::{
     MediaElementAudioSourceNodeMethods, MediaElementAudioSourceOptions,
 };
@@ -59,11 +58,17 @@ impl MediaElementAudioSourceNodeMethods<crate::DomTypeHolder> for MediaElementAu
                 "Channel count not supported",
             ))));
         }
+        if options.mediaElement.has_wire() {
+            return Err(Error::InvalidState(Some(String::from(
+                "The element already has a source node",
+            ))));
+        }
         let context = context.base();
+        let wire = Wire::new(*context.SampleRate());
         let node_id = AudioNode::generate_audio_node_id(
             cx,
             &node_options,
-            AudioNodeInit::MediaElementSourceNode,
+            AudioNodeInit::MediaStreamSourceNode(wire.id()),
             &context,
         );
 
@@ -78,13 +83,7 @@ impl MediaElementAudioSourceNodeMethods<crate::DomTypeHolder> for MediaElementAu
             window,
             proto,
         );
-        let (sender, receiver) = mpsc::channel();
-        node.node.message(AudioNodeMessage::MediaElementSourceNode(
-            MediaElementSourceNodeMessage::GetAudioRenderer(sender),
-        ));
-        let audio_renderer = receiver.recv();
-        node.media_element
-            .set_audio_renderer(cx, audio_renderer.ok());
+        node.media_element.connect_wire(wire);
 
         Ok(node)
     }

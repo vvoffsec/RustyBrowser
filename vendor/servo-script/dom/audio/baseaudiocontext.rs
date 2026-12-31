@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use dom_struct::dom_struct;
@@ -13,7 +14,6 @@ use js::realm::CurrentRealm;
 use js::rust::CustomAutoRooterGuard;
 use js::typedarray::{ArrayBuffer, ArrayBufferU8};
 use script_bindings::cell::DomRefCell;
-use script_bindings::cformat;
 use script_bindings::codegen::GenericBindings::AnalyserNodeBinding::AnalyserNodeMethods;
 use script_bindings::codegen::GenericBindings::AudioBufferSourceNodeBinding::AudioBufferSourceNodeMethods;
 use script_bindings::codegen::GenericBindings::BiquadFilterNodeBinding::BiquadFilterNodeMethods;
@@ -91,6 +91,7 @@ use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::domexception::{DOMErrorName, DOMException};
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::promise::{Promise, RootedPromise, TracedPromise};
+use crate::dom::useractivation::SITE_WAS_USED;
 
 pub(crate) enum BaseAudioContextOptions {
     AudioContext(RealTimeAudioContextOptions),
@@ -132,6 +133,8 @@ pub(crate) struct BaseAudioContext {
     /// been "closed()".
     state: Cell<AudioContextState>,
     channel_count: u32,
+    /// The page wanted to start this before the person used the site.
+    waits_for_person: Cell<bool>,
 }
 
 impl BaseAudioContext {
@@ -163,6 +166,7 @@ impl BaseAudioContext {
             sample_rate,
             state: Cell::new(AudioContextState::Suspended),
             channel_count: channel_count.into(),
+            waits_for_person: Cell::new(false),
         })
     }
 
@@ -184,8 +188,28 @@ impl BaseAudioContext {
     }
 
     // https://webaudio.github.io/web-audio-api/#allowed-to-start
+    //
+    // Pages can't make a sound before the person used them, as in other browsers.
     pub(crate) fn is_allowed_to_start(&self) -> bool {
-        self.state.get() == AudioContextState::Suspended
+        // Pages see a change of the state a little later than it happens.
+        let is_suspended = match self.control_thread_state() {
+            ProcessingState::Suspended => true,
+            ProcessingState::Running => self.state.get() == AudioContextState::Suspended,
+            ProcessingState::Closed => false,
+        };
+        is_suspended && SITE_WAS_USED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn wait_for_person(&self, waits: bool) {
+        self.waits_for_person.set(waits);
+    }
+
+    /// Many pages only start a sound after a click and forget `resume()`, because other browsers
+    /// don't need it then.
+    pub(crate) fn start_if_waiting(&self) {
+        if self.waits_for_person.get() && self.is_allowed_to_start() {
+            self.resume();
+        }
     }
 
     fn push_pending_resume_promise(&self, promise: &RootedPromise) {
@@ -255,6 +279,7 @@ impl BaseAudioContext {
     }
 
     pub(crate) fn resume(&self) {
+        self.waits_for_person.set(false);
         let this = Trusted::new(self);
         // Set the rendering thread state to 'running' and start
         // rendering the audio graph.
@@ -327,12 +352,15 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
         }
 
         // Step 3.
-        if self.state.get() == AudioContextState::Running {
+        if self.state.get() == AudioContextState::Running &&
+            self.control_thread_state() == ProcessingState::Running
+        {
             promise.resolve_native(cx, &());
             return promise;
         }
 
         self.push_pending_resume_promise(&promise);
+        self.wait_for_person(true);
 
         // Step 4.
         if !self.is_allowed_to_start() {
@@ -692,13 +720,13 @@ impl BaseAudioContextMethods<crate::DomTypeHolder> for BaseAudioContext {
                             let exception = DOMException::new(
                                 cx,
                                 &this.global(),
-                                DOMErrorName::DataCloneError,
+                                DOMErrorName::EncodingError,
                             );
                             let _ =
                                 callback.Call__(cx, &exception, ExceptionHandling::Report);
                         }
-                        let error = cformat!("Audio decode error {:?}", error);
-                        promise.reject_error(cx, Error::Type(error));
+                        let error = format!("Audio decode error {error:?}");
+                        promise.reject_error(cx, Error::Encoding(Some(error)));
                     }));
                 })
                 .build();

@@ -6,6 +6,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
 use js::rust::HandleObject;
+use rustybrowser_media::sounds::RATE;
 use script_bindings::codegen::GenericBindings::MediaElementAudioSourceNodeBinding::{
     MediaElementAudioSourceNodeMethods, MediaElementAudioSourceOptions,
 };
@@ -22,6 +23,7 @@ use servo_base::id::PipelineId;
 use servo_media::audio::context::{LatencyCategory, ProcessingState, RealTimeAudioContextOptions};
 
 use crate::conversions::Convert;
+use crate::dom::audio::audiobuffer::{MAX_SAMPLE_RATE, MIN_SAMPLE_RATE};
 use crate::dom::audio::baseaudiocontext::{BaseAudioContext, BaseAudioContextOptions};
 use crate::dom::audio::mediaelementaudiosourcenode::MediaElementAudioSourceNode;
 use crate::dom::audio::mediastreamaudiodestinationnode::MediaStreamAudioDestinationNode;
@@ -63,6 +65,12 @@ impl AudioContext {
         options: &AudioContextOptions,
         pipeline_id: PipelineId,
     ) -> Fallible<AudioContext> {
+        if let Some(rate) = options.sampleRate &&
+            !(MIN_SAMPLE_RATE..=MAX_SAMPLE_RATE).contains(&*rate)
+        {
+            return Err(Error::NotSupported(Some("Invalid sample rate".into())));
+        }
+
         // Steps 1-3.
         let context = BaseAudioContext::new_inherited(
             BaseAudioContextOptions::AudioContext(options.convert()),
@@ -111,6 +119,8 @@ impl AudioContext {
         if self.context.is_allowed_to_start() {
             // Step 6.
             self.context.resume();
+        } else {
+            self.context.wait_for_person(true);
         }
     }
 
@@ -163,8 +173,10 @@ impl AudioContextMethods<crate::DomTypeHolder> for AudioContext {
             return promise;
         }
 
-        // Step 3.
-        if self.context.State() == AudioContextState::Suspended {
+        self.context.wait_for_person(false);
+
+        // Step 3. It may have been told to start already, although pages don't see that yet.
+        if self.context.control_thread_state() == ProcessingState::Suspended {
             promise.resolve_native(cx, &());
             return promise;
         }
@@ -339,7 +351,7 @@ impl Convert<LatencyCategory> for AudioContextLatencyCategory {
 impl Convert<RealTimeAudioContextOptions> for &AudioContextOptions {
     fn convert(self) -> RealTimeAudioContextOptions {
         RealTimeAudioContextOptions {
-            sample_rate: *self.sampleRate.unwrap_or(Finite::wrap(44100.)),
+            sample_rate: *self.sampleRate.unwrap_or(Finite::wrap(RATE as f32)),
             latency_hint: match self.latencyHint {
                 AudioContextLatencyCategoryOrDouble::AudioContextLatencyCategory(category) => {
                     category.convert()

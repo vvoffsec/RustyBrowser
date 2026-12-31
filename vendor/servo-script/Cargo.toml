@@ -316,6 +316,9 @@ version = "0.50.0"
 [dependencies.rustc-hash]
 version = "2.1.2"
 
+[dependencies.rustybrowser-media]
+path = "../../media"
+
 [dependencies.script_bindings]
 version = "=0.9.0"
 package = "servo-script-bindings"

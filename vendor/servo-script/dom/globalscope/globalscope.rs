@@ -36,7 +36,7 @@ use js::rust::{
     HandleValue, MutableHandleValue, ParentRuntime, get_object_class, transform_str_to_source_text,
 };
 use js::{JSCLASS_IS_DOMJSCLASS, JSCLASS_IS_GLOBAL};
-use net_traits::blob_url_store::BlobBuf;
+use net_traits::blob_url_store::{BlobBuf, parse_blob_url};
 use net_traits::filemanager_thread::{
     FileManagerResult, FileManagerThreadMsg, ReadFileProgress, RelativePos,
 };
@@ -124,6 +124,7 @@ use crate::dom::globalscope::listeners::{
     MessageListener, MessagePortState,
 };
 use crate::dom::idbfactory::IDBFactory;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::messageport::MessagePort;
 use crate::dom::paintworkletglobalscope::PaintWorkletGlobalScope;
 use crate::dom::performance::performance::Performance;
@@ -192,6 +193,9 @@ pub(crate) struct GlobalScope {
     /// The ids in the `blob:` addresses that this global made and nobody has ended yet.
     #[no_trace]
     blob_urls: DomRefCell<HashSet<Uuid>>,
+
+    /// The same for the `blob:` addresses that lead to a media source.
+    media_source_urls: DomRefCell<HashMapTracedValues<Uuid, Dom<MediaSource>>>,
 
     /// Those that the person saves as files. Pages often end the address right after the click, when
     /// the browser hasn't read it yet, so it stays as long as the page.
@@ -464,6 +468,7 @@ impl GlobalScope {
             blob_state: Default::default(),
             blob_urls: Default::default(),
             saved_blob_urls: Default::default(),
+            media_source_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -773,6 +778,7 @@ impl GlobalScope {
         for id in self.blob_urls.take() {
             self.revoke_blob_url(id);
         }
+        self.media_source_urls.take();
 
         // Drop each ref to a worker explicitly now,
         // which will send a shutdown signal,
@@ -1825,6 +1831,22 @@ impl GlobalScope {
         self.blob_urls.borrow_mut().insert(id);
     }
 
+    /// Returns the id for a new address of a media source.
+    pub(crate) fn add_media_source_url(&self, source: &MediaSource) -> Uuid {
+        let id = Uuid::new_v4();
+        self.media_source_urls.borrow_mut().insert(id, Dom::from_ref(source));
+        id
+    }
+
+    /// The media source that this address leads to, if this global made it.
+    pub(crate) fn media_source_of_url(&self, url: &ServoUrl) -> Option<DomRoot<MediaSource>> {
+        if url.scheme() != "blob" {
+            return None;
+        }
+        let id = parse_blob_url(url).ok()?;
+        self.media_source_urls.borrow().get(&id).map(|source| DomRoot::from_ref(&**source))
+    }
+
     /// Gives the browser a copy of a blob, which it keeps until the address with the returned id
     /// ends.
     fn promote_memory(&self, type_string: String, bytes: Vec<u8>) -> Uuid {
@@ -1846,7 +1868,9 @@ impl GlobalScope {
 
     /// Ends the address with this id.
     pub(crate) fn revoke_blob_url(&self, id: Uuid) {
-        if self.saved_blob_urls.borrow().contains(&id) {
+        if self.saved_blob_urls.borrow().contains(&id)
+            || self.media_source_urls.borrow_mut().remove(&id).is_some()
+        {
             return;
         }
         self.blob_urls.borrow_mut().remove(&id);

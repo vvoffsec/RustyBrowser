@@ -103,6 +103,16 @@ Known limits:
 - On macOS, the system itself keeps up to 1,024 messages for each channel, however large they are. Those don't count for the limits above.
 - On Linux, the number of files that are on their way in messages is limited for all processes of a user together. At the limit, messages with files have to wait.
 
+## Video and sound
+
+The crate in `media` plays video and sound. Reading files and decoding most formats happens in the content process, in Rust and in the same sandbox as the rest of the page.
+
+H.264 and AAC are different, because they belong to large C libraries of the system. The browser process starts a decoder process for a content process that needs one (`media/src/decoders.rs`). It's this program again, and enters the same sandbox before it gets anything from the page. On macOS, it may also reach the two system services that the decoders there look for. The content process can only send it packets and gets pictures and samples back, with at most 16 decoders at once. If a page has more videos, those that play take the decoders of those that don't. A decoder that nobody uses ends after 30 seconds, and so does a process without any. A page gets another process when it needs one again, but not after five crashes. The process also ends with its page process, whoever still has their channels open. On Linux, AAC is decoded in Rust in the content process, and only H.264 needs the other process.
+
+On Linux, the library for H.264 is OpenH264, in the version that Cisco has built. The browser process downloads it when a page needs it for the first time, keeps it in the person's data folder, and compares its SHA-256 with the one in our code before each start. The decoder process gets a copy in memory that nobody can change any more (`media/src/openh264.rs`).
+
+Content processes can't reach the speakers. They send finished samples to the browser process, which mixes and plays them (`media/src/sounds.rs`). Each can have 64 sounds at once, with two seconds waiting in each. A page can't start a sound before the person clicked or typed in its site. The content process checks that itself, so a hacked page can make a noise, but nothing more.
+
 ## What the person sees
 
 The bar at the top of the window shows which site a page is from. The browser process draws it from what it knows itself, and pages only get the room below. The site stands out from the rest of the address, always fits, and changes together with the page. While the person types there, no key reaches a page. The window title also starts with the registered domain in square brackets, and pages can't put square brackets in their own part of the title. International names stay in the form with `xn--`, because many letters look the same.

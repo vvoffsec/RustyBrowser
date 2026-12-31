@@ -17,6 +17,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Printing pages and PDFs, in the system's own window for it
 - A menu on the right mouse button, links that open in new tabs, full screen, and zoom for each tab
 - Ads and trackers are blocked on every site, with the lists of [EasyList](https://easylist.to/). Click the shield in the address bar to see how many, or to turn it off for a site if something is missing there.
+- Video and sound, also in pages that add the data piece by piece, and sound that pages make themselves. A site can only make sounds after you used it. For MP4 videos, the browser uses the decoder of Windows or macOS. On Linux, it downloads Cisco's OpenH264 the first time that a page needs it.
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
 - [Automatic updates](docs/updates.md) for releases. There is no release yet.
 - When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
@@ -71,8 +72,8 @@ Install Rust 1.95 or later with [rustup](https://rustup.rs/), then the tools for
 
 | System | Also needed |
 | --- | --- |
-| Windows | Visual Studio Build Tools with the C++ workload and a Windows SDK, and LLVM (for `libclang`) |
-| macOS | Xcode command line tools |
+| Windows | Visual Studio Build Tools with the C++ workload and a Windows SDK, LLVM (for `libclang`), and [NASM](https://nasm.us/) in the `PATH` |
+| macOS | Xcode command line tools, and NASM on Intel Macs |
 | Ubuntu | The packages listed in [the build workflow](.github/workflows/build.yml) |
 
 ```

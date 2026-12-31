@@ -14,7 +14,7 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::window::Window;
 
-#[derive(Clone, JSTraceable, MallocSizeOf)]
+#[derive(Clone, JSTraceable, MallocSizeOf, PartialEq)]
 struct TimeRange {
     start: f64,
     end: f64,
@@ -57,7 +57,7 @@ pub enum TimeRangesError {
     OutOfRange,
 }
 
-#[derive(Clone, Debug, Default, JSTraceable, MallocSizeOf)]
+#[derive(Clone, Debug, Default, JSTraceable, MallocSizeOf, PartialEq)]
 pub struct TimeRangesContainer {
     ranges: Vec<TimeRange>,
 }
@@ -146,6 +146,10 @@ impl TimeRanges {
         ranges: TimeRangesContainer,
     ) -> DomRoot<TimeRanges> {
         reflect_dom_object(cx, Box::new(TimeRanges::new_inherited(ranges)), window)
+    }
+
+    pub(crate) fn ranges(&self) -> &TimeRangesContainer {
+        &self.ranges
     }
 }
 

@@ -53,6 +53,9 @@ webgpu = [
 name = "servo_constellation"
 path = "lib.rs"
 
+[dependencies.rustybrowser-media]
+path = "../../media"
+
 [dependencies.accesskit]
 version = "0.24.0"
 features = ["serde"]

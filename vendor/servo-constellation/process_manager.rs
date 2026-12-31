@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, Select};
 use ipc_channel::IpcError;
 use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 use log::{debug, warn};
+use rustybrowser_media::sounds::Ending;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::SendError;
 use servo_base::id::ScriptEventLoopId;
@@ -98,13 +99,15 @@ type ProcessReceiver = Receiver<Result<(), SendError>>;
 
 pub(crate) struct ProcessManager {
     pub(crate) starts: Arc<ProcessStarts>,
-    /// Processes for service workers don't have an event loop. The last value is when to end a
-    /// process that has no open pages.
+    /// Processes for service workers don't have an event loop. The next value is when to end a
+    /// process that has no open pages. The last one ends its sounds and decoders when it's dropped,
+    /// also if other processes keep the channels of this one open.
     processes: Vec<(
         PageProcess,
         ProcessReceiver,
         Option<ScriptEventLoopId>,
         Option<Instant>,
+        Option<Ending>,
     )>,
 }
 
@@ -120,18 +123,20 @@ impl ProcessManager {
         &mut self,
         receiver: ProcessReceiver,
         process: PageProcess,
-        event_loop_id: Option<ScriptEventLoopId>,
+        event_loop: Option<(ScriptEventLoopId, Ending)>,
     ) {
+        let (event_loop_id, ending) = event_loop.unzip();
         debug!("Adding a process for {event_loop_id:?}");
         self.processes
-            .push((process, receiver, event_loop_id, None));
+            .push((process, receiver, event_loop_id, None, ending));
     }
 
     /// Ends the process of an event loop. Its channel closes, so it's removed afterwards.
     pub fn kill(&mut self, event_loop_id: ScriptEventLoopId) {
-        for (process, _, id, _) in &mut self.processes {
+        for (process, _, id, _, ending) in &mut self.processes {
             if *id == Some(event_loop_id) {
                 process.kill();
+                *ending = None;
             }
         }
         self.starts.forget_unwanted();
@@ -139,7 +144,7 @@ impl ProcessManager {
 
     /// Another page gets into this process, which may still wait for its start.
     pub(crate) fn add_purpose(&self, event_loop_id: ScriptEventLoopId, purpose: Purpose) {
-        for (process, _, id, _) in &self.processes {
+        for (process, _, id, ..) in &self.processes {
             if *id == Some(event_loop_id) {
                 self.starts.add_purpose(process, purpose);
             }
@@ -149,7 +154,7 @@ impl ProcessManager {
     /// Gives the processes of all other event loops a few seconds to end by themselves. Those that
     /// still wait for their start have nothing to end.
     pub fn keep_only(&mut self, used: &HashSet<ScriptEventLoopId>) {
-        for (process, _, id, end) in &mut self.processes {
+        for (process, _, id, end, _) in &mut self.processes {
             if id.is_some_and(|id| !used.contains(&id)) {
                 let time = if process.is_waiting() {
                     Duration::ZERO
@@ -168,10 +173,11 @@ impl ProcessManager {
     pub fn kill_unused(&mut self) -> (Vec<ScriptEventLoopId>, Option<Instant>) {
         let now = Instant::now();
         let mut killed = vec![];
-        for (process, _, id, end) in &mut self.processes {
+        for (process, _, id, end, ending) in &mut self.processes {
             if end.is_some_and(|end| end <= now) {
                 *end = None;
                 process.kill();
+                *ending = None;
                 killed.extend(*id);
             }
         }
@@ -183,19 +189,19 @@ impl ProcessManager {
     }
 
     pub fn register<'a>(&'a self, select: &mut Select<'a>) {
-        for (_, receiver, _, _) in &self.processes {
+        for (_, receiver, ..) in &self.processes {
             select.recv(receiver);
         }
     }
 
     pub fn receiver_at(&self, index: usize) -> &ProcessReceiver {
-        let (_, receiver, _, _) = &self.processes[index];
+        let (_, receiver, ..) = &self.processes[index];
         receiver
     }
 
     /// Returns the event loop that the process was for.
     pub fn remove(&mut self, index: usize) -> Option<ScriptEventLoopId> {
-        let (mut process, _, event_loop_id, _) = self.processes.swap_remove(index);
+        let (mut process, _, event_loop_id, ..) = self.processes.swap_remove(index);
         debug!("Removing the process for {event_loop_id:?}");
         process.wait();
         event_loop_id
@@ -246,7 +252,8 @@ mod tests {
                 Err(ipc_channel::IpcError::Disconnected)
             };
             let process = processes.starts.add(PURPOSE, Box::new(start));
-            processes.add(crossbeam_channel::never(), process, Some(id));
+            let (_, ending) = rustybrowser_media::sounds::Sounds::new().unwrap();
+            processes.add(crossbeam_channel::never(), process, Some((id, ending)));
         }
         processes.keep_only(&HashSet::new());
         let (killed, next_end) = processes.kill_unused();
@@ -266,7 +273,8 @@ mod tests {
         };
         let page_process = processes.starts.add(PURPOSE, Box::new(start));
         has_started.recv().unwrap();
-        processes.add(crossbeam_channel::never(), page_process, Some(id));
+        let (_, ending) = rustybrowser_media::sounds::Sounds::new().unwrap();
+        processes.add(crossbeam_channel::never(), page_process, Some((id, ending)));
         processes.keep_only(&HashSet::new());
         let (killed, next_end) = processes.kill_unused();
         assert!(killed.is_empty() && next_end.is_some());

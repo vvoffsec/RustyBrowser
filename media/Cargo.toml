@@ -1,0 +1,51 @@
+[package]
+name = "rustybrowser-media"
+description = "Plays video and sound inside the locked-down page processes"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MPL-2.0"
+publish = false
+
+[dependencies]
+cpal = "0.18.2"
+ipc-channel = "0.23"
+log = "0.4"
+malloc_size_of = { package = "servo-malloc-size-of", version = "=0.9.0" }
+opus-pure = "0.2.7"
+# The version on crates.io lacks a file that every ARM computer needs.
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "782dab2135ea64a057c097088a13eb8ed3cc3320" }
+rusty_vp9 = "0.4.0"
+serde = { version = "1", features = ["derive"] }
+servo-base = "=0.9.0"
+servo-media = "=0.9.0"
+servo-media-dummy = "=0.9.0"
+symphonia = { version = "0.6.1", default-features = false, features = ["flac", "mp3", "ogg", "opt-simd", "pcm", "vorbis", "wav"] }
+vp8-decoder = "0.1.3"
+yuv = "0.8.23"
+
+# Other systems have decoders for H.264 and AAC. Most of these get one from Cisco. Servo uses all of
+# them already, except for the last one before Symphonia.
+[target.'cfg(target_os = "linux")'.dependencies]
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+http-body-util = "0.1"
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "tls12", "webpki-tokio"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+libloading = "0.8"
+rustix = { version = "1", features = ["fs"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+tokio = { version = "1", features = ["net", "rt", "time"] }
+bzip2-rs = "0.1.2"
+symphonia = { version = "0.6.1", default-features = false, features = ["aac"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
+
+# The system's own decoders for H.264 and AAC.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = ["AudioConverter", "AudioFormat", "bitflags", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = ["CoreAudioBaseTypes"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFCGTypes", "CFDictionary", "CFNumber", "CFString"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMBase", "CMBlockBuffer", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
+objc2-video-toolbox = { version = "0.3.2", default-features = false, features = ["VTDecompressionProperties", "VTDecompressionSession", "VTErrors", "objc2-core-media", "objc2-core-video"] }

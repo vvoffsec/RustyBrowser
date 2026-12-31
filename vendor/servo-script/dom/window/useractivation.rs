@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::ops::Add;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -17,6 +18,10 @@ use crate::dom::document::{
     Document, LocalAncestorNavigablesIterator, LocalDescendantNavigablesIterator,
 };
 use crate::dom::globalscope::GlobalScope;
+
+/// Whether the person clicked or typed in any page of this process. All of them belong to the same
+/// site, so a page that was opened from another one counts too.
+pub(crate) static SITE_WAS_USED: AtomicBool = AtomicBool::new(false);
 
 /// <https://html.spec.whatwg.org/multipage/#the-useractivation-interface>
 #[dom_struct]
@@ -71,6 +76,7 @@ impl UserActivation {
         for window in windows.iter() {
             // Step 5.1.
             // > Set window's last activation timestamp to the current high resolution time.
+            SITE_WAS_USED.store(true, Ordering::Relaxed);
             window.set_last_activation_timestamp(UserActivationTimestamp::TimeStamp(
                 current_timestamp,
             ));

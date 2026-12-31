@@ -193,9 +193,6 @@ version = "0.40"
 version = "1.8"
 features = ["zeroize_derive"]
 
-[dev-dependencies.criterion]
-version = "0.8"
-
 [build-dependencies.phf_codegen]
 version = "0.14"
 
