@@ -67,8 +67,9 @@ impl<Page> Tab<Page> {
     /// The person does something here.
     pub fn begin_deed(&mut self) {
         self.files = Files::default();
-        // An address that they've typed can still be on its way.
-        if self.cause == Cause::Page {
+        // An address that they've typed can still be on its way. It never arrives if it's a file, or if
+        // they stop it.
+        if self.cause == Cause::Page || !self.is_waiting {
             self.cause = Cause::Person;
         }
     }
@@ -331,5 +332,12 @@ mod tests {
         tab.cause = Cause::Address;
         assert_eq!(tab.take_cause(&url("https://other.test/")), Cause::Person);
         assert_eq!(tab.take_cause(&url("https://bank.test/")), Cause::Page);
+        // A click on the page before doesn't change what is on its way, but does once it's a file.
+        tab.cause = Cause::Address;
+        for (is_waiting, cause) in [(true, Cause::Address), (false, Cause::Person)] {
+            tab.is_waiting = is_waiting;
+            tab.begin_deed();
+            assert_eq!(tab.cause, cause);
+        }
     }
 }

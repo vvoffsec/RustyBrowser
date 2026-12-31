@@ -105,6 +105,30 @@ impl Settings {
         serde_json::from_slice(bytes).unwrap_or_default()
     }
 
+    /// Takes in those from the disk. What the person has changed already stays.
+    pub fn come_after(&mut self, kept: &Self) {
+        fn choose<T: Clone + PartialEq>(now: &mut T, first: T, kept: &T) {
+            if *now == first {
+                *now = kept.clone();
+            }
+        }
+        let first = Self::default();
+        choose(&mut self.colors, first.colors, &kept.colors);
+        choose(&mut self.search, first.search, &kept.search);
+        choose(&mut self.zoom, first.zoom, &kept.zoom);
+        choose(
+            &mut self.brings_tabs_back,
+            first.brings_tabs_back,
+            &kept.brings_tabs_back,
+        );
+        choose(
+            &mut self.keeps_history,
+            first.keeps_history,
+            &kept.keeps_history,
+        );
+        self.with_ads.extend(kept.with_ads.iter().cloned());
+    }
+
     pub fn write(&self) -> Vec<u8> {
         serde_json::to_vec(self).expect("this can always be written")
     }
@@ -129,5 +153,28 @@ mod tests {
         let read = Settings::read(br#"{"zoom": 9, "newer": 1}"#);
         assert_eq!((read.zoom(), read.keeps_history), (0.5, true));
         assert_eq!(Settings::read(b"?"), Settings::default());
+    }
+
+    #[test]
+    fn what_was_kept_comes_before_early_changes() {
+        let kept = Settings {
+            colors: Colors::Dark,
+            search: Search::Brave,
+            keeps_history: false,
+            with_ads: ["a.example".into()].into(),
+            ..Settings::default()
+        };
+        let mut settings = Settings {
+            colors: Colors::Light,
+            with_ads: ["b.example".into()].into(),
+            ..Settings::default()
+        };
+        settings.come_after(&kept);
+        let both = Settings {
+            colors: Colors::Light,
+            with_ads: ["a.example".into(), "b.example".into()].into(),
+            ..kept
+        };
+        assert_eq!(settings, both);
     }
 }

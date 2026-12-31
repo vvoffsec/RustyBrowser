@@ -45,7 +45,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Alt+Left, Alt+Right | Back and forward |
 | Ctrl+Shift+L | Show the vault's window |
 
-The settings have the colors, the size of pages, the search engine, what comes back at the start, whether the history is kept, and the websites that can show ads.
+The settings have the colors, the size of pages, the search engine, what comes back at the start, whether the history is kept, and the websites that can show ads. Words that you give RustyBrowser when it starts, as in `rustybrowser "some words"`, always go to DuckDuckGo.
 
 ## Security defaults
 

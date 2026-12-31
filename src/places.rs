@@ -214,6 +214,12 @@ impl Places {
         }
     }
 
+    /// Forgets the pages of this run. What was forgotten before the file is read stays forgotten.
+    pub fn forget_unwritten(&mut self) {
+        self.all.clear();
+        self.changed.clear();
+    }
+
     /// Forgets all pages where the person was at or after this time. What they did before that on the
     /// same page is gone too.
     pub fn forget_since(&mut self, time: u64) {
@@ -527,6 +533,18 @@ mod tests {
             ["https://four.test/", "https://one.test/"]
         );
         assert!(places.has_less);
+    }
+
+    #[test]
+    fn pages_from_before_the_settings_can_go() {
+        let old = history(&[("https://one.test/", "", 2), ("https://two.test/", "", 1)]);
+        let mut places = history(&[("https://two.test/", "", 0)]);
+        places.remove("https://two.test/");
+        places.visit(&url("https://three.test/"), "", NOW, Cause::Person);
+        places.forget_unwritten();
+        places.load(&[encode(old.all.values())], NOW);
+        assert_eq!(addresses(places.list("")), ["https://one.test/"]);
+        assert!(places.changed.is_empty());
     }
 
     #[test]

@@ -96,15 +96,16 @@ impl Memory {
             }
         };
         self.disk = Disk::Works;
-        self.history.load(&history, now());
-        self.bookmarks.load(&bookmarks, now());
         if let Some(settings) = settings.last() {
             self.kept_settings = Settings::read(settings);
         }
-        // The person can have changed something already.
-        if self.settings == Settings::default() {
-            self.settings = self.kept_settings.clone();
+        self.settings.come_after(&self.kept_settings);
+        if !self.settings.keeps_history {
+            // Only now it's known that these pages shouldn't be kept.
+            self.history.forget_unwritten();
         }
+        self.history.load(&history, now());
+        self.bookmarks.load(&bookmarks, now());
         self.has_news = true;
         if self.has_forgotten {
             self.write_tabs();
