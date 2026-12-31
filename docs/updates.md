@@ -20,6 +20,8 @@ RustyBrowser/
   files/             the browser, the vault and what they need
 ```
 
+On Windows, Microsoft's C++ runtime is in both folders, because not every computer has it. The workflow takes it away from GitHub's machine before it tries the release.
+
 Newer versions go into a folder of the person: `RustyBrowser/Versions` in `%LOCALAPPDATA%`, `~/Library/Application Support` or `~/.local/share`. Each has a folder of its own, such as `0.2.0`, with the contents of `files`.
 
 The start program starts the newest version that works. So does the browser itself if somebody opens it directly, for example because they pinned it to the taskbar. No file of a running browser is ever changed, so a power cut or a full disk in the middle of an update does no harm: the file `complete` comes last, and nothing is started without it.

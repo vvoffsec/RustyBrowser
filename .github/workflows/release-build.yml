@@ -54,17 +54,26 @@ jobs:
           echo "hash=$(openssl dgst -sha256 -r "$archive" | cut -d" " -f1)  $archive" >> "$GITHUB_OUTPUT"
 
       # The other tests use a build for developers.
+      # With it, nobody would notice if the release lacks something, or if pages can't read it.
+      - name: Take away Microsoft's C++ runtime
+        if: runner.os == 'Windows'
+        run: |
+          cd /c/Windows/System32
+          for file in msvcp140 vcruntime140 vcruntime140_1; do mv $file.dll $file.away; done
+
+      # The other tests use a build for developers.
       - name: See if it stays open
         run: |
           mkdir try
           tar -xzf "$ARCHIVE" -C try
           start=$(find try -type f \( -name RustyBrowser -o -name RustyBrowser.exe \))
-          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} "$start" about:blank &
+          ${{ runner.os == 'Linux' && 'xvfb-run -a' || '' }} "$start" data:text/html,test &
           sleep 20
-          # The start program has made way for the browser, which has started the vault.
-          for program in "rustybrowser about:blank" rustybrowser-vault; do
-            ${{ runner.os == 'Windows' && 'tasklist | grep "^${program% *}.exe"' || 'pgrep -fl "files/$program"' }}
-          done
+          # The start program has made way for the browser, which has started the vault and a process for
+          # the page.
+          ${{ runner.os == 'Windows' && 'tasklist | grep "^rustybrowser"' || 'ps -Aww -o args | grep "files/[r]ustybrowser"' }} | tee programs
+          grep rustybrowser-vault programs
+          [ "$(grep -vc rustybrowser-vault programs)" -ge 2 ]
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

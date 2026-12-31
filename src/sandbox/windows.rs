@@ -18,17 +18,27 @@ use std::io;
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::path::Path;
 use std::ptr::{from_mut, from_ref, null, null_mut};
 
 use ipc_channel::broker::{self, Connection};
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{
+    ERROR_SUCCESS, HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation,
+};
+use windows_sys::Win32::Security::Authorization::{
+    EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW, SE_FILE_OBJECT, SetEntriesInAclW,
+    SetNamedSecurityInfoW, TRUSTEE_IS_SID, TRUSTEE_W,
+};
 use windows_sys::Win32::Security::Isolation::DeriveAppContainerSidFromAppContainerName;
 use windows_sys::Win32::Security::{
-    FreeSid, GetTokenInformation, PSID, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT,
-    TOKEN_ADJUST_SESSIONID, TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY,
-    TokenIsAppContainer,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, FreeSid, GetTokenInformation, NO_INHERITANCE,
+    PSID, SECURITY_MAX_SID_SIZE, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT, TOKEN_ADJUST_SESSIONID,
+    TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_QUERY, TokenIsAppContainer,
+    WinBuiltinAnyPackageSid,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType};
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+};
 use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOBOBJECT_BASIC_LIMIT_INFORMATION,
@@ -88,10 +98,89 @@ pub fn load_only_trusted_libraries() -> io::Result<()> {
 
 /// Called in the browser process at startup, before it creates any channel.
 pub fn check() -> Result<(), Box<dyn Error>> {
+    share_runtime();
     let name = broker::start()?;
     // SAFETY: on Windows, changing the environment is safe while other threads run.
     unsafe { std::env::set_var(BROKER, name) };
     Ok(())
+}
+
+/// Microsoft's C++ runtime, which a release has beside the program. Windows takes it from there if the
+/// computer doesn't have it.
+const RUNTIME: [&str; 3] = ["msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"];
+
+/// Sandboxed processes can't read the person's files, so they need a permission for the runtime. Without
+/// it, they wouldn't even start. This may fail in a folder that needs an administrator, such as
+/// `Program Files`, but sandboxed processes can read those anyway.
+fn share_runtime() {
+    let Ok(program) = std::env::current_exe() else {
+        return;
+    };
+    for file in RUNTIME.map(|name| program.with_file_name(name)) {
+        if file.exists()
+            && let Err(error) = let_sandboxes_read(&file)
+        {
+            let file = file.display();
+            crate::app::log(&format!("Pages may not be able to use {file}: {error}"));
+        }
+    }
+}
+
+fn let_sandboxes_read(file: &Path) -> io::Result<()> {
+    let done = |code| match code {
+        ERROR_SUCCESS => Ok(()),
+        code => Err(io::Error::from_raw_os_error(code as i32)),
+    };
+    let file = wide(file.into());
+    let mut everyone = [0u32; SECURITY_MAX_SID_SIZE as usize / 4];
+    let mut size = SECURITY_MAX_SID_SIZE;
+    let (mut old, mut new, mut descriptor) = (null_mut(), null_mut(), null_mut());
+    // SAFETY: the name ends with a zero, and the pointers are null where that is allowed, or to values
+    // that outlive the calls. `old` is a part of `descriptor`, which is only freed at the end, as is
+    // `new`. Freeing null does nothing.
+    unsafe {
+        succeeded(CreateWellKnownSid(
+            WinBuiltinAnyPackageSid,
+            null_mut(),
+            everyone.as_mut_ptr().cast(),
+            &mut size,
+        ))?;
+        let access = EXPLICIT_ACCESS_W {
+            grfAccessPermissions: FILE_GENERIC_READ | FILE_GENERIC_EXECUTE,
+            grfAccessMode: GRANT_ACCESS,
+            grfInheritance: NO_INHERITANCE,
+            Trustee: TRUSTEE_W {
+                TrusteeForm: TRUSTEE_IS_SID,
+                ptstrName: everyone.as_mut_ptr().cast(),
+                ..Default::default()
+            },
+        };
+        let result = done(GetNamedSecurityInfoW(
+            file.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            &mut old,
+            null_mut(),
+            &mut descriptor,
+        ))
+        .and_then(|()| done(SetEntriesInAclW(1, &access, old, &mut new)))
+        .and_then(|()| {
+            done(SetNamedSecurityInfoW(
+                file.as_ptr(),
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION,
+                null_mut(),
+                null_mut(),
+                new,
+                null(),
+            ))
+        });
+        LocalFree(new.cast());
+        LocalFree(descriptor);
+        result
+    }
 }
 
 /// Called in a content process before anything else. The token names the channel to the browser.

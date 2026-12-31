@@ -61,6 +61,7 @@ The code is in `src/sandbox/windows.rs`. Windows can only put a process in a rea
 - runs in an AppContainer without capabilities, so it can't use the network or open personal files, other processes or other programs' pipes. Each process gets an AppContainer of its own, so they can't reach each other either. The AppContainer exists only while the process runs, and leaves nothing behind in Windows.
 - gets a nearly empty environment, and only the handles it needs.
 - can't start other processes.
+- can read Microsoft's C++ runtime beside the program, which a release has there. The browser gives that permission when it starts. Windows only takes the runtime from there if the computer doesn't have it.
 - has the Windows mitigations turned on that Servo can work with. JavaScript needs to create code while it runs, so that one stays allowed.
 
 The browser process can only end the launcher directly, which has ended by then. So the broker, described below, also keeps a handle to each sandboxed process with the right to end it.

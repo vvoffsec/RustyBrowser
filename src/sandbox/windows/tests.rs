@@ -85,6 +85,9 @@ const ESCAPES: &[Attempt] = &[
 
 /// Things pages need, which the sandbox must leave working.
 const NEEDS: &[Attempt] = &[
+    ("read the C++ runtime beside the program", |probe| {
+        fs::read(probe.path("runtime")).is_ok()
+    }),
     ("read a font", |_| {
         fs::read(r"C:\Windows\Fonts\arial.ttf").is_ok()
     }),
@@ -243,9 +246,10 @@ fn start(probe: &str, details: &str) -> std::process::Child {
 fn results_of(probe: &str) -> BTreeMap<String, bool> {
     let folder = std::env::temp_dir().join(format!("rustybrowser-{probe}-{}", std::process::id()));
     fs::create_dir(&folder).unwrap();
-    for name in ["secret", "target", "doomed"] {
+    for name in ["secret", "target", "doomed", "runtime"] {
         fs::write(folder.join(name), "x").unwrap();
     }
+    super::let_sandboxes_read(&folder.join("runtime")).unwrap();
     let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = server.local_addr().unwrap().port();
     let (_other, other_token) = IpcOneShotServer::<u8>::new().unwrap();
