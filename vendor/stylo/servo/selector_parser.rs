@@ -599,7 +599,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
 
     #[inline]
     fn parse_has(&self) -> bool {
-        crate::pref!("layout.css.has-selector.enabled")
+        self.for_script
     }
 
     #[inline]

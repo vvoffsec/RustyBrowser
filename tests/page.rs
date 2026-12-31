@@ -5648,6 +5648,33 @@ fn all_animations_of_an_element_go_on() {
     assert_eq!(said, ["0-1"]);
 }
 
+/// Style sheets can't use it yet, so they mustn't be told that they can.
+#[test]
+#[ignore = "opens a browser window"]
+fn scripts_find_elements_with_has() {
+    let said = say_in_order(
+        "has",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<p>text</p><i><u></u></i><i></i>
+            <script>SAY
+            addEventListener("unhandledrejection", () => say("end"));
+            onload = async () => {
+                const find = selector => document.querySelectorAll(selector).length;
+                const inner = document.querySelector("u");
+                await say(`${find("i:has(u)")}-${find("i:has(> b)")}-${find("p:has(+ i)")}`);
+                await say(`${inner.closest(":has(> u)").tagName}-${inner.matches(":has(*)")}`);
+                await say(`${CSS.supports("selector(:has(u))")}`);
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    let expected = ["1-0-1", "I-false", "false"];
+    assert_eq!(said, expected);
+}
+
 /// What comes after a script loads while the page waits for it, and still runs in order.
 #[test]
 #[ignore = "opens a browser window"]

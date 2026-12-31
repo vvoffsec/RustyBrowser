@@ -1123,6 +1123,7 @@ impl<'a, 'i> QualifiedRuleParser<'i> for NestedRuleParser<'a, 'i> {
             namespaces: &self.context.namespaces,
             url_data: self.context.url_data,
             for_supports_rule: false,
+            for_script: false,
         };
         SelectorList::parse(&selector_parser, input, self.parse_relative())
     }

@@ -2197,6 +2197,7 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                             namespaces: &Default::default(),
                             url_data: &UrlExtraData(self.Document().url().get_arc()),
                             for_supports_rule: false,
+                            for_script: false,
                         }
                         .parse_pseudo_element(pseudo_name)
                         .ok()

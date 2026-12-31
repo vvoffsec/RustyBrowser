@@ -133,6 +133,7 @@ fn parse_scope(
                 namespaces: &context.namespaces,
                 url_data: context.url_data,
                 for_supports_rule: false,
+                for_script: false,
             };
             let parse_relative = if for_end {
                 ParseRelative::ForScope

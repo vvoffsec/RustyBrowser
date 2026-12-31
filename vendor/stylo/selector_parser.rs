@@ -50,6 +50,9 @@ pub struct SelectorParser<'a> {
     pub url_data: &'a UrlExtraData,
     /// Whether we're parsing selectors for `@supports`
     pub for_supports_rule: bool,
+    /// Whether a script looks for elements. Only then is `:has()` allowed: in a style sheet, Servo
+    /// wouldn't update the elements when what they have changes.
+    pub for_script: bool,
 }
 
 impl<'a> SelectorParser<'a> {
@@ -67,6 +70,7 @@ impl<'a> SelectorParser<'a> {
             namespaces: &namespaces,
             url_data,
             for_supports_rule: false,
+            for_script: true,
         };
         SelectorList::parse(&parser, &mut CssParser::new(input), ParseRelative::No)
     }

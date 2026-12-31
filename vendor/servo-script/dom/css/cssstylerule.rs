@@ -167,6 +167,7 @@ impl CSSStyleRuleMethods<crate::DomTypeHolder> for CSSStyleRule {
                 namespaces: &contents.namespaces,
                 url_data: &contents.url_data,
                 for_supports_rule: false,
+                for_script: false,
             };
             let mut css_parser = CssParser::new(&value);
 
