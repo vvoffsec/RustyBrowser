@@ -1,39 +1,70 @@
 //! The key is in a file that Windows encrypts for the person's account (DPAPI). It's of no use on
 //! another computer or to another account.
 
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::Path;
-use std::{fs, io, ptr, slice};
+use std::{io, ptr, slice};
 
-use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::Foundation::{
+    ERROR_INVALID_DATA, ERROR_INVALID_PARAMETER, LocalFree, NTE_BAD_KEY_STATE,
+};
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
 use zeroize::{Zeroize, Zeroizing};
 
-use super::{Key, new_key};
+use super::{KEY_LENGTH, Key, new_key, old};
 
 pub fn key(folder: &Path) -> Result<Key, String> {
     let path = folder.join("key");
     match fs::read(&path) {
-        Ok(sealed) => {
-            let key = dpapi(&sealed, false)?;
-            let key = key.as_slice().try_into().map(Zeroizing::new);
-            key.map_err(|_| "the key is damaged".into())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let key = new_key()?;
-            let sealed = dpapi(&*key, true)?;
-            let new = folder.join("key.new");
-            fs::write(&new, &*sealed)
-                .and_then(|()| fs::rename(&new, &path))
-                .map_err(|error| error.to_string())?;
-            Ok(key)
-        }
+        Ok(sealed) => match dpapi(&sealed, false) {
+            Ok(key) if key.len() == KEY_LENGTH => {
+                let key = key.as_slice().try_into().map(Zeroizing::new);
+                key.map_err(|_| "the key is damaged".into())
+            }
+            Err(error) if !is_lost(&error) => Err(error.to_string()),
+            // Nothing opens it any more, and nothing could be kept without a new one.
+            _ => {
+                let free = old(&path).find(|path| !path.exists());
+                let free = free.ok_or("too many old keys are there")?;
+                fs::rename(&path, free).map_err(|error| error.to_string())?;
+                make(folder, &path)
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => make(folder, &path),
         Err(error) => Err(error.to_string()),
     }
 }
 
-fn dpapi(data: &[u8], seals: bool) -> Result<Zeroizing<Vec<u8>>, String> {
+fn make(folder: &Path, path: &Path) -> Result<Key, String> {
+    let key = new_key()?;
+    let new = folder.join("key.new");
+    let write = || {
+        let mut file = File::create(&new)?;
+        file.write_all(&dpapi(&*key, true)?)?;
+        // Otherwise, the file could be empty after a power cut.
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&new, path)
+    };
+    write().map_err(|error| error.to_string())?;
+    Ok(key)
+}
+
+/// Whether the key itself is damaged, or belongs to a password that somebody else has reset. Other
+/// errors can go away.
+fn is_lost(error: &io::Error) -> bool {
+    let lost = [
+        ERROR_INVALID_DATA as i32,
+        ERROR_INVALID_PARAMETER as i32,
+        NTE_BAD_KEY_STATE,
+    ];
+    error.raw_os_error().is_some_and(|it| lost.contains(&it))
+}
+
+fn dpapi(data: &[u8], seals: bool) -> io::Result<Zeroizing<Vec<u8>>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: data.len() as u32,
         // Windows only reads it.
@@ -55,7 +86,7 @@ fn dpapi(data: &[u8], seals: bool) -> Result<Zeroizing<Vec<u8>>, String> {
         }
     };
     if is_done == 0 {
-        return Err(io::Error::last_os_error().to_string());
+        return Err(io::Error::last_os_error());
     }
     // SAFETY: Windows made this much, and nobody else has it. It's wiped before it goes back.
     unsafe {

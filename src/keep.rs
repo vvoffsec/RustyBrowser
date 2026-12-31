@@ -153,8 +153,10 @@ fn carry_out(folder: &Path, orders: Receiver<Order>, tell: impl FnOnce(Result<Fo
                 }
                 Ok(())
             }
-            (Order::Add(name, piece), Some(files)) => files[name as usize].add(&piece),
-            (Order::Replace(name, all), Some(files)) => files[name as usize].replace(&all),
+            (Order::Add(name, piece), Some(files)) => again(|| files[name as usize].add(&piece)),
+            (Order::Replace(name, all), Some(files)) => {
+                again(|| files[name as usize].replace(&all))
+            }
             (Order::Add(..) | Order::Replace(..), None) => Ok(()),
             (Order::Forget, files) => {
                 // One that can't be deleted doesn't keep the other.
@@ -162,16 +164,28 @@ fn carry_out(folder: &Path, orders: Receiver<Order>, tell: impl FnOnce(Result<Fo
                     if let Some(files) = files {
                         (files[name as usize].count, files[name as usize].length) = (0, 0);
                     }
-                    delete(&folder.join(NAMES[name as usize]))
+                    again(|| delete(&folder.join(NAMES[name as usize])))
                 });
                 deleted.into_iter().collect()
             }
             (Order::End, _) => break,
         };
         if let Err(error) = result {
-            eprintln!("Couldn't write what the browser keeps: {error}");
+            crate::app::log(&format!("Couldn't write what the browser keeps: {error}"));
         }
     }
+}
+
+/// Does it once more after an error, because other programs, such as those that look for viruses, can
+/// hold a file for a moment.
+fn again(mut write: impl FnMut() -> io::Result<()>) -> io::Result<()> {
+    for pause in [50, 200, 500] {
+        if write().is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(pause));
+    }
+    write()
 }
 
 fn open(folder: &Path, key: &Key) -> Result<([Kept; NAMES.len()], Found), String> {
@@ -533,6 +547,18 @@ mod tests {
         let key = system::key(folder.path()).unwrap();
         assert_ne!(*key, [0; KEY_LENGTH]);
         assert_eq!(system::key(folder.path()).unwrap(), key);
+        // A key that is damaged makes room for another one.
+        #[cfg(windows)]
+        {
+            let path = folder.path().join("key");
+            for damaged in [vec![], vec![0; 200]] {
+                fs::write(&path, damaged).unwrap();
+                let new = system::key(folder.path()).unwrap();
+                assert_ne!(new, key);
+                assert_eq!(system::key(folder.path()).unwrap(), new);
+            }
+            assert!(path.with_extension("old2").exists());
+        }
         // Without a keychain, it says so and asks nothing.
         #[cfg(target_os = "macos")]
         {
