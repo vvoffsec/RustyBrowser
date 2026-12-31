@@ -1485,7 +1485,7 @@ impl Browser {
     /// Without this, nobody would know why the pages do nothing. The vault's window can be behind this
     /// one, and some systems don't let it come to the front.
     fn say_vault_asks(&self) {
-        if !self.waits_for_vault() {
+        if !self.waits_for_vault() && !self.all.vault.is_asking() {
             let text = "Another window says something about a passkey. Close that first.";
             return self.tell(text.into(), LONG);
         }
