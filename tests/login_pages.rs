@@ -157,13 +157,16 @@ impl Browser {
         let context = SoftwareRenderingContext::new(PhysicalSize::new(600, 400)).unwrap();
         let (sender, said) = channel();
         logins::listen(move |tab| {
-            let heard = if let Some(sent) = logins::take_sent(tab) {
+            let all = logins::take_sent(tab);
+            if all.is_empty() {
+                let heard = logins::field_in(tab).map_or(Said::Gone, Said::Field);
+                let _ = sender.send((tab, heard));
+            }
+            for sent in all {
                 let login = &sent.login;
-                Said::Sent(sent.origins, login.username.clone(), login.password.clone())
-            } else {
-                logins::field_in(tab).map_or(Said::Gone, Said::Field)
-            };
-            let _ = sender.send((tab, heard));
+                let (username, password) = (login.username.clone(), login.password.clone());
+                let _ = sender.send((tab, Said::Sent(sent.origins, username, password)));
+            }
         });
         let servo = ServoBuilder::default()
             .opts(Opts {

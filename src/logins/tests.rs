@@ -340,7 +340,10 @@ fn a_name_from_the_page_before_belongs_to_the_password() {
         send(&mut stage, "other", "secret").as_deref(),
         Some("other")
     );
+    // It may be somebody else who only types the password then.
+    assert_eq!(send(&mut stage, "", "secret").as_deref(), Some(""));
     // Only the last name counts.
+    assert_eq!(send(&mut stage, "me", ""), None);
     assert_eq!(send(&mut stage, "you", ""), None);
     assert_eq!(send(&mut stage, "", "secret").as_deref(), Some("you"));
 

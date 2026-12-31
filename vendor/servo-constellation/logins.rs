@@ -18,6 +18,10 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::{Login, LoginPlaces, LoginToFill};
 
+/// So many are kept in a tab until the window takes them, and it does that at once. A page may send a
+/// login and then a user name alone, and one must not take the place of the other.
+const MOST_SENT: usize = 8;
+
 /// The vault doesn't save anything longer.
 const LONGEST: usize = 4096;
 
@@ -43,7 +47,8 @@ pub struct Sent {
 #[derive(Default)]
 struct Tab {
     field: Option<(Field, GenericCallback<LoginToFill>)>,
-    sent: Option<Sent>,
+    /// The oldest first.
+    sent: Vec<Sent>,
 }
 
 static TABS: Mutex<BTreeMap<WebViewId, Tab>> = Mutex::new(BTreeMap::new());
@@ -75,9 +80,12 @@ pub fn field_in(tab: WebViewId) -> Option<Field> {
     Some(field.clone())
 }
 
-/// The last login that was sent in this tab, if nobody has taken it yet.
-pub fn take_sent(tab: WebViewId) -> Option<Sent> {
-    tabs().get_mut(&tab)?.sent.take()
+/// What was sent in this tab since the last call, the oldest first.
+pub fn take_sent(tab: WebViewId) -> Vec<Sent> {
+    let mut tabs = tabs();
+    tabs.get_mut(&tab)
+        .map(|tab| std::mem::take(&mut tab.sent))
+        .unwrap_or_default()
 }
 
 /// Gives a login to the page with this field, and to no other. It goes to the field that had the focus
@@ -107,7 +115,13 @@ pub(crate) fn show(tab: WebViewId, field: Field, fill: GenericCallback<LoginToFi
 }
 
 pub(crate) fn sent(tab: WebViewId, sent: Sent) {
-    tabs().entry(tab).or_default().sent = Some(sent);
+    let mut tabs = tabs();
+    let all = &mut tabs.entry(tab).or_default().sent;
+    if all.len() == MOST_SENT {
+        all.remove(0);
+    }
+    all.push(sent);
+    drop(tabs);
     tell(tab);
 }
 
@@ -124,4 +138,38 @@ pub(crate) fn forget_page(page: PipelineId) {
 
 pub(crate) fn forget_tab(tab: WebViewId) {
     tabs().remove(&tab);
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::id::TEST_WEBVIEW_ID;
+
+    use super::*;
+
+    #[test]
+    fn what_a_page_sends_at_once_stays_in_order() {
+        let send = |username: &str, password: &str| {
+            let login = Login {
+                username: username.into(),
+                password: password.into(),
+            };
+            let origins = vec![];
+            sent(TEST_WEBVIEW_ID, Sent { origins, login });
+        };
+        let take = || {
+            let all = take_sent(TEST_WEBVIEW_ID).into_iter();
+            all.map(|it| it.login.username.clone()).collect::<Vec<_>>()
+        };
+        send("me", "secret");
+        send("you", "");
+        assert_eq!(take(), ["me", "you"]);
+        assert!(take().is_empty());
+
+        for number in 0..=MOST_SENT {
+            send(&number.to_string(), "");
+        }
+        let all = take();
+        assert_eq!(all.len(), MOST_SENT);
+        assert_eq!(all[0], "1");
+    }
 }

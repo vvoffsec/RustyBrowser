@@ -30,6 +30,8 @@ mod gate;
 mod given_loads;
 #[path = "../vendor/servo-constellation-traits/icon.rs"]
 mod icon;
+#[path = "../vendor/servo-constellation/logins.rs"]
+mod logins;
 #[path = "../vendor/servo-constellation/page_answers.rs"]
 mod page_answers;
 #[path = "../vendor/servo-constellation/page_loads.rs"]

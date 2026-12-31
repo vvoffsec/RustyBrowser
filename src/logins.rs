@@ -146,7 +146,7 @@ impl Logins<Field> {
         let has_news = self.has_news.swap(false, Ordering::Relaxed);
         if has_news {
             for tab in tabs {
-                if let Some(sent) = logins::take_sent(tab) {
+                for sent in logins::take_sent(tab) {
                     self.sent(tab, sent, Instant::now());
                 }
             }
@@ -397,7 +397,10 @@ impl<Field> Logins<Field> {
         let has_no_name = sent.login.username.is_empty();
         // Another page of the website may be less careful with what it sends, above all without https.
         let belongs = |name: &&Name| name.sent.origins == sent.origins && now < name.end;
-        if has_no_name && let Some(name) = tab.name.as_ref().filter(belongs) {
+        if !has_no_name {
+            // The person may be somebody else by now.
+            tab.name = None;
+        } else if let Some(name) = tab.name.as_ref().filter(belongs) {
             sent.login.username.clone_from(&name.sent.login.username);
         }
 
