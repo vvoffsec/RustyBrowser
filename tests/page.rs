@@ -3698,7 +3698,11 @@ fn say_and_look<T>(
     }
     let temporary = temporary_folder(name);
     let address = format!("http://localhost:{own}{}", pages[0].0);
-    let browser = Browser::open(&address, &temporary);
+    let mut command = Browser::command(&address, &temporary);
+    if pages.iter().any(|page| page.0.starts_with("/v5/")) {
+        command.env("TEST_SAFE_BROWSING", format!("http://127.0.0.1:{other}"));
+    }
+    let browser = Browser::start(&mut command);
     let mut said = Vec::new();
     // Some pages never stop.
     let end = Instant::now() + Duration::from_secs(180);
@@ -8490,6 +8494,70 @@ fn a_question_goes_away_with_the_website_that_asked() {
             assert!(Instant::now() < end, "the question is still there");
             std::thread::sleep(Duration::from_millis(20));
         }
+    });
+}
+
+/// The answers under `/v5/` are the ones that Google gives if `127.0.0.1/bad/` is dangerous.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn dangerous_websites_only_open_after_a_warning() {
+    const WHITE: [u8; 3] = [255; 3];
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<body style="background: red"><script>SAY
+            onclick = () => location = "FAR/bad/page";
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/bad/page",
+            "Content-Type: text/html",
+            r#"<body style="background: lime"><script>SAY say("opened");</script>"#,
+        ),
+        (
+            "/v5/hashLists:batchGet",
+            "Content-Type: application/json",
+            r#"{ "hashLists": [{
+                "name": "se-4b", "version": "MQ==", "minimumWaitDuration": "1800s",
+                "additionsFourBytes": { "firstValue": 2949744339 },
+                "sha256Checksum": "3cBHhm24Lmc2v1Ne4FR/4l0TBuiB4CIAxQN9OII7cQ4="
+            }] }"#,
+        ),
+        (
+            "/v5/hashes:search",
+            "Content-Type: application/json",
+            r#"{ "cacheDuration": "300s", "fullHashes": [{
+                "fullHash": "r9GG017s/osyYzD8iJ+n4qVI+9p/n+/ZuCgQY382JFU=",
+                "fullHashDetails": [{ "threatType": "SOCIAL_ENGINEERING" }]
+            }] }"#,
+        ),
+    ];
+    say_and_look("dangers", pages, |browser| {
+        // Below the warning, and in it.
+        let wait_for = |page: [u8; 3], is_asked: bool| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while color_at(browser, 400, 500) != page
+                || (color_at(browser, 548, 270) != page) != is_asked
+            {
+                assert!(Instant::now() < end, "{page:?} and {is_asked} never came");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // What the person does right after a question opened isn't meant for it.
+            std::thread::sleep(Duration::from_millis(700));
+        };
+        wait_for_files(&browser.2.join("RustyBrowser/Dangers"), &["se-4b"]);
+        wait_for(RED, false);
+        click(browser, 400, 500);
+        wait_for(WHITE, true);
+        // Escape leads back.
+        type_keys(browser, &[9]);
+        wait_for(RED, false);
+        click(browser, 400, 500);
+        wait_for(WHITE, true);
+        click(browser, 548, 270);
+        wait_for(LIME, false);
     });
 }
 

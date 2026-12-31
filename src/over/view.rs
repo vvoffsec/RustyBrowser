@@ -14,6 +14,7 @@ use super::calendar::Calendar;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
 use crate::bar::{GROUP_COLORS, Order, group_color};
+use crate::dangers;
 use crate::folders;
 use crate::settings::{Colors, Search, Settings, ZOOMS};
 use crate::shown_text;
@@ -240,6 +241,8 @@ pub struct Question {
     pub is_last: Option<bool>,
     /// A yes can do harm, so the Enter key alone isn't one.
     pub is_risky: bool,
+    /// Where there is more about it, each with its address.
+    pub links: Vec<(&'static str, &'static str)>,
 }
 
 pub struct Field {
@@ -529,6 +532,11 @@ impl Question {
         }
         if let Some(warning) = &self.warning {
             look::note(ui, look::Tone::Warning, warning);
+        }
+        for (name, address) in &self.links {
+            if look::link(ui, name).clicked() {
+                answer = Some(Answer::Do(Order::Open((*address).into())));
+            }
         }
         let is_entered = ui.input(|input| {
             let is_enter = |event: &Event| {
@@ -947,6 +955,18 @@ impl Choices {
                 now.with_ads.remove(&site);
             }
             look::divide(ui);
+
+            if dangers::is_there() {
+                look::checkbox(ui, &mut now.warns, "Warn about dangerous websites");
+                look::small(
+                    ui,
+                    "The browser compares addresses with lists from Google on this computer. Only \
+                     when one seems to match, Google gets a short piece of a code for it, and never \
+                     the address itself. Google doesn't know every dangerous website, and can be \
+                     wrong about others.",
+                );
+                look::divide(ui);
+            }
 
             let permissions = now.permissions();
             if !permissions.is_empty() {

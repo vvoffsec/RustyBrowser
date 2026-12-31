@@ -9,6 +9,8 @@
 //! Some players get a list of the ads to show together with the video. The browser names the fields
 //! of these lists, and the answer arrives with other names, so the player finds no ads.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::OnceLock;
 
 use bytes::{Bytes, BytesMut};
@@ -39,7 +41,14 @@ pub struct Style {
     pub needs_names: bool,
 }
 
+/// Comes later, because a server has to be asked.
+pub type Later = Pin<Box<dyn Future<Output = bool> + Send>>;
+
 pub trait Blocker: Send + Sync {
+    /// Whether the person has to be warned about a page before a tab shows it. Nothing if that's
+    /// already clear.
+    fn is_dangerous(&self, tab: WebViewId, page: &Url) -> Option<Later>;
+
     /// Has to be quick, because it holds up a thread of the network code.
     fn blocks(&self, load: &Load) -> bool;
 
@@ -66,6 +75,19 @@ pub fn style(top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> S
 
 pub(crate) fn blocks(request: &Request) -> bool {
     ask(request, |blocker, load| blocker.blocks(load)).unwrap_or(false)
+}
+
+/// Only for the pages of tabs, not for what is in them.
+pub(crate) async fn is_dangerous(request: &Request) -> bool {
+    let answer = BLOCKER
+        .get()
+        .zip(request.target_webview_id)
+        .filter(|_| request.destination == Destination::Document)
+        .and_then(|(blocker, tab)| blocker.is_dangerous(tab, request.current_url().as_url()));
+    match answer {
+        Some(answer) => answer.await,
+        None => false,
+    }
 }
 
 /// Nothing if the browser has no say in this request.

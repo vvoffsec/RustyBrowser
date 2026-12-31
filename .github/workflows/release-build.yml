@@ -7,6 +7,10 @@ on:
       runner:
         type: string
         required: true
+    secrets:
+      SAFE_BROWSING_KEY:
+        description: Google's key for the lists of dangerous websites. Everybody can find it in the program
+        required: false
     outputs:
       hash:
         description: The SHA-256 and the name of the archive
@@ -53,6 +57,8 @@ jobs:
       - name: Build
         env:
           GH_TOKEN: ${{ github.token }}
+          # Without it, the browser warns about nothing. See `docs/dangers.md`.
+          SAFE_BROWSING_KEY: ${{ secrets.SAFE_BROWSING_KEY }}
         run: |
           cargo build --release --locked --bins
           cargo build --release --locked --manifest-path vault/Cargo.toml --target-dir target --bin rustybrowser-vault

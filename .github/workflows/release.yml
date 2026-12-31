@@ -18,15 +18,19 @@ jobs:
   windows:
     uses: ./.github/workflows/release-build.yml
     with: { runner: windows-2022 }
+    secrets: { SAFE_BROWSING_KEY: "${{ secrets.SAFE_BROWSING_KEY }}" }
   linux:
     uses: ./.github/workflows/release-build.yml
     with: { runner: ubuntu-24.04 }
+    secrets: { SAFE_BROWSING_KEY: "${{ secrets.SAFE_BROWSING_KEY }}" }
   mac:
     uses: ./.github/workflows/release-build.yml
     with: { runner: macos-15 }
+    secrets: { SAFE_BROWSING_KEY: "${{ secrets.SAFE_BROWSING_KEY }}" }
   intel-mac:
     uses: ./.github/workflows/release-build.yml
     with: { runner: macos-15-intel }
+    secrets: { SAFE_BROWSING_KEY: "${{ secrets.SAFE_BROWSING_KEY }}" }
 
   # A build runs the code of many strangers, and can replace the files of other builds. So this takes
   # only the four archives, and compares each with the hash that its own build gave. It also makes sure

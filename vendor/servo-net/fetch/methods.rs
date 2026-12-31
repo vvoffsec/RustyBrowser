@@ -582,6 +582,12 @@ pub async fn main_fetch(
         });
     }
 
+    if response.is_none() && blocker::is_dangerous(request).await {
+        response = Some(Response::network_error(NetworkError::ResourceLoadError(
+            "It may be dangerous".into(),
+        )));
+    }
+
     // Step 8: If request’s referrer policy is the empty string, then set request’s referrer policy
     // to request’s policy container’s referrer policy.
     if request.referrer_policy == ReferrerPolicy::EmptyString {

@@ -1870,7 +1870,7 @@ mod tests {
     use embedder_traits::{FilePickerRequest, GenericEmbedderProxy, SelectedFile};
     use http::HeaderValue;
     use http::header::SET_COOKIE;
-    use net::blocker::Blocker;
+    use net::blocker::{Blocker, Later};
     use net::filemanager_thread::FileManager;
     use net_traits::blob_url_store::{BlobBuf, BlobResolver};
     use net_traits::http_status::HttpStatus;
@@ -2139,6 +2139,10 @@ mod tests {
 
         fn hidden_fields(&self, _: &blocker::Load) -> &'static [&'static str] {
             &[]
+        }
+
+        fn is_dangerous(&self, _: WebViewId, _: &Url) -> Option<Later> {
+            None
         }
 
         fn style(&self, top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> Style {

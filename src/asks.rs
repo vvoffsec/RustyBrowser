@@ -15,6 +15,7 @@ use servo_constellation_traits::Permission;
 use url::Url;
 
 use crate::bar::Order;
+use crate::dangers::{Danger, Kind};
 use crate::downloads::{self, Download, Keep};
 use crate::folders;
 use crate::logins;
@@ -58,6 +59,8 @@ enum From {
     File(u64, Keep),
     Files,
     Permission(Asked),
+    /// The host of a page that didn't open.
+    Danger(String),
     Places,
     Bookmark,
     Name,
@@ -95,6 +98,9 @@ pub enum Then {
     Print,
     /// The person has decided what a website may do.
     Permit(Asked, bool),
+    /// The person wants to see a website although it may be dangerous.
+    OpenAnyway(String),
+    Leave,
     Close {
         updates: bool,
     },
@@ -376,6 +382,52 @@ impl Ask {
         let what = What::Question(question);
         let asker = asked.asker.clone();
         Self::own(number, Some(page), what, From::Permission(asked)).by(asker)
+    }
+
+    /// Google asks for these words not to sound as if it was sure.
+    pub fn danger(number: u64, page: WebView, danger: Danger) -> Self {
+        let text = match danger.kind {
+            Kind::Phishing => {
+                "Google suspects that this website pretends to be another one, to get your \
+                 passwords, your money or other personal data."
+            }
+            Kind::Malware => {
+                "Google suspects that this website puts harmful programs on computers."
+            }
+            Kind::UnwantedPrograms => {
+                "Google suspects that this website offers programs that change your computer in \
+                 ways you may not want."
+            }
+        };
+        let more = match danger.kind {
+            Kind::Phishing => {
+                "https://developers.google.com/search/docs/monitor-debug/security/social-engineering"
+            }
+            Kind::Malware | Kind::UnwantedPrograms => {
+                "https://developers.google.com/search/docs/monitor-debug/security/malware"
+            }
+        };
+        let question = Question {
+            title: format!("{} may be dangerous", shown_text::clean(&danger.host, 60)),
+            text: text.into(),
+            links: vec![
+                ("What this means", more),
+                (
+                    "Advisory provided by Google",
+                    "https://developers.google.com/safe-browsing/v4/advisory",
+                ),
+            ],
+            yes: "Open anyway",
+            no: Some("Go back"),
+            is_risky: true,
+            ..Question::default()
+        };
+        let what = What::Question(question);
+        Self::own(number, Some(page), what, From::Danger(danger.host))
+    }
+
+    pub fn is_about_danger(&self) -> bool {
+        matches!(self.from, From::Danger(_))
     }
 
     /// A page wants to be printed, and nobody has clicked on anything for that.
@@ -744,6 +796,8 @@ impl Ask {
             {
                 return Then::Permit(asked, false);
             }
+            (From::Danger(host), _, Answer::Yes) => return Then::OpenAnyway(host),
+            (From::Danger(_), ..) => return Then::Leave,
             (From::Print, _, Answer::Yes) => return Then::Print,
             (From::Print, ..) => {
                 if let Some(page) = &self.page {

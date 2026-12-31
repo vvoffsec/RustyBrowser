@@ -91,6 +91,8 @@ pub struct Settings {
     pub not_at_start: BTreeSet<String>,
     /// Whether MP4 videos can use Cisco's library. Only Linux needs it.
     pub openh264: bool,
+    /// Whether to warn about websites that Google takes for dangerous.
+    pub warns: bool,
     /// The websites that can show ads.
     pub with_ads: BTreeSet<String>,
     /// What the person has allowed, by the origin of the website, and what no website may ask again.
@@ -110,6 +112,7 @@ impl Default for Settings {
             shows_most_visited: true,
             not_at_start: BTreeSet::new(),
             openh264: true,
+            warns: true,
             with_ads: BTreeSet::new(),
             allowed: BTreeSet::new(),
             refused: BTreeSet::new(),
@@ -148,6 +151,7 @@ impl Settings {
             shows_most_visited,
             not_at_start,
             openh264,
+            warns,
             with_ads,
             allowed,
             refused,
@@ -172,6 +176,7 @@ impl Settings {
             &after.shows_most_visited,
         );
         follow(openh264, &before.openh264, &after.openh264);
+        follow(warns, &before.warns, &after.warns);
         follow_all(with_ads, &before.with_ads, &after.with_ads);
         follow_all(not_at_start, &before.not_at_start, &after.not_at_start);
         follow_all(allowed, &before.allowed, &after.allowed);

@@ -19,7 +19,7 @@ use http::header::{
 use http::{HeaderMap, HeaderValue, Method, Response};
 use ipc_channel::ipc::{self, IpcReceiver};
 use ipc_channel::router::ROUTER;
-use net::blocker::{self, Blocker, Load, Style};
+use net::blocker::{self, Blocker, Later, Load, Style};
 use net::cookie::ServoCookie;
 use net::cookie_storage::CookieStorage;
 use net::hsts::HstsEntry;
@@ -52,7 +52,7 @@ use rustls::{HandshakeKind, NamedGroup, ServerConfig};
 // Brings the list of domains that are shared by several people.
 use servo as _;
 use servo_base::generic_channel::{self, GenericSharedMemory, LazyCallback, lazy_callback};
-use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
+use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID, WebViewId};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio_rustls::TlsAcceptor;
 use url::Url;
@@ -2321,6 +2321,10 @@ const HIDING: &str = "/hiding";
 impl Blocker for Hiding {
     fn blocks(&self, load: &Load) -> bool {
         load.is_web_socket && load.url.path() == HIDING
+    }
+
+    fn is_dangerous(&self, _: WebViewId, _: &Url) -> Option<Later> {
+        None
     }
 
     fn hidden_fields(&self, load: &Load) -> &'static [&'static str] {

@@ -5,11 +5,13 @@ use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use adblock::Engine;
 use adblock::request::Request;
-use net::blocker::{Blocker, Load, Style};
+use net::blocker::{Blocker, Later, Load, Style};
 use net_traits::pub_domains::reg_suffix;
 use net_traits::request::Destination;
 use servo::WebViewId;
 use url::{Host, Position, Url};
+
+use crate::dangers::DANGERS;
 
 /// A page can make up an address of any length. Looking at all of it would keep every other request
 /// waiting, because the engine looks at one address at a time. Hardly any rule is about what comes
@@ -96,6 +98,10 @@ impl Blocking {
 }
 
 impl Blocker for Blocking {
+    fn is_dangerous(&self, tab: WebViewId, page: &Url) -> Option<Later> {
+        DANGERS.check(tab, page)
+    }
+
     fn blocks(&self, load: &Load) -> bool {
         // The person wants to go to a document.
         if load.destination == Destination::Document

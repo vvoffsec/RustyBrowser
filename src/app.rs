@@ -48,6 +48,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, GROUP_COLORS, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
+use crate::dangers::DANGERS;
 use crate::default_browser;
 use crate::door::{Door, Visit};
 use crate::downloads::{self, Download, Downloads, State as FileState};
@@ -642,6 +643,7 @@ impl Common {
         }
         self.look_at_changes();
         self.look_at_files(&windows);
+        windows.iter().for_each(|window| window.warn());
         // What the person has to see comes up where they are.
         if let Some(last) = windows.last() {
             last.look_at_all();
@@ -1872,6 +1874,7 @@ impl Browser {
     }
 
     fn drop_asks(&self, page: &WebView) {
+        DANGERS.forget(page.id());
         self.take_asks(|ask| ask.page.as_ref() == Some(page) && !ask.is_about_file());
         if let Some(picking) = &mut *self.picking.borrow_mut()
             && picking.page == page.id()
@@ -3024,6 +3027,31 @@ impl Browser {
         }
     }
 
+    /// Tells the person why the page in front didn't open, if that's because it may be dangerous.
+    fn warn(&self) {
+        let Some(page) = self.page() else { return };
+        let Some(danger) = DANGERS.found(page.id()) else {
+            return;
+        };
+        let has_failed = (page.page_title()).is_some_and(|title| title.starts_with(FAILED));
+        let is_asked =
+            (self.asks.borrow().iter()).any(|ask| ask.is_about_danger() && ask.fits(Some(&page)));
+        // The page before can still be there.
+        if has_failed && !is_asked {
+            self.ask(Ask::danger(self.next_ask(), page, danger));
+        }
+    }
+
+    /// Goes back to where the person came from, or to an empty tab.
+    fn leave_danger(self: &Rc<Self>) {
+        if self.page().is_some_and(|page| page.can_go_back()) {
+            return self.carry_out(Order::Back);
+        }
+        let number = self.tabs.borrow().front().number;
+        self.carry_out(Order::NewTab);
+        self.close(number);
+    }
+
     /// Asks the person what a website may do, and passes on what those with permission have to say.
     fn look_at_permissions(&self) {
         if let Some(asked) = permissions::ASKED.take() {
@@ -3376,6 +3404,11 @@ impl Browser {
                     }
                 }
                 Then::Print => self.print(),
+                Then::OpenAnyway(host) => {
+                    DANGERS.accept(host);
+                    self.carry_out(Order::Reload);
+                }
+                Then::Leave => self.leave_danger(),
                 Then::Permit(asked, is_allowed) => self.permit(asked, is_allowed),
                 Then::ForgetData(site) => self.forget_data(site),
                 Then::Close { updates } => self.end(updates),
@@ -4174,6 +4207,10 @@ impl Browser {
         self.look_at_dates();
         self.look_at_permissions();
         let found = self.all.memory.borrow_mut().load();
+        // Before that, nobody knows whether the person wants it.
+        if self.all.memory.borrow().is_ready() {
+            DANGERS.switch(self.all.memory.borrow().settings.warns);
+        }
         if let Some(last) = found {
             for window in self.all.windows() {
                 window.follow_settings(&Settings::default());
