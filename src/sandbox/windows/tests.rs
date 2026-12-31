@@ -5,24 +5,26 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::windows::io::AsRawHandle;
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Once;
 use std::time::Duration;
 
 use ipc_channel::ipc::{IpcOneShotServer, IpcReceiverSet, IpcSender, IpcSharedMemory, channel};
-use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
 };
+use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
     VirtualFree, VirtualProtect,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
-    PROCESS_VM_READ, WaitForSingleObject,
+    CREATE_NO_WINDOW, OpenProcess, PROCESS_DUP_HANDLE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject,
 };
 
 /// A name, and a function that says whether it worked.
@@ -272,6 +274,35 @@ fn results_of(probe: &str) -> BTreeMap<String, bool> {
     assert!(child.wait().unwrap().success());
     fs::remove_dir_all(&folder).unwrap();
     results.into_iter().collect()
+}
+
+/// A launcher can be ended after it has made the process, but before the browser knows about it.
+#[test]
+fn a_process_that_the_browser_does_not_know_yet_ends_with_its_launcher() {
+    for (is_known, expected) in [(false, WAIT_OBJECT_0), (true, WAIT_TIMEOUT)] {
+        let job = super::single_process_job().unwrap();
+        // It waits until its input closes.
+        let mut process = Command::new("sort")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        // SAFETY: both handles are open.
+        let result =
+            unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) };
+        assert_ne!(result, 0, "{}", std::io::Error::last_os_error());
+        if is_known {
+            super::limit(&job, 0).unwrap();
+        }
+        drop(job);
+        let limit = if is_known { 500 } else { 10_000 };
+        // SAFETY: the handle is open.
+        let result = unsafe { WaitForSingleObject(process.as_raw_handle(), limit) };
+        let _ = process.kill();
+        let _ = process.wait();
+        assert_eq!(result, expected);
+    }
 }
 
 #[test]

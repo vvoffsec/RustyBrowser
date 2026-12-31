@@ -5856,6 +5856,86 @@ fn parts_of_a_drawing_are_animated() {
     assert_eq!(said, ["1-0-2-0-0"]);
 }
 
+/// Only on Windows, because the other machines that test this have less memory.
+#[cfg(windows)]
+#[test]
+#[ignore = "opens a browser window"]
+fn too_many_frames_keep_nobody_on_a_page() {
+    let said = visit(
+        "too-many-processes",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+                for (let i = 0; i < 205; i++) {
+                    const frame = document.createElement("iframe");
+                    frame.sandbox = "allow-scripts";
+                    frame.src = "/apart";
+                    document.body.append(frame);
+                }
+                // Without this, the frames that get no process would hold it back forever.
+                onload = () => say("loaded").then(() => wait(500)).then(() => location = "FAR/next");
+                </script>"#,
+            ),
+            (
+                "/apart",
+                "Content-Type: text/html",
+                "<script>SAY say('apart')</script>",
+            ),
+            (
+                "/next",
+                "Content-Type: text/html",
+                "<script>SAY say('end')</script>",
+            ),
+        ],
+    );
+    // The page itself has the other process.
+    assert_eq!(said[..199], ["apart"; 199]);
+    assert_eq!(said[199..], ["loaded"]);
+}
+
+/// Each sandboxed frame gets a process of its own, and nobody waits while those start.
+#[test]
+#[ignore = "opens a browser window"]
+fn other_frames_do_not_wait_for_new_processes() {
+    let said = say_in_order(
+        "many-processes",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><script>SAY
+                const frames = [...Array(20).fill("/apart"), "/together"].map(address => {
+                    const frame = document.createElement("iframe");
+                    if (address === "/apart") {
+                        frame.sandbox = "allow-scripts";
+                    }
+                    frame.src = address;
+                    const loaded = new Promise(done => frame.onload = done);
+                    document.body.append(frame);
+                    return loaded;
+                });
+                Promise.all(frames).then(() => wait(500)).then(() => say("end"));
+                </script>"#,
+            ),
+            (
+                "/apart",
+                "Content-Type: text/html",
+                "<script>SAY say('apart')</script>",
+            ),
+            (
+                "/together",
+                "Content-Type: text/html",
+                "<script>SAY say('together')</script>",
+            ),
+        ],
+    );
+    assert_eq!(said.len(), 21);
+    let place = said.iter().position(|said| said == "together").unwrap();
+    assert!(place < 10, "it came after {place} others");
+}
+
 /// The new width is for the whole page, not only for what is around the change.
 #[test]
 #[ignore = "opens a browser window"]

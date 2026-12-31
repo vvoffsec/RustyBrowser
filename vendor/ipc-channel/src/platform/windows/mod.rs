@@ -7,6 +7,7 @@
 // option. This file may not be copied, modified, or distributed
 // except according to those terms.
 pub use super::send_queue::{
+    for_another_process,
     Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
 };
 use super::send_queue::{self, TrySendError};
@@ -162,7 +163,9 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), WinError> {
         (sender, receiver)
     };
     sender.receiver_is_here = receiver.is_here.clone();
-    receiver.is_here.store(true, Ordering::Relaxed);
+    receiver
+        .is_here
+        .store(send_queue::new_receiver_stays_here(), Ordering::Relaxed);
     Ok((sender, receiver))
 }
 

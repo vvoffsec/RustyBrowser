@@ -15,6 +15,7 @@ use self::mach_sys::{mach_msg_timeout_t, mach_port_limits_t, mach_port_msgcount_
 use self::mach_sys::{mach_port_right_t, mach_port_t, mach_task_self_, vm_inherit_t};
 use self::mach_sys::vm_region_submap_short_info_64;
 pub use super::send_queue::{
+    for_another_process,
     Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
 };
 use super::send_queue::{self, TrySendError};
@@ -160,7 +161,8 @@ pub enum OsTrySelectError {
 
 pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), MachError> {
     let receiver = OsIpcReceiver::new()?;
-    let sender = receiver.sender()?;
+    let mut sender = receiver.sender()?;
+    sender.receiver_stays_here = send_queue::new_receiver_stays_here();
     receiver.request_no_senders_notification()?;
     Ok((sender, receiver))
 }
@@ -284,7 +286,7 @@ impl OsIpcReceiver {
         debug_assert!(acquired_right == MACH_MSG_TYPE_PORT_SEND);
         Ok(OsIpcSender {
             port: right,
-            made_here: true,
+            receiver_stays_here: true,
         })
     }
 
@@ -442,8 +444,8 @@ impl SendData<'_> {
 #[derive(Debug)]
 pub struct OsIpcSender {
     port: mach_port_t,
-    /// Not one that came in a message.
-    made_here: bool,
+    /// False if it came in a message, or if the receiver is for another process.
+    receiver_stays_here: bool,
 }
 
 impl Drop for OsIpcSender {
@@ -469,7 +471,7 @@ impl Clone for OsIpcSender {
         }
         OsIpcSender {
             port: cloned_port,
-            made_here: self.made_here,
+            receiver_stays_here: self.receiver_stays_here,
         }
     }
 }
@@ -478,7 +480,7 @@ impl OsIpcSender {
     fn from_name(port: mach_port_t) -> OsIpcSender {
         OsIpcSender {
             port,
-            made_here: false,
+            receiver_stays_here: false,
         }
     }
 
@@ -690,7 +692,7 @@ impl OsIpcSender {
     }
 
     pub(super) fn receiver_is_here(&self) -> bool {
-        self.made_here && self.port_type() & MACH_PORT_TYPE_RECEIVE != 0
+        self.receiver_stays_here && self.port_type() & MACH_PORT_TYPE_RECEIVE != 0
     }
 
     pub(super) fn receiver_is_gone(&self) -> bool {

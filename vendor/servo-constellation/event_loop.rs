@@ -30,6 +30,8 @@ use servo_constellation_traits::ServiceWorkerManagerFactory;
 use crate::Constellation;
 use crate::canvases::Canvases;
 use crate::given_loads::GivenLoads;
+#[cfg(feature = "multiprocess")]
+use crate::process_starts::Purpose;
 use crate::site::Site;
 use crate::{font_messages, gate};
 
@@ -73,9 +75,12 @@ impl EventLoop {
         constellation: &mut Constellation<STF, SWF>,
         is_private: bool,
         site: Site,
+        #[cfg(feature = "multiprocess")] purpose: Purpose,
     ) -> Result<Rc<Self>, SendError> {
+        // The process may still have to start when the first messages for it are sent.
         let (script_chan, script_port) =
-            servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
+            ipc_channel::ipc::for_another_process(servo_base::generic_channel::channel)
+                .ok_or(SendError::Disconnected)?;
 
         let resource_threads = if is_private {
             constellation.private_resource_threads.clone()
@@ -195,6 +200,7 @@ impl EventLoop {
                 site,
                 given_loads,
                 canvases,
+                purpose,
             )?
         } else {
             Self::spawn_in_thread(constellation, initial_script_state, site, given_loads)
@@ -244,6 +250,7 @@ impl EventLoop {
         site: Site,
         given_loads: GivenLoads,
         canvases: Canvases,
+        purpose: Purpose,
     ) -> Result<Self, SendError> {
         let script_chan = initial_script_state.constellation_to_script_sender.clone();
         let id = initial_script_state.id;
@@ -253,7 +260,7 @@ impl EventLoop {
         let (lifeline_sender, lifeline_receiver) =
             servo_base::generic_channel::channel().ok_or(SendError::Disconnected)?;
 
-        let process = crate::sandboxing::spawn_multiprocess(
+        let content =
             crate::UnprivilegedContent::ScriptEventLoop(NewScriptEventLoopProcessInfo {
                 initial_script_state,
                 constellation_to_bhm_receiver: backgrond_hand_monitor_receiver,
@@ -263,8 +270,13 @@ impl EventLoop {
                 prefs: Box::new(prefs::get().clone()),
                 broken_image_icon_data: constellation.broken_image_icon_data.clone(),
                 canvases,
+            });
+        let process = constellation.process_manager.starts.add(
+            purpose,
+            Box::new(move |is_wanted| {
+                crate::sandboxing::spawn_multiprocess(content, is_wanted)
             }),
-        )?;
+        );
 
         let crossbeam_receiver = lifeline_receiver.route_preserving_errors();
         constellation

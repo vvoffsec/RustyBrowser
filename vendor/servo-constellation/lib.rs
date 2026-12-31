@@ -41,6 +41,8 @@ mod private_answers;
 #[cfg(feature = "multiprocess")]
 mod process_manager;
 #[cfg(feature = "multiprocess")]
+mod process_starts;
+#[cfg(feature = "multiprocess")]
 mod sandboxing;
 mod screenshot_readiness_request;
 mod serviceworker;

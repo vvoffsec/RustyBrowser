@@ -8,7 +8,7 @@
 //! Channels whose receiver is in this same process still make the sender wait, which keeps fast
 //! senders from running ahead.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -55,6 +55,7 @@ static NEW_QUEUE: Condvar = Condvar::new();
 
 thread_local! {
     static LAST_QUEUE: RefCell<Waiting> = RefCell::default();
+    static IS_FOR_ANOTHER_PROCESS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// How many bytes wait for the receiver of one channel. It changes while they are sent.
@@ -75,6 +76,18 @@ fn remember(last: Waiting) {
 /// What waits on the channel on which this thread sent its last message.
 pub fn waiting_after_last_send() -> Waiting {
     LAST_QUEUE.with_borrow(Waiting::clone)
+}
+
+pub fn for_another_process<T>(create: impl FnOnce() -> T) -> T {
+    IS_FOR_ANOTHER_PROCESS.set(true);
+    let result = create();
+    IS_FOR_ANOTHER_PROCESS.set(false);
+    result
+}
+
+/// Whether the receiver of a channel that this thread creates now stays in this process.
+pub(super) fn new_receiver_stays_here() -> bool {
+    !IS_FOR_ANOTHER_PROCESS.get()
 }
 
 #[derive(Default)]

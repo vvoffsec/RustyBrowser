@@ -404,6 +404,26 @@ fn a_sender_that_came_in_a_message_never_waits() {
 }
 
 #[test]
+fn a_process_that_still_has_to_start_does_not_keep_senders_waiting() {
+    ipc::never_wait_for_other_processes();
+    let (sender, receiver) = ipc::for_another_process(ipc::channel).unwrap();
+    const COUNT: usize = 100;
+    soon(move || {
+        for number in 0..COUNT {
+            sender.send((number, vec![0u8; 100_000])).unwrap();
+        }
+    });
+    // The process gets the receiver once it has started.
+    let (first, content) = ipc::channel().unwrap();
+    first.send(receiver).unwrap();
+    let receiver = content.recv().unwrap();
+    for expected in 0..COUNT {
+        let (number, data): (usize, Vec<u8>) = receiver.try_recv_timeout(LONG).unwrap();
+        assert_eq!((number, data.len()), (expected, 100_000));
+    }
+}
+
+#[test]
 fn a_sender_sees_what_still_waits() {
     ipc::never_wait_for_other_processes();
     let (mut process, page) = start_page();

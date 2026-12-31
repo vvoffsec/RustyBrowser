@@ -696,6 +696,10 @@ const LONGEST_BACKTRACE: usize = 256 * 1024;
 /// How many entries the history of a tab has, so that a page can't fill the memory with them.
 const MOST_HISTORY_ENTRIES: usize = 50;
 
+/// How many processes a page can have together with its frames.
+#[cfg(feature = "multiprocess")]
+const MOST_PROCESSES_OF_A_PAGE: usize = 200;
+
 /// How many history steps that pages asked for can wait in a tab.
 const MOST_WAITING_STEPS: usize = 50;
 
@@ -1088,6 +1092,28 @@ where
             .upgrade()
     }
 
+    /// Whether the page that has this one in it uses as many processes as it may, with all its frames.
+    /// Pages that it left behind in the history don't count, but those that are about to close do.
+    #[cfg(feature = "multiprocess")]
+    fn has_most_processes(&self, webview_id: WebViewId, pipeline_id: PipelineId) -> bool {
+        let page_around = |pipeline: &Pipeline| {
+            self.ancestor_pipelines_of_browsing_context_iter(pipeline.browsing_context_id)
+                .last()
+                .map_or(pipeline.id, |outermost| outermost.id)
+        };
+        let Some(page) = self.pipelines.get(&pipeline_id).map(page_around) else {
+            return false;
+        };
+        let processes: HashSet<_> = self
+            .pipelines
+            .values()
+            .filter(|other| other.webview_id == webview_id)
+            .filter(|other| other.is_closing || page_around(other) == page)
+            .map(|other| other.event_loop.id())
+            .collect();
+        processes.len() >= MOST_PROCESSES_OF_A_PAGE
+    }
+
     fn get_or_create_event_loop_for_new_pipeline(
         &mut self,
         webview_id: WebViewId,
@@ -1100,6 +1126,15 @@ where
         } else {
             registered_domain_name(&load_data.url)
         };
+        #[cfg(feature = "multiprocess")]
+        let purpose = crate::process_starts::Purpose {
+            webview_id: Some(webview_id),
+            is_frame: parent_pipeline_id.is_some(),
+            is_hidden: self
+                .webviews
+                .get(&webview_id)
+                .is_none_or(|webview| webview.hidden()),
+        };
 
         if let Some(event_loop) = self.get_event_loop_for_new_pipeline(
             load_data,
@@ -1107,10 +1142,23 @@ where
             parent_pipeline_id,
             &registered_domain_name,
         ) {
+            #[cfg(feature = "multiprocess")]
+            self.process_manager.add_purpose(event_loop.id(), purpose);
             return Ok(event_loop);
         }
+        #[cfg(feature = "multiprocess")]
+        if parent_pipeline_id.is_some_and(|parent| self.has_most_processes(webview_id, parent)) {
+            warn!("{webview_id}: The frames of this page already have too many processes");
+            return Err(SendError::Disconnected);
+        }
 
-        let event_loop = EventLoop::spawn(self, is_private, Site::for_load(load_data))?;
+        let event_loop = EventLoop::spawn(
+            self,
+            is_private,
+            Site::for_load(load_data),
+            #[cfg(feature = "multiprocess")]
+            purpose,
+        )?;
         if let Some(registered_domain_name) = registered_domain_name {
             self.set_event_loop(&event_loop, registered_domain_name, &webview_id);
         }
@@ -2927,7 +2975,8 @@ where
             Entry::Occupied(entry) => entry.into_mut(),
             Entry::Vacant(entry) => {
                 let (own_sender, receiver) =
-                    generic_channel::channel().expect("Failed to create IPC channel!");
+                    ipc_channel::ipc::for_another_process(generic_channel::channel)
+                        .expect("Failed to create IPC channel!");
 
                 let sw_senders = SWManagerSenders {
                     constellation_sender: self.sw_manager_sender.clone(),
@@ -2943,21 +2992,18 @@ where
                     let (sender, receiver) = generic_channel::channel()
                         .expect("Failed to create lifeline channel for sw");
                     let content =
-                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin, Some(sender));
+                        ServiceWorkerUnprivilegedContent::new(sw_senders, origin.clone(), Some(sender));
 
-                    if let Ok(process) = content.spawn_multiprocess() {
-                        let crossbeam_receiver = receiver.route_preserving_errors();
-                        self.process_manager.add(crossbeam_receiver, process, None);
-                    } else {
-                        return warn!("Failed to spawn process for SW manager.");
-                    }
+                    let crossbeam_receiver = receiver.route_preserving_errors();
+                    let process = content.spawn_multiprocess(&self.process_manager.starts);
+                    self.process_manager.add(crossbeam_receiver, process, None);
                 } else {
-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
+                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin.clone(), None);
                     content.start::<SWF>();
                 }
                 #[cfg(not(feature = "multiprocess"))]
                 {
-                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin, None);
+                    let content = ServiceWorkerUnprivilegedContent::new(sw_senders, origin.clone(), None);
                     content.start::<SWF>();
                 }
 
@@ -2966,6 +3012,8 @@ where
         };
         if let Err(err) = sw_manager.send(ServiceWorkerMsg::HandleAlgorithm(algorithm)) {
             warn!("Failed to send algorithm to SW manager: {:?}", err);
+            // Its process is gone, so the next one gets a new one.
+            self.sw_managers.remove(&origin);
         }
     }
 
@@ -4071,6 +4119,24 @@ where
             return warn!("Subframe ({pipeline_id:?}) has no parent");
         };
 
+        self.tell_page_of_frame(
+            parent_pipeline_id,
+            browsing_context_id,
+            pipeline_id,
+            aborted,
+            initial_about_blank,
+        );
+    }
+
+    /// Tells the page around a frame that a load in there is over.
+    fn tell_page_of_frame(
+        &mut self,
+        parent_pipeline_id: PipelineId,
+        browsing_context_id: BrowsingContextId,
+        pipeline_id: PipelineId,
+        aborted: bool,
+        initial_about_blank: bool,
+    ) {
         let msg = ScriptThreadMessage::IFrameLoadFinished {
             target: browsing_context_id,
             parent: parent_pipeline_id,
@@ -4220,17 +4286,30 @@ where
         // navigation.
         let superseded_pending_changes =
             webview.remove_pending_changes_for_browsing_context_id(browsing_context_id);
-        webview.add_pending_change(SessionHistoryChange {
-            webview_id,
-            browsing_context_id,
-            new_pipeline_id,
-            replace,
-            // Browsing context for iframe already exists.
-            new_browsing_context_info: None,
-            viewport_details: browsing_context_size,
-        });
+        let has_opened = self.pipelines.contains_key(&new_pipeline_id);
+        if has_opened {
+            webview.add_pending_change(SessionHistoryChange {
+                webview_id,
+                browsing_context_id,
+                new_pipeline_id,
+                replace,
+                // Browsing context for iframe already exists.
+                new_browsing_context_info: None,
+                viewport_details: browsing_context_size,
+            });
+        }
         for change in superseded_pending_changes {
             self.close_pipeline(change.new_pipeline_id, DiscardBrowsingContext::No);
+        }
+        if !has_opened {
+            // The page around it would wait for this frame forever.
+            self.tell_page_of_frame(
+                parent_pipeline_id,
+                browsing_context_id,
+                new_pipeline_id,
+                true,
+                false,
+            );
         }
     }
 
@@ -6319,6 +6398,8 @@ where
         {
             return;
         }
+        #[cfg(feature = "multiprocess")]
+        self.process_manager.starts.set_hidden(webview_id, hidden);
 
         for pipeline in self.pipelines.values() {
             if pipeline.webview_id == webview_id {

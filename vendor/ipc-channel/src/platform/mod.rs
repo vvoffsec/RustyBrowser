@@ -85,6 +85,6 @@ mod os {
 const ACCEPT_PAUSE: std::time::Duration = std::time::Duration::from_millis(50);
 
 pub use self::os::{channel, never_wait_for_other_processes, OsOpaqueIpcChannel};
-pub use self::os::{waiting_after_last_send, Waiting};
+pub use self::os::{for_another_process, waiting_after_last_send, Waiting};
 pub use self::os::{OsIpcChannel, OsIpcOneShotServer, OsIpcReceiver, OsIpcReceiverSet};
 pub use self::os::{OsIpcSelectionResult, OsIpcSender, OsIpcSharedMemory, OsTrySelectError};

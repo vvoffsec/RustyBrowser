@@ -159,8 +159,8 @@ pub fn tie_children_to_browser() -> std::io::Result<()> {
 /// change this setting.
 ///
 /// If the browser ended just before this call, connecting to it fails, which ends the process too.
-/// The system really watches the thread that started this process. That is the constellation, which
-/// runs until the browser closes.
+/// The system really watches the thread that started this process. That is one of those in
+/// `process_starts.rs` of the constellation, which never end.
 #[cfg(target_os = "linux")]
 pub fn exit_with_browser() -> std::io::Result<()> {
     // SAFETY: the call takes no pointers.

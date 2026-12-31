@@ -24,6 +24,7 @@ use servo_config::opts::Opts;
 use servo_config::prefs::Preferences;
 
 use crate::event_loop::NewScriptEventLoopProcessInfo;
+use crate::process_manager::Process;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
 
 #[derive(Deserialize, Serialize)]
@@ -158,9 +159,10 @@ pub fn content_process_sandbox_profile() {
     target_arch = "riscv32",
     target_arch = "riscv64"
 ))]
-pub fn spawn_multiprocess(
+pub(crate) fn spawn_multiprocess(
     content: UnprivilegedContent,
-) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<Process, ipc_channel::IpcError> {
     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
     let (server, token) = IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new()?;
 
@@ -169,7 +171,7 @@ pub fn spawn_multiprocess(
     setup_common(&mut child_process, token);
 
     let child = spawn_with_log(child_process)?;
-    crate::process_manager::Process::Unsandboxed(child).start(server, content)
+    Process::Unsandboxed(child).start(server, content, is_wanted)
 }
 
 #[cfg(all(
@@ -182,9 +184,10 @@ pub fn spawn_multiprocess(
     not(target_arch = "riscv32"),
     not(target_arch = "riscv64")
 ))]
-pub fn spawn_multiprocess(
+pub(crate) fn spawn_multiprocess(
     content: UnprivilegedContent,
-) -> Result<crate::process_manager::Process, ipc_channel::IpcError> {
+    is_wanted: &dyn Fn() -> bool,
+) -> Result<Process, ipc_channel::IpcError> {
     use gaol::sandbox::{self, Sandbox, SandboxMethods};
     use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 
@@ -216,7 +219,7 @@ pub fn spawn_multiprocess(
         setup_common(&mut command, token);
 
         let profile = content_process_sandbox_profile();
-        crate::process_manager::Process::Sandboxed(
+        Process::Sandboxed(
             Sandbox::new(profile)
                 .start(&mut command)?
                 .pid as u32,
@@ -226,16 +229,19 @@ pub fn spawn_multiprocess(
         let mut child_process = process::Command::new(path_to_self);
         setup_common(&mut child_process, token);
 
-        crate::process_manager::Process::Unsandboxed(
+        Process::Unsandboxed(
             spawn_with_log(child_process)?,
         )
     };
 
-    process.start(server, content)
+    process.start(server, content, is_wanted)
 }
 
 #[cfg(target_os = "ios")]
-pub fn spawn_multiprocess(_content: UnprivilegedContent) -> Result<Process, Error> {
+pub(crate) fn spawn_multiprocess(
+    _content: UnprivilegedContent,
+    _is_wanted: &dyn Fn() -> bool,
+) -> Result<Process, ipc_channel::IpcError> {
     log::error!("Multiprocess is not supported on iOS.");
     process::exit(1);
 }

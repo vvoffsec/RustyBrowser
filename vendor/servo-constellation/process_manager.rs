@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 use std::process::Child;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, Select};
@@ -14,8 +15,9 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::SendError;
 use servo_base::id::ScriptEventLoopId;
 
-/// How long a new process may take to connect. The browser waits for it, but slow computers can
-/// need a while.
+use crate::process_starts::{PageProcess, ProcessStarts, Purpose};
+
+/// How long a new process may take to connect. Slow computers can need a while.
 const TIME_TO_START: Duration = Duration::from_secs(60);
 
 /// How long a process may take to end by itself, once it has no open pages.
@@ -39,13 +41,16 @@ impl Process {
         mut self,
         server: IpcOneShotServer<IpcSender<T>>,
         content: T,
+        is_wanted: &dyn Fn() -> bool,
     ) -> Result<Self, IpcError>
     where
         T: for<'de> Deserialize<'de> + Serialize,
     {
         let end = Instant::now() + TIME_TO_START;
         let result = server
-            .accept_from(self.pid(), || !self.has_failed() && Instant::now() < end)
+            .accept_from(self.pid(), || {
+                is_wanted() && !self.has_failed() && Instant::now() < end
+            })
             .and_then(|(_, sender)| sender.send(content));
         if let Err(error) = result {
             self.wait();
@@ -65,7 +70,7 @@ impl Process {
         }
     }
 
-    fn kill(&mut self) {
+    pub(crate) fn kill(&mut self) {
         if let Self::Unsandboxed(child) = self {
             let _ = child.kill();
             #[cfg(windows)]
@@ -73,7 +78,7 @@ impl Process {
         }
     }
 
-    fn wait(&mut self) {
+    pub(crate) fn wait(&mut self) {
         // A page that has taken over its process can close the channel and stay alive.
         // Without this, the browser would wait for it forever.
         self.kill();
@@ -92,10 +97,11 @@ impl Process {
 type ProcessReceiver = Receiver<Result<(), SendError>>;
 
 pub(crate) struct ProcessManager {
+    pub(crate) starts: Arc<ProcessStarts>,
     /// Processes for service workers don't have an event loop. The last value is when to end a
     /// process that has no open pages.
     processes: Vec<(
-        Process,
+        PageProcess,
         ProcessReceiver,
         Option<ScriptEventLoopId>,
         Option<Instant>,
@@ -104,16 +110,19 @@ pub(crate) struct ProcessManager {
 
 impl ProcessManager {
     pub fn new() -> Self {
-        Self { processes: vec![] }
+        Self {
+            starts: Default::default(),
+            processes: vec![],
+        }
     }
 
     pub fn add(
         &mut self,
         receiver: ProcessReceiver,
-        process: Process,
+        process: PageProcess,
         event_loop_id: Option<ScriptEventLoopId>,
     ) {
-        debug!("Adding process pid={}", process.pid());
+        debug!("Adding a process for {event_loop_id:?}");
         self.processes
             .push((process, receiver, event_loop_id, None));
     }
@@ -125,13 +134,29 @@ impl ProcessManager {
                 process.kill();
             }
         }
+        self.starts.forget_unwanted();
     }
 
-    /// Gives the processes of all other event loops a few seconds to end by themselves.
+    /// Another page gets into this process, which may still wait for its start.
+    pub(crate) fn add_purpose(&self, event_loop_id: ScriptEventLoopId, purpose: Purpose) {
+        for (process, _, id, _) in &self.processes {
+            if *id == Some(event_loop_id) {
+                self.starts.add_purpose(process, purpose);
+            }
+        }
+    }
+
+    /// Gives the processes of all other event loops a few seconds to end by themselves. Those that
+    /// still wait for their start have nothing to end.
     pub fn keep_only(&mut self, used: &HashSet<ScriptEventLoopId>) {
-        for (_, _, id, end) in &mut self.processes {
+        for (process, _, id, end) in &mut self.processes {
             if id.is_some_and(|id| !used.contains(&id)) {
-                end.get_or_insert_with(|| Instant::now() + TIME_TO_END);
+                let time = if process.is_waiting() {
+                    Duration::ZERO
+                } else {
+                    TIME_TO_END
+                };
+                end.get_or_insert_with(|| Instant::now() + time);
             } else {
                 *end = None;
             }
@@ -149,6 +174,9 @@ impl ProcessManager {
                 process.kill();
                 killed.extend(*id);
             }
+        }
+        if !killed.is_empty() {
+            self.starts.forget_unwanted();
         }
         let next_end = self.processes.iter().filter_map(|process| process.3).min();
         (killed, next_end)
@@ -168,7 +196,7 @@ impl ProcessManager {
     /// Returns the event loop that the process was for.
     pub fn remove(&mut self, index: usize) -> Option<ScriptEventLoopId> {
         let (mut process, _, event_loop_id, _) = self.processes.swap_remove(index);
-        debug!("Removing process pid={}", process.pid());
+        debug!("Removing the process for {event_loop_id:?}");
         process.wait();
         event_loop_id
     }
@@ -179,6 +207,12 @@ mod tests {
     use std::process::{Command, Stdio};
 
     use super::*;
+
+    const PURPOSE: Purpose = Purpose {
+        webview_id: None,
+        is_frame: false,
+        is_hidden: false,
+    };
 
     /// It ends at once, because there is no such option.
     fn process() -> Process {
@@ -191,19 +225,48 @@ mod tests {
     }
 
     #[test]
-    fn a_process_that_ends_too_early_does_not_keep_the_browser_waiting() {
+    fn a_process_that_ends_too_early_is_not_waited_for() {
         let (server, _name) = IpcOneShotServer::<IpcSender<u8>>::new().unwrap();
         let process = process();
         let (sender, result) = std::sync::mpsc::channel();
-        std::thread::spawn(move || sender.send(process.start(server, 5).is_err()));
+        std::thread::spawn(move || sender.send(process.start(server, 5, &|| true).is_err()));
         assert_eq!(result.recv_timeout(TIME_TO_START / 2), Ok(true));
+    }
+
+    #[test]
+    fn a_process_that_still_waits_ends_at_once() {
+        let mut processes = ProcessManager::new();
+        let (keep_starting, is_over) = crossbeam_channel::bounded::<()>(0);
+        // More than can start at once.
+        let ids = [(); 5].map(|()| ScriptEventLoopId::new());
+        for id in ids {
+            let is_over = is_over.clone();
+            let start = move |_: &dyn Fn() -> bool| {
+                let _ = is_over.recv();
+                Err(ipc_channel::IpcError::Disconnected)
+            };
+            let process = processes.starts.add(PURPOSE, Box::new(start));
+            processes.add(crossbeam_channel::never(), process, Some(id));
+        }
+        processes.keep_only(&HashSet::new());
+        let (killed, next_end) = processes.kill_unused();
+        assert!(killed.contains(&ids[4]));
+        assert_eq!(next_end.is_some(), killed.len() < ids.len());
+        drop(keep_starting);
     }
 
     #[test]
     fn only_processes_without_pages_are_ended() {
         let mut processes = ProcessManager::new();
         let id = ScriptEventLoopId::new();
-        processes.add(crossbeam_channel::never(), process(), Some(id));
+        let (sender, has_started) = std::sync::mpsc::channel();
+        let start = move |_: &dyn Fn() -> bool| {
+            sender.send(()).unwrap();
+            Ok(process())
+        };
+        let page_process = processes.starts.add(PURPOSE, Box::new(start));
+        has_started.recv().unwrap();
+        processes.add(crossbeam_channel::never(), page_process, Some(id));
         processes.keep_only(&HashSet::new());
         let (killed, next_end) = processes.kill_unused();
         assert!(killed.is_empty() && next_end.is_some());

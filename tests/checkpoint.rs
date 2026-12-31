@@ -44,6 +44,8 @@ mod posted_data;
 mod private_answers;
 #[path = "../vendor/servo-constellation/process_manager.rs"]
 mod process_manager;
+#[path = "../vendor/servo-constellation/process_starts.rs"]
+mod process_starts;
 #[path = "../vendor/servo-constellation/questions.rs"]
 mod questions;
 #[path = "../vendor/servo-constellation/session_history.rs"]

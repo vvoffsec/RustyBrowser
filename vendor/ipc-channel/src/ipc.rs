@@ -94,6 +94,12 @@ pub fn never_wait_for_other_processes() {
     platform::never_wait_for_other_processes();
 }
 
+/// Runs `create`. The receivers of the channels that it creates are for another process, so sending
+/// doesn't wait for them even while they are still in this one.
+pub fn for_another_process<T>(create: impl FnOnce() -> T) -> T {
+    platform::for_another_process(create)
+}
+
 pub use platform::Waiting;
 
 /// What waits on the channel on which this thread sent its last message, since

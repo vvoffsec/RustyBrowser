@@ -41,8 +41,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::JobObjects::{
-    CreateJobObjectW, JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOBOBJECT_BASIC_LIMIT_INFORMATION,
-    JobObjectBasicLimitInformation, SetInformationJobObject,
+    CreateJobObjectW, JOB_OBJECT_LIMIT, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    SetInformationJobObject,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
@@ -352,7 +354,10 @@ fn launch(token: &str) -> Result<(), Box<dyn Error>> {
         )
     };
 
-    let started = connection.introduce(id).and_then(|()| {
+    let introduced = connection.introduce(id);
+    // The broker can end the process from now on. If this launcher is ended before, the process ends
+    // with its job.
+    let started = introduced.and_then(|()| limit(&job, 0)).and_then(|()| {
         // SAFETY: the handle is that of the suspended thread.
         match unsafe { ResumeThread(thread.as_raw_handle()) } {
             u32::MAX => Err(io::Error::last_os_error()),
@@ -375,29 +380,39 @@ fn log_output() -> Option<HANDLE> {
     matches!(kind, FILE_TYPE_DISK | FILE_TYPE_PIPE).then_some(log)
 }
 
-/// A job that allows no second process. It lasts as long as the process in it.
+/// A job that allows no second process. Closing its handle ends the process in it.
 fn single_process_job() -> io::Result<OwnedHandle> {
-    let limits = JOBOBJECT_BASIC_LIMIT_INFORMATION {
-        LimitFlags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-        ActiveProcessLimit: 1,
-        ..Default::default()
-    };
-    // SAFETY: the pointers are null or to `limits`, whose size is passed along. The new handle
-    // has no other owner.
-    unsafe {
+    // SAFETY: the pointers are null, and the new handle has no other owner.
+    let job = unsafe {
         let job = CreateJobObjectW(null(), null());
         if job.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let job = OwnedHandle::from_raw_handle(job);
-        succeeded(SetInformationJobObject(
+        OwnedHandle::from_raw_handle(job)
+    };
+    limit(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+    Ok(job)
+}
+
+/// The limit of one process always stays.
+fn limit(job: &OwnedHandle, others: JOB_OBJECT_LIMIT) -> io::Result<()> {
+    let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+            LimitFlags: JOB_OBJECT_LIMIT_ACTIVE_PROCESS | others,
+            ActiveProcessLimit: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: the pointer is to `limits`, whose size is passed along.
+    succeeded(unsafe {
+        SetInformationJobObject(
             job.as_raw_handle(),
-            JobObjectBasicLimitInformation,
+            JobObjectExtendedLimitInformation,
             from_ref(&limits).cast(),
             size_of_val(&limits) as u32,
-        ))?;
-        Ok(job)
-    }
+        )
+    })
 }
 
 /// The environment for the sandboxed process, in the form that Windows wants.

@@ -3,7 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 #[cfg(feature = "multiprocess")]
-use ipc_channel::IpcError;
+use std::sync::Arc;
+
+#[cfg(feature = "multiprocess")]
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::GenericSender;
 #[cfg(feature = "multiprocess")]
@@ -14,7 +16,7 @@ use servo_constellation_traits::{SWManagerSenders, ServiceWorkerManagerFactory};
 use servo_url::ImmutableOrigin;
 
 #[cfg(feature = "multiprocess")]
-use crate::process_manager::Process;
+use crate::process_starts::{PageProcess, ProcessStarts, Purpose};
 #[cfg(feature = "multiprocess")]
 use crate::sandboxing::UnprivilegedContent;
 #[cfg(feature = "multiprocess")]
@@ -60,7 +62,16 @@ impl ServiceWorkerUnprivilegedContent {
 
     /// Start the agent-cluster in it's own process.
     #[cfg(feature = "multiprocess")]
-    pub fn spawn_multiprocess(self) -> Result<Process, IpcError> {
-        spawn_multiprocess(UnprivilegedContent::ServiceWorker(self))
+    pub(crate) fn spawn_multiprocess(self, starts: &Arc<ProcessStarts>) -> PageProcess {
+        let purpose = Purpose {
+            webview_id: None,
+            is_frame: true,
+            is_hidden: true,
+        };
+        let content = UnprivilegedContent::ServiceWorker(self);
+        starts.add(
+            purpose,
+            Box::new(move |is_wanted| spawn_multiprocess(content, is_wanted)),
+        )
     }
 }

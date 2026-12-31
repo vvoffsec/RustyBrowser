@@ -8,6 +8,7 @@
 // except according to those terms.
 
 pub use super::send_queue::{
+    for_another_process,
     Waiting, turn_on as never_wait_for_other_processes, waiting_after_last_send,
 };
 use super::send_queue::{self, TrySendError};
@@ -138,7 +139,9 @@ pub fn channel() -> Result<(OsIpcSender, OsIpcReceiver), UnixError> {
             let mut sender = OsIpcSender::from_fd(results[0]);
             let receiver = OsIpcReceiver::from_fd(results[1]);
             sender.receiver_is_here = receiver.is_here.clone();
-            receiver.is_here.store(true, Ordering::Relaxed);
+            receiver
+                .is_here
+                .store(send_queue::new_receiver_stays_here(), Ordering::Relaxed);
             Ok((sender, receiver))
         } else {
             Err(UnixError::last())
@@ -861,6 +864,10 @@ impl OsIpcOneShotServer {
             let sockaddr: *mut sockaddr = ptr::null_mut();
             let sockaddr_len: *mut socklen_t = ptr::null_mut();
             let client_fd = loop {
+                // Another thread may start a process now, which must not get this one.
+                #[cfg(any(target_os = "linux", target_os = "illumos", target_os = "freebsd"))]
+                let client_fd = libc::accept4(self.fd, sockaddr, sockaddr_len, SOCK_FLAGS);
+                #[cfg(not(any(target_os = "linux", target_os = "illumos", target_os = "freebsd")))]
                 let client_fd = libc::accept(self.fd, sockaddr, sockaddr_len);
                 if client_fd >= 0 {
                     break client_fd;

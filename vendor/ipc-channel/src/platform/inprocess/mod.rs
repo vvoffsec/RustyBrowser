@@ -63,6 +63,10 @@ struct ChannelMessage(IpcMessage);
 /// There are no other processes here.
 pub fn never_wait_for_other_processes() {}
 
+pub fn for_another_process<T>(create: impl FnOnce() -> T) -> T {
+    create()
+}
+
 #[derive(Clone, Default)]
 pub struct Waiting;
 
