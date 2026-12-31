@@ -3,18 +3,18 @@
 
 use std::sync::mpsc::{Receiver, Sender, SyncSender, sync_channel};
 
-use super::{Event, No, Question, Refusals, Session, Surroundings, known_print};
+use super::{Event, Known, No, Question, Refusals, Session, Surroundings};
 use crate::crypto::PasswordCost;
 use crate::desk::{Command, Overview, Reply};
 use crate::model::{About, Contents, Entry, History, Item, ItemId, Login, Summary};
 use crate::recovery::TransferCode;
 use crate::secret::SecretString;
-use crate::setup::Deletion;
+use crate::setup::{Deletion, Notices};
 use crate::sites::Name;
 use crate::store::{Keys, Store};
 use crate::strength::{Strength, judge};
 use crate::transfer::Report;
-use crate::{Error, Result, backup, device, harden, setup, store, transfer};
+use crate::{Error, Result, backup, device, harden, setup, transfer};
 
 /// A command with the way back to the window.
 pub(super) struct Order {
@@ -234,8 +234,12 @@ impl<S: Surroundings> Session<S> {
                 // has the same password.
                 let file = self.file()?;
                 if self.items.is_none() {
-                    let keys = store::open_keys(&file, &old, &self.device()?.key)?;
+                    let keys = self.try_password(&file, &old)?;
                     self.is_known(&keys.items)?;
+                }
+                // With a new code, those in the file move to a new key, and it may be damaged.
+                if let Some(open) = &mut self.sign_ins {
+                    let _ = open.all.repair();
                 }
                 let (device, code) = (self.device()?, code.as_ref());
                 let (store, keys, unfinished) = setup::change_password(
@@ -260,6 +264,11 @@ impl<S: Surroundings> Session<S> {
                 may_replace_device: may,
             } => {
                 refuse_weak(&password)?;
+                // The old vault may still need the secret in memory. If none was opened, that may be of
+                // another vault than the file is.
+                if self.known.is_some() && self.look_at_vault().is_ok() {
+                    let _ = self.prepare_device();
+                }
                 let restored =
                     setup::restore(&self.places, &backup, &code, &password, cost()?, may)?;
                 self.device = Some(restored.device);
@@ -295,16 +304,22 @@ impl<S: Surroundings> Session<S> {
                 Reply::Done
             }
             Command::RepairDevice => {
-                // If that was exchanged too, it may need the secret that is there.
-                let result = self.opened()?.store.check_file();
-                result.map_err(|error| match error {
-                    Error::NotFound => Error::Refused("the vault file is missing"),
-                    error => error,
-                })?;
+                self.opened()?;
+                // Another vault may need the secret that is there.
+                let is_there = self.look_at_vault()?;
                 let folder = self.places.folder.clone();
                 let device = self.device.as_mut().ok_or(Error::NotFound)?;
                 device::repair(&folder, device)?;
                 self.device_does_not_fit = false;
+                if !is_there {
+                    self.surroundings.hears_about_backups(Ok(Notices {
+                        vault_file: Some(
+                            "your key on this computer is repaired, but the vault file is missing. If \
+                             it doesn't come back, restore your newest backup",
+                        ),
+                        ..Notices::default()
+                    }));
+                }
                 Reply::Done
             }
         })
@@ -366,7 +381,7 @@ impl<S: Surroundings> Session<S> {
         self.lock();
         // If the key is the same, the ones in memory are of use even if the file can't be read.
         (self.sign_ins).take_if(|open| open.key != keys.sign_ins);
-        self.known = Some(known_print(&keys.items));
+        self.known = Some(Known::new(&keys.items, None));
         match self.open_with(store, keys.items, Some(keys.sign_ins)) {
             Ok(()) => {
                 self.refusals = Refusals::default();

@@ -186,6 +186,9 @@ pub struct Notices {
     /// The file with the device secret wouldn't open this vault at the next start: see
     /// [`crate::desk::Command::RepairDevice`].
     pub device_does_not_fit: bool,
+    /// What is wrong with the vault file or the device secret, if the window wouldn't say it otherwise.
+    /// The person hears it each time.
+    pub vault_file: Option<&'static str>,
 }
 
 impl Notices {
@@ -322,6 +325,7 @@ fn check_newest(places: &Places, store: &mut Store, items_key: &Key) -> Result<N
         sign_ins_do_not_fit: false,
         sign_ins_are_unreadable: false,
         device_does_not_fit: false,
+        vault_file: None,
     })
 }
 

@@ -688,7 +688,7 @@ fn a_finger_does_not_open_a_file_with_an_older_password() {
     setup.done(Command::Lock);
     let newer = fs::read(setup.places.vault()).unwrap();
     fs::write(setup.places.vault(), older).unwrap();
-    assert!(setup.is_declined(Command::Unlock));
+    assert!(is_refused(&setup.error(Command::Unlock)));
     fs::write(setup.places.vault(), newer).unwrap();
     setup.person.password.take();
     setup.done(Command::Unlock);
@@ -907,14 +907,130 @@ fn the_device_secret_of_another_vault_is_not_repaired() {
     setup.done(Command::Unlock);
     assert!(setup.overview().device_does_not_fit);
     let own = fs::read(setup.places.vault()).unwrap();
-    fs::remove_file(setup.places.vault()).unwrap();
-    assert!(is_refused(&setup.error(Command::RepairDevice)));
     exchange_vault(&setup);
     assert!(is_refused(&setup.error(Command::RepairDevice)));
     let found = device::load_or_create(&setup.places.folder, true).unwrap();
     assert_eq!(found.key, other.key);
     fs::write(setup.places.vault(), own).unwrap();
     setup.done(Command::RepairDevice);
+}
+
+#[test]
+fn the_device_secret_is_repaired_while_the_vault_file_is_away() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    fs::write(setup.places.folder.join(device::FILE_NAME), "broken").unwrap();
+    let own = fs::read(setup.places.vault()).unwrap();
+    fs::remove_file(setup.places.vault()).unwrap();
+    setup.person.backups.take();
+    setup.done(Command::RepairDevice);
+    assert!(setup.hears_about_the_vault_file());
+
+    fs::write(setup.places.vault(), own).unwrap();
+    setup.device = device::load_or_create(&setup.places.folder, true).unwrap();
+    setup.restart();
+    assert_eq!(setup.found(SITE).len(), 1);
+    assert!(!setup.hears_about_the_vault_file());
+}
+
+impl Setup {
+    /// Since the last look at what the person heard.
+    fn hears_about_the_vault_file(&self) -> bool {
+        let heard = self.person.backups.take();
+        (heard.iter().flatten()).any(|it| it.contains("vault_file: Some"))
+    }
+}
+
+/// Otherwise they may think that they forgot it, and restore a backup.
+#[test]
+fn the_right_password_is_not_called_wrong_after_an_exchange() {
+    let mut setup = setup();
+    setup.save(SITE, "someone", "hunter2");
+    setup.done(Command::Lock);
+    let own = fs::read(setup.places.vault()).unwrap();
+    exchange_vault_for(&setup, "something else");
+    setup.questions();
+    assert!(is_refused(&setup.error(Command::Unlock)));
+    assert_eq!(setup.questions(), 1);
+    let command = setup.change_password(None);
+    assert!(is_refused(&setup.error(command)));
+    // The browser doesn't learn why, but the person does.
+    setup.person.backups.take();
+    assert_eq!(setup.find(SITE), Answer::Refused(Reason::Failed));
+    assert!(setup.hears_about_the_vault_file());
+    setup.session.sign_ins = None;
+    let answer = setup.session.handle(load(SITE));
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+    assert!(setup.hears_about_the_vault_file());
+
+    // A wrong password for the right file is only wrong.
+    fs::write(setup.places.vault(), own).unwrap();
+    setup.person.password.replace(Some("something else"));
+    assert!(setup.is_declined(Command::Unlock));
+    assert!(!setup.hears_about_the_vault_file());
+    setup.person.password.replace(Some(PASSWORD));
+    setup.done(Command::Unlock);
+}
+
+/// The old vault may have more than its backups.
+#[test]
+fn a_restore_keeps_the_device_secret_that_was_open() {
+    let folder = tempfile::tempdir().unwrap();
+    device::create(folder.path()).unwrap();
+    let other = fs::read(folder.path().join(device::FILE_NAME)).unwrap();
+    for on_disk in [b"broken".to_vec(), other] {
+        let mut setup = setup();
+        setup.save(SITE, "someone", "hunter2");
+        fs::write(setup.places.folder.join(device::FILE_NAME), on_disk).unwrap();
+        let command = setup.restore(setup.backups()[0].path.clone(), false);
+        assert!(matches!(
+            setup.session.obey(command),
+            Reply::Restored { .. }
+        ));
+        let found = device::load_or_create(&setup.places.folder, true).unwrap();
+        assert_eq!(found.key, setup.device.key);
+        setup.restart();
+        setup.person.password.replace(Some(NEW));
+        assert_eq!(setup.found(SITE).len(), 1);
+    }
+}
+
+/// Such as if the person has put their old folder in place while the browser runs.
+#[test]
+fn a_restore_that_fails_leaves_another_vault_its_device_secret() {
+    for was_open in [false, true] {
+        let mut setup = setup();
+        setup.save(SITE, "someone", "hunter2");
+        if !was_open {
+            setup.restart();
+        }
+        exchange_vault_for(&setup, "something else");
+        let path = setup.places.folder.join(device::FILE_NAME);
+        fs::remove_file(&path).unwrap();
+        let other = device::create(&setup.places.folder).unwrap();
+        let command = Command::Restore {
+            backup: setup.backups()[0].path.clone(),
+            code: RecoveryCode::generate(),
+            password: NEW.into(),
+            may_replace_device: false,
+        };
+        setup.error(command);
+        let found = device::load_or_create(&setup.places.folder, true).unwrap();
+        assert_eq!(found.key, other.key);
+    }
+}
+
+#[test]
+fn a_new_code_keeps_sign_ins_whose_file_is_damaged() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    fs::write(setup.places.sign_ins(), "damaged").unwrap();
+    let command = setup.change_password(Some(RecoveryCode::generate()));
+    setup.done(command);
+    setup.restart();
+    setup.person.password.replace(Some(NEW));
+    let cookies = Answer::SignIn(Some(b"cookie"[..].into()));
+    assert_eq!(setup.session.handle(load(SITE)), cookies);
 }
 
 /// The vault may only be away for now, such as with its drive.
@@ -1050,6 +1166,7 @@ fn a_broken_device_secret_needs_the_recovery_code() {
     fs::write(&path, good).unwrap();
     setup.done(Command::Unlock);
     fs::write(&path, "broken").unwrap();
+    setup.session = Session::new(setup.places.clone(), None, setup.person.clone());
     let backup = setup.backups()[0].path.clone();
     let command = setup.restore(backup.clone(), false);
     assert!(is_refused(&setup.error(command)));
@@ -2322,7 +2439,7 @@ fn a_key_from_before_a_new_password_opens_nothing() {
     let changed =
         setup::change_password(places, &file, &old, &new, device, COST, Some(&code), false);
     assert!(changed.is_ok());
-    assert!(setup.is_declined(Command::Unlock) && setup.session.items.is_none());
+    assert!(is_refused(&setup.error(Command::Unlock)) && setup.session.items.is_none());
     // It counts as another vault until the next start.
     setup.person.password.replace(Some(NEW));
     assert!(is_refused(&setup.error(Command::Unlock)));

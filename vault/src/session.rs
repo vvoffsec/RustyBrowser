@@ -369,8 +369,23 @@ impl SealedKey {
 }
 
 /// Tells whether a vault is the one that was open before, without saying anything about its key.
-fn known_print(items: &Key) -> Key {
-    items.derive("rustybrowser vault: print of the open vault")
+struct Known {
+    print: Key,
+    /// Only a new password changes it. Nothing until the file was read after that.
+    header: Option<Header>,
+}
+
+impl Known {
+    fn new(items: &Key, header: Option<&Header>) -> Self {
+        Self {
+            print: Self::print(items),
+            header: header.copied(),
+        }
+    }
+
+    fn print(items: &Key) -> Key {
+        items.derive("rustybrowser vault: print of the open vault")
+    }
 }
 
 /// Why something that isn't only for a website didn't happen.
@@ -427,9 +442,9 @@ pub struct Session<S> {
     unfit_sign_ins: Option<Key>,
     /// Whether the next start would need the recovery code.
     device_does_not_fit: bool,
-    /// A print of the key for the items, once they or the sign-ins were open. It stays when they are
-    /// locked: until the browser closes, no other vault may open unless the person has just made it.
-    known: Option<Key>,
+    /// Once the items or the sign-ins were open. It stays when they are locked: until the browser
+    /// closes, no other vault may open unless the person has just made it.
+    known: Option<Known>,
     /// Stays when the items are locked. Only there if this computer has Windows Hello or Touch ID.
     sealed: Option<Arc<SealedKey>>,
     /// When logins were filled since the person last answered about that. A lock doesn't end this.
@@ -1159,11 +1174,55 @@ impl<S: Surroundings> Session<S> {
     /// Makes sure that the key is of the vault that was open before, if there was one. The password
     /// of another one says nothing about who is there.
     fn is_known(&mut self, items: &Key) -> crate::Result<()> {
-        let print = known_print(items);
-        if self.known.as_ref().is_some_and(|known| *known != print) {
+        let print = Known::print(items);
+        if (self.known.as_ref()).is_some_and(|known| known.print != print) {
             return Err(self.broken(Error::Refused(OTHER_VAULT)));
         }
         Ok(())
+    }
+
+    /// Whether the vault file is there, before the device secret in memory goes beside it. Refused if
+    /// it's another one than the person has opened, or has another password. An older state with the
+    /// same password needs the same secret.
+    fn look_at_vault(&self) -> crate::Result<bool> {
+        let file = match store::read(&self.places.vault()) {
+            Err(Error::NotFound) => return Ok(false),
+            file => file?,
+        };
+        if self.is_exchanged(store::header(&file)?) {
+            return Err(Error::Refused(
+                "another vault file has taken the place of yours. Before you close the browser, put \
+                 yours back, or lock the vault and unlock it again. Then try again",
+            ));
+        }
+        Ok(true)
+    }
+
+    fn is_exchanged(&self, header: &Header) -> bool {
+        let known = self.known.as_ref().and_then(|known| known.header);
+        known.is_some_and(|known| known != *header)
+    }
+
+    /// Tries a password on the vault that was in `file`. If it doesn't fit, and the file is another one
+    /// than before, the person hears that. The password may be right for their own.
+    fn try_password(&mut self, file: &[u8], password: &SecretString) -> crate::Result<Keys> {
+        match store::open_keys(file, password, &self.device()?.key) {
+            Err(Error::WrongKey) if self.is_exchanged(store::header(file)?) => {
+                Err(Error::Refused(OTHER_VAULT))
+            }
+            result => result,
+        }
+    }
+
+    /// The browser only learns that it didn't work, so the vault's window says why.
+    fn say_why<T>(&mut self, result: Result<T, No>) -> Result<T, No> {
+        if let Err(No::Failed(Error::Refused(why))) = result {
+            self.surroundings.hears_about_backups(Ok(Notices {
+                vault_file: Some(why),
+                ..Notices::default()
+            }));
+        }
+        result
     }
 
     /// If they are open already, those in memory are the right ones, whatever is in the file.
@@ -1231,11 +1290,15 @@ impl<S: Surroundings> Session<S> {
         // Until it has worked.
         self.sign_ins_wait = true;
         let proof = if self.sign_ins.is_some() {
-            self.ask_person(question)?
+            self.ask_person(question)
         } else {
-            self.ask_password(question)?
+            self.ask_password(question)
         };
-        self.is_known(&proof.items).map_err(No::from)?;
+        let proof = proof.and_then(|proof| {
+            self.is_known(&proof.items)?;
+            Ok(proof)
+        });
+        let proof = self.say_why(proof)?;
         // Also if the sign-ins don't fit: no other vault may open after this one.
         self.person_is_here(
             &proof.items,
@@ -1253,7 +1316,8 @@ impl<S: Surroundings> Session<S> {
     /// Makes sure that the person is here now, even if the vault is open. It's open afterwards.
     fn check_person(&mut self, page: &Page, question: &Question) -> Outcome<()> {
         self.may_ask(page)?;
-        self.prove_person(question)?;
+        let result = self.prove_person(question);
+        self.say_why(result)?;
         // Only an answer about these ends them.
         match question {
             Question::ManyLogins(_) => self.filled.clear(),
@@ -1336,8 +1400,7 @@ impl<S: Surroundings> Session<S> {
                 break;
             };
             let file = self.file()?;
-            let keys = (self.device()).and_then(|it| store::open_keys(&file, &password, &it.key));
-            match keys {
+            match self.try_password(&file, &password) {
                 Err(Error::WrongKey) => {}
                 Err(error) => return Err(self.broken(error).into()),
                 Ok(Keys { items, sign_ins }) => {
@@ -1355,7 +1418,7 @@ impl<S: Surroundings> Session<S> {
     /// Call this only once the keys that the person brought have opened the vault or fit the open
     /// one. The password of another file says nothing about who is there.
     fn person_is_here(&mut self, items: &Key, header: &Header, was_typed: bool) {
-        self.known = Some(known_print(items));
+        self.known = Some(Known::new(items, Some(header)));
         self.checked = Some(self.surroundings.time());
         self.shown = None;
         // So the browser isn't alone with its questions.

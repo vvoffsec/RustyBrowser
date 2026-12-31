@@ -969,6 +969,9 @@ impl News {
                     .into(),
             );
         }
+        if let Some(problem) = found.vault_file {
+            self.add_again(sentence(problem));
+        }
         for path in &found.unfinished_exports {
             self.add(format!(
                 "An export was interrupted. Its file may have your passwords without any protection: \
