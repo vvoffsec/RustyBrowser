@@ -21,20 +21,20 @@ pub use view::{Order, Shown, Tab};
 // The vault's window has the same look, and more in it.
 #[allow(dead_code)]
 #[path = "../../vault/src/window/look.rs"]
-mod look;
+pub mod look;
 #[allow(dead_code)]
 #[path = "../../vault/src/window/motion.rs"]
-mod motion;
-mod picture;
+pub mod motion;
+pub mod picture;
 #[allow(dead_code)]
 #[path = "../../vault/src/window/raster.rs"]
-mod raster;
+pub mod raster;
 #[cfg(test)]
 mod tests;
 mod view;
 
 /// If egui wants the next picture sooner than this, something moves.
-const SOON: Duration = Duration::from_millis(100);
+pub const SOON: Duration = Duration::from_millis(100);
 
 pub struct Bar {
     window: Rc<Window>,

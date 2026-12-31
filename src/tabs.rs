@@ -18,6 +18,8 @@ pub struct Tab<Page> {
     pub opened: Option<Url>,
     /// Nothing has come of that yet.
     pub is_waiting: bool,
+    /// The number of the tab whose page opened this one.
+    pub opener: Option<u64>,
 }
 
 impl<Page> Tab<Page> {
@@ -32,6 +34,7 @@ impl<Page> Tab<Page> {
             page: None,
             opened: None,
             is_waiting: false,
+            opener: None,
         }
     }
 }
@@ -70,6 +73,24 @@ impl<Page> Tabs<Page> {
         self.last_number += 1;
         self.front += 1;
         self.all.insert(self.front, Tab::new(self.last_number));
+    }
+
+    /// Puts a tab for a page that another one has opened next to that one. Returns its number.
+    pub fn open_for(&mut self, opener: u64, page: Page) -> u64 {
+        self.last_number += 1;
+        let place = self.place(opener).unwrap_or(self.front);
+        // After those that the same page has opened before.
+        let others = self.all[place + 1..].iter();
+        let others = others.take_while(|tab| tab.opener == Some(opener)).count();
+        let place = place + 1 + others;
+        let mut tab = Tab::new(self.last_number);
+        tab.page = Some(page);
+        tab.opener = Some(opener);
+        self.all.insert(place, tab);
+        if place <= self.front {
+            self.front += 1;
+        }
+        self.last_number
     }
 
     pub fn show(&mut self, number: u64) {

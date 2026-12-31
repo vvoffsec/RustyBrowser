@@ -45,6 +45,9 @@ mod serviceworker;
 mod session_history;
 mod site;
 
+/// When the window runs this in a tab, the page that is on its way there stops too.
+pub const STOP: &str = "window.stop()";
+
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;
 pub use crate::event_loop::EventLoop;

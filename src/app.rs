@@ -3,17 +3,19 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::Write;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use constellation::connections::{self, Connection};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use servo::{
-    Cursor, DevicePoint, EventLoopWaker, InputEvent, LoadStatus, MouseButtonAction,
+    AuthenticationRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
+    EmbedderControlId, EventLoopWaker, InputEvent, LoadStatus, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
     OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
-    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent, WindowRenderingContext,
+    ServoBuilder, Theme, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WheelEvent,
+    WindowRenderingContext,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -22,9 +24,11 @@ use winit::event::{ElementState, KeyEvent, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
-use winit::window::{Window, WindowId};
+use winit::window::{Fullscreen, Window, WindowId};
 
+use crate::asks::{self, Ask, Asker, Then};
 use crate::bar::{self, Bar, Order, Shown};
+use crate::over::{Note, Over, Spot};
 use crate::pace::{Pace, Timer};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Tab, Tabs};
@@ -123,14 +127,36 @@ pub struct App {
     browser: Option<Rc<Browser>>,
 }
 
-/// The two parts of the window.
+/// The parts of the window.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
     Bar,
     Page,
+    /// What the person can answer, over the page.
+    Over,
+}
+
+/// After a page brought another tab to the front, what the person does was meant for the one before.
+const CALM: Duration = Duration::from_millis(500);
+/// How long a note about the zoom or the whole screen stays.
+const SHORT: Duration = Duration::from_millis(1500);
+const LONG: Duration = Duration::from_secs(5);
+
+/// The steps of the zoom, as other browsers have them.
+const ZOOMS: [f32; 17] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+];
+
+struct Tooltip {
+    id: EmbedderControlId,
+    page: WebView,
+    text: String,
+    at: egui::Pos2,
 }
 
 struct Browser {
+    /// Servo tells it what pages do.
+    this: Weak<Self>,
     window: Rc<Window>,
     window_context: Rc<WindowRenderingContext>,
     /// All pages draw here, but only the one in front does. The window shows it below the bar.
@@ -142,6 +168,26 @@ struct Browser {
     updates: Option<&'static Updates>,
     bar: RefCell<Bar>,
     tabs: RefCell<Tabs<WebView>>,
+    /// What pages and servers want to know, the oldest first.
+    asks: RefCell<Vec<Ask>>,
+    last_ask: Cell<u64>,
+    /// The one that is over the page now.
+    shown_ask: Cell<Option<u64>>,
+    over: RefCell<Over>,
+    note: RefCell<Note>,
+    /// What the browser says for a while.
+    notice: RefCell<Option<(String, Instant)>>,
+    tooltip: RefCell<Option<Tooltip>>,
+    /// The page whose question the person answered, without doing anything in a page since.
+    answered: Cell<Option<WebViewId>>,
+    /// A page has the whole screen.
+    is_page_full: Cell<bool>,
+    /// The person has given the window the whole screen.
+    is_window_full: Cell<bool>,
+    /// Until when no input goes to pages.
+    calm_until: Cell<Option<Instant>>,
+    /// The mouse button that went down last.
+    last_button: Cell<Option<MouseButton>>,
     /// In pixels of the window.
     pointer: Cell<DevicePoint>,
     /// Where the pointer is. While a button is down, that's the part where it went down.
@@ -215,6 +261,8 @@ impl Browser {
         );
         let _ = window_context.make_current();
         let bar = Bar::new(window.clone(), &window_context).expect("could not set up the bar");
+        let over = Over::new(window.clone(), &window_context).expect("could not set up lists");
+        let note = Note::new(window.clone(), &window_context).expect("could not set up notes");
         let page_size = page_size(window.inner_size(), bar.height());
         let page_context = Rc::new(window_context.offscreen_context(page_size));
 
@@ -242,7 +290,8 @@ impl Browser {
             updates.begin(Box::new(waker.clone()));
         }
 
-        let browser = Rc::new(Self {
+        let browser = Rc::new_cyclic(|this| Self {
+            this: this.clone(),
             window,
             window_context,
             page_context,
@@ -253,6 +302,18 @@ impl Browser {
             updates,
             bar: RefCell::new(bar),
             tabs: RefCell::new(Tabs::new()),
+            asks: RefCell::default(),
+            last_ask: Cell::new(0),
+            shown_ask: Cell::new(None),
+            over: RefCell::new(over),
+            note: RefCell::new(note),
+            notice: RefCell::default(),
+            tooltip: RefCell::default(),
+            answered: Cell::new(None),
+            is_page_full: Cell::new(false),
+            is_window_full: Cell::new(false),
+            calm_until: Cell::new(None),
+            last_button: Cell::new(None),
             pointer: Cell::new(DevicePoint::zero()),
             part: Cell::new(Part::Page),
             buttons_down: Cell::new(0),
@@ -279,20 +340,41 @@ impl Browser {
         self.tabs.borrow().front().page.clone()
     }
 
+    /// The number of the tab that a page is in.
+    fn tab_of(&self, page: &WebView) -> Option<u64> {
+        self.tabs.borrow_mut().of(page).map(|tab| tab.number)
+    }
+
+    fn build(&self, page: WebViewBuilder) -> WebView {
+        let page = page.hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32));
+        let page = match self.this.upgrade() {
+            Some(this) => page.delegate(this),
+            None => page,
+        };
+        let page = page.build();
+        page.notify_theme_change(self.theme());
+        page
+    }
+
+    fn theme(&self) -> Theme {
+        match self.window.theme() {
+            Some(winit::window::Theme::Dark) => Theme::Dark,
+            _ => Theme::Light,
+        }
+    }
+
     /// Opens an address in the tab in front.
-    fn load(self: &Rc<Self>, url: Url) {
+    fn load(&self, url: Url) {
         self.vault.person_opens(url.host_str());
         let page = self.page();
         if let Some(page) = &page {
+            self.drop_asks(page);
             page.load(url.clone());
         }
         let is_new = page.is_none();
         let page = page.unwrap_or_else(|| {
-            WebViewBuilder::new(&self.servo, self.page_context.clone())
-                .url(url.clone())
-                .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
-                .delegate(self.clone())
-                .build()
+            let page = WebViewBuilder::new(&self.servo, self.page_context.clone());
+            self.build(page.url(url.clone()))
         });
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.front_mut();
@@ -329,8 +411,29 @@ impl Browser {
         }
     }
 
+    /// Opens an address from the page in front in another tab, which stays behind it.
+    fn load_behind(&self, url: Url) {
+        let front = self.tabs.borrow().front().number;
+        self.vault.person_opens(url.host_str());
+        let page = WebViewBuilder::new(&self.servo, self.page_context.clone());
+        let page = self.build(page.url(url.clone()));
+        let mut tabs = self.tabs.borrow_mut();
+        tabs.open_for(front, page.clone());
+        if let Some(tab) = tabs.of(&page) {
+            tab.opened = Some(url);
+            tab.is_waiting = true;
+        }
+        drop(tabs);
+        self.show_pages();
+        self.is_changed.set(true);
+    }
+
     /// Brings everything in line with the tabs after another one came to the front.
     fn show_front(&self) {
+        self.leave_full_screen();
+        // Lists belong to what the person was just doing.
+        self.close_lists();
+        self.tooltip.replace(None);
         self.show_pages();
         let front = self.page();
         let mut bar = self.bar.borrow_mut();
@@ -369,11 +472,17 @@ impl Browser {
             (Order::CloseTab(number), _) => self.close(number),
             (Order::ShowVault, _) => self.vault.show_window(),
             (Order::Update, _) => self.update(),
-            (Order::Reload, Some(page)) => page.reload(),
+            (Order::Reload, Some(page)) => {
+                self.drop_asks(&page);
+                page.reload();
+            }
+            (Order::Stop, Some(page)) => self.stop(&page),
             (Order::Back, Some(page)) if page.can_go_back() => {
+                self.drop_asks(&page);
                 page.go_back(1);
             }
             (Order::Forward, Some(page)) if page.can_go_forward() => {
+                self.drop_asks(&page);
                 page.go_forward(1);
             }
             _ => {}
@@ -399,7 +508,261 @@ impl Browser {
         }
     }
 
+    /// Stops the page that loads, and the one that is on its way.
+    fn stop(&self, page: &WebView) {
+        self.drop_asks(page);
+        page.evaluate_javascript(constellation::STOP, |_| {});
+        if let Some(tab) = self.tabs.borrow_mut().of(page) {
+            tab.is_waiting = false;
+        }
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    /// Loads the page again, and all that belongs to it.
+    fn reload_all(self: &Rc<Self>) {
+        self.servo.network_manager().clear_cache();
+        self.carry_out(Order::Reload);
+    }
+
+    fn zoom(&self, change: impl FnOnce(f32) -> f32) {
+        let Some(page) = self.page() else { return };
+        let zoom = change(page.page_zoom());
+        page.set_page_zoom(zoom);
+        self.close_lists();
+        self.tell(format!("{}%", (zoom * 100.0).round()), SHORT);
+    }
+
+    /// Says something for a while.
+    fn tell(&self, text: String, time: Duration) {
+        let end = Instant::now() + time;
+        self.notice.replace(Some((text, end)));
+        let waker = self.waker.clone();
+        self.waker.timer.add(end, Box::new(move || waker.wake()));
+        self.draw_soon();
+    }
+
+    /// A page has the whole screen, or gives it back.
+    fn set_page_full(&self, is_full: bool) {
+        if self.is_page_full.replace(is_full) == is_full {
+            return;
+        }
+        if !self.is_window_full.get() {
+            self.window
+                .set_fullscreen(is_full.then_some(Fullscreen::Borderless(None)));
+        }
+        if is_full {
+            let address = address(self.tabs.borrow().front());
+            let site = address.map(|url| Address::of(&url).site).unwrap_or_default();
+            self.tell(
+                format!("{site} fills the whole screen. Press Esc to go back."),
+                LONG,
+            );
+        }
+        // The page gets the room of the bar, or gives it back.
+        self.resize();
+    }
+
+    fn leave_full_screen(&self) {
+        if self.is_page_full.get() {
+            for tab in self.tabs.borrow().iter() {
+                if let Some(page) = &tab.page {
+                    page.exit_fullscreen();
+                }
+            }
+            self.set_page_full(false);
+        }
+    }
+
+    fn switch_window_full(&self) {
+        if self.is_page_full.get() {
+            return self.leave_full_screen();
+        }
+        let is_full = !self.is_window_full.get();
+        self.is_window_full.set(is_full);
+        self.window
+            .set_fullscreen(is_full.then_some(Fullscreen::Borderless(None)));
+    }
+
+    fn next_ask(&self) -> u64 {
+        self.last_ask.set(self.last_ask.get() + 1);
+        self.last_ask.get()
+    }
+
+    fn ask(&self, ask: Ask) {
+        let is_front = self.page().as_ref() == Some(&ask.page);
+        if ask.is_question() {
+            // The person has to see whose question it is.
+            if is_front {
+                self.leave_full_screen();
+            }
+        } else {
+            self.close_lists();
+            if !is_front || self.shown_question() {
+                return;
+            }
+        }
+        self.tooltip.replace(None);
+        self.asks.borrow_mut().push(ask);
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    /// Whether the page in front waits for the person.
+    fn shown_question(&self) -> bool {
+        let front = self.page();
+        let asks = self.asks.borrow();
+        (asks.iter()).any(|ask| ask.is_question() && Some(&ask.page) == front.as_ref())
+    }
+
+    fn is_asked(&self) -> bool {
+        let front = self.page();
+        let asks = self.asks.borrow();
+        asks.iter().any(|ask| Some(&ask.page) == front.as_ref())
+    }
+
+    /// Takes the ones away that this is true for. Whoever asked hears that there is no answer.
+    fn take_asks(&self, is_over: impl Fn(&Ask) -> bool) -> bool {
+        let taken: Vec<_> = self
+            .asks
+            .borrow_mut()
+            .extract_if(.., |ask| is_over(ask))
+            .collect();
+        if !taken.is_empty() {
+            self.is_changed.set(true);
+            self.draw_soon();
+        }
+        !taken.is_empty()
+    }
+
+    fn drop_asks(&self, page: &WebView) {
+        self.take_asks(|ask| ask.page == *page);
+    }
+
+    /// Closes a list or a menu, as after a click somewhere else.
+    fn close_lists(&self) -> bool {
+        let mut lists: Vec<_> = {
+            let mut asks = self.asks.borrow_mut();
+            asks.extract_if(.., |ask| !ask.is_question()).collect()
+        };
+        let was_open = !lists.is_empty();
+        for mut list in lists.drain(..) {
+            let answer = list.what.leave();
+            list.answer(answer);
+        }
+        if was_open {
+            self.is_changed.set(true);
+            self.draw_soon();
+        }
+        was_open
+    }
+
+    /// Works out what is over the page again, and does what comes of an answer.
+    fn update_over(self: &Rc<Self>) {
+        let front = self.page();
+        let mut asks = self.asks.borrow_mut();
+        let place = (asks.iter()).position(|ask| Some(&ask.page) == front.as_ref());
+        let number = place.map(|place| asks[place].number);
+        let mut over = self.over.borrow_mut();
+        if self.shown_ask.replace(number) != number {
+            over.change();
+            if number.is_none() {
+                self.part.set(Part::Page);
+                self.show_cursor(front.as_ref().map_or(Cursor::Default, WebView::cursor));
+            }
+        }
+        let Some(place) = place else { return };
+        let (answer, moves) = over.update(&mut asks[place].what, self.room());
+        drop(over);
+        let answered = answer.map(|answer| (asks.remove(place), answer));
+        drop(asks);
+        if moves {
+            self.go_on();
+        }
+        if let Some((ask, answer)) = answered {
+            let page = ask.page.id();
+            match ask.answer(answer) {
+                Then::Nothing => {}
+                Then::MayAskAgain => self.answered.set(Some(page)),
+                Then::OpenTab(url) => {
+                    if policy::page_may_navigate_to(&url, None) {
+                        self.load_behind(url);
+                    }
+                }
+                Then::Do(order) => self.carry_out(order),
+            }
+            self.update_over();
+        }
+        self.draw_soon();
+    }
+
+    /// Where the page is, in points of the window.
+    fn room(&self) -> egui::Rect {
+        let scale = self.window.scale_factor() as f32;
+        let size = self.window.inner_size();
+        egui::Rect::from_min_max(
+            egui::pos2(0.0, self.bar_height() as f32 / scale),
+            egui::pos2(size.width as f32 / scale, size.height as f32 / scale),
+        )
+    }
+
+    /// The note that matters most now.
+    fn current_note(&self) -> Option<(String, Spot)> {
+        if let Some((text, _)) = &*self.notice.borrow() {
+            return Some((text.clone(), Spot::Top));
+        }
+        let page = self.page()?;
+        if self.is_asked() || self.part.get() != Part::Page {
+            return None;
+        }
+        if let Some(tooltip) = &*self.tooltip.borrow()
+            && tooltip.page == page
+        {
+            return Some((tooltip.text.clone(), Spot::At(tooltip.at)));
+        }
+        // Pages can put any text here, so it has to be an address.
+        let link = Url::parse(&page.status_text()?).ok()?;
+        Some((shown_text::link(&link), Spot::Corner))
+    }
+
+    /// Something moves, so there has to be another picture.
+    fn go_on(&self) {
+        if !self.moves.replace(true) {
+            let waker = self.waker.clone();
+            self.pace.observe(Box::new(move || waker.wake()));
+        }
+    }
+
+    /// In pixels. Zero while a page has the whole screen.
+    fn bar_height(&self) -> u32 {
+        if self.is_page_full.get() {
+            0
+        } else {
+            self.bar.borrow().height()
+        }
+    }
+
+    fn is_calm(&self) -> bool {
+        let is_calm = |until: &Instant| Instant::now() < *until;
+        self.calm_until.get().as_ref().is_some_and(is_calm)
+    }
+
+    /// Something was done in a page, so it can ask again.
+    fn page_input(&self, event: InputEvent) {
+        if let Some(page) = self.page() {
+            page.notify_input_event(event);
+        }
+    }
+
     fn close(&self, number: u64) {
+        let page = {
+            let tabs = self.tabs.borrow();
+            let tab = tabs.iter().find(|tab| tab.number == number);
+            tab.and_then(|tab| tab.page.clone())
+        };
+        if let Some(page) = page {
+            self.drop_asks(&page);
+        }
         let mut is_last = false;
         self.go_to(|tabs| is_last = !tabs.close(number));
         self.is_over.set(is_last);
@@ -420,6 +783,15 @@ impl Browser {
         // Holding the keys down doesn't close one tab after the other.
         let is_first = !event.repeat;
         match &event.logical_key {
+            Key::Named(NamedKey::Escape) if self.is_page_full.get() => self.leave_full_screen(),
+            Key::Named(NamedKey::Escape)
+                if !self.bar.borrow().has_keyboard() && !self.is_asked() && self.is_loading() =>
+            {
+                self.carry_out(Order::Stop);
+            }
+            Key::Named(NamedKey::F11) if is_first => self.switch_window_full(),
+            Key::Named(NamedKey::F11) => {}
+            Key::Named(NamedKey::F5) if control || modifiers.shift_key() => self.reload_all(),
             Key::Named(NamedKey::F5) => self.carry_out(Order::Reload),
             Key::Named(NamedKey::F6) => self.edit_address(),
             Key::Named(NamedKey::ArrowLeft) if alt && !moves_in_text => self.carry_out(Order::Back),
@@ -431,7 +803,12 @@ impl Browser {
                 self.go_to(|tabs| tabs.step(by));
             }
             Key::Character(text) if command => match &*text.to_lowercase() {
+                "r" if modifiers.shift_key() => self.reload_all(),
                 "r" => self.carry_out(Order::Reload),
+                // The key with the plus often has this below it.
+                "+" | "=" => self.zoom(|zoom| next_zoom(zoom, true)),
+                "-" => self.zoom(|zoom| next_zoom(zoom, false)),
+                "0" => self.zoom(|_| 1.0),
                 "l" if !modifiers.shift_key() => self.edit_address(),
                 "l" if is_first => self.carry_out(Order::ShowVault),
                 "t" if is_first => self.carry_out(Order::NewTab),
@@ -461,7 +838,13 @@ impl Browser {
         }
     }
 
+    fn is_loading(&self) -> bool {
+        shown_tab(self.tabs.borrow().front()).is_loading
+    }
+
     fn edit_address(&self) {
+        self.leave_full_screen();
+        self.close_lists();
         let address = address(self.tabs.borrow().front());
         let text = shown_text::to_edit(address.as_ref());
         self.bar.borrow_mut().edit(&text);
@@ -476,6 +859,9 @@ impl Browser {
         marked.repeat |= was_held && event.state == ElementState::Pressed;
         if event.state == ElementState::Released {
             if self.keys.borrow_mut().remove(&key) {
+                if self.is_asked() {
+                    self.hear_over(whole);
+                }
                 return self.hear_bar(whole);
             }
         } else {
@@ -486,10 +872,15 @@ impl Browser {
             }
             let has_bar = bar.has_keyboard();
             drop(bar);
+            let is_asked = !has_bar && !is_shortcut && self.is_asked();
+            // It went down for the page.
+            if is_asked && marked.repeat && !self.keys.borrow().contains(&key) {
+                return;
+            }
             if !marked.repeat {
                 self.keys.borrow_mut().remove(&key);
             }
-            if is_shortcut || has_bar {
+            if is_shortcut || has_bar || is_asked || self.is_calm() {
                 self.keys.borrow_mut().insert(key);
             }
             if is_shortcut {
@@ -498,15 +889,21 @@ impl Browser {
             if has_bar {
                 return self.hear_bar(whole);
             }
+            if is_asked {
+                return self.hear_over(whole);
+            }
             // It went down for the bar, and has been held down since then.
             if self.keys.borrow().contains(&key) {
                 return;
             }
         }
-        if let Some(page) = self.page() {
-            let event = input::keyboard_event(&marked, self.modifiers.get());
-            page.notify_input_event(InputEvent::Keyboard(event));
-        }
+        let event = input::keyboard_event(&marked, self.modifiers.get());
+        self.page_input(InputEvent::Keyboard(event));
+    }
+
+    fn hear_over(self: &Rc<Self>, event: &WindowEvent) {
+        self.over.borrow_mut().hear(event);
+        self.update_over();
     }
 
     /// Passes an event on to the bar, and does at once what comes of it, so that the next key already
@@ -524,9 +921,8 @@ impl Browser {
             self.carry_out(order);
         }
         self.follow_keyboard();
-        if moves && !self.moves.replace(true) {
-            let waker = self.waker.clone();
-            self.pace.observe(Box::new(move || waker.wake()));
+        if moves {
+            self.go_on();
         }
         self.draw_soon();
     }
@@ -555,32 +951,100 @@ impl Browser {
             self.part.set(self.part_under_pointer());
         }
         let part = self.part.get();
-        let page = self.page();
-        match part {
-            Part::Bar => {
-                if let Some(page) = page.filter(|_| last != part) {
+        if last != part
+            && let WindowEvent::CursorMoved { device_id, .. } = *whole
+        {
+            let left = WindowEvent::CursorLeft { device_id };
+            match last {
+                Part::Bar => self.hear_bar(&left),
+                Part::Over => self.hear_over(&left),
+                Part::Page => {
                     let event = MouseLeftViewportEvent::default();
-                    page.notify_input_event(InputEvent::MouseLeftViewport(event));
+                    self.page_input(InputEvent::MouseLeftViewport(event));
                 }
-                self.hear_bar(whole);
             }
+        }
+        match part {
+            Part::Bar => self.hear_bar(whole),
+            Part::Over => self.hear_over(whole),
             Part::Page => {
-                if last != part
-                    && let WindowEvent::CursorMoved { device_id, .. } = *whole
-                {
-                    self.hear_bar(&WindowEvent::CursorLeft { device_id });
+                if last != part {
+                    let page = self.page();
                     self.show_cursor(page.as_ref().map_or(Cursor::Default, WebView::cursor));
                 }
-                if let Some(page) = page {
+                if !self.is_asked() {
                     let event = MouseMoveEvent::new(self.point_in_page().into());
-                    page.notify_input_event(InputEvent::MouseMove(event));
+                    self.page_input(InputEvent::MouseMove(event));
+                }
+            }
+        }
+    }
+
+    fn press_mouse(
+        self: &Rc<Self>,
+        whole: &WindowEvent,
+        action: MouseButtonAction,
+        button: MouseButton,
+    ) {
+        let is_down = action == MouseButtonAction::Down;
+        let mut part = self.part.get();
+        if is_down && part != Part::Over && self.close_lists() {
+            // The click was for closing it, but another menu may come in its place.
+            if part == Part::Page && button != MouseButton::Secondary {
+                return;
+            }
+            part = self.part.get();
+        }
+        match part {
+            Part::Bar => self.hear_bar(whole),
+            Part::Over => self.hear_over(whole),
+            Part::Page => {
+                if is_down {
+                    self.bar.borrow_mut().leave();
+                    self.update_bar();
+                    self.last_button.set(Some(button));
+                }
+                if self.is_asked() || (is_down && self.is_calm()) {
+                    return;
+                }
+                if is_down {
+                    self.answered.set(None);
+                }
+                let at = self.point_in_page().into();
+                let event = MouseButtonEvent::new(action, button, at);
+                self.page_input(InputEvent::MouseButton(event));
+            }
+        }
+    }
+
+    fn turn_wheel(self: &Rc<Self>, whole: &WindowEvent, delta: servo::WheelDelta) {
+        let modifiers = self.modifiers.get();
+        match self.part.get() {
+            Part::Bar => self.hear_bar(whole),
+            Part::Over => self.hear_over(whole),
+            Part::Page if modifiers.control_key() => {
+                if delta.y != 0.0 {
+                    self.zoom(|zoom| next_zoom(zoom, delta.y > 0.0));
+                }
+            }
+            Part::Page => {
+                self.close_lists();
+                if !self.is_asked() {
+                    let at = self.point_in_page().into();
+                    let event = WheelEvent::new(delta, at, input::modifiers(modifiers));
+                    self.page_input(InputEvent::Wheel(event));
                 }
             }
         }
     }
 
     fn part_under_pointer(&self) -> Part {
-        if self.pointer.get().y < self.bar.borrow().end() as f32 {
+        let pointer = self.pointer.get();
+        if self.is_asked()
+            && (self.over.borrow()).contains(egui::pos2(pointer.x, pointer.y))
+        {
+            Part::Over
+        } else if !self.is_page_full.get() && pointer.y < self.bar.borrow().end() as f32 {
             Part::Bar
         } else {
             Part::Page
@@ -589,7 +1053,7 @@ impl Browser {
 
     fn point_in_page(&self) -> DevicePoint {
         let point = self.pointer.get();
-        DevicePoint::new(point.x, point.y - self.bar.borrow().height() as f32)
+        DevicePoint::new(point.x, point.y - self.bar_height() as f32)
     }
 
     fn show_cursor(&self, cursor: Cursor) {
@@ -603,7 +1067,7 @@ impl Browser {
         let size = self.window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
         self.window_context.resize(PhysicalSize::new(width, height));
-        let size = page_size(size, self.bar.borrow().height());
+        let size = page_size(size, self.bar_height());
         // One of them changes the size for all.
         match self.any_page() {
             Some(page) => page.resize(size),
@@ -619,10 +1083,12 @@ impl Browser {
     fn draw(self: &Rc<Self>) {
         if self.is_changed.get() {
             self.update_bar();
+            self.update_over();
         }
         if let Some(page) = self.any_page() {
             page.paint();
         }
+        self.note.borrow_mut().show(self.current_note(), self.room());
         let copy = (self.page()).and_then(|_| self.page_context.render_to_parent_callback());
         let window = &self.window_context;
         let _ = window.make_current();
@@ -632,13 +1098,24 @@ impl Browser {
         let is_empty = copy.is_none();
         if let Some(copy) = copy {
             // OpenGL counts rows from the bottom.
-            let height = size.height.saturating_sub(bar.height());
+            let height = size.height.saturating_sub(self.bar_height());
             let below = Size2D::new(size.width, height).to_i32();
             copy(&window.glow_gl_api(), Rect::new(Point2D::zero(), below));
         }
         // After the page, because a part of it can be over the page.
-        bar.draw(size, is_empty);
+        if !self.is_page_full.get() {
+            bar.draw(size, is_empty);
+        }
+        let mut moves = self.note.borrow_mut().draw(size);
+        let front = self.page();
+        let asks = self.asks.borrow();
+        if let Some(ask) = asks.iter().find(|ask| Some(&ask.page) == front.as_ref()) {
+            moves |= self.over.borrow_mut().draw(size, &ask.what);
+        }
         window.present();
+        if moves {
+            self.go_on();
+        }
     }
 
     /// Lets Servo handle everything that waits, and shows the result.
@@ -654,6 +1131,10 @@ impl Browser {
             // A test can't press the button on every system.
             #[cfg(feature = "test-updates")]
             self.update();
+        }
+        let now = Instant::now();
+        if self.notice.borrow_mut().take_if(|(_, end)| now >= *end).is_some() {
+            self.draw_soon();
         }
         if self.pace.is_due() {
             if self.moves.take() {
@@ -682,6 +1163,17 @@ impl Browser {
             self.draw_soon();
         }
     }
+}
+
+fn next_zoom(zoom: f32, is_larger: bool) -> f32 {
+    let is_other = |step: &&f32| (**step - zoom).abs() > 0.01;
+    let mut steps = ZOOMS.iter().filter(is_other);
+    let next = if is_larger {
+        steps.find(|step| **step > zoom)
+    } else {
+        steps.rfind(|step| **step < zoom)
+    };
+    next.copied().unwrap_or(zoom)
 }
 
 /// The room below the bar, but at least one pixel.
@@ -734,6 +1226,8 @@ impl WebViewDelegate for Browser {
 
     /// This also comes if an address had nothing to show, such as a file to download.
     fn notify_url_changed(&self, page: WebView, _: Url) {
+        // They were of the page before.
+        self.drop_asks(&page);
         if let Some(tab) = self.tabs.borrow_mut().of(&page) {
             tab.is_waiting = false;
         }
@@ -765,16 +1259,137 @@ impl WebViewDelegate for Browser {
         }
     }
 
-    /// The page closed itself. The tab stays, or the page could choose when the keys go to another.
+    /// The page closed itself. If another one opened its tab, that one comes back. Otherwise the tab
+    /// stays, empty.
     fn notify_closed(&self, page: WebView) {
+        self.drop_asks(&page);
         let is_front = self.page().as_ref() == Some(&page);
-        if let Some(tab) = self.tabs.borrow_mut().of(&page) {
-            tab.empty();
+        let mut tabs = self.tabs.borrow_mut();
+        let Some(tab) = tabs.of(&page) else { return };
+        let (number, opener) = (tab.number, tab.opener);
+        tab.empty();
+        if opener.is_some() && tabs.close(number) && is_front {
+            tabs.show(opener.unwrap_or_default());
+            // The page chose this moment, and the next click may have been meant for it.
+            self.calm_until.set(Some(Instant::now() + CALM));
         }
+        drop(tabs);
         if is_front {
             self.show_front();
         }
         self.is_changed.set(true);
+    }
+
+    /// The person has pressed something in the page, which now wants another tab.
+    fn request_create_new(&self, opener: WebView, request: CreateNewWebViewRequest) {
+        let Some(number) = self.tab_of(&opener) else {
+            return;
+        };
+        let page = self.build(request.builder(self.page_context.clone()));
+        let is_front = self.page().as_ref() == Some(&opener);
+        let modifiers = self.modifiers.get();
+        let command = if cfg!(target_os = "macos") {
+            modifiers.super_key()
+        } else {
+            modifiers.control_key()
+        };
+        let is_for_later = self.last_button.get() == Some(MouseButton::Auxiliary) || command;
+        let mut tabs = self.tabs.borrow_mut();
+        let new = tabs.open_for(number, page);
+        let comes_to_front = is_front && is_for_later == modifiers.shift_key();
+        if comes_to_front {
+            tabs.show(new);
+            self.calm_until.set(Some(Instant::now() + CALM));
+        }
+        drop(tabs);
+        if comes_to_front {
+            self.show_front();
+        } else {
+            self.show_pages();
+        }
+        self.is_changed.set(true);
+    }
+
+    fn show_embedder_control(&self, page: WebView, control: EmbedderControl) {
+        let id = control.id();
+        let bar = self.bar_height();
+        let scale = self.window.scale_factor() as f32;
+        let place = |place| asks::in_window(place, bar, scale);
+        let number = self.next_ask();
+        let pointer = self.pointer.get();
+        let pointer = egui::pos2(pointer.x, pointer.y) / scale;
+        match control {
+            EmbedderControl::SelectElement(list) => {
+                self.ask(Ask::list(number, page, list, place));
+            }
+            EmbedderControl::ContextMenu(menu) => {
+                self.ask(Ask::menu(number, page, menu, pointer));
+            }
+            EmbedderControl::ColorPicker(picker) => {
+                self.ask(Ask::color(number, page, picker, place));
+            }
+            EmbedderControl::SimpleDialog(dialog) => {
+                let address = self.tabs.borrow_mut().of(&page).and_then(|tab| address(tab));
+                let address = address.map(|url| Address::of(&url));
+                let asker = Asker {
+                    is_secure: address.as_ref().is_some_and(|address| address.is_secure),
+                    site: address.map_or("This page".into(), |address| address.site),
+                    asks_again: self.answered.get() == Some(page.id()),
+                };
+                self.ask(Ask::dialog(number, page, id, dialog, asker));
+            }
+            EmbedderControl::Tooltip(tooltip) => {
+                let text = shown_text::clean(&tooltip.text, 300);
+                if !text.is_empty() {
+                    let at = pointer;
+                    let tooltip = Tooltip { id, page, text, at };
+                    self.tooltip.replace(Some(tooltip));
+                    self.draw_soon();
+                }
+            }
+            EmbedderControl::FilePicker(_) | EmbedderControl::InputMethod(_) => {}
+        }
+    }
+
+    fn hide_embedder_control(&self, page: WebView, id: EmbedderControlId) {
+        self.take_asks(|ask| ask.page == page && ask.id == Some(id));
+        let is_it = |tooltip: &mut Tooltip| tooltip.page == page && tooltip.id == id;
+        if self.tooltip.borrow_mut().take_if(is_it).is_some() {
+            self.draw_soon();
+        }
+    }
+
+    /// Only the server that the tab is about may ask. A picture from somewhere else in a page could
+    /// make the person type the password for the page.
+    fn request_authentication(&self, page: WebView, request: AuthenticationRequest) {
+        let is_same = |address: &Url| address.origin() == request.url().origin();
+        let mut tabs = self.tabs.borrow_mut();
+        let tab = tabs.of(&page);
+        let is_expected = tab.is_some_and(|tab| {
+            let is_opened = tab.is_waiting && tab.opened.as_ref().is_some_and(is_same);
+            is_opened || page.url().as_ref().is_some_and(is_same)
+        });
+        drop(tabs);
+        if is_expected && !request.for_proxy() {
+            let number = self.next_ask();
+            self.ask(Ask::sign_in(number, page, request));
+        }
+    }
+
+    fn notify_fullscreen_state_changed(&self, page: WebView, is_full: bool) {
+        if self.page().as_ref() != Some(&page) || self.shown_question() {
+            if is_full {
+                page.exit_fullscreen();
+            }
+            return;
+        }
+        self.set_page_full(is_full);
+    }
+
+    fn notify_status_text_changed(&self, page: WebView, _: Option<String>) {
+        if self.page() == Some(page) {
+            self.draw_soon();
+        }
     }
 
     /// Servo shows a crash page in the place of the page, or of the frame if only that crashed.
@@ -883,11 +1498,15 @@ impl ApplicationHandler<Wake> for App {
                     }
                 }
                 browser.bar.borrow_mut().hear(&event);
+                browser.over.borrow_mut().hear(&event);
+                browser.note.borrow_mut().hear(&event);
+                browser.close_lists();
                 browser.resize();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
                 browser.modifiers.set(modifiers.state());
                 browser.bar.borrow_mut().hear(&event);
+                browser.over.borrow_mut().hear(&event);
             }
             WindowEvent::KeyboardInput {
                 event: key,
@@ -920,41 +1539,36 @@ impl ApplicationHandler<Wake> for App {
                         MouseButtonAction::Up
                     }
                 };
-                if browser.part.get() == Part::Bar {
-                    browser.hear_bar(&event);
-                } else if let Some(page) = browser.page() {
-                    if action == MouseButtonAction::Down {
-                        browser.bar.borrow_mut().leave();
-                        browser.update_bar();
-                    }
-                    page.notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                        action,
-                        input::mouse_button(*button),
-                        browser.point_in_page().into(),
-                    )));
-                }
+                let button = input::mouse_button(*button);
+                browser.press_mouse(&event, action, button);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                if browser.part.get() == Part::Bar {
-                    browser.hear_bar(&event);
-                } else if let Some(page) = browser.page() {
-                    page.notify_input_event(InputEvent::Wheel(WheelEvent::new(
-                        input::wheel_delta(*delta),
-                        browser.point_in_page().into(),
-                        input::modifiers(browser.modifiers.get()),
-                    )));
-                }
+                browser.turn_wheel(&event, input::wheel_delta(*delta));
             }
             // The window may never hear that a button or a key came up.
             WindowEvent::Focused(false) => {
                 browser.buttons_down.set(0);
                 browser.held.borrow_mut().clear();
+                browser.close_lists();
+                browser.over.borrow_mut().hear(&event);
                 browser.hear_bar(&event);
             }
-            WindowEvent::CursorLeft { .. }
-            | WindowEvent::Focused(_)
-            | WindowEvent::Ime(_)
-            | WindowEvent::ThemeChanged(_) => browser.hear_bar(&event),
+            WindowEvent::ThemeChanged(_) => {
+                for tab in browser.tabs.borrow().iter() {
+                    if let Some(page) = &tab.page {
+                        page.notify_theme_change(browser.theme());
+                    }
+                }
+                browser.over.borrow_mut().hear(&event);
+                browser.note.borrow_mut().hear(&event);
+                browser.hear_bar(&event);
+            }
+            WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
+                browser.over.borrow_mut().hear(&event);
+                browser.note.borrow_mut().hear(&event);
+                browser.hear_bar(&event);
+            }
+            WindowEvent::Ime(_) => browser.hear_bar(&event),
             _ => {}
         }
         if browser.is_over.get() {

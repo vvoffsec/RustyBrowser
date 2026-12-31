@@ -1815,6 +1815,15 @@ where
         script: String,
     ) {
         let browsing_context_id = BrowsingContextId::from(webview_id);
+        if script == crate::STOP {
+            let arriving = self.webviews.get(&webview_id).and_then(|webview| {
+                let mut changes = webview.pending_changes.iter();
+                changes.find(|change| change.browsing_context_id == browsing_context_id)
+            });
+            if let Some(page) = arriving.map(|change| change.new_pipeline_id) {
+                self.handle_abort_load_url_msg(webview_id, page);
+            }
+        }
         let Some(pipeline) = self
             .browsing_contexts
             .get(&browsing_context_id)

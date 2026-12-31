@@ -104,8 +104,6 @@ impl Picture {
     /// Copies the rows above `end` to the top of the window, which has to be ready for drawing. If
     /// there is a color, that fills the rest.
     pub fn draw(&self, window: PhysicalSize<u32>, end: u32, rest: Option<Color32>) {
-        let (width, height) = (self.size.width as i32, end as i32);
-        let top = window.height as i32;
         // SAFETY: as in `new`.
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
@@ -114,20 +112,85 @@ impl Picture {
                 self.gl.clear_color(r, g, b, 1.0);
                 self.gl.clear(glow::COLOR_BUFFER_BIT);
             }
+        }
+        self.copy(window, 0..end, [0, 0], 0);
+    }
+
+    /// Copies these rows over what is in the window, so that their first pixel is at `place`. It
+    /// leaves out what is outside of the round corners of the whole picture.
+    pub fn draw_over(
+        &self,
+        window: PhysicalSize<u32>,
+        rows: Range<u32>,
+        place: [i32; 2],
+        round: u32,
+    ) {
+        for (part, cut) in parts(rows.clone(), self.size.height, round) {
+            let down = (part.start - rows.start) as i32;
+            self.copy(window, part, [place[0], place[1] + down], cut);
+        }
+    }
+
+    /// `cut` is how many pixels are left out at both ends of each row.
+    fn copy(&self, window: PhysicalSize<u32>, rows: Range<u32>, place: [i32; 2], cut: u32) {
+        let (left, right) = (cut as i32, self.size.width as i32 - cut as i32);
+        let height = rows.len() as i32;
+        let top = window.height as i32 - place[1];
+        // SAFETY: as in `new`.
+        unsafe {
+            self.gl.disable(glow::SCISSOR_TEST);
             (self.gl).bind_framebuffer(glow::READ_FRAMEBUFFER, Some(self.framebuffer));
             // OpenGL counts rows from the bottom.
             self.gl.blit_framebuffer(
-                0,
-                0,
-                width,
-                height,
-                0,
+                left,
+                rows.start as i32,
+                right,
+                rows.end as i32,
+                place[0] + left,
                 top,
-                width,
+                place[0] + right,
                 top - height,
                 glow::COLOR_BUFFER_BIT,
                 glow::NEAREST,
             );
         }
+    }
+}
+
+/// Splits rows of a picture with round corners into those that can be copied together, with how many
+/// pixels to leave out at both ends of each.
+fn parts(rows: Range<u32>, height: u32, round: u32) -> Vec<(Range<u32>, u32)> {
+    let round = round.min(height / 2);
+    let mut parts: Vec<(Range<u32>, u32)> = Vec::new();
+    for row in rows {
+        // From the center of the row to where the straight side begins.
+        let to_edge = row.min(height.saturating_sub(row + 1));
+        let up = (round.saturating_sub(to_edge) as f32 - 0.5).max(0.0);
+        let radius = round as f32;
+        let cut = (radius - (radius * radius - up * up).sqrt()).round() as u32;
+        match parts.last_mut() {
+            Some((part, last)) if *last == cut => part.end = row + 1,
+            _ => parts.push((row..row + 1, cut)),
+        }
+    }
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_corners_leave_out_less_and_less() {
+        assert_eq!(parts(0..50, 50, 0), [(0..50, 0)]);
+        let parts = parts(0..50, 50, 10);
+        let cuts: Vec<_> = parts.iter().map(|(_, cut)| *cut).collect();
+        let half = cuts.len() / 2;
+        assert!(cuts[..=half].is_sorted_by(|a, b| a > b), "{cuts:?}");
+        assert!(cuts.iter().eq(cuts.iter().rev()), "{cuts:?}");
+        assert_eq!(cuts[half], 0);
+        assert!(cuts[0] >= 5 && cuts[0] < 10);
+        let rows: u32 = parts.iter().map(|(rows, _)| rows.len() as u32).sum();
+        assert_eq!(rows, 50);
     }
 }

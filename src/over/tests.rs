@@ -1,0 +1,247 @@
+//! Answers as a person does, without a window.
+
+use egui::epaint::Shape;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+
+use super::view::{self, Answer, Field, Line, List, Question, Spot, What};
+
+const ROOM: Rect = Rect::from_min_max(pos2(0.0, 90.0), pos2(1000.0, 700.0));
+
+struct Stage {
+    context: egui::Context,
+    what: What,
+    ready: f32,
+    time: f64,
+    place: Rect,
+}
+
+fn texts(shape: &Shape, found: &mut Vec<(String, Rect)>) {
+    match shape {
+        Shape::Text(text) => found.push((text.galley.text().into(), text.visual_bounding_rect())),
+        Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, found)),
+        _ => {}
+    }
+}
+
+impl Stage {
+    fn new(what: What) -> Self {
+        let mut stage = Self {
+            context: view::new_context(false),
+            what,
+            ready: 1.0,
+            time: 0.0,
+            place: Rect::ZERO,
+        };
+        for _ in 0..3 {
+            assert_eq!(stage.pass(vec![]).0, None);
+        }
+        stage
+    }
+
+    fn pass(&mut self, events: Vec<Event>) -> (Option<Answer>, Vec<(String, Rect)>) {
+        self.time += 0.05;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_max(Pos2::ZERO, ROOM.max)),
+            time: Some(self.time),
+            focused: true,
+            events,
+            ..RawInput::default()
+        };
+        let (output, place, answer) =
+            view::show(&self.context, input, &mut self.what, ROOM, self.ready, true);
+        self.place = place;
+        let mut found = Vec::new();
+        for shape in &output.shapes {
+            texts(&shape.shape, &mut found);
+        }
+        output.drop_without_applying_deltas();
+        (answer, found)
+    }
+
+    fn key(&mut self, key: Key) -> Option<Answer> {
+        let event = |pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let answer = self.pass(vec![event(true)]).0;
+        answer.or(self.pass(vec![event(false)]).0)
+    }
+
+    fn write(&mut self, text: &str) -> Option<Answer> {
+        self.pass(vec![Event::Text(text.into())]).0
+    }
+
+    fn click(&mut self, wanted: &str) -> Option<Answer> {
+        let found = self.pass(vec![]).1;
+        let text = found.iter().find(|(text, _)| text == wanted);
+        let at = text.unwrap_or_else(|| panic!("no {wanted} in {found:?}")).1.center();
+        let button = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        self.pass(vec![Event::PointerMoved(at)]);
+        let answer = self.pass(vec![button(true)]).0;
+        answer.or(self.pass(vec![button(false)]).0)
+    }
+}
+
+fn list(several: bool) -> What {
+    let choice = |key: usize, text: &str| Line::Choice {
+        key,
+        text: text.into(),
+        is_enabled: text != "Blue",
+        is_inset: false,
+    };
+    let lines = vec![
+        choice(0, "Red"),
+        choice(1, "Blue"),
+        Line::Heading("Others".into()),
+        choice(2, "Gray"),
+        choice(3, "Green"),
+    ];
+    let beside = Rect::from_min_size(pos2(100.0, 200.0), vec2(150.0, 20.0));
+    What::List(List::new(lines, vec![0], several, beside))
+}
+
+fn question(fields: Vec<Field>, no: Option<&'static str>) -> What {
+    What::Question(Question {
+        title: "example.com says".into(),
+        text: "Really?".into(),
+        fields,
+        yes: "OK",
+        no,
+        ..Question::default()
+    })
+}
+
+#[test]
+fn a_list_can_be_used_with_the_keys() {
+    let picked = |key| Some(Answer::Picked(vec![key]));
+    let mut stage = Stage::new(list(false));
+    // Past the one that can't be chosen, and the heading.
+    assert_eq!(stage.key(Key::ArrowDown), None);
+    assert_eq!(stage.key(Key::Enter), picked(2));
+
+    let mut stage = Stage::new(list(false));
+    stage.write("g");
+    stage.write("r");
+    stage.write("e");
+    assert_eq!(stage.key(Key::Enter), picked(3));
+
+    let mut stage = Stage::new(list(false));
+    stage.key(Key::End);
+    assert_eq!(stage.key(Key::Enter), picked(3));
+    assert_eq!(Stage::new(list(false)).key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn a_list_can_be_used_with_the_mouse() {
+    let mut stage = Stage::new(list(false));
+    assert_eq!(stage.place.left_top(), pos2(100.0, 220.0));
+    assert_eq!(stage.click("Blue"), None);
+    assert_eq!(stage.click("Others"), None);
+    assert_eq!(stage.click("Gray"), Some(Answer::Picked(vec![2])));
+}
+
+#[test]
+fn a_list_can_take_several() {
+    let mut stage = Stage::new(list(true));
+    assert_eq!(stage.click("Green"), None);
+    assert_eq!(stage.click("Red"), None);
+    assert_eq!(stage.key(Key::Escape), Some(Answer::Picked(vec![3])));
+}
+
+#[test]
+fn a_box_stays_inside_the_page() {
+    for beside in [
+        Rect::from_min_size(pos2(980.0, 680.0), vec2(300.0, 20.0)),
+        Rect::from_min_size(pos2(-500.0, -900.0), vec2(10.0, 10.0)),
+        Rect::from_min_size(pos2(f32::MAX, 0.0), vec2(9000.0, 9000.0)),
+    ] {
+        let lines = (0..500).map(|key| Line::Choice {
+            key,
+            text: "x".repeat(200),
+            is_enabled: true,
+            is_inset: false,
+        });
+        let list = List::new(lines.collect(), vec![450], false, beside);
+        let mut stage = Stage::new(What::List(list));
+        assert!(ROOM.contains_rect(stage.place), "{:?}", stage.place);
+        // The chosen one is in sight, though it's far down.
+        assert_eq!(stage.key(Key::Enter), Some(Answer::Picked(vec![450])));
+    }
+}
+
+#[test]
+fn a_question_is_partly_over_the_bar() {
+    let stage = Stage::new(question(vec![], None));
+    assert!(stage.place.top() < ROOM.top());
+}
+
+#[test]
+fn a_question_can_be_answered() {
+    let mut stage = Stage::new(question(vec![], Some("Cancel")));
+    assert_eq!(stage.click("Cancel"), Some(Answer::No));
+    assert_eq!(stage.click("OK"), Some(Answer::Yes));
+    let mut stage = Stage::new(question(vec![], Some("Cancel")));
+    assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
+    assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn nothing_is_answered_before_it_can_be_read() {
+    let mut stage = Stage::new(question(vec![], Some("Cancel")));
+    stage.ready = 0.9;
+    assert_eq!(stage.key(Key::Enter), None);
+    assert_eq!(stage.key(Key::Escape), None);
+    assert_eq!(stage.click("OK"), None);
+    let mut stage = Stage::new(list(false));
+    stage.ready = 0.9;
+    assert_eq!(stage.key(Key::Enter), None);
+    assert_eq!(stage.click("Gray"), None);
+}
+
+#[test]
+fn a_question_takes_text() {
+    let field = |name, is_secret| Field {
+        name,
+        text: String::new(),
+        is_secret,
+    };
+    let fields = vec![field("User name", false), field("Password", true)];
+    let mut stage = Stage::new(question(fields, Some("Cancel")));
+    stage.write("me");
+    assert_eq!(stage.key(Key::Tab), None);
+    stage.write("secret");
+    let found = stage.pass(vec![]).1;
+    assert!(found.iter().any(|(text, _)| text == "me"));
+    assert!(!found.iter().any(|(text, _)| text.contains("secret")));
+    assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
+    let What::Question(question) = &stage.what else {
+        unreachable!()
+    };
+    let written: Vec<_> = question.fields.iter().map(|field| &*field.text).collect();
+    assert_eq!(written, ["me", "secret"]);
+}
+
+#[test]
+fn a_note_stays_inside_the_page() {
+    let context = view::new_context(true);
+    let spots = [Spot::Top, Spot::Corner, Spot::At(pos2(995.0, 695.0))];
+    for spot in spots {
+        for text in ["https://example.com/", &"long ".repeat(300)] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_max(Pos2::ZERO, ROOM.max)),
+                ..RawInput::default()
+            };
+            let (output, place) = view::show_note(&context, input, text, spot, ROOM);
+            output.drop_without_applying_deltas();
+            assert!(ROOM.contains_rect(place), "{spot:?} {place:?}");
+        }
+    }
+}

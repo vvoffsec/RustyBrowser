@@ -42,6 +42,7 @@ pub enum Order {
     Back,
     Forward,
     Reload,
+    Stop,
     ShowVault,
     /// Close the browser, and start its newest version.
     Update,

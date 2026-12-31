@@ -65,6 +65,17 @@ impl Address {
     }
 }
 
+/// Where a link leads. Short enough for one line, with the site always in it.
+pub fn link(url: &Url) -> String {
+    let address = Address::of(url);
+    if !matches!(url.scheme(), "http" | "https" | "file") {
+        return address.site;
+    }
+    let scheme = if address.is_secure { "" } else { "http://" };
+    let whole = format!("{scheme}{}{}{}", address.before, address.site, address.after);
+    clean(&whole, 300)
+}
+
 /// What the person gets to edit. A name and a password in front of the site could look like another
 /// site, and push the real one out of sight.
 pub fn to_edit(url: Option<&Url>) -> String {
