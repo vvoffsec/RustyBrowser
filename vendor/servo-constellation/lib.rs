@@ -50,5 +50,6 @@ pub use crate::event_loop::EventLoop;
 #[cfg(feature = "multiprocess")]
 pub use crate::event_loop::NewScriptEventLoopProcessInfo;
 pub use crate::logging::{FromEmbedderLogger, FromScriptLogger};
+pub use crate::paint_messages::set_memory;
 #[cfg(feature = "multiprocess")]
 pub use crate::sandboxing::{UnprivilegedContent, content_process_sandbox_profile};

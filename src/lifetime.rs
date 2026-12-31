@@ -37,6 +37,35 @@ pub fn allow_many_open_files() {
     }
 }
 
+/// How much memory the computer has, in bytes.
+#[cfg(unix)]
+pub fn memory() -> Option<u64> {
+    // SAFETY: these only read two numbers.
+    let (pages, size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(size).ok()?)
+}
+
+/// How much memory the computer has, in bytes.
+#[cfg(windows)]
+pub fn memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `memory` outlives the call and says how large it is.
+    let worked = unsafe { GlobalMemoryStatusEx(&mut memory) } != 0;
+    worked.then_some(memory.ullTotalPhys)
+}
+
 /// Called in the browser process before Servo starts any content process.
 ///
 /// Puts the browser in a job object that Windows ends together with the browser. Content

@@ -70,6 +70,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(unix)]
     lifetime::allow_many_open_files();
 
+    if let Some(bytes) = lifetime::memory() {
+        constellation::set_memory(bytes);
+    }
+
     let event_loop = EventLoop::with_user_event().build()?;
     let mut app = app::App::new(&event_loop, start_url, vault);
     event_loop.run_app(&mut app)?;

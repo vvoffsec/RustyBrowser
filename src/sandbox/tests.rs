@@ -43,6 +43,10 @@ const ESCAPES: &[Attempt] = &[
     ("see the disks", |_| {
         fs::read("/proc/self/mountinfo").is_ok()
     }),
+    #[cfg(target_os = "linux")]
+    ("stay when the memory is full", |_| {
+        fs::write("/proc/self/oom_score_adj", "0").is_ok()
+    }),
     ("list a folder", |probe| fs::read_dir(&probe.folder).is_ok()),
     ("create a file", |probe| {
         fs::write(probe.path("new"), "x").is_ok()

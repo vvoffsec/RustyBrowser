@@ -80,6 +80,8 @@ pub fn check() -> Result<(), Box<dyn Error>> {
 /// can't be applied, this returns an error or ends the process.
 pub fn enter(_token: &str) -> Result<(), Box<dyn Error>> {
     environment::clean(ALLOWED_ENVIRONMENT)?;
+    // If the memory is full, the system ends a page and not the browser. Without it, all still works.
+    let _ = std::fs::write("/proc/self/oom_score_adj", "500");
     restrict_files()?;
     restrict_system_calls()
 }

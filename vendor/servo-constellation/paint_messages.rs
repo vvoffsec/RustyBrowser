@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -53,8 +54,14 @@ const MOST_IMAGES: usize = 200_000;
 const MOST_ENDED_IMAGES: usize = 100_000;
 const MOST_FONTS: usize = 20_000;
 pub(crate) const MOST_FONT_VARIATIONS: usize = 100;
-/// For the images and the web fonts of a process together.
-const MOST_BYTES: u64 = 4 << 30;
+/// For the images and the web fonts of all processes together, by the memory of the computer. The
+/// browser needs about three times that to draw them.
+static MOST_BYTES: AtomicU64 = AtomicU64::new(1 << 30);
+
+/// Has to be called before the constellation starts.
+pub fn set_memory(bytes: u64) {
+    MOST_BYTES.store((bytes / 8).clamp(256 << 20, 4 << 30), Ordering::Relaxed);
+}
 
 /// After this many messages, or a part of [`MOST_UNHANDLED_BYTES`], the window is asked to say when
 /// it has handled them.
@@ -199,6 +206,7 @@ impl Process {
         &mut self,
         painter: PainterId,
         update: &ImageUpdate,
+        most_bytes: u64,
     ) -> Result<(), Refused> {
         let (ImageUpdate::AddImage(key, ..)
         | ImageUpdate::DeleteImage(key)
@@ -212,7 +220,7 @@ impl Process {
             ImageUpdate::AddImage(_, descriptor, data, is_animated) => {
                 ensure(!image.exists, "there's such an image already")?;
                 let length = check_image(descriptor, data)?;
-                ensure(self.bytes + length as u64 <= MOST_BYTES, TOO_MANY)?;
+                ensure(self.bytes + length as u64 <= most_bytes, TOO_MANY)?;
                 image.exists = true;
                 image.animated = is_animated.then_some(length);
                 length as u64
@@ -222,7 +230,9 @@ impl Process {
                 image.seen = image.seen.max(*epoch);
                 ensure(image.exists, OTHER_IMAGE)?;
                 let length = check_image(descriptor, data)? as u64;
-                ensure(self.bytes - image.bytes + length <= MOST_BYTES, TOO_MANY)?;
+                // The limit can get lower, but what is there stays.
+                let has_room = self.bytes - image.bytes + length <= most_bytes;
+                ensure(has_room || length <= image.bytes, TOO_MANY)?;
                 length
             }
             ImageUpdate::UpdateImageForAnimation(_, descriptor) => {
@@ -311,9 +321,35 @@ struct Rules {
     keys: u64,
     /// Mixes the keys up, so that no page can tell from its own how many others were given.
     mixer: RandomState,
+    /// See [`MOST_BYTES`].
+    most_bytes: u64,
 }
 
 impl Rules {
+    /// How many bytes of images and web fonts a process may have now. One half is for whoever
+    /// comes first. The other half is divided between the pages that the tabs show, so that no
+    /// site can use up what those need.
+    fn most_bytes_of(&self, id: ScriptEventLoopId) -> u64 {
+        let half = self.most_bytes / 2;
+        let shown = self.pages.values().filter(|page| page.is_shown);
+        let shown: Vec<_> = shown.map(|page| page.process).collect();
+        let part = |id| match shown.contains(id) {
+            true => half / shown.len() as u64,
+            false => 0,
+        };
+        let others = || self.processes.iter().filter(|(other, _)| **other != id);
+        let taken: u64 = others()
+            .map(|(id, process)| process.bytes.saturating_sub(part(id)))
+            .sum();
+        // The parts get smaller with each tab, and pages in the history had one.
+        let left = 3 * half
+            - others()
+                .map(|(_, process)| process.bytes)
+                .sum::<u64>()
+                .min(3 * half);
+        left.min(part(&id) + half.saturating_sub(taken))
+    }
+
     /// Makes a key that no process has.
     fn new_key<T>(&mut self, make: impl Fn(u32) -> T, has: impl Fn(&Process, &T) -> bool) -> T {
         loop {
@@ -484,10 +520,11 @@ impl Rules {
                 return Ok(vec![PaintMessage::GenerateFrame(painters)]);
             },
             PaintMessage::UpdateImages(painter, mut updates) => {
+                let most_bytes = self.most_bytes_of(process);
                 let owner = self.process(process)?;
                 let mut result = Ok(());
                 updates.retain(|update| {
-                    let checked = owner.check_image_update(painter, update);
+                    let checked = owner.check_image_update(painter, update, most_bytes);
                     result = result.and(checked);
                     checked.is_ok()
                 });
@@ -881,7 +918,10 @@ pub(crate) struct PaintRules {
 impl PaintRules {
     pub(crate) fn new(paint: PaintProxy) -> Self {
         Self {
-            rules: Default::default(),
+            rules: Arc::new(Mutex::new(Rules {
+                most_bytes: MOST_BYTES.load(Ordering::Relaxed),
+                ..Default::default()
+            })),
             paint,
         }
     }
@@ -1209,8 +1249,6 @@ impl Checkpoint {
                     |message: &mut _| matches!(message, PaintMessage::DelayNewFrameForCanvas(..));
                 let for_pages: Vec<_> = messages.extract_if(.., is_for_page).collect();
                 self.rules.send_all(&rules, messages);
-                // Only this process may have to wait if it doesn't read its messages.
-                drop(rules);
                 for message in for_pages {
                     if let PaintMessage::DelayNewFrameForCanvas(_, page, ..) = message {
                         (self.go_on)(page);
@@ -1231,13 +1269,14 @@ impl Checkpoint {
         ensure(PainterId::from(key) == painter && index == 0, OTHER_FONT)?;
         {
             let mut rules = self.rules.lock();
+            let most_bytes = rules.most_bytes_of(self.process);
             let process = rules.process(self.process)?;
             ensure(
                 process.fonts.get(&key).is_some_and(Option::is_none)
                     && !process.leaving_fonts.contains(&key),
                 OTHER_FONT,
             )?;
-            ensure(process.bytes + data.len() as u64 <= MOST_BYTES, TOO_MANY)?;
+            ensure(process.bytes + data.len() as u64 <= most_bytes, TOO_MANY)?;
         }
         let font = font_messages::clean_web_font(data)?;
 
@@ -1936,6 +1975,48 @@ pub(crate) mod tests {
         browser.rules.page_closed(page, PipelineExitSource::all());
         let is_frame = |message| matches!(message, Ok(Ok(PaintMessage::GenerateFrame(_))));
         assert!(browser.paint.try_iter().map(Ok::<_, ()>).any(is_frame));
+    }
+
+    #[test]
+    fn images_have_a_limit_for_all_pages() {
+        let browser = Browser::new();
+        browser.rules.lock().most_bytes = 64;
+        let (descriptor, data) = pixels(2, 2, 16);
+        let add = |process: &Checkpoint, number| {
+            let key = browser.image_key(process, number);
+            let add = ImageUpdate::AddImage(key, descriptor, copy(&data), false);
+            let mut rules = browser.rules.lock();
+            rules.check(process.process, update(browser.painter(), add))
+        };
+        // A frame gets no more than one half.
+        for (number, fits) in [(1, true), (2, true), (3, false)] {
+            assert_eq!(add(&browser.b, number).is_ok(), fits);
+        }
+        // The page that the tab shows still has the other one.
+        for (number, fits) in [(11, true), (12, true), (13, false)] {
+            assert_eq!(add(&browser.a, number).is_ok(), fits);
+        }
+
+        // With another tab, its part is smaller, but its images stay as they are.
+        let (other, other_tab) = (checkpoint(&browser.rules, 103), new_tab());
+        let other_page = page(1, 3);
+        browser
+            .rules
+            .page_opened(other_page, other.process, other_tab, None);
+        browser.rules.main_page_shown(other_tab, other_page);
+        let key = browser.image_key(&browser.a, 11);
+        let again = ImageUpdate::UpdateImage(key, descriptor, copy(&data), None);
+        let mut rules = browser.rules.lock();
+        assert!(
+            rules
+                .check(browser.a.process, update(browser.painter(), again))
+                .is_ok()
+        );
+        assert_eq!(rules.most_bytes_of(browser.a.process), 16);
+        assert_eq!(rules.most_bytes_of(other.process), 16);
+        // Nothing gets past the limit for everything together.
+        rules.process(browser.b.process).unwrap().bytes = 64;
+        assert_eq!(rules.most_bytes_of(other.process), 0);
     }
 
     #[test]
