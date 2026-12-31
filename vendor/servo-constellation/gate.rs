@@ -16,6 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::ErrorKind;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -157,11 +158,12 @@ pub(crate) enum GateMessage {
     Done(Sender<()>),
     /// A message for the window. The channel is for the answer if it's refused.
     Embedder(ScriptEventLoopId, EmbedderMsg, Sender<SendAnswer>),
-    /// A page wants the person to pick files. This goes on once it's told whether it may.
+    /// A page wants the person to pick files. This goes on once it's told whether it may, and which
+    /// files the person has already dropped on it.
     PickFiles(
         ScriptEventLoopId,
         EmbedderControlId,
-        Box<dyn FnOnce(bool) + Send>,
+        Box<dyn FnOnce(Option<Vec<PathBuf>>) + Send>,
     ),
 }
 
@@ -946,8 +948,12 @@ impl Gate {
                 })?;
                 let page = page.clone();
                 let network = self.real.resources.core_thread.clone();
-                let go_on = move |is_allowed| {
-                    if is_allowed {
+                let go_on = move |dropped: Option<Vec<PathBuf>>| {
+                    if let Some(dropped) = dropped {
+                        if let FileManagerThreadMsg::SelectFiles(_, request, _) = &mut message {
+                            request.accept_current_paths_for_testing = !dropped.is_empty();
+                            request.current_paths = dropped;
+                        }
                         let _ = network.send(CoreResourceMsg::ToFileManager(message));
                     } else {
                         let _ = page.send(EmbedderControlResponse::FilePicker(None));
@@ -4044,20 +4050,35 @@ mod tests {
         };
 
         assert!(ask(request(OWN)).is_none());
-        go_on(false);
+        go_on(None);
         assert_eq!(answer(), None);
 
         // Another site would get the files.
         assert!(ask(request(OTHER)).is_none());
         assert!(between.constellation.try_recv().is_err());
 
-        assert!(ask(request(OWN)).is_none());
-        go_on(true);
-        let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::SelectFiles(_, asked, page))) =
-            between.network.try_recv_timeout(Duration::from_secs(10))
-        else {
-            panic!("the network code isn't asked");
+        let asked = || {
+            let message = between.network.try_recv_timeout(Duration::from_secs(10));
+            let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::SelectFiles(
+                _,
+                asked,
+                page,
+            ))) = message
+            else {
+                panic!("the network code isn't asked");
+            };
+            (asked, page)
         };
+        // What the person has dropped on it isn't asked for again.
+        let dropped = vec![std::path::PathBuf::from("/dropped")];
+        assert!(ask(request(OWN)).is_none());
+        go_on(Some(dropped.clone()));
+        let (given, _) = asked();
+        assert!(given.accept_current_paths_for_testing && given.current_paths == dropped);
+
+        assert!(ask(request(OWN)).is_none());
+        go_on(Some(Vec::new()));
+        let (asked, page) = asked();
         assert!(asked.current_paths.is_empty() && !asked.accept_current_paths_for_testing);
         let file = SelectedFile {
             id: Uuid::new_v4(),

@@ -2264,6 +2264,20 @@ impl HTMLInputElement {
         }
     }
 
+    /// Whether files can be dropped on it.
+    pub(crate) fn takes_files(&self) -> bool {
+        matches!(*self.input_type(), InputType::File(_)) &&
+            self.is_mutable() &&
+            !self.Webkitdirectory()
+    }
+
+    /// Asks the window for the files that were dropped on it.
+    pub(crate) fn take_dropped_files(&self, cx: &mut JSContext) {
+        self.input_type()
+            .as_specific()
+            .select_files(cx, self, None);
+    }
+
     pub(crate) fn select_files_for_webdriver(
         &self,
         cx: &mut JSContext,

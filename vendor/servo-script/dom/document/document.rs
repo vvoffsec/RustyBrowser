@@ -170,6 +170,7 @@ use crate::dom::documentorshadowroot::{
 use crate::dom::documenttimeline::DocumentTimeline;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domimplementation::DOMImplementation;
+use crate::dom::dragevent::DragEvent;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
@@ -634,6 +635,8 @@ pub(crate) struct Document {
     /// The PDF that this page shows, until its script takes it.
     pdf: RefCell<Option<Vec<u8>>>,
     shows_pdf: Cell<bool>,
+    /// What the person holds files over.
+    drag_target: MutNullableDom<Element>,
     /// A set of dirty HTML canvas elements that need their WebRender images updated the
     /// next time the rendering is updated.
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
@@ -4522,6 +4525,7 @@ impl Document {
             media_controls: DomRefCell::new(HashMap::new()),
             pdf: Default::default(),
             shows_pdf: Cell::new(false),
+            drag_target: Default::default(),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
@@ -4636,6 +4640,10 @@ impl Document {
     pub(crate) fn overlay_handler(&self) -> &DocumentOverlayHandler {
         self.overlay_handler
             .get_or_init(|| DocumentOverlayHandler::new(self))
+    }
+
+    pub(crate) fn drag_target(&self) -> &MutNullableDom<Element> {
+        &self.drag_target
     }
 
     /// Get the [`Document`]'s [`DocumentEmbedderControls`].
@@ -6565,6 +6573,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 cx,
                 self.window.upcast(),
             ))),
+            "dragevent" => Ok(DomRoot::upcast(DragEvent::new_uninitialized(
+                cx,
+                &self.window,
+                None,
+                None,
+            ))),
             "mouseevent" | "mouseevents" => Ok(DomRoot::upcast(MouseEvent::new_uninitialized(
                 cx,
                 &self.window,
@@ -7608,6 +7622,16 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
     fn ServoSetPrinting(&self, cx: &mut JSContext, is_printing: bool) {
         self.window.set_printing(cx, is_printing);
+    }
+
+    fn ServoDragFiles(
+        &self,
+        cx: &mut JSContext,
+        x: Finite<f64>,
+        y: Finite<f64>,
+        is_dropped: bool,
+    ) -> bool {
+        self.drag_files(cx, euclid::Point2D::new(*x as f32, *y as f32), is_dropped)
     }
 
     /// <https://w3c.github.io/selection-api/#dom-document-getselection>

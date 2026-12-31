@@ -51,6 +51,8 @@ pub(crate) enum ControlElement {
     Ime(Dom<HTMLElement>),
     ContextMenu(ContextMenuNodes),
     Tooltip(Dom<HTMLElement>),
+    /// Files were dropped on it, at this point of the viewport.
+    Drop(Dom<Element>, #[no_trace] Point2D<f32, CSSPixel>),
 }
 
 impl ControlElement {
@@ -62,6 +64,7 @@ impl ControlElement {
             ControlElement::Ime(element) => element.upcast::<Node>(),
             ControlElement::ContextMenu(context_menu_nodes) => &context_menu_nodes.node,
             ControlElement::Tooltip(element) => element.upcast::<Node>(),
+            ControlElement::Drop(element, _) => element.upcast::<Node>(),
         }
     }
 }
@@ -256,6 +259,13 @@ impl DocumentEmbedderControls {
             ) => {
                 self.hide_tooltip();
                 context_menu_nodes.handle_context_menu_action(action, cx);
+            },
+            (
+                ControlElement::Drop(target, point),
+                EmbedderControlResponse::FilePicker(files),
+            ) => {
+                let document = target.owner_document();
+                document.drop_files(cx, target, *point, files.unwrap_or_default());
             },
             (_, _) => unreachable!(
                 "The response to a form control should always match it's originating type."

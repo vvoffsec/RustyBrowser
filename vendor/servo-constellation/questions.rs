@@ -8,6 +8,7 @@
 //! page.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use embedder_traits::EmbedderControlId;
@@ -47,6 +48,8 @@ struct Questions {
     under_mouse: BTreeMap<WebViewId, PipelineId>,
     /// The tabs whose page wants to be printed.
     prints: BTreeMap<WebViewId, (Print, Asker)>,
+    /// Files that the person dropped on this main page, until it takes them.
+    dropped: Option<(PipelineId, Vec<PathBuf>)>,
 }
 
 static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
@@ -56,6 +59,7 @@ static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
     filling: BTreeSet::new(),
     under_mouse: BTreeMap::new(),
     prints: BTreeMap::new(),
+    dropped: None,
 });
 
 static PRINT_LISTENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -127,6 +131,26 @@ pub fn take_prints() -> BTreeMap<WebViewId, (Print, Asker)> {
     std::mem::take(&mut questions().prints)
 }
 
+/// The person has dropped these files on the page in this tab. It gets them when it next asks for
+/// files. Its frames don't.
+pub fn drop_files(tab: WebViewId, files: Vec<PathBuf>) {
+    let questions = &mut *questions();
+    let page = questions.shown.get(&tab);
+    questions.dropped = page.map(|page| (*page, files));
+}
+
+/// The page doesn't want the files, or there are none any more.
+pub fn take_back_files() {
+    questions().dropped = None;
+}
+
+pub(crate) fn take_files(page: PipelineId) -> Option<Vec<PathBuf>> {
+    let dropped = &mut questions().dropped;
+    dropped
+        .take_if(|(target, _)| *target == page)
+        .map(|it| it.1)
+}
+
 pub(crate) fn print(tab: WebViewId, print: Print, asker: Asker) {
     questions().prints.insert(tab, (print, asker));
     if let Some(listener) = PRINT_LISTENER.get() {
@@ -156,6 +180,7 @@ pub(crate) fn show(tab: WebViewId, main_page: Option<PipelineId>) -> Option<Pipe
         None => questions.shown.remove(&tab),
     };
     let last = last.filter(|last| Some(*last) != main_page)?;
+    questions.dropped.take_if(|(page, _)| *page == last);
     questions.answered.remove(&tab);
     questions.asked.retain(|(id, _)| id.webview_id != tab);
     questions.filling.remove(&tab);
@@ -202,12 +227,23 @@ mod tests {
         move_mouse(tab, Some(TEST_PIPELINE_ID));
         assert!(is_under_mouse(id(0)));
         print(tab, Print::Now, asker);
+        // Only the main page gets files, only once, and not after the person took them back.
+        let files = vec![PathBuf::from("/file")];
+        drop_files(tab, files.clone());
+        assert_eq!(take_files(next_page), None);
+        assert_eq!(take_files(TEST_PIPELINE_ID), Some(files.clone()));
+        assert_eq!(take_files(TEST_PIPELINE_ID), None);
+        drop_files(tab, files.clone());
+        take_back_files();
+        assert_eq!(take_files(TEST_PIPELINE_ID), None);
+        drop_files(tab, files);
         let taken = take_asker(id(0)).unwrap();
         assert!(is_shown(tab, &taken));
         assert!(take_asker(id(0)).is_none());
         assert_eq!(show(tab, Some(TEST_PIPELINE_ID)), None);
         assert_eq!(show(tab, Some(next_page)), Some(TEST_PIPELINE_ID));
         assert!(!is_shown(tab, &taken));
+        assert_eq!(take_files(TEST_PIPELINE_ID), None);
         assert!(take_asker(id(1)).is_none());
         assert!(!is_filling(tab));
         assert!(!is_under_mouse(id(0)));

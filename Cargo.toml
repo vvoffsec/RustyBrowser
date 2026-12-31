@@ -92,10 +92,11 @@ libc = "0.2"
 futures-util = { version = "0.3", default-features = false }
 landlock = "0.4.8"
 seccompiler = "0.5"
+# Says where the pointer is while files are dragged. winit uses it already.
+x11rb = "0.13"
 # Asks the desktop for its window for printing.
 zbus = { version = "6.11", default-features = false, features = ["default-rt", "proxy"] }
 
-# For tests/page.rs. winit uses it already.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = { version = "0.13", features = ["xtest"] }
 

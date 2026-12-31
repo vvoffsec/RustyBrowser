@@ -6,6 +6,7 @@
 //! the clipboard.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use embedder_traits::{
@@ -453,20 +454,24 @@ fn is_own_control(id: &EmbedderControlId, pages: &impl Pages) -> Result<(), Refu
     is_own.then_some(()).ok_or(OTHER_PAGE)
 }
 
-/// Whether a page of the process `from` may let the person pick files now.
+/// Whether a page of the process `from` may let the person pick files now. If the person has just
+/// dropped some on it, it gets those instead. Otherwise the list is empty.
 pub(crate) fn may_pick_files(
     from: ScriptEventLoopId,
     id: &EmbedderControlId,
     pages: &impl Pages,
     input: &mut PersonInput,
     now: Instant,
-) -> Result<(), Refused> {
+) -> Result<Vec<PathBuf>, Refused> {
     is_own_control(id, pages)?;
     if !matches!(pages.main_page_of(id.pipeline_id), Some(MainPage::Shown(_))) {
         return Err(NOT_SHOWN);
     }
+    if let Some(files) = questions::take_files(id.pipeline_id) {
+        return Ok(files);
+    }
     let is_wanted = input.take_press(from, now);
-    is_wanted.then_some(()).ok_or(NOT_ASKED)
+    is_wanted.then(Vec::new).ok_or(NOT_ASKED)
 }
 
 /// Answers a message that was refused, because the page can be waiting for it.

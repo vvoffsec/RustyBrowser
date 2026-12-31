@@ -85,7 +85,7 @@ impl DataTransferItemMethods<crate::DomTypeHolder> for DataTransferItem {
         self.item_kind()
             .map_or(DOMString::new(), |item| match *item {
                 Kind::Text { .. } => DOMString::from_static("string"),
-                Kind::File { .. } => DOMString::from_static("file"),
+                Kind::File { .. } | Kind::Selected(_) => DOMString::from_static("file"),
             })
     }
 

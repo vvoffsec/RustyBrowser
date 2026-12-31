@@ -247,6 +247,12 @@ partial interface Document {
   undefined servoSetPrinting(boolean isPrinting);
 };
 
+// The window calls this while the person holds files over the page, and when they let go of them. A
+// page that does so itself only sends itself events, because it doesn't get any files for that.
+partial interface Document {
+  boolean servoDragFiles(double x, double y, boolean isDropped);
+};
+
 // https://html.spec.whatwg.org/multipage/#dom-document-nameditem-filter
 typedef (WindowProxy or Element or HTMLCollection) NamedPropertyValue;
 

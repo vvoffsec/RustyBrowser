@@ -9,6 +9,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Tabs, and pages with mouse, scrolling and keyboard input
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
 - Drop-down lists, messages from pages, colour choosers, file uploads and server sign-ins
+- Files that you drag into a page. What the page has no use for opens in a new tab
 - Downloads, with a list of them behind a button next to the address bar
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
 - Printing pages and PDFs, in the system's own window for it

@@ -8,6 +8,7 @@ mod asks;
 mod bar;
 mod blocking;
 mod downloads;
+mod drag;
 mod input;
 #[allow(dead_code, unused_imports)]
 #[path = "../vault/src/window/known_folders.rs"]

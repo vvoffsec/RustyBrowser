@@ -10,6 +10,7 @@ use pixels::RasterImage;
 use servo_constellation_traits::BlobImpl;
 
 use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::file::File;
@@ -27,6 +28,8 @@ pub(crate) enum Kind {
         name: DOMString,
         type_: String,
     },
+    /// A file that the person has dropped.
+    Selected(#[ignore_malloc_size_of = "the page's own object"] Trusted<File>),
 }
 
 impl Kind {
@@ -34,13 +37,14 @@ impl Kind {
         match self {
             Kind::Text { type_, .. } => type_.clone(),
             Kind::File { type_, .. } => DOMString::from(type_.clone()),
+            Kind::Selected(file) => DOMString::from(file.root().file_type()),
         }
     }
 
     pub(crate) fn as_string(&self) -> Option<String> {
         match self {
             Kind::Text { data, .. } => Some(data.to_string()),
-            Kind::File { .. } => None,
+            Kind::File { .. } | Kind::Selected(_) => None,
         }
     }
 
@@ -60,6 +64,7 @@ impl Kind {
                 name.clone(),
                 None,
             )),
+            Kind::Selected(file) => Some(file.root()),
         }
     }
 
@@ -68,7 +73,7 @@ impl Kind {
     }
 
     pub(crate) fn is_file(&self) -> bool {
-        matches!(self, Kind::File { .. })
+        matches!(self, Kind::File { .. } | Kind::Selected(_))
     }
 }
 
@@ -144,7 +149,7 @@ impl DragDataStore {
             // add an entry to L consisting of the item's type string.
             match item {
                 Kind::Text { type_, .. } => types.push(type_.clone()),
-                Kind::File { .. } => return true,
+                Kind::File { .. } | Kind::Selected(_) => return true,
             }
 
             has_files

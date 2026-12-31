@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ use http::{HeaderMap, HeaderValue};
 use servo::{
     AuthenticationRequest, CompositionEvent, CompositionState, CreateNewWebViewRequest, Cursor,
     DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
-    ImeEvent, InputEvent, InputEventId, InputEventResult, LoadStatus, MouseButton,
+    ImeEvent, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
     OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
     ServoBuilder, Theme, UrlRequest, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
@@ -41,6 +41,7 @@ use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Order, Shown};
 use crate::blocking::BLOCKING;
 use crate::downloads::{self, Download, Downloads, State as FileState};
+use crate::drag::{self, Drag};
 use crate::logins::{self, Logins};
 use crate::over::{Answer, Deed, Note, Over, Row, Spot, What};
 use crate::pace::{Pace, Timer};
@@ -54,6 +55,9 @@ use crate::{input, lifetime, policy};
 /// Sent to the window's event loop when Servo has work to do there, or the next picture is due.
 #[derive(Debug)]
 pub struct Wake;
+
+/// The person holds files over the window, but not over this page any more.
+const LEAVE: &str = "document.servoDragFiles(-1, -1, false)";
 
 /// The longest time that is left for other things between two turns of Servo.
 const LONGEST_PAUSE: Duration = Duration::from_millis(5);
@@ -236,6 +240,10 @@ struct Browser {
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
     picking: RefCell<Option<Picking>>,
+    /// The person drags files over the window.
+    drag: RefCell<Option<Drag>>,
+    /// A file that was dropped on a page that has no use for it.
+    unwanted: RefCell<Option<PathBuf>>,
     /// The page that is being printed.
     printing: RefCell<Option<Job>>,
     /// What to print, once its sheets are ready, and what other threads say about it.
@@ -415,6 +423,8 @@ impl Browser {
             notice: RefCell::default(),
             tooltip: RefCell::default(),
             picking: RefCell::default(),
+            drag: RefCell::default(),
+            unwanted: RefCell::default(),
             printing: RefCell::default(),
             printed: channel(),
             downloads: RefCell::new(downloads),
@@ -1247,6 +1257,92 @@ impl Browser {
                 fill(page.id(), &field, login);
             }
             _ => {}
+        }
+    }
+
+    /// Tells the page about the files that the person drags over it, and gives it those that they let
+    /// go of there. Returns when it has to do so next.
+    fn follow_files(&self) -> Option<Instant> {
+        if let Some(file) = self.unwanted.take() {
+            self.open_file(&file);
+        }
+        let mut open = self.drag.borrow_mut();
+        let drag = open.as_mut()?;
+        let is_dropped = !drag.dropped.is_empty();
+        if !is_dropped && Instant::now() < drag.next {
+            return Some(drag.next);
+        }
+        drag.next = Instant::now() + drag::STEP;
+        if let Some(place) = drag.place(&self.window) {
+            self.pointer
+                .set(DevicePoint::new(place.x as f32, place.y as f32));
+        }
+        let part = self.part_under_pointer();
+        let is_free =
+            !self.is_asked() && !self.vault.is_asking() && self.printing.borrow().is_none();
+        let page = self.page().filter(|_| part == Part::Page && is_free);
+        if drag.page != page {
+            if let Some(last) = &drag.page {
+                last.evaluate_javascript(LEAVE, |_| {});
+            }
+            drag.page = page.clone();
+        }
+        let place = page.as_ref().map(|page| {
+            let place = self.point_in_page() / page.device_pixels_per_css_pixel();
+            format!(
+                "document.servoDragFiles({}, {}, {is_dropped})",
+                place.x, place.y
+            )
+        });
+        if !is_dropped {
+            if let (Some(page), Some(script)) = (page, place)
+                && !drag.is_busy.replace(true)
+            {
+                let is_busy = drag.is_busy.clone();
+                page.evaluate_javascript(script, move |_| is_busy.set(false));
+            }
+            return Some(drag.next);
+        }
+
+        let mut files = std::mem::take(&mut drag.dropped);
+        open.take();
+        drop(open);
+        if !is_free {
+            return None;
+        }
+        files.retain(|file| !file.is_dir());
+        let Some(first) = files.first().cloned() else {
+            self.tell("Folders can't be dropped here so far.".into(), LONG);
+            return None;
+        };
+        let (Some(page), Some(script)) = (page, place) else {
+            self.open_file(&first);
+            return None;
+        };
+        questions::drop_files(page.id(), files);
+        let this = self.this.clone();
+        page.evaluate_javascript(script, move |is_taken| {
+            if is_taken != Ok(JSValue::Boolean(true))
+                && let Some(this) = this.upgrade()
+            {
+                questions::take_back_files();
+                this.unwanted.replace(Some(first));
+                this.waker.wake();
+            }
+        });
+        None
+    }
+
+    /// Opens a file of the person's in a new tab, because what they've begun in this one would be
+    /// lost.
+    fn open_file(&self, file: &Path) {
+        match file.to_str().and_then(policy::destination) {
+            Some(url) => {
+                self.tabs.borrow_mut().open();
+                self.show_front();
+                self.load(url);
+            }
+            None => self.tell("This file can't be opened.".into(), LONG),
         }
     }
 
@@ -2316,7 +2412,11 @@ impl ApplicationHandler<Wake> for App {
             browser.gets_small.set(false);
             browser.window.set_fullscreen(None);
         }
-        let ends = [browser.end_notice(), browser.end_offers()];
+        let ends = [
+            browser.follow_files(),
+            browser.end_notice(),
+            browser.end_offers(),
+        ];
         let end = ends.into_iter().flatten().min();
         event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -2428,6 +2528,20 @@ impl ApplicationHandler<Wake> for App {
                 browser.hear_bar(&event);
             }
             WindowEvent::Ime(ime) => browser.hear_input_method(&event, ime),
+            WindowEvent::HoveredFile(_) => {
+                browser.drag.borrow_mut().get_or_insert_with(Drag::new);
+            }
+            WindowEvent::HoveredFileCancelled => {
+                let page = browser.drag.take().and_then(|drag| drag.page);
+                if let Some(page) = page {
+                    page.evaluate_javascript(LEAVE, |_| {});
+                }
+            }
+            WindowEvent::DroppedFile(file) => {
+                let mut drag = browser.drag.borrow_mut();
+                let drag = drag.get_or_insert_with(Drag::new);
+                drag.dropped.push(file.clone());
+            }
             _ => {}
         }
         if browser.is_over.get() {

@@ -923,7 +923,7 @@ const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=t
      &ports=true&broadcast=true";
 
 /// On Linux, each browser has a screen of its own: a page that others cover slows down, and only one
-/// window gets the keys. The last one is the folder that its files go to.
+/// window gets the keys. The folder is the one for its files.
 struct Browser(
     Child,
     #[cfg(target_os = "linux")] Screen,
@@ -964,8 +964,8 @@ impl Browser {
         let browser = command.env("DISPLAY", &screen.name).spawn().unwrap();
         let mut envs = command.get_envs();
         let temporary = envs.find_map(|(name, value)| value.filter(|_| name == "TMPDIR"));
-        let downloads = Path::new(temporary.unwrap()).join("downloads");
-        Self(browser, screen, downloads)
+        let temporary = temporary.unwrap().into();
+        Self(browser, screen, temporary)
     }
 
     /// Passes on what the browser prints, and sends the lines about crashes.
@@ -6887,11 +6887,11 @@ fn files_are_saved_after_a_click() {
              Content-Disposition: attachment; filename=code.exe",
             "code",
         ),
-        ("/unasked", "Content-Type: application/pdf", "unasked"),
+        ("/unasked", "Content-Type: application/zip", "unasked"),
     ];
     say_and_look("downloads", pages, |browser| {
-        let folder = browser.2.as_path();
-        let wait_for = |expected: &[&str]| wait_for_files(folder, expected);
+        let folder = browser.2.join("downloads");
+        let wait_for = |expected: &[&str]| wait_for_files(&folder, expected);
         let calm = || std::thread::sleep(Duration::from_secs(2));
         calm();
         wait_for(&[]);
@@ -6976,7 +6976,7 @@ fn links_can_name_the_files_that_they_save() {
         ),
     ];
     say_and_look("named", pages, |browser| {
-        let folder = browser.2.as_path();
+        let folder = browser.2.join("downloads");
         let titles = Titles::new(browser);
         std::thread::sleep(Duration::from_secs(1));
         let mut expected = vec![];
@@ -6989,7 +6989,7 @@ fn links_can_name_the_files_that_they_save() {
             click(browser, 300, y);
             expected.push(name);
             expected.sort_unstable();
-            wait_for_files(folder, &expected);
+            wait_for_files(&folder, &expected);
             // The page is still there, also in the frame.
             std::thread::sleep(Duration::from_millis(500));
         }
@@ -6999,13 +6999,13 @@ fn links_can_name_the_files_that_they_save() {
             click(browser, 300, 360);
             expected.push(name);
             expected.sort_unstable();
-            wait_for_files(folder, &expected);
+            wait_for_files(&folder, &expected);
             std::thread::sleep(Duration::from_millis(500));
         }
         click(browser, 300, 440);
         let seen = titles.wait_for(|seen| seen.contains("opened"));
         assert!(seen.last().is_some_and(|seen| seen.contains("opened")));
-        wait_for_files(folder, &expected);
+        wait_for_files(&folder, &expected);
     });
 }
 
@@ -7055,14 +7055,14 @@ fn pdfs_open_in_a_page_of_their_own() {
         ("/a.pdf", "Content-Type: application/pdf", PDF),
     ];
     let (said, ()) = say_and_look("pdf", pages, |browser| {
-        let folder = browser.2.as_path();
+        let folder = browser.2.join("downloads");
         let titles = Titles::new(browser);
         std::thread::sleep(Duration::from_secs(1));
         click(browser, 600, 500);
         titles.wait_for(|title| title.contains("It opens"));
         type_keys(browser, &[]);
         press_with_control(browser, KEY_S);
-        wait_for_files(folder, &["a.pdf"]);
+        wait_for_files(&folder, &["a.pdf"]);
         assert_eq!(std::fs::read_to_string(folder.join("a.pdf")).unwrap(), PDF);
     });
     assert_eq!(said, ["frame-true", "file-null-null"]);
@@ -7098,11 +7098,11 @@ fn pages_are_printed_with_their_styles_for_paper() {
         onkeydown = event => { if (event.key == "e") document.title = `seen: ${seen}`; };</script>"#,
     )];
     let (_, seen) = say_and_look("print", pages, |browser| {
-        let folder = browser.2.as_path();
+        let folder = browser.2.join("downloads");
         let titles = Titles::new(browser);
         std::thread::sleep(Duration::from_secs(1));
         click(browser, 300, 200);
-        wait_for_files(folder, &["sheets.pdf"]);
+        wait_for_files(&folder, &["sheets.pdf"]);
         let pdf = std::fs::read(folder.join("sheets.pdf")).unwrap();
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/Count 2 "), "{}", &text[..300]);
@@ -7127,7 +7127,7 @@ fn pages_are_printed_with_their_styles_for_paper() {
         std::thread::sleep(Duration::from_secs(2));
         type_keys(browser, &[26]);
         let seen = titles.wait_for(|title| title.contains("seen: "));
-        wait_for_files(folder, &["sheets.pdf"]);
+        wait_for_files(&folder, &["sheets.pdf"]);
         seen
     });
     let last = seen.last().unwrap();
@@ -7165,20 +7165,20 @@ fn the_person_can_save_pages_and_pictures() {
         ),
     ];
     say_and_look("save", pages, |browser| {
-        let folder = browser.2.as_path();
+        let folder = browser.2.join("downloads");
         Titles::new(browser);
         std::thread::sleep(Duration::from_secs(1));
         click_with(browser, 3, 300, 200);
         std::thread::sleep(Duration::from_secs(1));
         // The second line of the menu.
         click(browser, 340, 250);
-        wait_for_files(folder, &["picture.svg"]);
+        wait_for_files(&folder, &["picture.svg"]);
         // It needs the focus.
         type_keys(browser, &[]);
         for expected in [&["picture.svg"][..], &["download.html", "picture.svg"]] {
             press_with_control(browser, KEY_S);
             std::thread::sleep(Duration::from_secs(1));
-            wait_for_files(folder, expected);
+            wait_for_files(&folder, expected);
         }
     });
 }
@@ -9403,5 +9403,144 @@ fn a_page_that_closes_itself_leaves_an_empty_tab() {
         write(browser, &[], &format!("{address}\n"));
         let seen = titles.wait_for(|title| title.contains("] other"));
         assert!(seen.last().is_some_and(|title| title.contains("] other")));
+    });
+}
+
+/// Holds these files over places of the screen, one after the other, as a file manager does. It lets
+/// go of them at the last one, or leaves the window from there.
+#[cfg(target_os = "linux")]
+fn drag_files(browser: &Browser, files: &[&Path], places: &[(i16, i16)], drops: bool) {
+    let (display, source) = other_window(browser);
+    let (_, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let named = |name: &str| atom(&display, name.as_bytes()).unwrap();
+    let selection = named("XdndSelection");
+    let owner = display.set_selection_owner(source, selection, x11rb::CURRENT_TIME);
+    owner.unwrap().check().unwrap();
+    let list: String = (files.iter())
+        .map(|file| format!("file://{}\r\n", file.display()))
+        .collect();
+    let tell = |name: &str, data: [u32; 4]| {
+        let data = [source, data[0], data[1], data[2], data[3]];
+        let message = ClientMessageEvent::new(32, window, named(name), data);
+        let sent = display.send_event(false, window, EventMask::NO_EVENT, message);
+        sent.unwrap().check().unwrap();
+    };
+    tell("XdndEnter", [5 << 24, named("text/uri-list"), 0, 0]);
+    for (x, y) in places {
+        let input = display.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, *x, *y, 0);
+        input.unwrap().check().unwrap();
+        let place = (*x as u32) << 16 | *y as u32;
+        tell("XdndPosition", [0, place, 0, named("XdndActionCopy")]);
+        let end = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            let Some(Event::SelectionRequest(asked)) = display.poll_for_event().unwrap() else {
+                continue;
+            };
+            let (to, property, kind) = (asked.requestor, asked.property, asked.target);
+            let list = list.as_bytes();
+            let list = display.change_property8(PropMode::REPLACE, to, property, kind, list);
+            list.unwrap().check().unwrap();
+            let answer = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: asked.time,
+                requestor: to,
+                selection: asked.selection,
+                target: kind,
+                property,
+            };
+            let sent = display.send_event(false, to, EventMask::NO_EVENT, answer);
+            sent.unwrap().check().unwrap();
+        }
+    }
+    tell(if drops { "XdndDrop" } else { "XdndLeave" }, [0; 4]);
+    // The window still has to hear of it.
+    std::thread::sleep(Duration::from_millis(200));
+}
+
+/// A page only gets files once the person lets go of them over a part that wants them. Others are
+/// opened.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn files_can_be_dropped_on_pages() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
+        <style>body { margin: 0 } body > * { display: block; height: 25vh; width: 100% }</style>
+        <div id="zone"></div><input id="input" type="file"><div id="rest"></div>
+        <script>SAY
+        let seen = [], number = 0;
+        const show = text => { document.title = `${++number}: ${text}`; };
+        const look = event => {
+            const data = event.dataTransfer, item = data.items[0];
+            return `${event instanceof DragEvent && event.isTrusted} ${data.types} ${item?.kind} ` +
+                `${data.files.length} ${item?.getAsFile()?.name}`;
+        };
+        for (const name of ["dragenter", "dragleave", "dragover"]) {
+            zone.addEventListener(name, event => {
+                event.preventDefault();
+                if (seen.at(-1) != name) seen.push(name);
+                if (name == "dragenter") seen.push(look(event));
+                if (name == "dragleave") show(`left ${seen}`);
+            });
+        }
+        zone.ondrop = async event => {
+            event.preventDefault();
+            const data = event.dataTransfer, files = [...data.files];
+            const last = data.items[1].getAsFile().name;
+            const before = look(event);
+            await 0;
+            const texts = await Promise.all(files.map(file => file.text()));
+            show(`dropped ${data.files.length} ${event.clientX} ${before} ${last} ` +
+                `${files.map(file => file.name)} ${texts}`);
+        };
+        input.onchange = async () => show(`chosen ${input.files.length} ${await input.files[0].text()}`);
+        // Nobody gets files for this.
+        const made = new DragEvent("drop", { dataTransfer: new DataTransfer(), clientX: 3 });
+        const taken = document.servoDragFiles(5, 5, true);
+        onload = () => setTimeout(() => {
+            show(`start ${made.clientX} ${made.isTrusted} ${taken} ${seen.length}`);
+            seen = [];
+            say("end");
+        }, 500);
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("dropped-files", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |part: &str| {
+            let seen = titles.wait_for(|title| title.contains(part));
+            let last = seen.last().filter(|title| title.contains(part));
+            last.unwrap_or_else(|| panic!("no {part} in {seen:?}"))
+                .clone()
+        };
+        next("start 3 false");
+        let folder = &browser.2;
+        let [one, two] = ["one.txt", "two.html"].map(|name| folder.join(name));
+        std::fs::write(&one, "first").unwrap();
+        std::fs::write(&two, "<title>second</title>").unwrap();
+        let files = [&*one, &*two];
+        let [bar, zone, input, rest] = [10, 150, 330, 450].map(|y| (300, y));
+
+        drag_files(browser, &files, &[bar, zone, rest], false);
+        let left = next("left");
+        assert!(
+            left.contains("left dragenter,true Files file 0 undefined,dragover,dragleave"),
+            "{left}"
+        );
+        drag_files(browser, &files, &[rest, zone], true);
+        let dropped = next("dropped");
+        assert!(
+            dropped.contains(
+                "dropped 0 300 true Files file 2 one.txt two.html \
+                 one.txt,two.html first,<title>"
+            ),
+            "{dropped}"
+        );
+        drag_files(browser, &[&one], &[input], true);
+        next("chosen 1 first");
+        // Nothing here wants it, so it's in a new tab.
+        drag_files(browser, &[&two], &[rest], true);
+        next("second");
     });
 }

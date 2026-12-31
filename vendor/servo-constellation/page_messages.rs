@@ -276,13 +276,15 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 let may = self.check_input(event_loop_id, |pages, input, now| {
                     embedder_messages::may_pick_files(event_loop_id, &id, pages, input, now)
                 });
-                if may.is_ok() {
-                    self.note_asker(id);
+                match &may {
+                    // The window doesn't hear of files that it gave itself.
+                    Ok(dropped) if dropped.is_empty() => self.note_asker(id),
+                    Ok(_) => {},
+                    Err(reason) => {
+                        warn!("A page process may not let the person pick files: {reason}");
+                    },
                 }
-                if let Err(reason) = may {
-                    warn!("A page process may not let the person pick files: {reason}");
-                }
-                go_on(may.is_ok());
+                go_on(may.ok());
             },
         }
     }
