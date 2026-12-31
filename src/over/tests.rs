@@ -683,6 +683,7 @@ fn settings_are_changed_one_at_a_time() {
         },
         warning: None,
         site: Some("a.example".into()),
+        is_default: Some(false),
         has_vault: true,
         beside: Rect::from_min_max(corner, corner),
     }));
@@ -703,18 +704,26 @@ fn settings_are_changed_one_at_a_time() {
     // Nothing is new now.
     assert_eq!(stage.click("125%"), None);
     assert_eq!(
+        stage.click("Make RustyBrowser"),
+        Some(Answer::Do(Order::BecomeDefault))
+    );
+    let scroll = |stage: &mut Stage, down: f32| {
+        stage.pass(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -down),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        (0..20).for_each(|_| drop(stage.pass(vec![])));
+    };
+    scroll(&mut stage, 100.0);
+    assert_eq!(
         stage.click("Show history"),
         Some(Answer::Do(Order::ShowHistory))
     );
 
-    stage.pass(vec![Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -1000.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Wheel,
-        modifiers: Modifiers::NONE,
-    }]);
-    (0..20).for_each(|_| drop(stage.pass(vec![])));
+    scroll(&mut stage, 1000.0);
     settings.with_ads.remove("a.example");
     assert_eq!(stage.click("Block again"), set(&settings));
     #[cfg(target_os = "linux")]

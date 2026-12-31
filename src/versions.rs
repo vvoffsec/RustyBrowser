@@ -14,6 +14,8 @@ use rustybrowser_vault::data_folder;
 
 /// Tells a version that it was chosen. Without it, the browser first looks for a newer one.
 pub const START: &str = "RUSTYBROWSER_START";
+/// Where the program is that people open. A version from an update is somewhere else.
+const PROGRAM: &str = "RUSTYBROWSER_PROGRAM";
 
 /// This file is there once all others are.
 pub const COMPLETE: &str = "complete";
@@ -90,10 +92,29 @@ pub fn start_newest() {
     }
 }
 
+/// The program that people open. Nothing if they have opened a version from an update themselves.
+pub fn start_program() -> Option<PathBuf> {
+    if let Some(program) = std::env::var_os(PROGRAM) {
+        return Some(program.into());
+    }
+    let own = std::env::current_exe().ok()?;
+    let folder = own.parent()?;
+    if folder.join(COMPLETE).exists() {
+        return None;
+    }
+    let is_inside = folder.ends_with("files");
+    let start = folder.with_file_name(format!("RustyBrowser{EXE_SUFFIX}"));
+    // Nothing is around it if it wasn't installed.
+    Some(if is_inside { start } else { own })
+}
+
 /// Puts the browser in this folder in the place of this program, and only returns if that fails.
 pub fn start(version: &Path) -> io::Error {
     let mut command = Command::new(program(version));
     command.args(std::env::args_os().skip(1)).env(START, "1");
+    if let Some(program) = start_program() {
+        command.env(PROGRAM, program);
+    }
     #[cfg(unix)]
     return std::os::unix::process::CommandExt::exec(&mut command);
     #[cfg(windows)]

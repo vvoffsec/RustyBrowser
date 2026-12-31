@@ -126,6 +126,8 @@ pub enum Order {
     ForgetData,
     /// The same for all websites.
     ForgetAllData,
+    /// Other programs open links here from now on.
+    BecomeDefault,
     /// From now on, the browser does it like this.
     Set(Settings),
 }

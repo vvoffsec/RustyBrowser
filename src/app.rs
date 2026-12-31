@@ -47,6 +47,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
+use crate::default_browser;
 use crate::door::Door;
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
@@ -173,6 +174,8 @@ pub struct App {
     door: Option<Door>,
     browser: Option<Rc<Browser>>,
 }
+
+type DefaultNews = (Option<bool>, Option<String>);
 
 /// The lists that the browser itself opens.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -304,6 +307,10 @@ struct Browser {
     importing: RefCell<Option<Receiver<Imported>>>,
     /// What others have brought that were started while this one runs. See [`Door`].
     visits: (Sender<Option<String>>, Receiver<Option<String>>),
+    /// Whether other programs open links here, as far as it's known.
+    is_default: Cell<Option<bool>>,
+    /// The same when it's found out, and what the person has to hear about it.
+    defaults: (Sender<DefaultNews>, Receiver<DefaultNews>),
     /// Whose data gets deleted, as in [`Then::ForgetData`], and whether its saved sign-ins are gone.
     forgotten: (
         Sender<(Option<String>, bool)>,
@@ -549,6 +556,8 @@ impl Browser {
             importing: RefCell::default(),
             forgotten: channel(),
             visits: channel(),
+            is_default: Cell::default(),
+            defaults: channel(),
             marks: RefCell::default(),
             drag: RefCell::default(),
             unwanted: RefCell::default(),
@@ -932,6 +941,7 @@ impl Browser {
                     self.ask(Ask::data(self.next_ask(), Some(site)));
                 }
             }
+            (Order::BecomeDefault, _) => self.become_default(),
             (Order::ForgetAllData, _) => self.ask(Ask::data(self.next_ask(), None)),
             (Order::ShowTabs, page) => self.show_places(page, Collection::Tabs),
             (Order::ShowSettings, page) => self.show_settings(page),
@@ -1801,9 +1811,14 @@ impl Browser {
             site: site.map(|site| shown_text::clean(&site, 40)),
             now: self.memory.borrow().settings.clone(),
             warning: self.memory_warning(),
+            is_default: self.is_default.get(),
             has_vault: self.vault.is_there(),
             beside: self.corner(),
         };
+        // It can have changed in the meantime.
+        if !self.is_private() {
+            self.ask_system(|| (default_browser::is_default(), None));
+        }
         self.ask(Ask::settings(self.next_ask(), page, choices));
     }
 
@@ -1957,6 +1972,40 @@ impl Browser {
             if std::env::var_os("WAYLAND_DISPLAY").is_some() {
                 let kind = winit::window::UserAttentionType::Informational;
                 self.window.request_user_attention(Some(kind));
+            }
+        }
+    }
+
+    /// The system can take a moment to say what its default browser is.
+    fn ask_system(&self, ask: impl FnOnce() -> DefaultNews + Send + 'static) {
+        let (sender, waker) = (self.defaults.0.clone(), self.waker.clone());
+        thread::spawn(move || {
+            let _ = sender.send(ask());
+            waker.wake();
+        });
+    }
+
+    fn become_default(&self) {
+        // Some desktops take a few seconds.
+        self.tell("Making RustyBrowser your default browser …".into(), LONG);
+        self.ask_system(|| {
+            let text = match default_browser::become_default() {
+                Ok(text) => text.to_owned(),
+                Err(error) => {
+                    let reason = shown_text::clean(&error.to_string(), 200);
+                    format!("RustyBrowser couldn't become the default browser: {reason}")
+                }
+            };
+            (default_browser::is_default(), Some(text))
+        });
+    }
+
+    fn look_at_default(&self) {
+        for (is_default, news) in self.defaults.1.try_iter() {
+            self.is_default.set(is_default);
+            self.is_changed.set(true);
+            if let Some(news) = news {
+                self.tell(news, LONG);
             }
         }
     }
@@ -2626,7 +2675,10 @@ impl Browser {
         match &mut asks[place].what {
             What::Files(files) => files.rows = self.file_rows(),
             What::Places(places) => self.fill_places(places),
-            What::Settings(choices) => choices.now = self.memory.borrow().settings.clone(),
+            What::Settings(choices) => {
+                choices.now = self.memory.borrow().settings.clone();
+                choices.is_default = self.is_default.get();
+            }
             _ => {}
         }
         let (answer, moves) = over.update(&mut asks[place].what, self.room());
@@ -3476,6 +3528,7 @@ impl Browser {
         self.look_at_passkeys();
         self.look_at_forgotten();
         self.look_at_visits();
+        self.look_at_default();
         self.look_at_dates();
         self.look_at_files();
         // Both look, so that neither stays behind.

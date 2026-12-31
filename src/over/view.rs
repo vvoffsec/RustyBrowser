@@ -137,6 +137,8 @@ pub struct Choices {
     pub warning: Option<String>,
     /// The registrable domain of the page in front.
     pub site: Option<String>,
+    /// Whether other programs open links here. Nothing while that isn't known, or can't be changed.
+    pub is_default: Option<bool>,
     pub has_vault: bool,
     pub beside: Rect,
 }
@@ -818,6 +820,16 @@ impl Choices {
             };
             if let Some(warning) = &self.warning {
                 look::note(ui, look::Tone::Warning, warning);
+            }
+            match self.is_default {
+                Some(true) => look::small(ui, "RustyBrowser is your default browser."),
+                Some(false) if look::link(ui, "Make RustyBrowser your default browser").clicked() => {
+                    order = Some(Order::BecomeDefault);
+                }
+                _ => {}
+            }
+            if self.is_default.is_some() {
+                look::divide(ui);
             }
             look::label(ui, "Colors of the browser, and of websites that offer both");
             look::choice(ui, &mut now.colors, &Colors::ALL);
