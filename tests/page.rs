@@ -946,7 +946,12 @@ impl Browser {
             .envs(["TMPDIR", "TMP", "TEMP"].map(|name| (name, temporary)))
             // Whoever runs this may have switched off animations.
             .env("XDG_CONFIG_HOME", temporary)
+            // Nor do these pages get into their history.
+            .envs(["XDG_DATA_HOME", "LOCALAPPDATA"].map(|name| (name, temporary)))
             .stderr(Stdio::piped());
+        if cfg!(target_os = "macos") {
+            command.env("HOME", temporary);
+        }
         command
     }
 
