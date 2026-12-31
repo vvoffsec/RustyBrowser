@@ -570,7 +570,8 @@ fn only_the_line_is_drawn_again_while_a_page_loads() {
     assert!(rows(difference(&[], &[]), 1.0, 84).is_empty());
 }
 
-/// Clicks on everything beside the address, from the left. The address itself does nothing then.
+/// Clicks on everything beside the address, from the left. The address itself does nothing then, and
+/// the button for the menu is always there.
 fn beside_the_address(stage: &mut Stage) -> Vec<Order> {
     let mut orders = Vec::new();
     for step in 0..60_u8 {
@@ -579,6 +580,7 @@ fn beside_the_address(stage: &mut Stage) -> Vec<Order> {
         stage.view.leave();
     }
     orders.dedup();
+    orders.retain(|order| *order != Order::ShowMenu);
     orders
 }
 
