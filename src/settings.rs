@@ -115,21 +115,25 @@ impl Settings {
                 *now = kept.clone();
             }
         }
+        // Names all of them, so that none can be missing here.
+        let Self {
+            colors,
+            search,
+            zoom,
+            brings_tabs_back,
+            keeps_history,
+            openh264,
+            with_ads,
+        } = self;
         let first = Self::default();
-        choose(&mut self.colors, first.colors, &kept.colors);
-        choose(&mut self.search, first.search, &kept.search);
-        choose(&mut self.zoom, first.zoom, &kept.zoom);
-        choose(
-            &mut self.brings_tabs_back,
-            first.brings_tabs_back,
-            &kept.brings_tabs_back,
-        );
-        choose(
-            &mut self.keeps_history,
-            first.keeps_history,
-            &kept.keeps_history,
-        );
-        self.with_ads.extend(kept.with_ads.iter().cloned());
+        choose(colors, first.colors, &kept.colors);
+        choose(search, first.search, &kept.search);
+        choose(zoom, first.zoom, &kept.zoom);
+        let tabs_back = first.brings_tabs_back;
+        choose(brings_tabs_back, tabs_back, &kept.brings_tabs_back);
+        choose(keeps_history, first.keeps_history, &kept.keeps_history);
+        choose(openh264, first.openh264, &kept.openh264);
+        with_ads.extend(kept.with_ads.iter().cloned());
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -164,6 +168,7 @@ mod tests {
             colors: Colors::Dark,
             search: Search::Brave,
             keeps_history: false,
+            openh264: false,
             with_ads: ["a.example".into()].into(),
             ..Settings::default()
         };

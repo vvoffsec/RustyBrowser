@@ -1139,7 +1139,9 @@ impl Gate {
             && matches!(first.scheme(), "http" | "https")
             && self.check_address(first).is_ok()
         {
-            request.url_list = vec![first.clone(), request.url.clone()];
+            // Without its token, which would ask the page for a new one.
+            let first = UrlWithBlobClaim::from_url_without_having_claimed_blob(first.url());
+            request.url_list = vec![first, request.url.clone()];
         }
         if checked.is_ok()
             && let FetchChannels::WebSocket { event_sender, .. } = &mut channels
@@ -1863,7 +1865,7 @@ mod tests {
     use http::header::SET_COOKIE;
     use net::blocker::Blocker;
     use net::filemanager_thread::FileManager;
-    use net_traits::blob_url_store::BlobBuf;
+    use net_traits::blob_url_store::{BlobBuf, BlobResolver};
     use net_traits::http_status::HttpStatus;
     use net_traits::request::{PreloadId, PreloadKey, PreloadedResources};
     use net_traits::response::ResponseInit;
@@ -2986,6 +2988,49 @@ mod tests {
             assert_eq!(passed.current_url(), url(OWN));
             assert_eq!(passed.redirect_count, count);
         }
+    }
+
+    #[test]
+    fn an_earlier_address_loses_its_token() {
+        let between = between();
+        let (files, questions) = generic_channel::channel().unwrap();
+        let answer = std::thread::spawn(move || {
+            let Ok(CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(
+                _,
+                sender,
+            ))) = questions.recv()
+            else {
+                panic!("expected the question");
+            };
+            let (unused, _) = generic_channel::channel().unwrap();
+            let reply = GetTokenForFileReply {
+                token: Some(Uuid::new_v4()),
+                revoke_sender: unused.clone(),
+                refresh_sender: unused,
+            };
+            sender.send(reply).unwrap();
+        });
+        let resolver = BlobResolver {
+            origin: url(OWN).origin(),
+            resource_threads: &ResourceThreads::new(files),
+        };
+        let file = url(&format!("blob:{OWN}/{}", Uuid::new_v4()));
+        let token = resolver.acquire_blob_token_for(&file);
+        answer.join().unwrap();
+        assert!(token.is_some());
+
+        let without_token = UrlWithBlobClaim::from_url_without_having_claimed_blob(url(OWN));
+        let rest = request(OWN, RequestMode::NoCors)
+            .destination(Destination::Video)
+            .url_list(vec![UrlWithBlobClaim::new(url(OWN), token), without_token]);
+        let passed = between.fetch(rest).unwrap();
+        assert_eq!(passed.url_list.len(), 2);
+        assert!(
+            passed
+                .url_list
+                .iter()
+                .all(|address| address.token().is_none())
+        );
     }
 
     #[test]
