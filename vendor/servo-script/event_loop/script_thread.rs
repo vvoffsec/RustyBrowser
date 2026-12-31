@@ -1231,8 +1231,11 @@ impl ScriptThread {
             let mut realm = enter_auto_realm(cx, &*document);
             let cx = &mut realm.current_realm();
 
-            // Do not update animations or run rAFs if a Document is throttled.
-            if !document.window().throttled() {
+            // The frame around it may have been hidden or shown.
+            document.report_animations();
+
+            // Do not update animations or run rAFs if a Document is throttled or not shown.
+            if document.may_animate() {
                 // > 11. For each doc of docs, update animations and send events for doc, passing
                 // > in relative high resolution time given frameTimestamp and doc's relevant
                 // > global object as the timestamp [WEBANIMATIONS]

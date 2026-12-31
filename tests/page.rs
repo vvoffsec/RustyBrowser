@@ -7248,6 +7248,57 @@ fn colors_at(browser: &Browser, places: &[(usize, usize)], expected: &[[u8; 3]])
     }
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_of_other_sites_only_move_once_they_are_shown() {
+    const HTML: &str = "Content-Type: text/html";
+    let said = say_in_order(
+        "hidden-frames",
+        &[
+            (
+                "/",
+                HTML,
+                r#"<body><div style="display: none"><iframe src="FAR/frame"></iframe>
+                <iframe src="/frame"></iframe></div>
+                <iframe src="FAR/frame"></iframe>
+                <iframe src="FAR/frame" width="0" height="0" style="border: 0"></iframe>
+                <script>SAY
+                const frames = [...document.querySelectorAll("iframe")];
+                const moved = async () => {
+                    const counts = await Promise.all(frames.map(frame => new Promise(done => {
+                        const { port1, port2 } = new MessageChannel();
+                        port1.onmessage = event => done(event.data);
+                        frame.contentWindow.postMessage("", "*", [port2]);
+                    })));
+                    return counts.map(([frames, distance]) => frames > 3 && distance > 0).join("-");
+                };
+                onload = async () => {
+                    const hidden = await moved();
+                    frames[0].parentNode.style.display = "block";
+                    await new Promise(done => setTimeout(done, 1000));
+                    say(hidden + "_" + await moved());
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                HTML,
+                r#"<style>@keyframes move { to { transform: translateX(100px) } }</style>
+                <p style="animation: move 100s linear infinite">.<script>
+                let count = 0;
+                requestAnimationFrame(function step() { count++; requestAnimationFrame(step); });
+                const distance = () =>
+                    new DOMMatrix(getComputedStyle(document.querySelector("p")).transform).e;
+                onmessage = ({ ports: [port] }) => {
+                    const before = count, place = distance();
+                    setTimeout(() => port.postMessage([count - before, distance() - place]), 1000);
+                };</script>"#,
+            ),
+        ],
+    );
+    assert_eq!(said, ["false-true-true-true_true-true-true-true"]);
+}
+
 /// Text far from the window isn't drawn. Each column brings text into view in another way.
 #[test]
 #[ignore = "opens a browser window"]

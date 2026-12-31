@@ -542,6 +542,8 @@ pub(crate) struct Document {
     /// Tracking this is not necessary for correctness. Instead, it is an optimization to avoid
     /// sending needless `ChangeRunningAnimationsState` messages to `Paint`.
     running_animation_callbacks: Cell<bool>,
+    /// What `Paint` knows of this document: whether it has animations, and animation callbacks.
+    reported_animations: Cell<(bool, bool)>,
     idle_callbacks: IdleCallbacks,
     /// Tracks all outstanding loads related to this document.
     loader: DomRefCell<DocumentLoader>,
@@ -2086,10 +2088,54 @@ impl Document {
         !self.animation_frame_list.borrow().is_empty()
     }
 
+    /// Whether animations and animation frames run. As in Chrome, they stop in another site's frame
+    /// with `display: none`, such as a consent dialog that isn't needed. Pages rely on frames of
+    /// their own site and on frames without a size.
+    pub(crate) fn may_animate(&self) -> bool {
+        !self.window().throttled() && self.is_in_shown_frame()
+    }
+
+    fn is_in_shown_frame(&self) -> bool {
+        let window = self.window();
+        let window_proxy = window.undiscarded_window_proxy();
+        window.is_top_level() ||
+            window_proxy.is_some_and(|proxy| proxy.frame_element().is_some()) ||
+            // The page around a frame only sends this once it shows the frame.
+            !window.viewport_details().device_size.is_empty()
+    }
+
+    /// Tells `Paint` whether this document needs ticks. Each tick draws the whole window, so there are
+    /// none for a frame that isn't shown. `Paint` itself knows which pages are throttled.
+    pub(crate) fn report_animations(&self) {
+        let is_shown = self.is_in_shown_frame();
+        let now = (
+            is_shown && self.animation_manager().needs_ticks(),
+            is_shown && self.has_active_request_animation_frame_callbacks(),
+        );
+        let before = self.reported_animations.replace(now);
+        let send = |state| {
+            self.window().send_to_constellation(
+                ScriptToConstellationMessage::ChangeRunningAnimationsState(state),
+            );
+        };
+        if now.0 != before.0 {
+            send(match now.0 {
+                true => AnimationState::AnimationsPresent,
+                false => AnimationState::NoAnimationsPresent,
+            });
+        }
+        if now.1 != before.1 {
+            send(match now.1 {
+                true => AnimationState::AnimationCallbacksPresent,
+                false => AnimationState::AnimationCallbacksAbsent,
+            });
+        }
+    }
+
     /// Whether this `Document` gets one frame after another, even if nothing in it changes.
     pub(crate) fn expects_frames(&self) -> bool {
         self.is_fully_active() &&
-            !self.window().throttled() &&
+            self.may_animate() &&
             (self.animation_manager().running_animation_count() != 0 ||
                 self.has_active_request_animation_frame_callbacks())
     }
@@ -2103,24 +2149,17 @@ impl Document {
         let ident = self.animation_frame_ident.get() + 1;
         self.animation_frame_ident.set(ident);
 
-        let had_animation_frame_callbacks;
-        {
-            let mut animation_frame_list = self.animation_frame_list.borrow_mut();
-            had_animation_frame_callbacks = !animation_frame_list.is_empty();
-            animation_frame_list.push_back((ident, Some(callback)));
-        }
+        self.animation_frame_list
+            .borrow_mut()
+            .push_back((ident, Some(callback)));
 
         // No need to send a `ChangeRunningAnimationsState` if we're running animation callbacks:
         // we're guaranteed to already be in the "animation callbacks present" state.
         //
         // This reduces CPU usage by avoiding needless thread wakeups in the common case of
         // repeated rAF.
-        if !self.running_animation_callbacks.get() && !had_animation_frame_callbacks {
-            self.window().send_to_constellation(
-                ScriptToConstellationMessage::ChangeRunningAnimationsState(
-                    AnimationState::AnimationCallbacksPresent,
-                ),
-            );
+        if !self.running_animation_callbacks.get() {
+            self.report_animations();
         }
 
         ident
@@ -2152,14 +2191,7 @@ impl Document {
             }
         }
         self.running_animation_callbacks.set(false);
-
-        if self.animation_frame_list.borrow().is_empty() {
-            self.window().send_to_constellation(
-                ScriptToConstellationMessage::ChangeRunningAnimationsState(
-                    AnimationState::AnimationCallbacksAbsent,
-                ),
-            );
-        }
+        self.report_animations();
     }
 
     pub(crate) fn policy_container(&self) -> Ref<'_, StdArc<PolicyContainer>> {
@@ -4521,6 +4553,7 @@ impl Document {
             animation_frame_ident: Cell::new(0),
             animation_frame_list: DomRefCell::new(VecDeque::new()),
             running_animation_callbacks: Cell::new(false),
+            reported_animations: Cell::default(),
             idle_callbacks: IdleCallbacks::new(),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),

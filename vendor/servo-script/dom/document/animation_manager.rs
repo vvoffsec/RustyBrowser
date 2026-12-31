@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cssparser::ToCss;
-use embedder_traits::{AnimationState as AnimationsPresentState, UntrustedNodeAddress};
+use embedder_traits::UntrustedNodeAddress;
 use js::context::NoGC;
 use layout_api::AnimatingImages;
 use libc::c_void;
@@ -24,7 +24,6 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::refcounted::Trusted;
 use serde::{Deserialize, Serialize};
 use servo_base::id::PipelineId;
-use servo_constellation_traits::ScriptToConstellationMessage;
 use style::animation::{
     Animation, AnimationSetKey, AnimationState, DocumentAnimationSet, ElementAnimationSet,
     KeyframesIterationState, Transition,
@@ -359,22 +358,12 @@ impl AnimationManager {
         }
 
         self.has_running_animations.set(new_value);
-        self.handle_animation_presence_or_pending_events_change(window);
+        window.Document().report_animations();
     }
 
-    fn handle_animation_presence_or_pending_events_change(&self, window: &Window) {
-        let has_running_animations = self.has_running_animations.get();
-        let has_pending_events = !self.pending_events.borrow().is_empty();
-
-        // Do not send the AnimationCallbacksAbsent state until all pending
-        // animation events are delivered.
-        let state = match has_running_animations || has_pending_events {
-            true => AnimationsPresentState::AnimationsPresent,
-            false => AnimationsPresentState::NoAnimationsPresent,
-        };
-        window.send_to_constellation(ScriptToConstellationMessage::ChangeRunningAnimationsState(
-            state,
-        ));
+    /// Goes on until all pending animation events are delivered.
+    pub(crate) fn needs_ticks(&self) -> bool {
+        self.has_running_animations.get() || !self.pending_events.borrow().is_empty()
     }
 
     pub(crate) fn running_animation_count(&self) -> usize {
@@ -731,7 +720,7 @@ impl AnimationManager {
         }
 
         if self.pending_events.borrow().is_empty() {
-            self.handle_animation_presence_or_pending_events_change(window);
+            window.Document().report_animations();
         }
     }
 }
