@@ -1676,8 +1676,9 @@ impl WebViewDelegate for Browser {
         });
         drop(tabs);
         if is_expected && !request.for_proxy() {
-            let number = self.next_ask();
-            self.ask(Ask::sign_in(number, page, request));
+            // It's about the next page, but goes when the one that is still there does.
+            let asker = questions::shown_page(page.id());
+            self.ask(Ask::sign_in(self.next_ask(), page, asker, request));
         }
     }
 

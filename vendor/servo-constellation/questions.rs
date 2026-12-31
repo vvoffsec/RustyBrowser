@@ -65,6 +65,15 @@ pub fn take_asker(id: EmbedderControlId) -> Option<Asker> {
     Some(asked.swap_remove(place).1)
 }
 
+/// For a question that comes up while this tab still shows the page before.
+pub fn shown_page(tab: WebViewId) -> Option<Asker> {
+    let main_page = *questions().shown.get(&tab)?;
+    Some(Asker {
+        main_page,
+        address: None,
+    })
+}
+
 /// Whether the tab still shows the page that asked.
 pub fn is_shown(tab: WebViewId, asker: &Asker) -> bool {
     questions().shown.get(&tab) == Some(&asker.main_page)

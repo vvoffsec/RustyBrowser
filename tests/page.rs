@@ -7006,6 +7006,40 @@ fn a_page_does_not_know_the_password_that_opened_it() {
     );
 }
 
+/// The page before is still there when the next one asks for a password. It can change its address
+/// then, or the window can only hear now that it did.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_window_for_signing_in_stays_until_there_is_an_answer() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            "<script>SAY onload = async () => {
+                await say('end');
+                location = 'locked';
+                setTimeout(() => history.pushState(0, '', 'changed'), 1000);
+            };</script>",
+        ),
+        (
+            "/locked",
+            "Content-Type: text/html\r\nWWW-Authenticate: Basic realm=\"YTpi\"",
+            "<script>fetch('locked').then(({ status }) => {
+                document.title = `result: ${status}`;
+            });</script>",
+        ),
+    ];
+    let (_, seen) = say_and_look("late-address", pages, |browser| {
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(3));
+        // A, Tab, B and Enter.
+        type_keys(browser, &[38, 23, 56, 36]);
+        titles.wait_for(|title| title.contains("result: "))
+    });
+    assert!(seen.last().unwrap().contains("result: 200"), "{seen:?}");
+}
+
 /// The tab stays behind, and hears where the link was unless the link says that it shouldn't.
 #[test]
 #[ignore = "opens a browser window"]

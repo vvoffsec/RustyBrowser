@@ -160,7 +160,12 @@ impl Ask {
     }
 
     /// A server asks for a name and a password. The page has nothing to do with it.
-    pub fn sign_in(number: u64, page: WebView, request: AuthenticationRequest) -> Self {
+    pub fn sign_in(
+        number: u64,
+        page: WebView,
+        asker: Option<Asker>,
+        request: AuthenticationRequest,
+    ) -> Self {
         let host = request.url().host_str().unwrap_or_default();
         let port = request.url().port();
         let port = port.map_or(String::new(), |port| format!(":{port}"));
@@ -186,7 +191,7 @@ impl Ask {
             number,
             page,
             id: None,
-            asker: None,
+            asker,
             what: What::Question(question),
             from: From::SignIn(request),
         }
