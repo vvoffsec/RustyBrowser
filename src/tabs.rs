@@ -115,10 +115,16 @@ impl<Page> Tab<Page> {
 
 impl<Page> Tabs<Page> {
     pub fn new() -> Self {
+        Self::after(0)
+    }
+
+    /// The numbers of these tabs come after `last`.
+    pub fn after(last: u64) -> Self {
+        let last_number = last + 1;
         Self {
-            all: vec![Tab::new(1)],
+            all: vec![Tab::new(last_number)],
             front: 0,
-            last_number: 1,
+            last_number,
         }
     }
 

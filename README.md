@@ -34,7 +34,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Shift+T | Open the last closed tab or window again, or the tabs from the last time |
 | Ctrl+N | Open a window. From a private window, it's private too, and they share what they know |
 | Ctrl+Shift+N | Open a private window |
-| Ctrl+Shift+A | Search the open tabs |
+| Ctrl+Shift+A | Search the open tabs of all windows |
 | Ctrl+Tab, Ctrl+Shift+Tab, or Ctrl+Page Down, Ctrl+Page Up | Next and previous tab |
 | Ctrl+Shift+Page Up, Ctrl+Shift+Page Down | Move the tab. The mouse can drag it too |
 | Right click on a tab | Pin it, open it twice, or close the others |

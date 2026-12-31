@@ -304,6 +304,8 @@ struct Common {
     windows: RefCell<Vec<Weak<Browser>>>,
     /// The windows to open next.
     wanted: RefCell<Vec<Start>>,
+    /// How many windows there have been.
+    opened: Cell<u64>,
     waker: Waker,
     servo: Servo,
     vault: &'static Vault,
@@ -545,6 +547,7 @@ impl Common {
         Self {
             windows: RefCell::default(),
             wanted: RefCell::default(),
+            opened: Cell::new(0),
             waker,
             servo,
             vault,
@@ -583,6 +586,15 @@ impl Common {
         for window in self.windows() {
             window.is_changed.set(true);
         }
+    }
+
+    /// The window with the tab that has this number.
+    fn window_with(&self, number: u64) -> Option<Rc<Browser>> {
+        let has_it = |window: &Rc<Browser>| {
+            let tabs = window.tabs.borrow();
+            tabs.iter().any(|tab| tab.number == number)
+        };
+        self.windows().into_iter().find(has_it)
     }
 
     fn open_window(&self, start: Start) {
@@ -703,6 +715,8 @@ impl Browser {
         let page_size = page_size(window.inner_size(), bar.height());
         let page_context = Rc::new(window_context.offscreen_context(page_size));
 
+        // No window has as many tabs, so each tab of the browser has a number of its own.
+        let tabs = Tabs::after(all.opened.replace(all.opened.get() + 1) << 32);
         let browser = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             all,
@@ -711,7 +725,7 @@ impl Browser {
             page_context,
             pace,
             bar: RefCell::new(bar),
-            tabs: RefCell::new(Tabs::new()),
+            tabs: RefCell::new(tabs),
             asks: RefCell::default(),
             last_ask: Cell::new(0),
             shown_ask: Cell::new(None),
@@ -1092,8 +1106,19 @@ impl Browser {
             }
             (Order::OpenWindow, _) => self.all.open_window(Start::Empty),
             (Order::OpenPrivate, _) => self.open_private(None),
-            (Order::ShowTab(number), _) => self.go_to(|tabs| tabs.show(number)),
-            (Order::CloseTab(number), _) => self.close(number),
+            (Order::ShowTab(number), _) => {
+                if let Some(window) = self.all.window_with(number) {
+                    window.go_to(|tabs| tabs.show(number));
+                    if !Rc::ptr_eq(&window, self) {
+                        window.come_to_front();
+                    }
+                }
+            }
+            (Order::CloseTab(number), _) => {
+                if let Some(window) = self.all.window_with(number) {
+                    window.close(number);
+                }
+            }
             (Order::MoveTab(number, place), _) => {
                 self.arrange(|tabs| tabs.move_to(number, place));
             }
@@ -2092,13 +2117,16 @@ impl Browser {
             .collect();
     }
 
-    /// Finds the open tabs with the words in the list.
+    /// Finds the open tabs of all windows with the words in the list.
     fn fill_tabs(&self, list: &mut Places) {
         let words = places::words(&list.words);
-        let tabs = self.tabs.borrow();
-        let front = tabs.front().number;
-        list.rows = (tabs.iter())
-            .map(|tab| {
+        list.rows.clear();
+        // The one that the person uses comes first.
+        for window in self.all.windows().iter().rev() {
+            let is_here = window.this.ptr_eq(&self.this);
+            let tabs = window.tabs.borrow();
+            let front = tabs.front().number;
+            let pages = tabs.iter().map(|tab| {
                 let shown = shown_tab(tab);
                 let address = address(tab).map(|url| shown_text::link(&url));
                 over::Page {
@@ -2106,16 +2134,18 @@ impl Browser {
                     link: address.unwrap_or_default(),
                     title: shown.name,
                     about: match shown.sound {
-                        _ if tab.number == front => "In front",
+                        _ if is_here && tab.number == front => "In front",
                         Sound::Heard => "Plays sound",
                         Sound::Muted => "Muted",
-                        Sound::None => "",
+                        Sound::None if is_here => "",
+                        Sound::None => "Other window",
                     }
                     .into(),
                 }
-            })
-            .filter(|page| places::has(&page.link, &page.title, &words))
-            .collect();
+            });
+            let found = pages.filter(|page| places::has(&page.link, &page.title, &words));
+            list.rows.extend(found);
+        }
         list.count = list.rows.len();
     }
 
@@ -2205,14 +2235,18 @@ impl Browser {
             if let Some(text) = visit.text {
                 self.open_text(text, Cause::Page);
             }
-            self.window.set_minimized(false);
-            self.window.focus_window();
-            // Wayland doesn't let a window do that. It can only ask for the person's attention.
-            #[cfg(target_os = "linux")]
-            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                let kind = winit::window::UserAttentionType::Informational;
-                self.window.request_user_attention(Some(kind));
-            }
+            self.come_to_front();
+        }
+    }
+
+    fn come_to_front(&self) {
+        self.window.set_minimized(false);
+        self.window.focus_window();
+        // Wayland doesn't let a window do that. It can only ask for the person's attention.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            let kind = winit::window::UserAttentionType::Informational;
+            self.window.request_user_attention(Some(kind));
         }
     }
 
@@ -4286,6 +4320,13 @@ impl ApplicationHandler<Wake> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(all) = self.all.clone() else { return };
+        if self.windows.iter().any(|window| window.is_over.get()) {
+            if all.starts_again.get() || self.windows.iter().all(|window| window.is_over.get()) {
+                return event_loop.exit();
+            }
+            let over = self.windows.extract_if(.., |window| window.is_over.get());
+            over.for_each(|window| window.leave());
+        }
         for start in all.wanted.take() {
             self.open(event_loop, &all, start);
         }
@@ -4303,7 +4344,7 @@ impl ApplicationHandler<Wake> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, _: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
         let browser = self.windows.iter().find(|window| window.window.id() == id);
         let Some(browser) = browser else { return };
         if matches!(event, WindowEvent::Focused(true)) {
@@ -4435,14 +4476,6 @@ impl ApplicationHandler<Wake> for App {
                 drag.dropped.push(file.clone());
             }
             _ => {}
-        }
-        if browser.is_over.get() {
-            if self.windows.len() == 1 || browser.all.starts_again.get() {
-                event_loop.exit();
-                return;
-            }
-            browser.leave();
-            self.windows.retain(|window| !window.is_over.get());
         }
         self.waker.wake();
     }

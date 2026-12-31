@@ -11664,6 +11664,17 @@ fn several_windows_work_side_by_side() {
         write_in_front(browser, CONTROL, "t");
         write_in_front(browser, &[], "127.0.0.1:1\n");
         wait_until("no second tab", &|| title(again).contains("Error"));
+        // The list of tabs has those of the other windows.
+        to_front(second);
+        write_in_front(browser, &[CONTROL[0], SHIFT[0]], "a");
+        std::thread::sleep(WAIT);
+        write_in_front(browser, &[], "first");
+        std::thread::sleep(WAIT);
+        write_in_front(browser, &[], "\n");
+        wait_until("the other window's tab stays behind", &|| {
+            title(again).contains("] first")
+        });
+        to_front(again);
         // The third line of its menu moves it.
         click_with(browser, 3, 400, 20);
         std::thread::sleep(WAIT);
