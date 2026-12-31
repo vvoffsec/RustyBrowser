@@ -35,8 +35,8 @@ use servo_url::Host;
 use webrender_api::units::Au;
 use webrender_api::{
     BuiltDisplayList, DisplayListPayload, FontInstanceFlags, FontInstanceKey,
-    FontInstancePlatformOptions, FontKey, FontVariation, IdNamespace, ImageDescriptor, ImageFormat,
-    ImageKey, NativeFontHandle,
+    FontInstancePlatformOptions, FontKey, FontVariation, IdNamespace, ImageDescriptor,
+    ImageDescriptorFlags, ImageFormat, ImageKey, NativeFontHandle,
 };
 
 use crate::display_lists::{self, Depth, Drawing, finite_vector, page_id};
@@ -112,10 +112,17 @@ struct Page {
     waits_for: Option<(Epoch, Vec<ImageKey>)>,
     /// Frames of this page that have closed.
     closed_frames: VecDeque<PipelineId>,
-    /// What its last display list shows.
+    shows: Shown,
+}
+
+/// What the last display list of a page shows.
+#[derive(Default)]
+struct Shown {
     frames: Vec<(PipelineId, Depth)>,
-    fonts_drawn: HashSet<FontInstanceKey>,
+    fonts: HashSet<FontInstanceKey>,
     depth: Depth,
+    /// What the browser keeps of the display list.
+    bytes: u64,
 }
 
 impl Page {
@@ -130,9 +137,7 @@ impl Page {
             exited: PipelineExitSource::empty(),
             waits_for: None,
             closed_frames: VecDeque::new(),
-            frames: Vec::new(),
-            fonts_drawn: HashSet::new(),
-            depth: Depth::default(),
+            shows: Shown::default(),
         }
     }
 }
@@ -183,6 +188,8 @@ struct Process {
     system_font_keys: HashMap<(PainterId, FontIdentifier), FontKey>,
     system_instances: HashMap<(FontKey, SystemFontStyle), FontInstanceKey>,
     bytes: u64,
+    /// The largest display list that would have had room without the others.
+    refused_list: u64,
 }
 
 impl Process {
@@ -233,12 +240,24 @@ impl Process {
                 length as u64
             }
             ImageUpdate::UpdateImage(_, descriptor, data, epoch) => {
+                // The browser keeps all frames of these, whatever comes later.
+                ensure(image.animated.is_none(), OTHER_IMAGE)?;
                 // Also if it's refused, because a page may wait for it.
                 image.seen = image.seen.max(*epoch);
                 let length = check_image(descriptor, data)? as u64;
                 // The limit can get lower, but what is there stays.
                 let has_room = self.bytes - image.bytes + length <= most_bytes;
-                ensure(has_room || length <= image.bytes, TOO_MANY)?;
+                if !has_room && length > image.bytes {
+                    ensure(image.exists, TOO_MANY)?;
+                    // Nothing is better than something old, which could be wrong by now. An image
+                    // that is removed and added again could still look like the old one, because
+                    // WebRender counts its versions from the start then.
+                    warn!("There's no room for an image of a page process");
+                    *update = empty_image(key);
+                    self.bytes -= image.bytes;
+                    image.bytes = 0;
+                    return Ok(());
+                }
                 if !image.exists {
                     // There was no room for it when it was new.
                     image.exists = true;
@@ -262,6 +281,13 @@ impl Process {
         image.bytes = new_bytes;
         Ok(())
     }
+}
+
+/// One pixel that nobody sees.
+fn empty_image(key: ImageKey) -> ImageUpdate {
+    let descriptor = ImageDescriptor::new(1, 1, ImageFormat::BGRA8, ImageDescriptorFlags::empty());
+    let data = SerializableImageData::Raw(GenericSharedMemory::from_bytes(&[0; 4]));
+    ImageUpdate::UpdateImage(key, descriptor, data, None)
 }
 
 fn length_of(data: &SerializableImageData) -> usize {
@@ -306,6 +332,10 @@ fn check_image_size(descriptor: &ImageDescriptor, length: usize) -> Result<(), R
     ensure(fits, BAD_SIZE)
 }
 
+fn size_of_map<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    map.capacity() * size_of::<(K, V)>()
+}
+
 pub(crate) fn check_variations(variations: &[FontVariation]) -> Result<(), Refused> {
     ensure(variations.len() <= MOST_FONT_VARIATIONS, TOO_MANY)?;
     ensure(
@@ -339,17 +369,36 @@ struct Rules {
 }
 
 impl Rules {
+    /// The pages that the tabs show, with their frames, and the part of each in one half of the
+    /// bytes. It's divided between the tabs, so that no site can use up what those need. A page
+    /// with frames has one half of its part for itself, and the frames share the rest.
+    fn parts(&self) -> HashMap<PipelineId, u64> {
+        let main_pages = self.pages.iter().filter(|(_, page)| page.is_shown);
+        let most = self.most_bytes / 2 / main_pages.clone().count().max(1) as u64;
+        let mut parts = HashMap::new();
+        let mut pages: Vec<_> = main_pages.map(|(id, _)| (*id, most)).collect();
+        while let Some((id, whole)) = pages.pop() {
+            let Some(page) = self.pages.get(&id) else {
+                continue;
+            };
+            let frames = &page.shows.frames;
+            let own = if frames.is_empty() { whole } else { whole / 2 };
+            parts.insert(id, own);
+            let each = (whole - own) / frames.len().max(1) as u64;
+            pages.extend(frames.iter().map(|(frame, _)| (*frame, each)));
+        }
+        parts
+    }
+
     /// How many bytes of images and web fonts a process may have now. One half is for whoever
-    /// comes first. The other half is divided between the pages that the tabs show, so that no
-    /// site can use up what those need.
+    /// comes first, and the other half is divided.
     fn most_bytes_of(&self, id: ScriptEventLoopId) -> u64 {
         let half = self.most_bytes / 2;
-        let shown = self.pages.values().filter(|page| page.is_shown);
-        let shown: Vec<_> = shown.map(|page| page.process).collect();
-        let part = |id| match shown.contains(id) {
-            true => half / shown.len() as u64,
-            false => 0,
-        };
+        let mut parts: HashMap<_, u64> = HashMap::new();
+        for (page, part) in self.parts() {
+            *parts.entry(self.pages[&page].process).or_default() += part;
+        }
+        let part = |id| parts.get(id).copied().unwrap_or_default();
         let others = || self.processes.iter().filter(|(other, _)| **other != id);
         let taken: u64 = others()
             .map(|(id, process)| process.bytes.saturating_sub(part(id)))
@@ -364,20 +413,40 @@ impl Rules {
         left.min(part(&id) + half.saturating_sub(taken))
     }
 
+    /// How many bytes of display lists the browser may keep for a process.
+    fn most_list_bytes(&self) -> u64 {
+        self.most_bytes / 4
+    }
+
+    fn list_bytes_of(&self, id: ScriptEventLoopId) -> u64 {
+        let pages = self.pages.values().filter(|page| page.process == id);
+        pages.map(|page| page.shows.bytes).sum()
+    }
+
     /// Whether pages that only the history of a tab still has should give back their bytes: if half
-    /// of all is taken, and the processes of those pages have more than the part of this tab.
+    /// of all is taken, and the processes of those pages have more than the part of this tab. Also
+    /// if one of these processes has half of the display lists that it may have, or if there was no
+    /// room for one.
     fn is_crowded(&self, tab: WebViewId) -> bool {
         let half = self.most_bytes / 2;
         let tabs = self.pages.values().filter(|page| page.is_shown).count() as u64;
-        let hidden = self.pages.values().filter(|page| {
-            page.tab == tab && page.parent.is_none() && !page.is_shown && !page.is_early
-        });
-        let hidden: HashSet<_> = hidden.map(|page| page.process).collect();
+        let shown = self.parts();
+        let hidden = self
+            .pages
+            .iter()
+            .filter(|(id, page)| page.tab == tab && !page.is_early && !shown.contains_key(id));
+        let hidden: HashSet<_> = hidden.map(|(_, page)| page.process).collect();
         let bytes = |is_counted: &dyn Fn(&ScriptEventLoopId) -> bool| -> u64 {
             let counted = self.processes.iter().filter(|(id, _)| is_counted(id));
             counted.map(|(_, process)| process.bytes).sum()
         };
+        let most_lists = self.most_list_bytes();
+        let has_large_lists = |(id, process): (&_, &Process)| {
+            let left = most_lists.saturating_sub(process.refused_list.max(most_lists / 2));
+            hidden.contains(id) && self.list_bytes_of(*id) > left
+        };
         bytes(&|_| true) > half && bytes(&|id| hidden.contains(id)) > half / tabs.max(1)
+            || self.processes.iter().any(has_large_lists)
     }
 
     /// Makes a key that no process has.
@@ -498,7 +567,7 @@ impl Rules {
             PaintMessage::SendInitialTransaction(tab, page) => {
                 let page = page_id(page).ok_or(OTHER_PAGE)?;
                 self.own_page(process, tab, page)?;
-                self.show(page, Vec::new(), HashSet::new(), Depth::default());
+                self.show(page, Shown::default());
             },
             PaintMessage::UpdateEpoch {
                 webview_id,
@@ -637,21 +706,31 @@ impl Rules {
         tab: WebViewId,
         info: &mut PaintDisplayListInfo,
         drawing: Drawing,
+        bytes: u64,
     ) -> Result<Around, Refused> {
         let page = page_id(info.pipeline_id).ok_or(OTHER_PAGE)?;
         self.own_page(process, tab, page)?;
-
+        let old = self.pages.get(&page).map_or(0, |page| page.shows.bytes);
+        let others = self.list_bytes_of(process) - old;
+        let most_bytes = self.most_list_bytes();
         let own = self.process(process)?;
+        // One that gets smaller always helps.
+        if bytes > old && others + bytes > most_bytes {
+            if bytes <= most_bytes {
+                own.refused_list = own.refused_list.max(bytes);
+            }
+            return Err("the display lists of the process are too large");
+        }
         ensure(
             drawing.images.iter().all(|key| own.has_or_had_image(key)),
             OTHER_IMAGE,
         )?;
-        let mut fonts_drawn = HashSet::new();
+        let mut fonts = HashSet::new();
         for key in &drawing.fonts {
             ensure(PainterId::from(*key) == PainterId::from(tab), OTHER_FONT)?;
             match own.font_instances.get(key) {
                 Some(FontInstance::Web(_) | FontInstance::System) => {
-                    fonts_drawn.insert(*key);
+                    fonts.insert(*key);
                 }
                 _ => return Err(OTHER_FONT),
             }
@@ -662,7 +741,10 @@ impl Rules {
         let mut outside = Depth::default();
         let mut inner = page;
         while let Some(outer) = self.shown_in.get(&inner) {
-            let frames = self.pages.get(outer).map(|page| page.frames.as_slice());
+            let frames = self
+                .pages
+                .get(outer)
+                .map(|page| page.shows.frames.as_slice());
             let frame = frames.and_then(|frames| frames.iter().find(|(id, _)| *id == inner));
             outside = outside.plus(frame.map(|(_, depth)| *depth).unwrap_or_default());
             if !around.insert(*outer) {
@@ -709,10 +791,19 @@ impl Rules {
                 messages
                     .before
                     .push(PaintMessage::SendInitialTransaction(tab, (*frame).into()));
-                self.show(*frame, Vec::new(), HashSet::new(), Depth::default());
+                self.show(*frame, Shown::default());
             }
         }
-        self.show(page, frames, fonts_drawn, drawing.depth);
+        let depth = drawing.depth;
+        self.show(
+            page,
+            Shown {
+                frames,
+                fonts,
+                depth,
+                bytes,
+            },
+        );
         messages.after = self.remove_unused_fonts(process);
         Ok(messages)
     }
@@ -722,31 +813,27 @@ impl Rules {
         let Some(page) = self.pages.get(&page) else {
             return Depth::default();
         };
-        page.frames.iter().fold(page.depth, |all, (frame, depth)| {
-            all.max(depth.plus(self.depth_of(*frame)))
-        })
+        let shows = &page.shows;
+        shows
+            .frames
+            .iter()
+            .fold(shows.depth, |all, (frame, depth)| {
+                all.max(depth.plus(self.depth_of(*frame)))
+            })
     }
 
     /// Remembers what a page shows from now on.
-    fn show(
-        &mut self,
-        id: PipelineId,
-        frames: Vec<(PipelineId, Depth)>,
-        fonts_drawn: HashSet<FontInstanceKey>,
-        depth: Depth,
-    ) {
+    fn show(&mut self, id: PipelineId, shows: Shown) {
         let Some(page) = self.pages.get_mut(&id) else {
             return;
         };
-        for (frame, _) in &page.frames {
+        for (frame, _) in &page.shows.frames {
             self.shown_in.remove(frame);
         }
-        for (frame, _) in &frames {
+        for (frame, _) in &shows.frames {
             self.shown_in.insert(*frame, id);
         }
-        page.frames = frames;
-        page.fonts_drawn = fonts_drawn;
-        page.depth = depth;
+        page.shows = shows;
     }
 
     fn page_exited(&mut self, id: PipelineId, source: PipelineExitSource) -> Vec<PaintMessage> {
@@ -765,7 +852,7 @@ impl Rules {
         let Some(page) = self.pages.remove(&id) else {
             return Vec::new();
         };
-        for (frame, _) in &page.frames {
+        for (frame, _) in &page.shows.frames {
             self.shown_in.remove(frame);
         }
         if let Some(outer) = page.parent.and_then(|parent| self.pages.get_mut(&parent)) {
@@ -775,7 +862,7 @@ impl Rules {
             }
         }
         let mut messages = Vec::new();
-        if !page.fonts_drawn.is_empty() {
+        if !page.shows.fonts.is_empty() {
             // The browser keeps drawing a page that has gone until something else changes, so
             // its fonts couldn't be removed.
             messages.push(PaintMessage::SendInitialTransaction(page.tab, id.into()));
@@ -805,7 +892,7 @@ impl Rules {
         let mut drawn_fonts = HashSet::new();
         let mut drawn_instances = HashSet::new();
         for page in self.pages.values().filter(|page| page.process == id) {
-            for key in &page.fonts_drawn {
+            for key in &page.shows.fonts {
                 drawn_instances.insert(*key);
                 if let Some(FontInstance::Web(font)) = process.font_instances.get(key) {
                     drawn_fonts.insert(*font);
@@ -1032,7 +1119,7 @@ impl PaintRules {
                 if let Some(page) = known {
                     // Another process drew it, and what it shows goes with it.
                     let clear = PaintMessage::SendInitialTransaction(page.tab, id.into());
-                    rules.show(id, Vec::new(), HashSet::new(), Depth::default());
+                    rules.show(id, Shown::default());
                     self.send_all(&rules, vec![clear]);
                 }
                 let mut page = Page::new(process, tab, parent);
@@ -1423,6 +1510,9 @@ impl Checkpoint {
     ) -> Result<(), Refused> {
         let drawing = display_lists::check(&info, &list)?;
         self.unhandled_bytes += list.size_in_bytes();
+        let kept = list.size_in_bytes()
+            + size_of_val(info.scroll_tree.nodes.as_slice())
+            + size_of_map(&info.iframes);
 
         // `Paint` waits for these as soon as it gets the message, so nothing here may depend on
         // the page any more.
@@ -1433,7 +1523,8 @@ impl Checkpoint {
         let (payload, display_list_descriptor) = list.into_data();
         {
             let mut rules = self.rules.lock();
-            let around = rules.check_display_list(self.process, tab, &mut info, drawing)?;
+            let around =
+                rules.check_display_list(self.process, tab, &mut info, drawing, kept as u64)?;
             self.rules.send_all(&rules, around.before);
             let message = PaintMessage::SendDisplayList {
                 webview_id: tab,
@@ -2031,6 +2122,14 @@ pub(crate) mod tests {
         assert_eq!(show(still, next), Err(OTHER_IMAGE));
         next.offset = 17;
         assert!(show(key, next).is_err());
+
+        // Its frames stay in the browser, so they still count.
+        let (small, data) = pixels(1, 1, 4);
+        let smaller = ImageUpdate::UpdateImage(key, small, copy(&data), None);
+        let result = browser.a.handle(update(painter, smaller));
+        assert_eq!(result, Err(OTHER_IMAGE));
+        let rules = browser.rules.lock();
+        assert_eq!(rules.processes[&browser.a.process].bytes, 64);
     }
 
     #[test]
@@ -2140,7 +2239,13 @@ pub(crate) mod tests {
         );
         assert_eq!(rules.most_bytes_of(browser.a.process), 16);
         assert_eq!(rules.most_bytes_of(other.process), 16);
-        // Only pages in the history can give something back.
+        // Only pages that nobody sees can give something back.
+        let frames = vec![(browser.page_b, Depth::default())];
+        let shows = Shown {
+            frames,
+            ..Default::default()
+        };
+        rules.show(browser.page_a, shows);
         assert!(!rules.is_crowded(browser.tab));
         let hidden = Page::new(browser.a.process, browser.tab, None);
         rules.pages.insert(page(1, 4), hidden);
@@ -2148,6 +2253,105 @@ pub(crate) mod tests {
         // The limit for everything together.
         rules.process(browser.b.process).unwrap().bytes = 64;
         assert_eq!(rules.most_bytes_of(other.process), 0);
+    }
+
+    #[test]
+    fn frames_have_a_part_for_their_images() {
+        let mut browser = Browser::new();
+        let (page_a, page_b, other_page) = (browser.page_a, browser.page_b, page(1, 3));
+        let mut other = checkpoint(&browser.rules, 103);
+        let (process, tab, painter) = (other.process, browser.tab, browser.painter());
+        browser
+            .rules
+            .page_opened(other_page, process, tab, Some(page_a));
+        let result = browser.draw(false, page_a, |builder, id| {
+            show_frame(builder, id, page_b);
+            show_frame(builder, id, other_page);
+        });
+        assert_eq!(result, Ok(()));
+        browser.rules.lock().most_bytes = 256;
+
+        let (small, data) = pixels(2, 2, 16);
+        let key = browser.image_key(&browser.b, 1);
+        let add = ImageUpdate::AddImage(key, small, copy(&data), false);
+        assert_eq!(browser.b.handle(update(painter, add)), Ok(()));
+        // The other frame takes all that it can get.
+        let mut has_room = |number| {
+            let key = browser.image_key(&other, number);
+            let add = ImageUpdate::AddImage(key, small, copy(&data), false);
+            other.handle(update(painter, add)).is_ok()
+        };
+        assert_eq!((11..).take_while(|number| has_room(*number)).count(), 10);
+        browser.sent();
+
+        let mut change = |side| {
+            let (descriptor, data) = pixels(side, side, (side * side * 4) as usize);
+            let change = ImageUpdate::UpdateImage(key, descriptor, copy(&data), None);
+            assert_eq!(browser.b.handle(update(painter, change)), Ok(()));
+            let Some(Ok(PaintMessage::UpdateImages(_, mut updates))) =
+                browser.paint.try_iter().next()
+            else {
+                panic!("no update");
+            };
+            let Some(ImageUpdate::UpdateImage(_, descriptor, ..)) = updates.pop() else {
+                panic!("not a change");
+            };
+            descriptor.size.width
+        };
+        // The canvas in this frame can still get larger, but not without end. Then nothing is left
+        // of the old one.
+        assert_eq!([1, 2, 9, 2].map(&mut change), [1, 2, 1, 2]);
+    }
+
+    #[test]
+    fn display_lists_have_a_limit_for_each_process() {
+        let mut browser = Browser::new();
+        browser.rules.lock().most_bytes = 4 << 20;
+        let large = |builder: &mut DisplayListBuilder, page| {
+            for _ in 0..5_000 {
+                builder.push_rect(&common(page), rect(), ColorF::WHITE);
+            }
+        };
+        let pages = (1..=1_000).map(|number| page(101, number));
+        let drawn = pages
+            .take_while(|page| browser.draw(false, *page, large).is_ok())
+            .count();
+        assert!((2..100).contains(&drawn), "{drawn}");
+        // The pages in the history have to go, and other processes have their own limit.
+        let hidden = Page::new(browser.a.process, browser.tab, None);
+        browser.rules.lock().pages.insert(page(1, 4), hidden);
+        assert!(browser.rules.is_crowded(browser.tab));
+        assert_eq!(browser.draw(true, browser.page_b, large), Ok(()));
+        // The same page again needs no more, and one that has gone leaves its room.
+        assert_eq!(browser.draw(false, page(101, 1), large), Ok(()));
+        assert!(browser.draw(false, browser.page_a, large).is_err());
+        browser.rules.lock().remove_page(page(101, 1));
+        assert_eq!(browser.draw(false, browser.page_a, large), Ok(()));
+    }
+
+    #[test]
+    fn the_history_makes_room_for_a_large_page() {
+        let mut browser = Browser::new();
+        let (tab, shown, process) = (browser.tab, browser.page_a, browser.a.process);
+        let (hidden, rules) = (page(1, 4), browser.rules.clone());
+        rules.page_opened(hidden, process, tab, None);
+        let mut draw = |page, rects| {
+            browser.draw(false, page, |builder, id| {
+                for _ in 0..rects {
+                    builder.push_rect(&common(id), rect(), ColorF::WHITE);
+                }
+            })
+        };
+        assert_eq!(draw(hidden, 4_000), Ok(()));
+        let bytes = rules.lock().list_bytes_of(process);
+        rules.lock().most_bytes = 10 * bytes;
+        assert!(!rules.is_crowded(tab));
+        // There's room for two and a half of the hidden page.
+        assert!(draw(shown, 8_000).is_err());
+        assert!(rules.is_crowded(tab));
+        rules.lock().remove_page(hidden);
+        assert_eq!(draw(shown, 8_000), Ok(()));
+        assert!(!rules.is_crowded(tab));
     }
 
     #[test]

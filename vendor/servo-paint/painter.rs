@@ -1015,6 +1015,7 @@ impl Painter {
         let starting_epoch = Epoch(0);
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
         details.display_list_epoch = Some(starting_epoch);
+        details.install_new_scroll_tree_and_iframes(Default::default(), Default::default());
 
         let empty = (starting_epoch.into(), Default::default());
         self.waiting.display_lists.insert(pipeline_id, empty);

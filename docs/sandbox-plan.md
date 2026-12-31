@@ -183,6 +183,8 @@ Known limits:
 - When someone leaves a page that is still arriving, scripts that arrive after that don't run, also not when they come back.
 - Service workers don't work, even with their preference on. The checkpoint doesn't cover them yet, so it refuses them.
 - A page that nests more than 500 effects, 2000 scrolling or moving parts or 1000 clips isn't drawn, or keeps its last picture. The browser can't draw much deeper safely.
+- The images and web fonts of all pages have one limit, which depends on the memory of the computer. One half is for whoever comes first. The other half is divided between the tabs, and in each tab between its page and the frames that it shows. An image beyond that isn't drawn, and a web font isn't used. If a canvas gets too large for its part, its place stays empty. An image that had no room isn't asked for again when there is some.
+- The browser keeps display lists of up to a quarter of that limit for each process. A page beyond it isn't drawn, or keeps its last picture. If the pages in the history of a tab have half of that, or if they left no room for a page, they are given up when the tab loads something, and load again when someone goes back to them. So a page that wasn't drawn because of them needs to be loaded again.
 - If a page is too busy to handle Ctrl+V within five seconds, nothing is pasted.
 - A hacked page can keep its process running for five seconds after its tab is closed, with the access it already had.
 - The `blob:` addresses of a process can lead to 512 MB together, and those of all processes to 2 GB. A new address beyond that leads nowhere, and loading it fails.
