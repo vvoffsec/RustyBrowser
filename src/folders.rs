@@ -79,10 +79,13 @@ impl Folders {
 
     /// What has to be written, if there is something new.
     pub fn write(&mut self, bookmarks: &Places) -> Option<Vec<u8>> {
+        let count = self.spots.len();
+        self.spots.retain(|address, _| bookmarks.has_kept(address));
+        // What the person has removed mustn't stay in the file.
+        self.has_changed |= self.spots.len() < count;
         if !std::mem::take(&mut self.has_changed) {
             return None;
         }
-        self.spots.retain(|address, _| bookmarks.has_kept(address));
         let mut all: Vec<_> = self.spots.iter().collect();
         all.sort_unstable_by_key(|(_, spot)| spot.number);
         let all: Vec<_> = all.iter().map(|(it, spot)| (it, &spot.folder)).collect();
@@ -179,6 +182,12 @@ mod tests {
         bookmarks.remove("a");
         let kept = folders.write(&bookmarks).unwrap();
         assert_eq!(folders.write(&bookmarks), None);
+        bookmarks.remove("c");
+        assert!(folders.write(&bookmarks).unwrap().len() < kept.len());
+        bookmarks.add(Place {
+            address: "c".into(),
+            ..Place::default()
+        });
 
         // This one was faster than the disk.
         let mut folders = Folders::default();

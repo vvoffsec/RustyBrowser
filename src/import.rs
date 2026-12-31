@@ -373,6 +373,19 @@ mod tests {
         }
     }
 
+    /// None of them may take much memory or time.
+    #[test]
+    fn a_file_can_hold_too_much() {
+        let link = "<a href=https://a.example>b</a>";
+        assert_eq!(links(&link.repeat(MOST + 1)).len(), MOST);
+        let long = "a&amp;".repeat(LONGEST_TEXT);
+        let html = format!("<a href='https://a.example/{long}'>b</a>{link}<a href=//a>b</a>");
+        let found = find(&html, NOW);
+        assert_eq!((found.places.len(), found.others), (1, 2));
+        let html = format!("<a href=https://a.example>{}{long}</a>", " ".repeat(99));
+        assert_eq!(links(&html)[0].1.len(), LONGEST_TITLE);
+    }
+
     #[test]
     fn the_person_hears_what_came_of_it() {
         let found = |places, others| Found {
