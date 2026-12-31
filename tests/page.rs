@@ -13502,6 +13502,123 @@ fn long_scripts_run_in_their_order() {
     assert_eq!(say_in_order("long-scripts", pages), expected);
 }
 
+/// A script that was compiled before is ready sooner, but only for the same origin in a tab of the
+/// same site, only with the same text, and only if the page may run it.
+#[test]
+#[ignore = "opens a browser window"]
+fn compiled_scripts_are_kept_apart() {
+    const LOAD: &str = r#"<script>SAY
+        const load = (src, more) => new Promise(done => {
+            const start = performance.now();
+            const script = document.createElement("script");
+            Object.assign(script, { src, ...more });
+            script.onload = () => done(performance.now() - start);
+            script.onerror = () => done("refused");
+            document.head.append(script);
+        });
+        const isKept = async (src = "/large") => {
+            const times = [await load(src), await load(src)];
+            sessionStorage.compiling = times[0];
+            return times[0] > 2 * times[1];
+        };</script>"#;
+    let html = "Content-Type: text/html";
+    let page = |rest: &str| -> &'static str { Box::leak(format!("{LOAD}{rest}").into_boxed_str()) };
+    let large = format!(
+        "if (self.never) {{ {} }}",
+        "x = x * 3 + 1; ".repeat(300_000)
+    );
+    let pages = Box::leak(Box::new([
+        (
+            "/",
+            html,
+            page(
+                r#"<head></head><script>onload = async () => {
+                const versions = [];
+                for (const version of [1, 2]) {
+                    await say(`;self.version=${version};/*${"long".repeat(5000)}*/`);
+                    await load("/heard");
+                    versions.push(version === self.version);
+                }
+                await say(`new-${versions}`);
+                await say(`kept-${await isKept()}`);
+                await say(`wrong-sum-${await load("/large", { integrity: "sha256-QYlyat4FQbVxdUOfHCd8iQgZKooHZ4ReIrGHRAIz+yw=" })}`);
+                const rule = document.createElement("meta");
+                rule.httpEquiv = "Content-Security-Policy";
+                rule.content = "script-src 'nonce-right'";
+                document.head.append(rule);
+                await say(`no-nonce-${await load("/large")}`);
+                await say(`nonce-${await load("/large", { nonce: "right" }) > 0}`);
+                location = "/next";
+            };</script>"#,
+            ),
+        ),
+        (
+            "/next",
+            html,
+            page(
+                r#"<head></head><script>onload = async () => {
+                const time = await load("/large");
+                await say(`next-page-${sessionStorage.compiling > 2 * time}`);
+                // Only a script that may be read tells its errors.
+                const errors = [];
+                onerror = text => errors.push(text.includes("secret"));
+                for (const crossOrigin of [null, "anonymous", null, "anonymous"])
+                    await load("NEAR/throws", { crossOrigin });
+                await say(`tells-${errors}`);
+                location = "NEAR/neighbor";
+            };</script>"#,
+            ),
+        ),
+        (
+            "/neighbor",
+            html,
+            page(
+                r#"<head></head><script>onload = async () => {
+                await say(`other-origin-first-${await isKept("OWN/large")}`);
+                location = "FAR/around";
+            };</script>"#,
+            ),
+        ),
+        (
+            "/throws",
+            "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *",
+            Box::leak(
+                format!("throw new Error('secret');/*{}*/", "long".repeat(5000)).into_boxed_str(),
+            ),
+        ),
+        ("/around", html, r#"<iframe src="OWN/inside"></iframe>"#),
+        (
+            "/inside",
+            html,
+            page(
+                r#"<script>onload = async () => {
+                await say(`other-site-first-${await isKept()}`);
+                say("end");
+            };</script>"#,
+            ),
+        ),
+        (
+            "/large",
+            "Content-Type: text/javascript",
+            Box::leak(large.into_boxed_str()),
+        ),
+    ]));
+    let mut said = say_in_order("compiled-scripts", pages);
+    said.retain(|said| !said.contains("version="));
+    let expected = [
+        "new-true,true",
+        "kept-true",
+        "wrong-sum-refused",
+        "no-nonce-refused",
+        "nonce-true",
+        "next-page-true",
+        "tells-false,true,false,true",
+        "other-origin-first-true",
+        "other-site-first-true",
+    ];
+    assert_eq!(said, expected);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {

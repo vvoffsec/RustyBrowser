@@ -175,7 +175,7 @@ use crate::runtime::script_runtime::{
     IntroductionType, Runtime, ScriptThreadEventCategory, ThreadSafeJSContext, get_reports,
 };
 use crate::scripting::fetching_options::ScriptFetchOptions;
-use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
+use crate::scripting::script_execution::{RethrowErrors, ScriptOptions, forget_compiled_scripts};
 use crate::tasks::task_queue::TaskQueue;
 
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
@@ -2945,10 +2945,7 @@ impl ScriptThread {
     fn handle_set_throttled_msg(&self, pipeline_id: PipelineId, throttled: bool) {
         let window = self.documents.borrow().find_window(pipeline_id);
         match window {
-            Some(window) => {
-                window.set_throttled(throttled);
-                return;
-            },
+            Some(window) => window.set_throttled(throttled),
             None => {
                 let mut loads = self.incomplete_loads.borrow_mut();
                 if let Some(ref mut load) = loads
@@ -2956,12 +2953,23 @@ impl ScriptThread {
                     .find(|load| load.pipeline_id == pipeline_id)
                 {
                     load.throttled = throttled;
-                    return;
+                } else {
+                    return warn!("SetThrottled sent to nonexistent pipeline");
                 }
             },
         }
 
-        warn!("SetThrottled sent to nonexistent pipeline");
+        // Hidden tabs need less memory. The page before the visible one is throttled too.
+        let documents = self.documents.borrow();
+        let mut pages = documents.iter();
+        if pages.all(|(_, document)| document.window().throttled()) &&
+            self.incomplete_loads
+                .borrow()
+                .iter()
+                .all(|load| load.throttled)
+        {
+            forget_compiled_scripts();
+        }
     }
 
     /// Handles activity change message
@@ -4871,6 +4879,8 @@ impl ScriptThread {
 
 impl Drop for ScriptThread {
     fn drop(&mut self) {
+        // They have to go before the script engine does.
+        forget_compiled_scripts();
         SCRIPT_THREAD_ROOT.with(|root| {
             root.set(None);
         });

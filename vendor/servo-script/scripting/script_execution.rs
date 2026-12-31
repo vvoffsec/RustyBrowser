@@ -3,16 +3,20 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::CStr;
+use std::ptr;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use bitflags::bitflags;
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
 use js::gc::Handle;
 use js::jsapi::{
-    ExceptionStackBehavior, HadFrontendErrors, Heap, JSObject, JSScript, ModuleErrorBehaviour,
-    SetScriptPrivate,
+    ExceptionStackBehavior, HadFrontendErrors, Heap, InstantiationStorage, JSObject, JSScript,
+    ModuleErrorBehaviour, SetScriptPrivate,
 };
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
@@ -23,13 +27,15 @@ use js::rust::wrappers2::{
     ThrowOnModuleEvaluationFailure,
 };
 use js::rust::{
-    CompileOptionsWrapper, HandleValue, MutableHandleValue, transform_str_to_source_text,
+    CompileOptionsWrapper, HandleValue, MutableHandleValue, OwningCompileOptionsWrapper, Stencil,
+    transform_str_to_source_text,
 };
+use net_traits::pub_domains::Site;
 use script_bindings::cformat;
 use script_bindings::js::{JS_IsExceptionPending, JS_SetPendingException};
 use script_bindings::settings_stack::run_a_script;
 use script_bindings::trace::RootedTraceableBox;
-use servo_url::ServoUrl;
+use servo_url::{ImmutableOrigin, ServoUrl};
 
 use crate::DomTypeHolder;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
@@ -43,7 +49,7 @@ use crate::scripting::script_module::{ModuleTree, RethrowError};
 use crate::unminify::{ScriptSource, unminify_js};
 
 /// Options that were used when creating a script.
-#[derive(Clone, Copy, JSTraceable, MallocSizeOf)]
+#[derive(Clone, Copy, JSTraceable, MallocSizeOf, PartialEq)]
 pub(crate) struct ScriptOptions(u8);
 
 bitflags! {
@@ -55,6 +61,67 @@ bitflags! {
         /// Whether or not this script was external.
         const External = 1 << 2;
     }
+}
+
+/// Everything besides the text that decides who may use a compiled script again.
+#[derive(PartialEq)]
+pub(crate) struct ScriptKey {
+    /// The site of the tab, which also separates the web cache.
+    top_level_site: Site,
+    origin: ImmutableOrigin,
+    url: ServoUrl,
+    options: ScriptOptions,
+}
+
+impl ScriptKey {
+    pub(crate) fn new(
+        global: &GlobalScope,
+        url: &ServoUrl,
+        options: ScriptOptions,
+    ) -> Option<Self> {
+        let document = global.downcast::<Window>()?.Document();
+        Some(Self {
+            top_level_site: document.determine_the_network_partition_key()?,
+            origin: document.origin().immutable().clone(),
+            url: url.clone(),
+            options,
+        })
+    }
+}
+
+/// A script as it was compiled, before it ran anywhere.
+struct CompiledScript {
+    key: ScriptKey,
+    source: Arc<String>,
+    stencil: Stencil,
+    compile_options: OwningCompileOptionsWrapper,
+}
+
+/// In bytes of their text, for all pages of a thread.
+const LARGEST_COMPILED_SCRIPTS: usize = 32 * 1024 * 1024;
+
+thread_local! {
+    /// External scripts for the next time that they load, with the newest at the end. They have
+    /// passed all checks again by then.
+    static COMPILED_SCRIPTS: RefCell<VecDeque<Rc<CompiledScript>>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub(crate) fn forget_compiled_scripts() {
+    COMPILED_SCRIPTS.take();
+}
+
+fn keep_compiled_script(script: CompiledScript) {
+    COMPILED_SCRIPTS.with_borrow_mut(|scripts| {
+        // A server can have a new version at the same address.
+        scripts.retain(|kept| kept.key != script.key);
+        scripts.push_back(Rc::new(script));
+        let mut size: usize = scripts.iter().map(|script| script.source.len()).sum();
+        while size > LARGEST_COMPILED_SCRIPTS {
+            size -= scripts
+                .pop_front()
+                .map_or(size, |script| script.source.len());
+        }
+    });
 }
 
 /// <https://html.spec.whatwg.org/multipage/#classic-script>
@@ -91,6 +158,53 @@ impl ClassicScript {
         self.error_to_rethrow.is_some()
     }
 
+    /// The script if it was compiled before. Its text must be exactly the same.
+    pub(crate) fn from_compiled(
+        cx: &mut JSContext,
+        key: &ScriptKey,
+        source: &str,
+        fetch_options: &ScriptFetchOptions,
+    ) -> Option<RootedTraceableBox<ClassicScript>> {
+        let compiled = COMPILED_SCRIPTS.with_borrow(|scripts| {
+            let is_same = |kept: &&Rc<CompiledScript>| kept.key == *key && *kept.source == source;
+            scripts.iter().find(is_same).cloned()
+        })?;
+        let mut script = RootedTraceableBox::new(ClassicScript {
+            record: None,
+            error_to_rethrow: None,
+            options: key.options,
+        });
+        script.instantiate(
+            cx,
+            &compiled.stencil,
+            &compiled.compile_options,
+            ptr::null_mut(),
+            key.url.clone(),
+            fetch_options.clone(),
+        );
+        Some(script)
+    }
+
+    #[expect(unsafe_code)]
+    fn instantiate(
+        &mut self,
+        cx: &mut JSContext,
+        stencil: &Stencil,
+        compile_options: &OwningCompileOptionsWrapper,
+        storage: *mut InstantiationStorage,
+        url: ServoUrl,
+        fetch_options: ScriptFetchOptions,
+    ) {
+        let instantiate_options = compile_options.into();
+        rooted!(&in(cx) let script = unsafe {
+            InstantiateGlobalStencil(cx, &instantiate_options, **stencil, storage)
+        });
+        maybe_associate_with_script(cx, script.handle(), url, fetch_options);
+
+        self.record = Some(Heap::default());
+        self.record.as_ref().unwrap().set(script.get());
+    }
+
     #[expect(unsafe_code)]
     pub(crate) fn from_stencil(
         cx: &mut JSContext,
@@ -98,6 +212,8 @@ impl ClassicScript {
         url: ServoUrl,
         script_options: ScriptOptions,
         fetch_options: ScriptFetchOptions,
+        key: Option<ScriptKey>,
+        source: Arc<String>,
     ) -> RootedTraceableBox<ClassicScript> {
         let mut classic_script = RootedTraceableBox::new(ClassicScript {
             record: None,
@@ -115,18 +231,22 @@ impl ClassicScript {
         match stencil {
             Some(stencil) => {
                 debug_assert!(!stencil.is_null());
-                let instantiate_options = (&compile_options).into();
-
-                rooted!(&in(cx) let script = unsafe { InstantiateGlobalStencil(
+                classic_script.instantiate(
                     cx,
-                    &instantiate_options,
-                    *stencil,
+                    &stencil,
+                    &compile_options,
                     storage.as_mut_ptr(),
-                )});
-                maybe_associate_with_script(cx, script.handle(), url, fetch_options);
-
-                classic_script.record = Some(Heap::default());
-                classic_script.record.as_ref().unwrap().set(script.get());
+                    url,
+                    fetch_options,
+                );
+                if let Some(key) = key {
+                    keep_compiled_script(CompiledScript {
+                        key,
+                        source,
+                        stencil,
+                        compile_options,
+                    });
+                }
             },
             None => {
                 debug_assert!(unsafe { HadFrontendErrors(*fc) });

@@ -70,7 +70,7 @@ use crate::runtime::script_runtime::IntroductionType;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::import_map::{ImportMap, parse_an_import_map_string, register_import_map};
 use crate::scripting::script_execution::{
-    ClassicScript, RethrowErrors, ScriptOptions, fill_compile_options,
+    ClassicScript, RethrowErrors, ScriptKey, ScriptOptions, fill_compile_options,
 };
 use crate::scripting::script_module::{
     ModuleTree, fetch_an_external_module_script, fetch_inline_module_script,
@@ -425,11 +425,23 @@ impl FetchResponseListener for ClassicContext {
 
         let fetch_options = self.fetch_options.clone();
 
-        // A short script is compiled sooner than another thread starts.
-        if source_text.len() >= COMPILE_BESIDE_FROM &&
-            global.unminified_js_dir().is_none() &&
-            has_room_to_compile()
+        let is_long =
+            source_text.len() >= COMPILE_BESIDE_FROM && global.unminified_js_dir().is_none();
+        let key = if is_long {
+            ScriptKey::new(&global, &final_url, script_options)
+        } else {
+            None
+        };
+        if let Some(key) = &key &&
+            let Some(script) = ClassicScript::from_compiled(cx, key, &source_text, &fetch_options)
         {
+            *elem.result.borrow_mut() = Some(Ok(Script::Classic(script).into()));
+            elem.finish_fetching_a_script(cx, self.kind);
+            return;
+        }
+
+        // A short script is compiled sooner than another thread starts.
+        if is_long && has_room_to_compile() {
             let options = fill_compile_options(
                 cx,
                 final_url.as_str(),
@@ -448,9 +460,10 @@ impl FetchResponseListener for ClassicContext {
 
             let trusted = self.elem.clone();
 
+            let text = src.clone();
             // Keeps the engine until the other thread is done with it.
             let engine = current_js_engine_handle();
-            let _offthread_token = compile_to_stencil_offthread(options.ptr, src, move |result| {
+            let _offthread_token = compile_to_stencil_offthread(options.ptr, text, move |result| {
                 task_source.queue(task!(instantiate_stencil: move |cx| {
                     let script_element = trusted.root();
 
@@ -460,6 +473,8 @@ impl FetchResponseListener for ClassicContext {
                         final_url,
                         script_options,
                         fetch_options,
+                        key,
+                        src,
                     );
 
                     let load = Script::Classic(script);
