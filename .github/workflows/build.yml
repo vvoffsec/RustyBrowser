@@ -89,6 +89,8 @@ jobs:
 
       - name: Open a page
         if: ${{ !cancelled() }}
+        # A test that never ends doesn't keep the next steps from running.
+        timeout-minutes: 40
         run: cargo test --locked --test page -- --ignored
 
       - name: Test the decoders

@@ -5875,11 +5875,12 @@ fn parts_of_a_drawing_are_animated() {
                 let cancelled = 0;
                 document.addEventListener("animationcancel", () => cancelled++);
                 document.addEventListener("transitioncancel", () => cancelled++);
-                await wait(800);
+                const opacity = () => getComputedStyle(group).opacity;
+                const fill = () => getComputedStyle(path).fill.replace(/[^0-9]+/g, "-");
+                for (let i = 0; i < 100 && opacity() !== "1"; i++) await wait(100);
                 svg.classList.add("other");
-                await wait(800);
-                const fill = getComputedStyle(path).fill.replace(/[^0-9]+/g, "-");
-                await say(`${getComputedStyle(group).opacity}${fill}${cancelled}`);
+                for (let i = 0; i < 100 && fill() !== "-0-2-0-"; i++) await wait(100);
+                await say(`${opacity()}${fill()}${cancelled}`);
                 say("end");
             };
             </script>"#,
