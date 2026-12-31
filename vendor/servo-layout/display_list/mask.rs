@@ -88,6 +88,8 @@ impl MaskTiles {
             }
             is_used
         });
+        // shortcut: only sees room that this page made, not another page of the process. Tell the
+        // other pages if sites with more than 16 MB of masks turn up.
         let has_room = std::mem::take(&mut self.was_full) && self.tiles.len() < before;
         // Never twice in a row, so that this ends for pages that need too much.
         self.has_asked = has_room && !self.has_asked;
