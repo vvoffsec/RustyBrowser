@@ -616,7 +616,7 @@ impl View {
                 let ends = place.filter(|(_, tab)| tab.group == Some(number));
                 let end = ends.map(|(slot, _)| slot.x + slot.y).next_back();
                 let long = end.map_or(slot.y, |end| end - slot.x);
-                let last = left + end_of(&slots, &heads) - long;
+                let last = left + total - long;
                 let at = (pointer - drag.grip)
                     .min(last.min(8.0 + room - long))
                     .max(start);
@@ -663,7 +663,7 @@ impl View {
                     let end = last.min(8.0 + room - width + slack);
                     to.x = wanted.min(end).max(start - slack);
                     let middle = (to.x + width / 2.0 - left).max(0.0);
-                    orders.extend(drop_at(shown, pinned, &slots, &heads, place, middle));
+                    orders.extend(drop_at(shown, pinned, &slots, &heads, total, place, middle));
                 }
             }
             let from = if is_first { to } else { vec2(to.x, 0.0) };
@@ -778,7 +778,6 @@ impl View {
 
     /// Finds out which tab the person moves now.
     fn follow_drag(&mut self, ui: &Ui, shown: &Shown) {
-        let left_of = |number| Some(ui.ctx().read_response(tab_id(number))?.rect.left());
         let all = shown.tabs.iter().map(|tab| (tab.number, tab.group));
         let groups = shown.groups.iter().map(|group| (group.number, None));
         let held = all.chain(groups).find_map(|(number, group)| {
@@ -789,7 +788,7 @@ impl View {
             // Its only tab takes the group along.
             let count = shown.tabs.iter().filter(|tab| tab.group == group).count();
             let held = group.filter(|_| count == 1).unwrap_or(number);
-            Some((held, left_of(held)?))
+            Some((held, ui.ctx().read_response(tab_id(held))?.rect.left()))
         });
         let last = self.drag.take();
         self.drag = held.and_then(|(held, left)| {
@@ -1755,12 +1754,6 @@ fn tab_id(number: u64) -> Id {
 /// The groups that have tabs, with the places of their signs.
 type Heads = [(usize, Vec2)];
 
-fn end_of(slots: &[Vec2], heads: &Heads) -> f32 {
-    let heads = heads.iter().map(|(_, slot)| slot);
-    let ends = slots.iter().chain(heads).map(|slot| slot.x + slot.y);
-    ends.fold(0.0, f32::max)
-}
-
 /// The middle of what is before a group, or after it: a tab, or another group with all its tabs.
 fn neighbor(
     shown: &Shown,
@@ -1786,12 +1779,13 @@ fn neighbor(
     Some((head.x + slots[last].x + slots[last].y) / 2.0)
 }
 
-/// What becomes of the tab at `place` when its middle is held there.
+/// What becomes of the tab at `place` when its middle is held there. `total` is where they end.
 fn drop_at(
     shown: &Shown,
     pinned: usize,
     slots: &[Vec2],
     heads: &Heads,
+    total: f32,
     place: usize,
     middle: f32,
 ) -> Option<Order> {
@@ -1807,7 +1801,7 @@ fn drop_at(
         if over.is_some() && over != tab.group {
             return Some(Order::JoinGroup(tab.number, over));
         }
-        if middle > end_of(slots, heads) - 4.0 && tab.group.is_some() {
+        if middle > total - 4.0 && tab.group.is_some() {
             return Some(Order::JoinGroup(tab.number, None));
         }
         return moves(pinned + at);

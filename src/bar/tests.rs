@@ -10,7 +10,7 @@ use servo as _;
 
 use super::view::{HEIGHT, Mark, Order, Shown, Sound, Suggestion, Tab, View, WIDEST_TAB};
 use super::{SOON, difference, rows};
-use crate::tabs::Group;
+use crate::tabs::Tabs;
 
 const FIELD: Pos2 = pos2(500.0, 60.0);
 
@@ -20,6 +20,8 @@ struct Stage {
     width: f32,
     has_window_focus: bool,
     time: f64,
+    /// What the browser makes of the orders, for tests with groups.
+    tabs: Option<Tabs<()>>,
 }
 
 /// A text on the screen, where it is, and the part of the bar that it's cut off at.
@@ -54,9 +56,22 @@ impl Stage {
             width: 1000.0,
             has_window_focus: true,
             time: 0.0,
+            tabs: None,
         };
         stage.settle();
         stage
+    }
+
+    fn follow(&mut self) {
+        let Some(tabs) = &self.tabs else { return };
+        let names = ["One", "Two", "Three", "Four"];
+        let all = tabs.iter().map(|it| Tab {
+            group: it.group,
+            ..tab(it.number, names[it.number as usize - 1])
+        });
+        self.shown.tabs = all.collect();
+        self.shown.groups = tabs.groups().to_vec();
+        self.shown.front = tabs.front().number;
     }
 
     fn pass(&mut self, events: Vec<Event>) -> (FullOutput, Vec<Order>) {
@@ -75,48 +90,25 @@ impl Stage {
         let (output, orders) = self.pass(events);
         output.drop_without_applying_deltas();
         for order in &orders {
+            if let Some(tabs) = &mut self.tabs {
+                match order {
+                    Order::MoveTab(number, to) => tabs.move_to(*number, *to),
+                    Order::JoinGroup(number, group) => tabs.join(*number, *group),
+                    Order::MoveGroup(group, is_forward) => tabs.move_group(*group, *is_forward),
+                    Order::FoldGroup(group, is_folded) => _ = tabs.fold(*group, *is_folded),
+                    _ => {}
+                }
+                self.follow();
+                continue;
+            }
             match order {
                 Order::ShowTab(number) => self.shown.front = *number,
                 Order::MoveTab(number, to) => {
                     let tabs = &mut self.shown.tabs;
                     let from = tabs.iter().position(|tab| tab.number == *number);
                     let tab = tabs.remove(from.unwrap());
-                    let own = tab.group;
                     tabs.insert(*to, tab);
-                    let mut beside = [to.checked_sub(1), Some(to + 1)].into_iter().flatten();
-                    let is_own = |it: usize| tabs.get(it).is_some_and(|tab| tab.group == own);
-                    if !beside.any(is_own) {
-                        tabs[*to].group = None;
-                    }
                 }
-                // As the browser does it.
-                Order::JoinGroup(number, group) => {
-                    let tabs = &mut self.shown.tabs;
-                    let from = tabs.iter().position(|tab| tab.number == *number);
-                    let from = from.unwrap();
-                    let is_first = from == 0 || tabs[from - 1].group != tabs[from].group;
-                    let mut tab = tabs.remove(from);
-                    let own = group.or(tab.group);
-                    let end = tabs.iter().rposition(|tab| tab.group == own);
-                    let to = match end {
-                        Some(end) if group.is_some() || !is_first => end + 1,
-                        _ => from,
-                    };
-                    tab.group = *group;
-                    tabs.insert(to, tab);
-                }
-                Order::MoveGroup(group, is_forward) => {
-                    let is_own = |tab: &Tab| tab.group == Some(*group);
-                    let tabs = &mut self.shown.tabs;
-                    let first = tabs.iter().position(is_own).unwrap();
-                    let last = tabs.iter().rposition(is_own).unwrap();
-                    if *is_forward {
-                        tabs[first..=last + 1].rotate_right(1);
-                    } else {
-                        tabs[first - 1..=last].rotate_left(1);
-                    }
-                }
-                Order::FoldGroup(_, is_folded) => self.shown.groups[0].is_folded = *is_folded,
                 _ => {}
             }
         }
@@ -965,19 +957,19 @@ fn a_tab_can_be_dragged_to_where_the_others_are_hidden() {
     stage.settle();
 }
 
+/// Of the group in these tests.
+const GROUP: u64 = 5;
+
 /// Four tabs, and those in `own` are the group.
-fn with_group(name: &str, own: std::ops::Range<usize>) -> Stage {
+fn with_group(name: &str, own: std::ops::RangeInclusive<u64>) -> Stage {
     let mut stage = Stage::new("https://example.com/");
-    let names = ["One", "Two", "Three", "Four"];
-    stage.shown.tabs = (1..).zip(names).map(|(it, name)| tab(it, name)).collect();
-    for tab in &mut stage.shown.tabs[own] {
-        tab.group = Some(9);
-    }
-    stage.shown.groups = vec![Group {
-        number: 9,
-        name: name.into(),
-        ..Group::default()
-    }];
+    let mut tabs = Tabs::new();
+    (0..3).for_each(|_| tabs.open());
+    assert_eq!(tabs.begin_group(*own.start(), 8), Some(GROUP));
+    own.for_each(|tab| tabs.join(tab, Some(GROUP)));
+    tabs.group_mut(GROUP).unwrap().name = name.into();
+    stage.tabs = Some(tabs);
+    stage.follow();
     stage.settle();
     stage
 }
@@ -989,20 +981,20 @@ fn members(stage: &Stage) -> Vec<(u64, bool)> {
 
 #[test]
 fn a_group_hides_its_tabs_behind_its_name() {
-    let mut stage = with_group("Trip", 1..3);
+    let mut stage = with_group("Trip", 2..=3);
     let texts = stage.settle();
     let sign = find(&texts, "Trip").rect;
     let [one, two, four] = ["One", "Two", "Four"].map(|name| find(&texts, name).rect.left());
     assert!(one < sign.left() && sign.right() < two && two < four);
     let menu = stage.click(sign.center(), PointerButton::Secondary);
-    assert!(matches!(menu[..], [Order::ShowGroupMenu(9, _)]));
+    assert!(matches!(menu[..], [Order::ShowGroupMenu(GROUP, _)]));
     let fold = stage.click(sign.center(), PointerButton::Primary);
-    assert_eq!(fold, [Order::FoldGroup(9, true)]);
+    assert_eq!(fold, [Order::FoldGroup(GROUP, true)]);
     let texts = stage.settle();
     assert!(!texts.iter().any(|it| ["Two", "Three"].contains(&&*it.text)));
     assert!(find(&texts, "Four").rect.left() < four);
     let open = stage.click(sign.center(), PointerButton::Primary);
-    assert_eq!(open, [Order::FoldGroup(9, false)]);
+    assert_eq!(open, [Order::FoldGroup(GROUP, false)]);
     assert_eq!(find(&stage.settle(), "Four").rect.left(), four);
 
     // A long name leaves room for the tabs.
@@ -1016,21 +1008,21 @@ fn tabs_get_into_a_group_and_out_with_the_mouse() {
         // To each of its tabs, from both sides.
         (
             "",
-            1..3,
+            2..=3,
             "One",
             "Two",
             [(2, true), (1, true), (3, true), (4, false)],
         ),
         (
             "",
-            1..3,
+            2..=3,
             "Four",
             "Three",
             [(1, false), (2, true), (4, true), (3, true)],
         ),
         (
             "Trip",
-            1..2,
+            2..=2,
             "Three",
             "Two",
             [(1, false), (3, true), (2, true), (4, false)],
@@ -1038,14 +1030,14 @@ fn tabs_get_into_a_group_and_out_with_the_mouse() {
         // Out at both ends of the bar.
         (
             "Trip",
-            0..2,
+            1..=2,
             "Two",
             "",
             [(2, false), (1, true), (3, false), (4, false)],
         ),
         (
             "Trip",
-            2..4,
+            3..=4,
             "Three",
             "end",
             [(1, false), (2, false), (4, true), (3, false)],
@@ -1053,7 +1045,7 @@ fn tabs_get_into_a_group_and_out_with_the_mouse() {
         // Between others.
         (
             "",
-            0..2,
+            1..=2,
             "Two",
             "Four",
             [(1, true), (3, false), (4, false), (2, false)],
@@ -1087,7 +1079,7 @@ fn tabs_get_into_a_group_and_out_with_the_mouse() {
 
 #[test]
 fn a_group_moves_with_all_its_tabs() {
-    let mut stage = with_group("Trip", 1..3);
+    let mut stage = with_group("Trip", 2..=3);
     let sign = find(&stage.settle(), "Trip").rect.center().x;
     drag(&mut stage, sign, 5000.0);
     let_go(&mut stage, 5000.0);
@@ -1097,15 +1089,16 @@ fn a_group_moves_with_all_its_tabs() {
     let_go(&mut stage, -5000.0);
     assert_eq!(numbers(&stage), [2, 3, 1, 4]);
     // Its only tab takes it along.
-    let mut stage = with_group("Trip", 1..2);
+    let mut stage = with_group("Trip", 2..=2);
     let two = find(&stage.settle(), "Two").rect.left();
     drag(&mut stage, two, 5000.0);
     let_go(&mut stage, 5000.0);
     let all = [(1, false), (3, false), (4, false), (2, true)];
     assert_eq!(members(&stage), all);
     // Others get past a folded one.
-    let mut stage = with_group("Trip", 1..3);
-    stage.shown.groups[0].is_folded = true;
+    let mut stage = with_group("Trip", 2..=3);
+    stage.tabs.as_mut().unwrap().fold(GROUP, true);
+    stage.follow();
     let one = find(&stage.settle(), "One").rect.left();
     drag(&mut stage, one, one + 150.0);
     let_go(&mut stage, one + 150.0);
