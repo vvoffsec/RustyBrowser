@@ -40,6 +40,7 @@ use crate::dom::document::{Document, RenderingUpdateReason};
 use crate::dom::domrectreadonly::DOMRectReadOnly;
 use crate::dom::element::Element;
 use crate::dom::html::htmliframeelement::HTMLIFrameElement;
+use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::intersectionobserverentry::IntersectionObserverEntry;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::Window;
@@ -232,6 +233,8 @@ impl IntersectionObserver {
     pub(crate) fn new_lazy_load(cx: &mut JSContext, window: &Window) -> DomRoot<Self> {
         let mut init = IntersectionObserverInit::empty();
         init.scrollMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
+        // The other margin is only for boxes that scroll, this one is for the window.
+        init.rootMargin = Some(DOMString::from(LAZY_LOAD_SCROLL_MARGIN));
 
         Self::new(
             cx,
@@ -463,7 +466,10 @@ impl IntersectionObserver {
                         continue;
                     }
                     let target = entry.Target();
-                    // Servo only lazy loads iframes so far.
+                    if let Some(image) = target.downcast::<HTMLImageElement>() {
+                        image.resume_lazy_load(cx);
+                        continue;
+                    }
                     let Some(iframe) = target.downcast::<HTMLIFrameElement>() else {
                         continue;
                     };

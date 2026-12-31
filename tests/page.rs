@@ -11362,3 +11362,69 @@ fn files_can_be_dropped_on_pages() {
         next("second");
     });
 }
+
+/// A picture that may wait loads near the view, also in a frame of another site, or without `lazy`. None
+/// of them holds up the page.
+#[test]
+#[ignore = "opens a browser window"]
+fn lazy_pictures_load_when_they_come_near() {
+    const PICTURE: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='7' height='7'/>";
+    let said = say_in_order(
+        "lazy",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<body><img loading="lazy" src="/p?view"><img src="/p?plain" style="display: none">
+                <iframe src="FAR/frame"></iframe><iframe src="/frame"></iframe>
+                <img loading="lazy" src="/p?hidden" style="display: none">
+                <div style="height: 9000px"></div>
+                <img loading="lazy" src="/p?far"><img loading="lazy" src="/p?eager">
+                <img loading="lazy" src="/p?old"><img loading="lazy" srcset="/p?set 1x">
+                <img loading="lazy" src="/p?near" style="position: absolute; top: calc(100vh + 300px)">
+                <img loading="lazy" src="/slow?slow" style="position: absolute; top: 0">
+                <script>SAY
+                const all = [...document.images];
+                const loaded = () => all.filter(image => image.complete && image.naturalWidth === 7)
+                    .map(image => image.currentSrc.split("?")[1]).join("-");
+                const frames = [];
+                onmessage = ({ data }) => frames.push(data);
+                onload = async () => {
+                    await say(all.at(-1).complete);
+                    while (frames.length < 2) await wait(50);
+                    await wait(1500);
+                    await say(loaded());
+                    await say(frames.join("-"));
+                    all[4].loading = "eager";
+                    all[5].src = "/p?new";
+                    const alone = new Image();
+                    alone.loading = "lazy";
+                    alone.src = "/p?alone";
+                    all.push(alone);
+                    await wait(500);
+                    await say(loaded());
+                    document.body.append(alone);
+                    scrollTo(0, 1e6);
+                    await wait(1000);
+                    await say(loaded());
+                    say("end");
+                };</script>"#,
+            ),
+            (
+                "/frame",
+                "Content-Type: text/html",
+                r#"<img loading="lazy" src="/p?frame" onload="parent.postMessage(this.naturalWidth, '*')">"#,
+            ),
+            ("/p", "Content-Type: image/svg+xml", PICTURE),
+            ("/slow", "Content-Type: image/svg+xml", PICTURE),
+        ],
+    );
+    let expected = [
+        "false",
+        "view-plain-near-slow",
+        "7-7",
+        "view-plain-eager-near-slow",
+        "view-plain-far-eager-new-set-near-slow-alone",
+    ];
+    assert_eq!(said, expected);
+}
