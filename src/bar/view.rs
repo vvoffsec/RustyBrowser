@@ -107,6 +107,8 @@ pub enum Order {
     /// Saves the page as a file.
     Save,
     Print,
+    /// Shows only the article of the page, or all of it again.
+    Read,
     /// Lets the person type words to look for in the page.
     Search,
     /// Marks these words in the page. After that, it goes on by this many places, or to the nearest.

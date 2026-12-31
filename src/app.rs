@@ -214,6 +214,13 @@ const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
+/// Finds the article of a page, and shows only that. The page can have a `module` of its own.
+const READ: &str = concat!(
+    "(() => { let module;",
+    include_str!("../vendor/readability/Readability.js"),
+    include_str!("reading.js"),
+    "})()"
+);
 /// How the note about an open question of the vault begins.
 const VAULT_ASKS: &str = "The vault has a question";
 const SEARCH_WAITS: &str = "The search starts once your system has opened the settings.";
@@ -1312,6 +1319,7 @@ impl Browser {
                 }
             }
             (Order::Print, _) => self.print(),
+            (Order::Read, Some(page)) => self.read(&page),
             (Order::Search, Some(_)) => {
                 self.leave_full_screen();
                 self.close_lists();
@@ -1373,6 +1381,20 @@ impl Browser {
             this.found.set(answer.ok().and_then(found));
             this.is_changed.set(true);
             this.all.waker.wake();
+        });
+    }
+
+    /// Shows only the article of a page, or all of it again.
+    fn read(&self, page: &WebView) {
+        self.close_lists();
+        let this = self.this.clone();
+        page.evaluate_javascript(READ, move |answer| {
+            if let Some(this) = this.upgrade()
+                && !matches!(answer, Ok(JSValue::Boolean(true)))
+            {
+                this.tell("There is no article on this page.".into(), LONG);
+                this.all.waker.wake();
+            }
         });
     }
 
@@ -3352,6 +3374,7 @@ impl Browser {
             Key::Named(NamedKey::F5) if control || modifiers.shift_key() => self.reload_all(),
             Key::Named(NamedKey::F5) => self.carry_out(Order::Reload),
             Key::Named(NamedKey::F6) => self.edit_address(),
+            Key::Named(NamedKey::F9) if is_first => self.carry_out(Order::Read),
             Key::Named(NamedKey::F3) if self.page().is_some() => {
                 let by = if modifiers.shift_key() { -1 } else { 1 };
                 self.bar.borrow_mut().step(by);

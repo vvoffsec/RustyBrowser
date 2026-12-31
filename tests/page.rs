@@ -10174,6 +10174,8 @@ fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
         (38, "asdfghjkl;'"),
         (52, "zxcvbnm,./"),
         (65, " "),
+        // F9.
+        (75, "⑨"),
         (112, "⇞"),
         (113, "←"),
         (114, "→"),
@@ -11539,6 +11541,66 @@ fn tabs_can_be_moved_and_pinned() {
         write(browser, &[37, 50], "⇞");
         write(browser, CONTROL, "1");
         next("] one");
+    });
+}
+
+/// Whatever the page forbids, and without what did nothing in its markup before.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn an_article_can_be_read_without_the_rest() {
+    let words = "<p>Many words, one after the other, make an article, and not a menu. ".repeat(30);
+    let article = format!(
+        r##"<title>article</title><style nonce="own">body {{ background: red }} p {{ color: red }}</style>
+        <div id="menu"><a href="/">Menu</a></div>
+        <article><h1>An article</h1>{words}
+        <p><a id="link" href="javascript:document.title='bad'">Link</a>
+        <img src="/none" onerror="document.title = 'bad'">
+        <noscript><img src="/none" onerror="document.title = 'bad'"></noscript>{words}</article>
+        <script nonce="own">SAY
+        const state = () => {{
+            const host = document.querySelector("rustybrowser-reading");
+            return `${{host ? "reading" : "whole"}} ${{getComputedStyle(document.body).display}}`;
+        }};
+        addEventListener("keyup", event => {{
+            if (event.key === "a") document.title = state();
+        }});
+        onload = () => say("end");</script>"##
+    );
+    let rules = "Content-Type: text/html\r\nContent-Security-Policy: default-src 'none'; \
+        script-src 'nonce-own'; style-src 'nonce-own'; connect-src 'self'";
+    let pages = vec![("/", rules, &*article.leak())];
+    say_and_look("reading", pages.leak(), |browser| {
+        const PAPER: [u8; 3] = [0xf7, 0xf7, 0xf6];
+        let titles = Titles::new(browser);
+        let next = |end: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(end));
+            let is_there = seen.last().is_some_and(|last| last.contains(end));
+            assert!(is_there, "{end} isn't in {seen:?}");
+        };
+        // Beside the text.
+        let shows = |color: [u8; 3]| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while color_at(browser, 3, 300) != color {
+                let last = color_at(browser, 3, 300);
+                assert!(Instant::now() < end, "it is still {last:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        next("] article");
+        shows(RED);
+        type_keys(browser, &[]);
+        write(browser, &[], "⑨");
+        shows(PAPER);
+        write(browser, &[], "a");
+        next("reading none");
+        write(browser, &[], "⑨");
+        shows(RED);
+        write(browser, &[], "a");
+        next("whole block");
+        // The copy that was searched for the article doesn't count as another page on its way.
+        std::thread::sleep(Duration::from_secs(1));
+        assert_ne!(color_at(browser, 20, 83), [0x1a, 0x48, 0xb9]);
     });
 }
 

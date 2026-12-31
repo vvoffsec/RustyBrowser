@@ -723,7 +723,7 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 16] = [
+const BROWSER: [(&str, Option<Order>); 17] = [
     ("New tab", Some(Order::NewTab)),
     ("New window", Some(Order::OpenWindow)),
     ("New private window", Some(Order::OpenPrivate)),
@@ -736,6 +736,7 @@ const BROWSER: [(&str, Option<Order>); 16] = [
     ("Passwords", Some(Order::ShowVault)),
     ("", None),
     ("Find in page", Some(Order::Search)),
+    ("Reading mode", Some(Order::Read)),
     ("Print", Some(Order::Print)),
     ("Save page", Some(Order::Save)),
     ("", None),

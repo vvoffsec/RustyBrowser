@@ -37,7 +37,8 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Shift+A | Search the open tabs of all windows |
 | Ctrl+Tab, Ctrl+Shift+Tab, or Ctrl+Page Down, Ctrl+Page Up | Next and previous tab |
 | Ctrl+Shift+Page Up, Ctrl+Shift+Page Down | Move the tab. The mouse can drag it too |
-| Right click on a tab | Pin it, open it twice, or close the others |
+| Right click on a tab | Pin it, open it twice, put it in a group, or close the others |
+| Click on the name of a group | Hide its tabs, or show them again. A right click changes its name and color |
 | Ctrl+1 to Ctrl+8, Ctrl+9 | Go to that tab, or to the last one |
 | Ctrl+L or F6 | Type an address |
 | Ctrl+R or F5 | Reload |
@@ -53,6 +54,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Comma | Settings |
 | Ctrl+S | Save the page or the PDF |
 | Ctrl+P | Print the page or the PDF |
+| F9 | Show only the article of the page, without all that is around it, or the whole page again |
 | F11 | Full screen |
 | Ctrl+click or middle click on a link | Open it in a new tab |
 | Alt+Left, Alt+Right | Back and forward |

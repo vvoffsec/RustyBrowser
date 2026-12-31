@@ -12,6 +12,9 @@ use js::rust::HandleObject;
 use style::attr::AttrValue;
 use style::color::AbsoluteColor;
 
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
+    DocumentMethods, DocumentReadyState,
+};
 use crate::dom::bindings::codegen::Bindings::HTMLBodyElementBinding::HTMLBodyElementMethods;
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::inheritance::Castable;
@@ -124,7 +127,10 @@ impl VirtualMethods for HTMLBodyElement {
             s.bind_to_tree(cx, context);
         }
 
-        if !context.tree_is_in_a_document_tree {
+        // The page can also make documents that nobody sees, or a new body after it has loaded.
+        let document = self.owner_document();
+        let is_loading = document.ReadyState() == DocumentReadyState::Loading;
+        if !context.tree_is_in_a_document_tree || !document.has_browsing_context() || !is_loading {
             return;
         }
 
