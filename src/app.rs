@@ -20,16 +20,19 @@ use constellation::downloads::NewFile;
 use constellation::icons;
 use constellation::logins::{Field as LoginField, field_in, fill};
 use constellation::questions::{self, Asker, Print};
+use constellation::sounds;
 use euclid::{Point2D, Rect, Scale, Size2D};
 use http::{HeaderMap, HeaderValue};
+use net::sign_ins;
+use net_traits::pub_domains::registered_domain_name;
 use servo::{
     AuthenticationRequest, CompositionEvent, CompositionState, CreateNewWebViewRequest, Cursor,
     DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
     ImeEvent, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
     OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
-    ServoBuilder, Theme, UrlRequest, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
-    WheelEvent, WindowRenderingContext,
+    ServoBuilder, SiteData, StorageType, Theme, UrlRequest, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
 };
 use servo_constellation_traits::FIND;
 use url::Url;
@@ -42,7 +45,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Then};
-use crate::bar::{self, Bar, Mark, Order, Shown};
+use crate::bar::{self, Bar, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
@@ -51,7 +54,7 @@ use crate::import;
 use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
 use crate::over::{
-    self, Answer, Bookmark, Choices, Deed, Note, Over, Places, Row, Spot, What, Wish,
+    self, Answer, Bookmark, Choices, Collection, Deed, Note, Over, Places, Row, Spot, What, Wish,
 };
 use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
@@ -173,8 +176,7 @@ pub struct App {
 enum Listed {
     Files,
     Menu,
-    History,
-    Bookmarks,
+    Places(Collection),
     Bookmark,
     Settings,
     /// A menu of the bookmark bar that begins so far from the left.
@@ -296,6 +298,11 @@ struct Browser {
     picking: RefCell<Option<Picking>>,
     /// The person chooses a file with bookmarks, or it's being read.
     importing: RefCell<Option<Receiver<Imported>>>,
+    /// Whose data gets deleted, as in [`Then::ForgetData`], and whether its saved sign-ins are gone.
+    forgotten: (
+        Sender<(Option<String>, bool)>,
+        Receiver<(Option<String>, bool)>,
+    ),
     /// What stands on the bookmark bar, and the versions of the bookmarks and folders that it's from.
     marks: RefCell<Option<Marks>>,
     /// The person drags files over the window.
@@ -482,6 +489,8 @@ impl Browser {
         let wake = waker.clone();
         icons::CHANGED.listen(move || wake.wake());
         let wake = waker.clone();
+        sounds::listen(move || wake.wake());
+        let wake = waker.clone();
         vault.listen_for_questions(move || wake.wake());
         let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
         let (files, wake) = (new_files.clone(), waker.clone());
@@ -530,6 +539,7 @@ impl Browser {
             tooltip: RefCell::default(),
             picking: RefCell::default(),
             importing: RefCell::default(),
+            forgotten: channel(),
             marks: RefCell::default(),
             drag: RefCell::default(),
             unwanted: RefCell::default(),
@@ -732,6 +742,9 @@ impl Browser {
         });
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.front_mut();
+        if tab.is_muted {
+            sounds::mute(page.id(), true);
+        }
         tab.page = Some(page);
         tab.opened = Some(url);
         tab.is_waiting = true;
@@ -846,6 +859,7 @@ impl Browser {
             (Order::PinTab(number, is_pinned), _) => {
                 self.arrange(|tabs| tabs.pin(number, is_pinned));
             }
+            (Order::MuteTab(number, is_muted), _) => self.mute(number, is_muted),
             (Order::ShowTabMenu(number, left), page) => self.show_tab_menu(page, number, left),
             (Order::ReloadTab(number), _) => {
                 let page = self.page_in(number);
@@ -901,8 +915,16 @@ impl Browser {
             (Order::SaveLogin, Some(page)) => self.logins.borrow_mut().save(page.id()),
             (Order::ShowFiles, page) => self.show_files(page),
             (Order::ShowMenu, page) => self.show_menu(page),
-            (Order::ShowHistory, page) => self.show_places(page, false),
-            (Order::ShowBookmarks, page) => self.show_places(page, true),
+            (Order::ShowHistory, page) => self.show_places(page, Collection::History),
+            (Order::ShowBookmarks, page) => self.show_places(page, Collection::Bookmarks),
+            (Order::ForgetData, _) => {
+                let address = address(self.tabs.borrow().front());
+                if let Some(site) = address.and_then(|url| registered(&url)) {
+                    self.ask(Ask::data(self.next_ask(), Some(site)));
+                }
+            }
+            (Order::ForgetAllData, _) => self.ask(Ask::data(self.next_ask(), None)),
+            (Order::ShowTabs, page) => self.show_places(page, Collection::Tabs),
             (Order::ShowSettings, page) => self.show_settings(page),
             (Order::Set(settings), _) => self.set(settings),
             (Order::Reopen, _) => {
@@ -1517,8 +1539,7 @@ impl Browser {
     fn open_list(&self) -> Option<Listed> {
         let listed = self.look_at_ask(|ask| match &ask.what {
             What::Files(_) => Some(Listed::Files),
-            What::Places(places) if places.are_marked => Some(Listed::Bookmarks),
-            What::Places(_) => Some(Listed::History),
+            What::Places(places) => Some(Listed::Places(places.kind)),
             What::Settings(_) => Some(Listed::Settings),
             What::Bookmark(_) => Some(Listed::Bookmark),
             _ if ask.is_browser_menu() => Some(Listed::Menu),
@@ -1580,10 +1601,13 @@ impl Browser {
         let (is_pinned, has_address) = (tab.is_pinned, address(tab).is_some());
         let can_close = |only_after| !tabs.others(number, only_after).is_empty();
         let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
+        let is_muted = tab.is_muted;
+        let mute = if is_muted { "Unmute tab" } else { "Mute tab" };
         let lines = vec![
             Some(("Reload tab", Order::ReloadTab(number), tab.page.is_some())),
             Some(("Duplicate tab", Order::CopyTab(number), has_address)),
             Some((pin, Order::PinTab(number, !is_pinned), true)),
+            Some((mute, Order::MuteTab(number, !is_muted), true)),
             None,
             Some(("Close tab", Order::CloseTab(number), true)),
             Some((
@@ -1718,13 +1742,8 @@ impl Browser {
         }
     }
 
-    fn show_places(&self, page: Option<WebView>, are_marked: bool) {
-        let list = if are_marked {
-            Listed::Bookmarks
-        } else {
-            Listed::History
-        };
-        if !self.may_list(list) {
+    fn show_places(&self, page: Option<WebView>, kind: Collection) {
+        if !self.may_list(Listed::Places(kind)) {
             return;
         }
         // It has a field of its own to type in.
@@ -1732,7 +1751,7 @@ impl Browser {
         self.leave_full_screen();
         let warning = self.memory_warning();
         let mut places = Places {
-            are_marked,
+            kind,
             is_private: self.is_private(),
             warning,
             words: String::new(),
@@ -1768,7 +1787,9 @@ impl Browser {
         }
         self.bar.borrow_mut().leave();
         self.leave_full_screen();
+        let site = address(self.tabs.borrow().front()).and_then(|url| registered(&url));
         let choices = Choices {
+            site: site.map(|site| shown_text::clean(&site, 40)),
             now: self.memory.borrow().settings.clone(),
             warning: self.memory_warning(),
             has_vault: self.vault.is_there(),
@@ -1780,8 +1801,12 @@ impl Browser {
     /// Finds the pages for a list again, if there is something new.
     fn fill_places(&self, list: &mut Places) {
         const MOST: usize = 200;
+        if list.kind == Collection::Tabs {
+            return self.fill_tabs(list);
+        }
+        let are_marked = list.kind == Collection::Bookmarks;
         let memory = self.memory.borrow();
-        let all = if list.are_marked {
+        let all = if are_marked {
             &memory.bookmarks
         } else {
             &memory.history
@@ -1791,7 +1816,7 @@ impl Browser {
             return;
         }
         list.state = state;
-        list.has_imported = list.are_marked && all.has_imported();
+        list.has_imported = are_marked && all.has_imported();
         let (found, now) = (all.list(&list.words), now());
         list.count = found.len();
         list.rows = (found.into_iter().take(MOST))
@@ -1800,7 +1825,7 @@ impl Browser {
                 link: link(place),
                 title: shown_text::clean(&place.title, 100),
                 about: match memory.folders.of(&place.address) {
-                    folder if list.are_marked && !folder.is_empty() => {
+                    folder if are_marked && !folder.is_empty() => {
                         // The address needs room beside it.
                         let folder = shown_text::clean(folder, 30);
                         format!("{folder}, {}", places::ago(place.time, now).to_lowercase())
@@ -1809,6 +1834,45 @@ impl Browser {
                 },
             })
             .collect();
+    }
+
+    /// Finds the open tabs with the words in the list.
+    fn fill_tabs(&self, list: &mut Places) {
+        let words = places::words(&list.words);
+        let tabs = self.tabs.borrow();
+        let front = tabs.front().number;
+        list.rows = (tabs.iter())
+            .map(|tab| {
+                let shown = shown_tab(tab);
+                let address = address(tab).map(|url| shown_text::link(&url));
+                over::Page {
+                    address: tab.number.to_string(),
+                    link: address.unwrap_or_default(),
+                    title: shown.name,
+                    about: match shown.sound {
+                        _ if tab.number == front => "In front",
+                        Sound::Heard => "Plays sound",
+                        Sound::Muted => "Muted",
+                        Sound::None => "",
+                    }
+                    .into(),
+                }
+            })
+            .filter(|page| places::has(&page.link, &page.title, &words))
+            .collect();
+        list.count = list.rows.len();
+    }
+
+    /// Mutes a tab, or lets it be heard again.
+    fn mute(&self, number: u64, is_muted: bool) {
+        if let Some(tab) = (self.tabs.borrow_mut().iter_mut()).find(|tab| tab.number == number) {
+            tab.is_muted = is_muted;
+            if let Some(page) = &tab.page {
+                sounds::mute(page.id(), is_muted);
+            }
+        }
+        self.is_changed.set(true);
+        self.draw_soon();
     }
 
     fn do_with_place(self: &Rc<Self>, wish: Wish) {
@@ -1824,7 +1888,7 @@ impl Browser {
                 self.carry_out(Order::EditMark(address));
             }
             Wish::Remove(address) => {
-                let are_marked = self.open_list() == Some(Listed::Bookmarks);
+                let are_marked = self.open_list() == Some(Listed::Places(Collection::Bookmarks));
                 let mut memory = self.memory.borrow_mut();
                 if are_marked {
                     memory.bookmarks.remove(&address);
@@ -1847,6 +1911,51 @@ impl Browser {
                 drop(memory);
                 self.say_in_bookmarks(import::removed(removed));
             }
+        }
+    }
+
+    /// Deletes what a website has stored, or what all have. The vault comes first, because it may have to
+    /// ask, and a page that loads again would get its saved sign-in back.
+    fn forget_data(&self, site: Option<String>) {
+        let (vault, sender) = (self.vault, self.forgotten.0.clone());
+        let waker = self.waker.clone();
+        thread::spawn(move || {
+            let is_gone = vault.forget_sign_ins(site.as_deref());
+            let _ = sender.send((site, is_gone));
+            waker.wake();
+        });
+    }
+
+    fn look_at_forgotten(&self) {
+        for (site, is_gone) in self.forgotten.1.try_iter() {
+            sign_ins::forget(site.as_deref());
+            let stored = StorageType::Local | StorageType::Session;
+            let data = self.servo.site_data_manager();
+            let names = match &site {
+                Some(site) => vec![site.clone()],
+                None => (data.site_data(stored).iter())
+                    .map(SiteData::name)
+                    .collect(),
+            };
+            let names: Vec<_> = names.iter().map(String::as_str).collect();
+            data.clear_site_data(&names, stored);
+            // Websites can recognize the browser by a file that only it has.
+            self.servo.network_manager().clear_cache();
+            let is_one = |url: Url| site.is_none() || registered(&url) == site;
+            let tabs = self.tabs.borrow();
+            let pages = (tabs.iter()).filter(|tab| address(tab).is_some_and(is_one));
+            let pages: Vec<_> = pages.filter_map(|tab| tab.page.clone()).collect();
+            drop(tabs);
+            for page in pages {
+                self.drop_asks(&page);
+                page.reload();
+            }
+            let text = if is_gone {
+                "The data is deleted."
+            } else {
+                "Deleted, but a saved sign-in is still in the vault, because it's locked."
+            };
+            self.tell(text.into(), LONG);
         }
     }
 
@@ -1901,7 +2010,7 @@ impl Browser {
     fn say_in_bookmarks(&self, text: String) {
         let mut asks = self.asks.borrow_mut();
         let list = asks.iter_mut().find_map(|ask| match &mut ask.what {
-            What::Places(list) if list.are_marked => Some(list),
+            What::Places(list) if list.kind == Collection::Bookmarks => Some(list),
             _ => None,
         });
         match list {
@@ -2466,7 +2575,7 @@ impl Browser {
         let mut over = self.over.borrow_mut();
         if self.shown_ask.replace(number) != number {
             over.change();
-            if number.is_none() {
+            if number.is_none() && self.part.get() == Part::Over {
                 self.part.set(Part::Page);
                 self.show_cursor(front.as_ref().map_or(Cursor::Default, WebView::cursor));
             }
@@ -2531,6 +2640,7 @@ impl Browser {
                     }
                 }
                 Then::Print => self.print(),
+                Then::ForgetData(site) => self.forget_data(site),
                 Then::Close { updates } => self.end(updates),
                 Then::KeepHistory(is_wanted) => self.memory.borrow_mut().go_on_with(is_wanted),
             }
@@ -2709,6 +2819,7 @@ impl Browser {
                 "l" if !modifiers.shift_key() => self.edit_address(),
                 "l" if is_first => self.carry_out(Order::ShowVault),
                 "t" if is_first && modifiers.shift_key() => self.carry_out(Order::Reopen),
+                "a" if is_first && modifiers.shift_key() => self.carry_out(Order::ShowTabs),
                 "n" if is_first && modifiers.shift_key() => self.carry_out(Order::OpenPrivate),
                 "t" if is_first => self.carry_out(Order::NewTab),
                 "j" if is_first => self.carry_out(Order::ShowFiles),
@@ -3316,9 +3427,11 @@ impl Browser {
         self.look_for_files();
         self.look_at_logins();
         self.look_at_passkeys();
+        self.look_at_forgotten();
         self.look_at_dates();
         self.look_at_files();
-        if icons::CHANGED.take().is_some() {
+        // Both look, so that neither stays behind.
+        if icons::CHANGED.take().is_some() | sounds::CHANGED.take().is_some() {
             self.is_changed.set(true);
         }
         let found = self.memory.borrow_mut().load();
@@ -3408,6 +3521,12 @@ fn page_size(window: PhysicalSize<u32>, bar: u32) -> PhysicalSize<u32> {
 }
 
 /// The address of a place as the person sees it.
+/// The registrable domain that the data of a page belongs to.
+fn registered(url: &Url) -> Option<String> {
+    let host = registered_domain_name(&url.clone().into())?;
+    Some(host.to_string())
+}
+
 fn link(place: &Place) -> String {
     let url = Url::parse(&place.address);
     url.map_or(String::new(), |url| shown_text::link(&url))
@@ -3482,6 +3601,11 @@ fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
         number: tab.number,
         name,
         is_pinned: tab.is_pinned,
+        sound: match &tab.page {
+            _ if tab.is_muted => Sound::Muted,
+            Some(page) if sounds::is_heard(page.id()) => Sound::Heard,
+            _ => Sound::None,
+        },
         icon: (tab.page.as_ref()).and_then(|page| icons::icon_in(page.id())),
         is_loading: tab.is_waiting || tab.page.as_ref().is_some_and(|page| !is_done(page)),
     }

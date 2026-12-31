@@ -17,7 +17,7 @@ use http::{HeaderMap, HeaderValue};
 use net::cookie::ServoCookie;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_resource_threads;
-use net::sign_ins::{Load, SignIns, changes, keep_in, not_saved};
+use net::sign_ins::{Load, SignIns, changes, forget, keep_in, not_saved};
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::pub_domains::Site;
 use net_traits::request::{
@@ -159,10 +159,42 @@ static NETWORK: LazyLock<Network> = LazyLock::new(|| {
 /// Each domain also has a twin, see `saved`.
 fn hosts_file() -> String {
     let mut names: Vec<String> = [
-        "flags", "page", "frame", "image", "lie", "socket", "redirect", "beacon", "stranger",
-        "worth", "out", "deleted", "same", "failed", "waits", "expiry", "private", "once", "other",
-        "gone", "panic", "full", "last", "crowd", "from", "late0", "late1", "late2", "rules",
-        "planted", "chosen", "led", "slow", "main",
+        "flags",
+        "page",
+        "frame",
+        "image",
+        "lie",
+        "socket",
+        "redirect",
+        "beacon",
+        "stranger",
+        "worth",
+        "out",
+        "deleted",
+        "same",
+        "failed",
+        "waits",
+        "expiry",
+        "private",
+        "once",
+        "other",
+        "gone",
+        "panic",
+        "full",
+        "last",
+        "crowd",
+        "from",
+        "late0",
+        "late1",
+        "late2",
+        "rules",
+        "planted",
+        "chosen",
+        "led",
+        "slow",
+        "main",
+        "forgotten",
+        "unvisited",
     ]
     .map(str::to_owned)
     .to_vec();
@@ -578,6 +610,25 @@ fn signing_out_removes_what_was_saved() {
         script_reads(address.clone());
         assert_eq!(changes_of(domain), [None], "{number}");
     }
+}
+
+#[test]
+fn the_person_can_have_a_website_forgotten() {
+    let domain = "forgotten.example";
+    visit(domain, &format!("in?{SIGNED_IN}"));
+    assert!(last_change(domain).unwrap().is_some());
+    forget(Some(domain));
+    assert_eq!(changes_of(domain), [None]);
+    assert_eq!(visit(domain, "later"), "");
+    assert_eq!(changes_of(domain), []);
+
+    // What is saved doesn't come back either if nobody has opened the website yet.
+    let domain = "unvisited.example";
+    is_signed_in(domain);
+    forget(Some(domain));
+    assert_eq!(changes_of(domain), [None]);
+    assert_eq!(visit(domain, "first"), "");
+    assert_eq!(calls(domain), 0);
 }
 
 #[test]

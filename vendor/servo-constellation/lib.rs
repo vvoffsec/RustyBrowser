@@ -50,6 +50,7 @@ mod sandboxing;
 mod screenshot_readiness_request;
 mod serviceworker;
 mod session_history;
+pub mod sounds;
 mod site;
 pub mod slot;
 

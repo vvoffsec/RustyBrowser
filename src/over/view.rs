@@ -71,9 +71,17 @@ pub struct Bookmark {
     pub beside: Rect,
 }
 
-/// Pages that the person was on, or has marked.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Collection {
+    History,
+    Bookmarks,
+    /// Those that are open. Each has its number for an address.
+    Tabs,
+}
+
+/// Pages that the person was on, has marked, or has open.
 pub struct Places {
-    pub are_marked: bool,
+    pub kind: Collection,
     /// The window keeps none.
     pub is_private: bool,
     /// Why they don't last longer than the browser is open, if that's so.
@@ -127,6 +135,8 @@ pub struct Choices {
     pub now: Settings,
     /// Why they don't last longer than the browser is open, if that's so.
     pub warning: Option<String>,
+    /// The registrable domain of the page in front.
+    pub site: Option<String>,
     pub has_vault: bool,
     pub beside: Rect,
 }
@@ -591,11 +601,26 @@ impl Files {
 }
 
 impl Places {
+    /// What it means for tabs is what the bar does with them.
+    fn answer(&self, wish: Wish) -> Answer {
+        let number = |address: &str| address.parse().unwrap_or_default();
+        match wish {
+            Wish::Open(tab) | Wish::OpenBehind(tab) if self.kind == Collection::Tabs => {
+                Answer::Do(Order::ShowTab(number(&tab)))
+            }
+            Wish::Remove(tab) if self.kind == Collection::Tabs => {
+                Answer::Do(Order::CloseTab(number(&tab)))
+            }
+            _ => Answer::Page(wish),
+        }
+    }
+
     fn show(&mut self, ui: &mut Ui, room: Rect, ready: f32) -> Option<Answer> {
-        let (title, nothing) = if self.are_marked {
-            ("Bookmarks", "Mark a page with the star beside its address.")
-        } else {
-            ("History", "The pages that you open will be here.")
+        let are_marked = self.kind == Collection::Bookmarks;
+        let (title, nothing) = match self.kind {
+            Collection::Bookmarks => ("Bookmarks", "Mark a page with the star beside its address."),
+            Collection::History => ("History", "The pages that you open will be here."),
+            Collection::Tabs => ("Open tabs", ""),
         };
         let nothing = if self.is_private {
             "There are none in a private window."
@@ -618,7 +643,10 @@ impl Places {
             let nothing = if self.words.is_empty() {
                 nothing
             } else {
-                "No page has these words."
+                match self.kind {
+                    Collection::Tabs => "No tab has these words.",
+                    _ => "No page has these words.",
+                }
             };
             look::quiet(ui, nothing);
         }
@@ -629,8 +657,8 @@ impl Places {
         ScrollArea::vertical().max_height(height).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for page in &self.rows {
-                if let Some(wish) = page.show(ui, self.are_marked) {
-                    answer = Some(Answer::Page(wish));
+                if let Some(wish) = page.show(ui, self.kind) {
+                    answer = Some(self.answer(wish));
                 }
             }
             if self.count > self.rows.len() {
@@ -642,7 +670,7 @@ impl Places {
                 look::quiet(ui, &text);
             }
         });
-        if self.are_marked && !self.is_private {
+        if are_marked && !self.is_private {
             ui.add_space(4.0);
             if let Some(imported) = &self.imported {
                 look::small(ui, imported);
@@ -681,7 +709,7 @@ impl Places {
                     answer = Some(Answer::Page(Wish::Import));
                 }
             }
-        } else if !self.are_marked && !self.rows.is_empty() {
+        } else if self.kind == Collection::History && !self.rows.is_empty() {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 20.0;
@@ -703,8 +731,11 @@ impl Places {
         }
         if ui.input(|input| input.key_pressed(Key::Escape)) {
             answer = Some(Answer::No);
-        } else if is_entered && let [page] = &*self.rows {
-            answer = Some(Answer::Page(Wish::Open(page.address.clone())));
+        } else if is_entered
+            && let [page, rest @ ..] = &*self.rows
+            && (rest.is_empty() || self.kind == Collection::Tabs)
+        {
+            answer = Some(self.answer(Wish::Open(page.address.clone())));
         }
         answer.filter(|_| ready >= 1.0)
     }
@@ -863,6 +894,17 @@ impl Choices {
                 look::divide(ui);
             }
 
+            look::label(ui, "Cookies and other data of websites");
+            if let Some(site) = &self.site
+                && look::link(ui, &format!("Delete the data of {site}")).clicked()
+            {
+                order = Some(Order::ForgetData);
+            }
+            if look::link(ui, "Delete the data of all websites").clicked() {
+                order = Some(Order::ForgetAllData);
+            }
+            look::divide(ui);
+
             if self.has_vault && look::link(ui, "Passwords and saved sign-ins").clicked() {
                 order = Some(Order::ShowVault);
             }
@@ -887,7 +929,8 @@ impl Choices {
 
 impl Page {
     /// A bookmark can be changed too.
-    fn show(&self, ui: &mut Ui, is_marked: bool) -> Option<Wish> {
+    fn show(&self, ui: &mut Ui, kind: Collection) -> Option<Wish> {
+        let is_marked = kind == Collection::Bookmarks;
         let look = Look::of(ui);
         let size = vec2(ui.available_width(), 50.0);
         let id = Id::unique(("page", &self.address));
@@ -958,7 +1001,15 @@ impl Page {
             &[[1.0, -3.5], [3.5, -1.0]],
         ];
         let edits = is_marked && is_pressed("Edit", 40.0, &pencil);
-        let removes = is_pressed("Remove", 12.0, CROSS);
+        let removes = is_pressed(
+            if kind == Collection::Tabs {
+                "Close"
+            } else {
+                "Remove"
+            },
+            12.0,
+            CROSS,
+        );
         if edits {
             Some(Wish::Edit(self.address.clone()))
         } else if removes {

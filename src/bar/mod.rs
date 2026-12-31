@@ -16,7 +16,7 @@ use crate::less_motion::wants_less_motion;
 use picture::Picture;
 use raster::{Canvas, Textures};
 use view::View;
-pub use view::{Mark, Order, SUGGESTIONS, Shown, Suggestion, Tab};
+pub use view::{Mark, Order, SUGGESTIONS, Shown, Sound, Suggestion, Tab};
 
 // The vault's window has the same look, and more in it.
 #[allow(dead_code)]

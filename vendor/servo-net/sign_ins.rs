@@ -116,6 +116,33 @@ pub fn not_saved(domains: impl IntoIterator<Item = String>) {
     }
 }
 
+/// Removes the cookies of this registrable domain, or all. Those that are still saved count as removed
+/// too, so they don't come back, and the next call of [`changes`] says so.
+pub fn forget(domain: Option<&str>) {
+    let Some(jar) = JAR.get() else {
+        return;
+    };
+    let mut jar = jar.write();
+    match domain {
+        Some(domain) => {
+            jar.cookies_map.remove(domain);
+            // It may not be known yet.
+            jar.domain(domain);
+        },
+        None => jar.cookies_map.clear(),
+    }
+    for (name, known) in jar.domains.iter_mut().flatten() {
+        if domain.is_none_or(|domain| domain == name) {
+            *known = Domain {
+                is_settled: true,
+                came_back: false,
+                may_have_changed: true,
+                saved: Some(0),
+            };
+        }
+    }
+}
+
 /// What is known about the sign-in of a registrable domain.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Domain {

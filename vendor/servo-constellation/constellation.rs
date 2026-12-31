@@ -209,6 +209,7 @@ use crate::session_history::{
     ClosedPage, NeedsToReload, SessionHistoryChange, SessionHistoryDiff,
 };
 use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name};
+use crate::sounds;
 
 #[path = "page_messages.rs"]
 mod page_messages;
@@ -929,6 +930,11 @@ where
                 .map(|pipeline| pipeline.event_loop.id())
                 .collect();
             self.process_manager.keep_only(&used);
+            let processes = self.process_manager.sound_processes();
+            sounds::set_processes(self.pipelines.values().filter_map(|pipeline| {
+                let process = processes.get(&pipeline.event_loop.id())?;
+                Some((pipeline.webview_id, *process))
+            }));
         }
         let (killed, next_end) = self.process_manager.kill_unused();
         // The end is only noticed later, and until then a new page could get into the old process.
@@ -4107,6 +4113,7 @@ where
         connections::show(webview_id, None);
         self.note_shown_page(webview_id);
         logins::forget_tab(webview_id);
+        sounds::forget_tab(webview_id);
         icons::show(webview_id, None);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.

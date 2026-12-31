@@ -741,6 +741,18 @@ impl<S: Surroundings> Session<S> {
                 self.open_sign_ins()?.all.remove(&site)?;
                 Ok(Answer::Done)
             }
+            Request::RemoveSignIns => {
+                let open = self.sign_ins.take().map(|open| open.key);
+                let unfit = self.unfit_sign_ins.take();
+                let removed = setup::remove_sign_ins(&self.places);
+                // New ones can be saved right away, if they could be before.
+                if let Some(key) = open.or(unfit) {
+                    self.load_sign_ins(key)?;
+                    self.sign_ins_wait = false;
+                }
+                removed?;
+                Ok(Answer::Done)
+            }
             Request::Lock => {
                 self.lock();
                 Ok(Answer::Done)

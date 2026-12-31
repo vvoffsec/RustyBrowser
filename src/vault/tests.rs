@@ -709,3 +709,50 @@ fn a_login_waits_for_the_question_before_it() {
     assert!(asking.join().unwrap().is_none());
     assert!(vault.ask(&find(), true).is_none());
 }
+
+#[test]
+fn saved_sign_ins_can_be_removed() {
+    let forgetting =
+        |vault: &'static Vault, domain| thread::spawn(move || vault.forget_sign_ins(domain));
+    let remove = Request::RemoveSignIn {
+        site: "https://example.com".into(),
+    };
+    let locked = || Answer::Refused(Reason::Paused);
+    let cookies = Answer::SignIn(Some(b"cookies"[..].into()));
+    let one = "example.com";
+    for (domain, steps, is_gone) in [
+        (None, vec![(Request::RemoveSignIns, Answer::Done)], true),
+        (
+            None,
+            vec![(Request::RemoveSignIns, Answer::Refused(Reason::Failed))],
+            false,
+        ),
+        (
+            Some(one),
+            vec![(might(one), Answer::MightHaveSignIn(false))],
+            true,
+        ),
+        (
+            Some(one),
+            vec![
+                (might(one), YES),
+                (load(one), cookies),
+                (remove, Answer::Done),
+            ],
+            true,
+        ),
+        // The person doesn't want to unlock them.
+        (
+            Some(one),
+            vec![(might(one), YES), (load(one), locked())],
+            false,
+        ),
+    ] {
+        let (vault, other_end) = MadeUpVault::start();
+        let result = forgetting(vault, domain);
+        other_end.plays(&steps);
+        assert_eq!(result.join().unwrap(), is_gone);
+        other_end.got_nothing_else();
+    }
+    assert!(Vault::nobody().forget_sign_ins(None));
+}

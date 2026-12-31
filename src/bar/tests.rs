@@ -8,7 +8,7 @@ use url::Url;
 // Brings the list of domains that are shared by several people.
 use servo as _;
 
-use super::view::{HEIGHT, Mark, Order, Shown, Suggestion, Tab, View};
+use super::view::{HEIGHT, Mark, Order, Shown, Sound, Suggestion, Tab, View, WIDEST_TAB};
 use super::{SOON, difference, rows};
 
 const FIELD: Pos2 = pos2(500.0, 60.0);
@@ -35,6 +35,7 @@ fn tab(number: u64, name: &str) -> Tab {
         is_loading: false,
         icon: None,
         is_pinned: false,
+        sound: Sound::None,
     }
 }
 
@@ -994,4 +995,25 @@ fn bookmarks_stand_below_the_address() {
     stage.shown.marks = None;
     stage.settle();
     assert_eq!(stage.view.heights(), [HEIGHT; 2]);
+}
+
+#[test]
+fn a_tab_with_sound_can_be_muted() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.settle();
+    // Both have a cross, and the sign is left of it.
+    let place = pos2(8.0 + WIDEST_TAB - 38.0, 22.0);
+    let nothing: [Order; 0] = [];
+    assert_eq!(stage.click(place, PointerButton::Primary), nothing);
+    for (sound, is_muted) in [(Sound::Heard, true), (Sound::Muted, false)] {
+        stage.shown.tabs[0].sound = sound;
+        stage.settle();
+        let orders = stage.click(place, PointerButton::Primary);
+        assert_eq!(orders, [Order::MuteTab(1, is_muted)]);
+    }
+    // Without room for it, the sign is only there to see.
+    stage.shown.tabs[0].is_pinned = true;
+    stage.settle();
+    let orders = stage.click(pos2(28.0, 22.0), PointerButton::Primary);
+    assert!(!orders.contains(&Order::MuteTab(1, false)));
 }

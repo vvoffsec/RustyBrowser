@@ -2,8 +2,9 @@
 //! reach the speakers themselves. They only send numbers, and only hear how many were played.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
+use std::mem::replace;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -79,6 +80,8 @@ pub struct Sounds {
 /// Belongs to a page process in the browser process, and is dropped when that ends. The channel
 /// alone can't tell, because other processes can have its end too.
 pub struct Ending {
+    /// Which process it belongs to, for [`silence`] and [`is_heard`].
+    pub process: u64,
     has_ended: Arc<AtomicBool>,
     requests: GenericSender<Request>,
 }
@@ -101,6 +104,7 @@ impl Sounds {
         let process = PROCESSES.fetch_add(1, Ordering::Relaxed);
         let has_ended = Arc::<AtomicBool>::default();
         let ending = Ending {
+            process,
             has_ended: has_ended.clone(),
             requests: requests.clone(),
         };
@@ -135,6 +139,29 @@ impl Sounds {
     }
 }
 
+static LISTENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Calls this each time a page process begins to be heard, or ends. Call it once, before the first tab.
+pub fn listen(listener: impl Fn() + Send + Sync + 'static) {
+    let _ = LISTENER.set(Box::new(listener));
+}
+
+fn tell() {
+    if let Some(listener) = LISTENER.get() {
+        listener();
+    }
+}
+
+/// From now on, nothing is heard of these page processes, but of all others. They don't get to know.
+pub fn silence(processes: BTreeSet<u64>) {
+    speakers::mixer().silenced = processes;
+}
+
+/// Whether a page process plays something that isn't silence. It counts too if it was silenced.
+pub fn is_heard(process: u64) -> bool {
+    speakers::mixer().is_heard(process)
+}
+
 /// Does what one page process asks for, until it ends.
 fn serve(
     process: u64,
@@ -144,6 +171,7 @@ fn serve(
 ) {
     let mut reported = Instant::now();
     let mut is_playing = false;
+    let mut is_heard = false;
     let mut decoders = None;
     while !has_ended.load(Ordering::Relaxed) {
         let request = if is_playing {
@@ -173,7 +201,13 @@ fn serve(
             Err(TryReceiveError::Empty) => {}
             Err(TryReceiveError::ReceiveError(_)) => break,
         }
-        let report = speakers::mixer().report(process);
+        let mixer = speakers::mixer();
+        let report = mixer.report(process);
+        let was_heard = replace(&mut is_heard, mixer.is_heard(process));
+        drop(mixer);
+        if is_heard != was_heard {
+            tell();
+        }
         is_playing = !report.is_empty();
         if is_playing && reported.elapsed() >= REPORT {
             reported = Instant::now();
@@ -183,6 +217,9 @@ fn serve(
         }
     }
     speakers::mixer().forget(process);
+    if is_heard {
+        tell();
+    }
 }
 
 /// Starting the decoder process can take long, and the sounds mustn't wait for that. So this has a
@@ -232,6 +269,10 @@ pub struct Mixer {
     sounds: BTreeMap<(u64, u32), Sound>,
     /// What each process plays, left and right.
     outputs: BTreeMap<u64, [Output; 2]>,
+    /// The person has turned these off.
+    silenced: BTreeSet<u64>,
+    /// When each process was loud enough to be heard, the last time.
+    loud: BTreeMap<u64, Instant>,
     /// Only here so that `fill` needs no new memory each time.
     sums: Vec<[f32; 2]>,
 }
@@ -349,6 +390,14 @@ impl Mixer {
     fn forget(&mut self, process: u64) {
         self.sounds.retain(|&(owner, _), _| owner != process);
         self.outputs.remove(&process);
+        self.loud.remove(&process);
+    }
+
+    fn is_heard(&self, process: u64) -> bool {
+        /// Speech and music have short breaks.
+        const BREAK: Duration = Duration::from_secs(2);
+        let is_loud = (self.loud.get(&process)).is_some_and(|loud| loud.elapsed() < BREAK);
+        is_loud && self.of(process).any(|(_, sound)| sound.is_playing)
     }
 
     pub fn is_playing(&self) -> bool {
@@ -385,6 +434,14 @@ impl Mixer {
                 if count < frames.len() {
                     sound.missed += 1;
                 }
+            }
+            /// Nobody hears less than this.
+            const QUIET: f32 = 0.001;
+            if self.sums.iter().flatten().any(|sum| sum.abs() > QUIET) {
+                self.loud.insert(process, Instant::now());
+            }
+            if self.silenced.contains(&process) {
+                self.sums.fill([0.; 2]);
             }
             let [left, right] = self.outputs.entry(process).or_default();
             for (frame, sum) in frames.iter_mut().zip(&self.sums) {
@@ -601,6 +658,23 @@ mod tests {
         assert_eq!(progress(&mixer, 2), (150, 0, 1));
         mixer.forget(2);
         assert!(mixer.report(2).is_empty());
+    }
+
+    #[test]
+    fn a_silenced_page_goes_on_unheard() {
+        let mut mixer = Mixer::default();
+        start(&mut mixer, 1, 0, 100);
+        start(&mut mixer, 2, 0, 100);
+        mixer.apply(3, Request::Samples(0, vec![0.; 200]));
+        mixer.sounds.get_mut(&(3, 0)).unwrap().is_playing = true;
+        mixer.silenced = [1].into();
+        let mut output = [0.; 20];
+        mixer.fill(&mut output, Duration::ZERO);
+        assert_eq!(output[..2], [0.25; 2]);
+        assert_eq!(mixer.report(1)[0].taken, 10);
+        assert_eq!([1, 2, 3].map(|it| mixer.is_heard(it)), [true, true, false]);
+        mixer.sounds.get_mut(&(1, 0)).unwrap().is_playing = false;
+        assert!(!mixer.is_heard(1));
     }
 
     #[test]

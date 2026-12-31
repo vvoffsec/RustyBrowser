@@ -2837,3 +2837,36 @@ fn many_sign_ins_are_saved_at_once() {
     let answer = setup.session.handle(request);
     assert_eq!(answer, Answer::Refused(Reason::Failed));
 }
+
+#[test]
+fn all_sign_ins_can_be_removed_without_the_password() {
+    let mut setup = setup();
+    let has_one = |setup: &mut Setup| {
+        let answer = setup.session.handle(hint(SITE));
+        answer == Answer::MightHaveSignIn(true)
+    };
+    let save = |setup: &mut Setup| {
+        setup.session.handle(load(SITE));
+        let answer = setup.session.handle(save_sign_in(SITE, b"cookie"));
+        assert_eq!(answer, all_saved());
+        assert!(has_one(setup));
+    };
+    let remove = |setup: &mut Setup| {
+        setup.questions();
+        let answer = setup.session.handle(Request::RemoveSignIns);
+        assert_eq!((answer, setup.questions()), (Answer::Done, 0));
+        assert!(!has_one(setup));
+    };
+    // While they are open, and new ones can be saved without another question.
+    save(&mut setup);
+    remove(&mut setup);
+    let answer = setup.session.handle(save_sign_in(SITE, b"cookie"));
+    assert_eq!(answer, all_saved());
+    // While they are locked.
+    setup.restart();
+    assert!(has_one(&mut setup));
+    remove(&mut setup);
+    remove(&mut setup);
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    save(&mut setup);
+}

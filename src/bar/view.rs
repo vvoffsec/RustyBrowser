@@ -32,7 +32,7 @@ const WIDEST_MARK: f32 = 180.0;
 /// The room above and below the suggested pages.
 const EDGE: f32 = 6.0;
 const TABS: f32 = 38.0;
-const WIDEST_TAB: f32 = 220.0;
+pub const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
 /// How wide and high the icon of a website is.
 const ICON: f32 = 16.0;
@@ -68,6 +68,9 @@ pub enum Order {
     /// Shows the menu of a tab, so far from the left.
     ShowTabMenu(u64, i32),
     PinTab(u64, bool),
+    MuteTab(u64, bool),
+    /// Shows all tabs in a list, to search in it.
+    ShowTabs,
     ReloadTab(u64),
     /// Opens its address once more, beside it.
     CopyTab(u64),
@@ -119,6 +122,10 @@ pub enum Order {
     ShowHistory,
     ShowBookmarks,
     ShowSettings,
+    /// Asks whether to delete what the website in front has stored.
+    ForgetData,
+    /// The same for all websites.
+    ForgetAllData,
     /// From now on, the browser does it like this.
     Set(Settings),
 }
@@ -189,6 +196,15 @@ pub struct Tab {
     pub is_loading: bool,
     pub icon: Option<Arc<SiteIcon>>,
     pub is_pinned: bool,
+    pub sound: Sound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sound {
+    None,
+    Heard,
+    /// The person has turned it off, whether there is any or not.
+    Muted,
 }
 
 /// The person moves a tab with the mouse.
@@ -1289,10 +1305,14 @@ impl View {
         };
         let (answer, button) = match question {
             Question::Private => (PRIVATE.to_owned(), None),
-            Question::Encryption(connection) => (blurb(*connection).to_owned(), None),
+            Question::Encryption(connection) => {
+                let button = ("Delete the data of this website".into(), Order::ForgetData);
+                (blurb(*connection).to_owned(), Some(button))
+            }
             Question::Blocking => {
                 let turn = if shown.blocked.is_some() { "off" } else { "on" };
                 let button = format!("Turn {turn} for this site");
+                let button = (button, Order::SwitchBlocking);
                 (count_blurb(site, shown.blocked), Some(button))
             }
         };
@@ -1314,14 +1334,14 @@ impl View {
             .widget_info(|| WidgetInfo::labeled(Role::Label, true, &answer));
         painter.rect_filled(drawer, 0, look.page);
         painter.galley(drawer.min + vec2(left, 12.0), text, look.text);
-        if let Some(button) = button {
+        if let Some((button, order)) = button {
             let place = drawer.with_min_x(drawer.left() + left);
             let place = place.with_min_y(drawer.top() + top);
             let mut inner = ui.new_child(UiBuilder::new().id_salt("switch").max_rect(place));
             let response = look::button(&mut inner, look::Kind::Quiet, &button);
             self.switch = response.id;
             if response.clicked() {
-                orders.push(Order::SwitchBlocking);
+                orders.push(order);
                 response.surrender_focus();
             }
         }
@@ -1607,7 +1627,20 @@ fn show_tab(
     let middle = rect.center().y;
     let clip = rect.intersect(ui.clip_rect());
     let painter = ui.painter().with_clip_rect(clip);
+    let has_sound = tab.sound != Sound::None;
+    // Without room for its own place, the sign is where the icon is, and only the menu mutes the tab.
+    let is_small = tab.is_pinned || rect.width() < 90.0;
     let left = match icon {
+        _ if has_sound && is_small => {
+            let place = if tab.is_pinned {
+                rect.width() / 2.0
+            } else {
+                16.0
+            };
+            let place = pos2(rect.left() + place, middle);
+            speaker(&painter, place, look.text, tab.sound == Sound::Muted);
+            28.0
+        }
         // It fades while the next page is on its way.
         Some(icon) => {
             let place = if tab.is_pinned {
@@ -1632,7 +1665,12 @@ fn show_tab(
     };
 
     let has_cross = !tab.is_pinned && (is_front || is_hovered || rect.width() > 110.0);
-    let right = if has_cross { 30.0 } else { 8.0 };
+    let mut right = if has_cross { 30.0 } else { 8.0 };
+    let speaker_at = rect.right() - right - 8.0;
+    let has_speaker = has_sound && !is_small;
+    if has_speaker {
+        right += 22.0;
+    }
     let text = Rect::from_min_max(
         pos2(rect.left() + left, rect.top()),
         pos2(rect.right() - right, rect.bottom()),
@@ -1667,6 +1705,19 @@ fn show_tab(
         let cross = small_sign_button(ui, id.with("cross"), place, 20.0, &name, true, cross);
         closes |= cross.clicked();
         wants_menu |= cross.secondary_clicked();
+    }
+    if has_speaker {
+        let is_muted = tab.sound == Sound::Muted;
+        let what = if is_muted { "Unmute" } else { "Mute" };
+        let name = format!("{what} tab: {}", tab.name);
+        let place = pos2(speaker_at, middle);
+        let sign = |painter: &Painter, center, ink| speaker(painter, center, ink, is_muted);
+        let button = small_sign_button(ui, id.with("sound"), place, 20.0, &name, true, sign);
+        if button.clicked() {
+            orders.push(Order::MuteTab(tab.number, !is_muted));
+        }
+        closes |= button.middle_clicked();
+        wants_menu |= button.secondary_clicked();
     }
     if wants_menu {
         orders.push(Order::ShowTabMenu(tab.number, rect.left() as i32));
@@ -1839,6 +1890,28 @@ fn draw_lines(painter: &Painter, center: Pos2, ink: Color32, lines: &[&[(f32, f3
 fn cross(painter: &Painter, center: Pos2, ink: Color32) {
     let lines: [&[_]; 2] = [&[(-3.5, -3.5), (3.5, 3.5)], &[(-3.5, 3.5), (3.5, -3.5)]];
     draw_lines(painter, center, ink, &lines);
+}
+
+/// With waves, or crossed out.
+fn speaker(painter: &Painter, center: Pos2, ink: Color32, is_muted: bool) {
+    let body = [
+        (-6.0, -2.0),
+        (-3.5, -2.0),
+        (-0.5, -5.0),
+        (-0.5, 5.0),
+        (-3.5, 2.0),
+        (-6.0, 2.0),
+        (-6.0, -2.0),
+    ];
+    let sides: [&[_]; 2] = if is_muted {
+        [&[(2.0, -2.2), (6.4, 2.2)], &[(2.0, 2.2), (6.4, -2.2)]]
+    } else {
+        [
+            &[(2.0, -2.0), (2.8, 0.0), (2.0, 2.0)],
+            &[(4.2, -4.4), (5.4, -2.4), (5.9, 0.0), (5.4, 2.4), (4.2, 4.4)],
+        ]
+    };
+    draw_lines(painter, center, ink, &[&body, sides[0], sides[1]]);
 }
 
 /// [`Icon::Back`] the other way around.

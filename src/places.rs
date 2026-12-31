@@ -95,10 +95,15 @@ impl Place {
     }
 
     fn has(&self, words: &[String]) -> bool {
-        let (address, title) = (self.address.to_lowercase(), self.title.to_lowercase());
-        let is_there = |word: &String| address.contains(&**word) || title.contains(&**word);
-        words.iter().all(is_there)
+        has(&self.address, &self.title, words)
     }
+}
+
+/// Whether all of these [`words`] are in the address or the title.
+pub fn has(address: &str, title: &str, words: &[String]) -> bool {
+    let (address, title) = (address.to_lowercase(), title.to_lowercase());
+    let is_there = |word: &String| address.contains(&**word) || title.contains(&**word);
+    words.iter().all(is_there)
 }
 
 pub struct Places {
@@ -460,7 +465,7 @@ pub fn suggest(
         .collect()
 }
 
-fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     text.split_whitespace().map(str::to_lowercase).collect()
 }
 

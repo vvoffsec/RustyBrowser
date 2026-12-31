@@ -19,8 +19,8 @@ use crate::bar::raster::{Canvas, Textures};
 use crate::less_motion::wants_less_motion;
 pub use calendar::Calendar;
 pub use view::{
-    Answer, Bookmark, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question, Row,
-    Spot, Start, What, Wish,
+    Answer, Bookmark, Choices, Collection, Color, Deed, Field, Files, Line, List, Page, Places,
+    Question, Row, Spot, Start, What, Wish,
 };
 
 mod calendar;

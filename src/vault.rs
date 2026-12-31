@@ -302,6 +302,30 @@ impl Vault {
         }
     }
 
+    /// Removes the saved sign-in of this registrable domain, or those of all websites. While they are
+    /// locked, removing a single one makes the vault ask for the master password. That can take
+    /// minutes, so this needs a thread of its own. False if one may still be there.
+    pub fn forget_sign_ins(&'static self, domain: Option<&str>) -> bool {
+        let Some(mut turn) = self.turn_after(true) else {
+            // Without a vault, there are none.
+            return true;
+        };
+        let Some(domain) = domain else {
+            return matches!(turn.ask(&Request::RemoveSignIns), Some(Answer::Done));
+        };
+        let site = site(domain);
+        let answer = match turn.ask(&Request::MightHaveSignIn { site: site.clone() }) {
+            Some(Answer::MightHaveSignIn(false) | Answer::Refused(Reason::Invalid)) => return true,
+            Some(_) => turn.load(site.clone(), true),
+            None => None,
+        };
+        matches!(answer, Some(Answer::SignIn(_)))
+            && matches!(
+                turn.ask(&Request::RemoveSignIn { site }),
+                Some(Answer::Done)
+            )
+    }
+
     /// Does nothing if the vault hasn't asked anything.
     pub fn raise_question(&self) {
         let state = self.state();

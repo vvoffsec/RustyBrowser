@@ -144,6 +144,8 @@ pub enum Request {
     RemoveSignIn {
         site: String,
     },
+    /// Removes those of all sites. This also works while they are locked, and asks nothing.
+    RemoveSignIns,
     /// Locks the passwords and passkeys. The sign-ins stay open until the vault ends.
     Lock,
     /// Brings the vault's own window to the front, for when the person wants to see their passwords.

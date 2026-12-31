@@ -5,8 +5,8 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec
 
 use super::calendar::Calendar;
 use super::view::{
-    self, Answer, Bookmark, Choices, Color, Deed, Field, Files, Line, List, Page, Places, Question,
-    Row, Spot, Start, What, Wish,
+    self, Answer, Bookmark, Choices, Collection, Color, Deed, Field, Files, Line, List, Page,
+    Places, Question, Row, Spot, Start, What, Wish,
 };
 
 use jiff::civil::date;
@@ -527,7 +527,7 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
     };
     let corner = pos2(990.0, 94.0);
     let mut stage = Stage::new(What::Places(Places {
-        are_marked: false,
+        kind: Collection::History,
         is_private: false,
         warning: Some("This is gone soon.".into()),
         words: String::new(),
@@ -575,9 +575,9 @@ fn pages_can_be_looked_for_opened_and_forgotten() {
 #[test]
 fn bookmarks_can_come_from_another_browser() {
     let corner = pos2(990.0, 94.0);
-    let list = |are_marked, is_private| {
+    let list = |kind, is_private| {
         Stage::new(What::Places(Places {
-            are_marked,
+            kind,
             is_private,
             warning: None,
             words: String::new(),
@@ -592,7 +592,7 @@ fn bookmarks_can_come_from_another_browser() {
             beside: Rect::from_min_max(corner, corner),
         }))
     };
-    let mut stage = list(true, false);
+    let mut stage = list(Collection::Bookmarks, false);
     assert_eq!(stage.click("Import from another browser"), None);
     let import = Some(Answer::Page(Wish::Import));
     assert_eq!(stage.click("Choose the exported file"), import);
@@ -634,8 +634,8 @@ fn bookmarks_can_come_from_another_browser() {
         let sign = pos2(stage.place.right() - away, row);
         assert_eq!(stage.click_at(sign), Some(Answer::Page(wish)));
     }
-    for (are_marked, is_private) in [(false, false), (true, true)] {
-        let texts = list(are_marked, is_private).pass(vec![]).1;
+    for (kind, is_private) in [(Collection::History, false), (Collection::Bookmarks, true)] {
+        let texts = list(kind, is_private).pass(vec![]).1;
         assert!(!texts.iter().any(|(text, _)| text.starts_with("Import")));
     }
 }
@@ -654,7 +654,7 @@ fn the_website_of_a_page_stays_in_sight() {
         about: "Just now".into(),
     };
     let mut stage = Stage::new(What::Places(Places {
-        are_marked: true,
+        kind: Collection::Bookmarks,
         is_private: false,
         warning: None,
         words: String::new(),
@@ -682,6 +682,7 @@ fn settings_are_changed_one_at_a_time() {
             ..Settings::default()
         },
         warning: None,
+        site: Some("a.example".into()),
         has_vault: true,
         beside: Rect::from_min_max(corner, corner),
     }));
@@ -850,4 +851,50 @@ fn an_empty_tab_shows_what_fits() {
     let (output, place, _) = view::show(&context, input, &mut what, room, 1.0, true);
     output.drop_without_applying_deltas();
     assert!(room.contains_rect(place), "{place:?}");
+}
+
+#[test]
+fn open_tabs_can_be_found() {
+    let corner = pos2(990.0, 94.0);
+    let page = |number: &str, title: &str| Page {
+        address: number.into(),
+        link: format!("{title}.example"),
+        title: title.into(),
+        about: "Muted".into(),
+    };
+    let mut stage = Stage::new(What::Places(Places {
+        kind: Collection::Tabs,
+        is_private: false,
+        warning: None,
+        words: String::new(),
+        state: None,
+        rows: vec![page("7", "one"), page("12", "two")],
+        count: 2,
+        is_sure: false,
+        has_imported: false,
+        removes_imported: false,
+        imported: None,
+        has_bar: false,
+        beside: Rect::from_min_max(corner, corner),
+    }));
+    let texts = stage.pass(vec![]).1;
+    let others = ["Forget", "Import"];
+    let is_other = |text: &str| others.iter().any(|other| text.starts_with(other));
+    assert!(!texts.iter().any(|(text, _)| is_other(text)));
+    let show = |number| Some(Answer::Do(Order::ShowTab(number)));
+    assert_eq!(stage.click("two"), show(12));
+    let row = stage.find("two.example").y;
+    let cross = pos2(stage.place.right() - 32.0, row);
+    let close = Some(Answer::Do(Order::CloseTab(12)));
+    assert_eq!(stage.click_at(cross), close);
+    // The first one that is left is meant.
+    stage.click("Search");
+    let enter = |pressed| Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    assert_eq!(stage.pass(vec![enter(true)]).0, show(7));
 }

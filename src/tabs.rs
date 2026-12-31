@@ -30,6 +30,8 @@ pub struct Tab<Page> {
     pub files: Files,
     /// It stays small, before all others.
     pub is_pinned: bool,
+    /// The person doesn't want to hear it.
+    pub is_muted: bool,
 }
 
 /// What came of files from a tab since the person last did something in it. One click may save one
@@ -65,6 +67,7 @@ impl<Page> Tab<Page> {
     pub fn empty(&mut self) {
         *self = Self {
             is_pinned: self.is_pinned,
+            is_muted: self.is_muted,
             ..Self::new(self.number)
         };
     }
@@ -105,6 +108,7 @@ impl<Page> Tab<Page> {
             opener: None,
             files: Files::default(),
             is_pinned: false,
+            is_muted: false,
         }
     }
 }

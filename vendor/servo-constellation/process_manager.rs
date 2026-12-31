@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::process::Child;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -174,6 +174,14 @@ impl ProcessManager {
                 entry.end = None;
             }
         }
+    }
+
+    /// The number that the sounds of each event loop go by.
+    pub fn sound_processes(&self) -> HashMap<ScriptEventLoopId, u64> {
+        let entries = self.processes.iter();
+        entries
+            .filter_map(|entry| Some((entry.event_loop_id?, entry.ending.as_ref()?.process)))
+            .collect()
     }
 
     /// Ends the processes whose time is up. Returns their event loops, and when the time of the next

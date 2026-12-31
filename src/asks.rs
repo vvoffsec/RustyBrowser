@@ -70,6 +70,8 @@ enum From {
         updates: bool,
     },
     LostSettings,
+    /// What the website stored, or all of them.
+    Data(Option<String>),
 }
 
 /// What is left for the browser to do after an answer.
@@ -89,6 +91,8 @@ pub enum Then {
         updates: bool,
     },
     KeepHistory(bool),
+    /// Delete what this registrable domain has stored, or what all websites have.
+    ForgetData(Option<String>),
 }
 
 /// Each line has a text, what it does, and whether it can be done now. Nothing is a gap.
@@ -494,6 +498,31 @@ impl Ask {
         Self::own(number, None, What::Question(question), From::LostSettings)
     }
 
+    /// The person wants to delete what a website has stored, or what all have.
+    pub fn data(number: u64, site: Option<String>) -> Self {
+        let (title, text) = match &site {
+            Some(site) => (
+                format!("Delete the data of {}?", shown_text::clean(site, 100)),
+                "Its cookies and everything else that it has stored are deleted. That signs you out \
+                 there, and its tabs load again.",
+            ),
+            None => (
+                "Delete the data of all websites?".into(),
+                "All cookies and everything else that websites have stored are deleted. That signs \
+                 you out everywhere, and all tabs load again. Your passwords, history and bookmarks \
+                 stay.",
+            ),
+        };
+        let question = Question {
+            title,
+            text: text.into(),
+            yes: "Delete",
+            no: Some("Cancel"),
+            ..Question::default()
+        };
+        Self::own(number, None, What::Question(question), From::Data(site))
+    }
+
     pub fn is_about_file(&self) -> bool {
         matches!(self.from, From::File(..))
     }
@@ -665,6 +694,7 @@ impl Ask {
                 }
             }
             (From::Close { updates }, _, Answer::Yes) => return Then::Close { updates },
+            (From::Data(site), _, Answer::Yes) => return Then::ForgetData(site),
             (From::LostSettings, _, answer) => return Then::KeepHistory(answer == Answer::Yes),
             // Dropping these is a no.
             _ => {}
@@ -684,10 +714,11 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 14] = [
+const BROWSER: [(&str, Option<Order>); 15] = [
     ("New tab", Some(Order::NewTab)),
     ("New private window", Some(Order::OpenPrivate)),
     ("Reopen closed tab", Some(Order::Reopen)),
+    ("Search tabs", Some(Order::ShowTabs)),
     ("", None),
     ("History", Some(Order::ShowHistory)),
     ("Bookmarks", Some(Order::ShowBookmarks)),
