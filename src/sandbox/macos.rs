@@ -108,7 +108,8 @@ const PROFILE: &str = r#"
 /// Chrome and Firefox allow all of them for the same decoders. The graphics chip isn't allowed.
 const DECODER_RULES: &str = r#"
 ; Decodes H.264 in a process of macOS, which it starts for this one and which has a sandbox from
-; Apple. It takes packets and gives pictures back.
+; Apple. It takes packets and gives pictures back. Hacked code here could ask it for all that it can
+; do, which is more than H.264 and includes the decoder in the graphics chip.
 (allow mach-lookup (xpc-service-name "com.apple.coremedia.videodecoder"))
 
 ; Checks Apple's signature on the H.264 decoder. Without it, no decoder starts.

@@ -131,6 +131,16 @@ fn says_what_it_supports() {
     ] {
         assert_eq!(answer(kind), "no", "{kind}");
     }
+
+    let h264 = "video/mp4;codecs=\"avc1.42E01E\"";
+    assert_eq!(answer(h264), "yes");
+    #[cfg(target_os = "linux")]
+    {
+        rustybrowser_media::openh264::switch(false);
+        assert_eq!(answer(h264), "no");
+        assert!(rustybrowser_media::openh264::library().is_err());
+        rustybrowser_media::openh264::switch(true);
+    }
 }
 
 #[test]

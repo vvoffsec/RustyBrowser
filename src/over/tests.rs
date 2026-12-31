@@ -435,6 +435,25 @@ fn settings_are_changed_one_at_a_time() {
         Some(Answer::Do(Order::ShowHistory))
     );
 
+    #[cfg(target_os = "linux")]
+    {
+        stage.pass(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -1000.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        (0..20).for_each(|_| drop(stage.pass(vec![])));
+        settings.openh264 = false;
+        assert_eq!(stage.click("Play MP4 videos"), set(&settings));
+        stage.find("OpenH264 Video Codec provided by Cisco Systems, Inc.");
+        let Some(Answer::Do(Order::Open(license))) = stage.click("License of OpenH264") else {
+            panic!("the license should open");
+        };
+        assert!(license.ends_with("openh264-license.txt"));
+    }
+
     // Nobody can have read it yet.
     stage.ready = 0.5;
     assert_eq!(stage.click("Light"), None);

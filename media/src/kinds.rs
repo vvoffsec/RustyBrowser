@@ -57,7 +57,7 @@ fn is_mp4_video(codec: &str) -> bool {
 /// high.
 fn is_h264(codec: &str) -> bool {
     #[cfg(target_os = "linux")]
-    if !crate::openh264::IS_THERE {
+    if !crate::openh264::is_on() {
         return false;
     }
     let profile = codec

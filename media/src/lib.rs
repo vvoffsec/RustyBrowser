@@ -11,7 +11,7 @@ pub mod kinds;
 pub mod loading;
 pub mod mp4;
 #[cfg(target_os = "linux")]
-mod openh264;
+pub mod openh264;
 pub mod pictures;
 pub mod player;
 pub mod sound;

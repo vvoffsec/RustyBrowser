@@ -9,6 +9,7 @@ use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -40,6 +41,18 @@ const KNOWN: Option<(&str, &str)> = if cfg!(target_arch = "x86_64") {
 
 pub const IS_THERE: bool = KNOWN.is_some();
 
+/// Cisco's license asks for a way to turn it off. A page process has this from the browser process,
+/// as it was when the page process started.
+static IS_ON: AtomicBool = AtomicBool::new(true);
+
+pub fn switch(is_on: bool) {
+    IS_ON.store(is_on, Ordering::Relaxed);
+}
+
+pub fn is_on() -> bool {
+    IS_THERE && IS_ON.load(Ordering::Relaxed)
+}
+
 /// In bytes. The real files have about one or two million, but nobody has published the numbers.
 const MOST_PACKED: usize = 4 << 20;
 const MOST_UNPACKED: u64 = 16 << 20;
@@ -59,6 +72,9 @@ static STATE: Mutex<State> = Mutex::new(State::new());
 /// Gives out the library as a file in memory that nobody can change any more. This can take as long
 /// as a download. Others that need the library wait for the same one.
 pub fn library() -> Result<File> {
+    if !is_on() {
+        return Err("OpenH264 is turned off".into());
+    }
     let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
     let (name, hash) = KNOWN.ok_or("Cisco has no file for this kind of processor")?;
     state.library(&folder()?, hash, || download(name))

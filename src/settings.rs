@@ -82,6 +82,8 @@ pub struct Settings {
     /// Whether the tabs from last time come back at the start.
     pub brings_tabs_back: bool,
     pub keeps_history: bool,
+    /// Whether MP4 videos can use Cisco's library. Only Linux needs it.
+    pub openh264: bool,
     /// The websites that can show ads.
     pub with_ads: BTreeSet<String>,
 }
@@ -94,6 +96,7 @@ impl Default for Settings {
             zoom: 100,
             brings_tabs_back: false,
             keeps_history: true,
+            openh264: true,
             with_ads: BTreeSet::new(),
         }
     }
@@ -151,7 +154,7 @@ mod tests {
         };
         assert_eq!(Settings::read(&chosen.write()), chosen);
         let read = Settings::read(br#"{"zoom": 9, "newer": 1}"#);
-        assert_eq!((read.zoom(), read.keeps_history), (0.5, true));
+        assert_eq!((read.zoom(), read.openh264), (0.5, true));
         assert_eq!(Settings::read(b"?"), Settings::default());
     }
 

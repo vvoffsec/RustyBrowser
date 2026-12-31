@@ -674,6 +674,25 @@ impl Choices {
             }
             look::divide(ui);
 
+            #[cfg(target_os = "linux")]
+            if rustybrowser_media::openh264::IS_THERE {
+                look::checkbox(ui, &mut now.openh264, "Play MP4 videos with H.264");
+                look::small(
+                    ui,
+                    "OpenH264 Video Codec provided by Cisco Systems, Inc. The browser gets it from \
+                     Cisco when a website first needs it. A change counts for tabs that you open \
+                     after it.",
+                );
+                if look::link(ui, "License of OpenH264").clicked() {
+                    let license = concat!(
+                        env!("CARGO_PKG_REPOSITORY"),
+                        "/blob/main/media/openh264-license.txt"
+                    );
+                    order = Some(Order::Open(license.into()));
+                }
+                look::divide(ui);
+            }
+
             if self.has_vault && look::link(ui, "Passwords and saved sign-ins").clicked() {
                 order = Some(Order::ShowVault);
             }

@@ -15,6 +15,8 @@ use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericReceiver, GenericSender, TryReceiveError};
 
 use crate::decoders::{DecoderProcess, End, Open};
+#[cfg(target_os = "linux")]
+use crate::openh264;
 use crate::speakers;
 use crate::voice::Voice;
 
@@ -70,6 +72,8 @@ pub struct Sounds {
     requests: GenericSender<Request>,
     /// Empty once [`Self::start`] was called.
     reports: RefCell<Option<GenericReceiver<Report>>>,
+    #[cfg(target_os = "linux")]
+    has_openh264: bool,
 }
 
 /// Belongs to a page process in the browser process, and is dropped when that ends. The channel
@@ -105,6 +109,8 @@ impl Sounds {
             Self {
                 requests,
                 reports: RefCell::new(Some(for_page)),
+                #[cfg(target_os = "linux")]
+                has_openh264: openh264::is_on(),
             },
             ending,
         ))
@@ -112,6 +118,8 @@ impl Sounds {
 
     /// Only for the page process.
     pub fn start(&self) {
+        #[cfg(target_os = "linux")]
+        openh264::switch(self.has_openh264);
         if let Some(reports) = self.reports.take() {
             let heard = Heard::default();
             let page = Page {
@@ -183,6 +191,10 @@ fn open_decoders() -> Option<SyncSender<Open>> {
         let mut decoders: Option<DecoderProcess> = None;
         let mut crashes = 0;
         for request in requests {
+            #[cfg(target_os = "linux")]
+            if !openh264::is_on() {
+                decoders = None;
+            }
             if let Some(end) = decoders.as_ref().and_then(DecoderProcess::end) {
                 crashes += usize::from(end == End::Crash);
                 decoders = None;

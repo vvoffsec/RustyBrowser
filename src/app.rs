@@ -584,6 +584,8 @@ impl Browser {
             }
         }
         BLOCKING.set_off(settings.with_ads);
+        #[cfg(target_os = "linux")]
+        rustybrowser_media::openh264::switch(settings.openh264);
         self.is_changed.set(true);
         self.draw_soon();
     }
