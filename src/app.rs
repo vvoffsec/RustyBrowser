@@ -2028,7 +2028,11 @@ impl Browser {
         match (deed, path) {
             (Deed::Open, Some(path)) => downloads::open(path),
             (Deed::Show, Some(path)) => downloads::show(path),
-            (Deed::Stop, _) => downloads.stop(number),
+            (Deed::Stop, _) => {
+                downloads.stop(number);
+                // The file may be whole already, and wait for an answer.
+                self.take_asks(|ask| ask.is_about(number));
+            }
             _ => {}
         }
     }
@@ -3651,6 +3655,8 @@ impl WebViewDelegate for Browser {
         });
         drop(tabs);
         if is_expected && !request.for_proxy() {
+            // A page could ask without end, and the last one may be about the page that comes next.
+            self.take_asks(|ask| ask.page.as_ref() == Some(&page) && ask.is_sign_in());
             // It's about the next page, but goes when the one that is still there does.
             let asker = questions::shown_page(page.id());
             self.ask(Ask::sign_in(self.next_ask(), page, asker, request));
@@ -3737,6 +3743,7 @@ impl ApplicationHandler<Wake> for App {
         let (vault, updates) = (self.vault, self.updates);
         let finish = move || {
             vault.finish();
+            printing::finish();
             if let Some(updates) = updates {
                 updates.finish();
             }
@@ -3757,6 +3764,11 @@ impl ApplicationHandler<Wake> for App {
             // The pages and the browser refer to each other, so release the pages first. Otherwise
             // Servo never gets to shut down.
             drop(browser.tabs.replace(Tabs::new()));
+            drop((
+                browser.searched.take(),
+                browser.printing.take(),
+                browser.drag.take(),
+            ));
         }
         // Servo has shut down now, so no more cookies come.
         finish();

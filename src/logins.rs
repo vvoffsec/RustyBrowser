@@ -355,8 +355,7 @@ impl<Field> Logins<Field> {
             ) => {
                 let password = password.reveal().to_owned();
                 let login = Login { username, password };
-                let filled = ["", &login.username]
-                    .map(|username| self.number(&page.origins, username, &login.password));
+                let filled = self.numbers_for(&page.origins, &login);
                 let tab = self.tabs.entry(page.tab).or_default();
                 (tab.filled, tab.is_made_up) = (filled, is_new);
                 Some(Then::Fill(field, LoginToFill { login, is_new }))
@@ -365,9 +364,16 @@ impl<Field> Logins<Field> {
                 self.never.insert(unsaved.website);
                 None
             }
-            (Wanted::Save(..), Some(Answer::Saved { .. } | Answer::Refused(Reason::Declined))) => {
+            (Wanted::Save(tab, unsaved), Some(Answer::Saved { .. })) => {
+                let Sent { origins, login } = &unsaved.sent;
+                let filled = self.numbers_for(origins, login);
+                if let Some(tab) = self.tabs.get_mut(&tab) {
+                    // From now on, it's like any other login from the vault.
+                    (tab.filled, tab.is_made_up) = (filled, false);
+                }
                 None
             }
+            (Wanted::Save(..), Some(Answer::Refused(Reason::Declined))) => None,
             (wanted, answer) => {
                 let text = refusal(&wanted, answer);
                 // The person may do what the note says, such as unlocking the vault.
@@ -404,9 +410,7 @@ impl<Field> Logins<Field> {
             sent.login.username.clone_from(&name.sent.login.username);
         }
 
-        let Login { username, password } = &sent.login;
-        let [without_name, number] =
-            ["", username].map(|username| self.number(&sent.origins, username, password));
+        let [without_name, number] = self.numbers_for(&sent.origins, &sent.login);
         let tab = self.tabs.entry(id).or_default();
         let fits = tab.filled[0] == without_name;
         let (is_new, next) = if fits && tab.is_made_up {
@@ -424,8 +428,10 @@ impl<Field> Logins<Field> {
         });
     }
 
-    fn number(&self, origins: &[String], username: &str, password: &str) -> u64 {
-        self.numbers.hash_one((origins, username, password))
+    /// As in [`Tab::filled`].
+    fn numbers_for(&self, origins: &[String], login: &Login) -> [u64; 2] {
+        ["", &login.username]
+            .map(|username| self.numbers.hash_one((origins, username, &login.password)))
     }
 
     /// The same for all pages of a website, as a "never" is. Only on unusual ports and in home networks

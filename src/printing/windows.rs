@@ -19,7 +19,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 
-use super::{DENSITY, Document, POINTS, Paper, Sheet};
+use super::{DENSITY, Document, POINTS, Paper, SENDING, Sheet};
 
 /// How many parts such as "1-3, 7" the person can choose.
 const MOST_RANGES: usize = 16;
@@ -99,6 +99,7 @@ unsafe fn ask_and_print(owner: HWND, document: &Document) -> bool {
             };
             let sheets = (1..).zip(&document.sheets);
             let sheets = sheets.filter(|(number, _)| is_chosen(*number));
+            let _sending = SENDING.read();
             is_done = print_sheets(dialog.hDC, document, sheets.map(|(_, sheet)| sheet));
         }
         if !dialog.hDC.is_null() {

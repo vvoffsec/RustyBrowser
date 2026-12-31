@@ -51,7 +51,8 @@ enum From {
     Folder(FilePicker),
     /// The field to fill in, and the logins in the order of their keys.
     Logins(LoginField, Vec<ItemId>),
-    File(Keep),
+    /// The number of the file, and what keeps it.
+    File(u64, Keep),
     Files,
     Places,
     Bookmark,
@@ -329,7 +330,12 @@ impl Ask {
                 ..Question::default()
             }
         };
-        Self::own(number, page, What::Question(question), From::File(keep))
+        Self::own(
+            number,
+            page,
+            What::Question(question),
+            From::File(file.number, keep),
+        )
     }
 
     /// A page wants to be printed, and nobody has clicked on anything for that.
@@ -489,7 +495,16 @@ impl Ask {
     }
 
     pub fn is_about_file(&self) -> bool {
-        matches!(self.from, From::File(_))
+        matches!(self.from, From::File(..))
+    }
+
+    pub fn is_sign_in(&self) -> bool {
+        matches!(self.from, From::SignIn(_))
+    }
+
+    /// Whether it asks if the person wants the file with this number.
+    pub fn is_about(&self, file: u64) -> bool {
+        matches!(self.from, From::File(number, _) if number == file)
     }
 
     pub fn is_about_closing(&self) -> bool {
@@ -642,7 +657,7 @@ impl Ask {
                     None => Then::Do(Order::ShowVault),
                 };
             }
-            (From::File(keep), _, Answer::Yes) => keep.yes(),
+            (From::File(_, keep), _, Answer::Yes) => keep.yes(),
             (From::Print, _, Answer::Yes) => return Then::Print,
             (From::Print, ..) => {
                 if let Some(page) = &self.page {

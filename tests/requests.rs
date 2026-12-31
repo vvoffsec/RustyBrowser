@@ -2152,14 +2152,14 @@ fn nobody_can_replace_a_file_of_another_site() {
     assert_eq!(file.bytes, b"own");
 }
 
-/// Hides two fields in the answers with this path.
+/// Hides two fields in the answers with this path, and blocks a WebSocket to it.
 struct Hiding;
 
 const HIDING: &str = "/hiding";
 
 impl Blocker for Hiding {
-    fn blocks(&self, _: &Load) -> bool {
-        false
+    fn blocks(&self, load: &Load) -> bool {
+        load.is_web_socket && load.url.path() == HIDING
     }
 
     fn hidden_fields(&self, load: &Load) -> &'static [&'static str] {
@@ -2173,6 +2173,18 @@ impl Blocker for Hiding {
     fn style(&self, _: Option<&Host>, _: &Url, _: Option<&[String]>) -> Style {
         Style::default()
     }
+}
+
+#[test]
+fn a_web_socket_can_be_blocked() {
+    blocker::block_with(&Hiding);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let request = get(server.local_addr().unwrap().port(), &HIDING[1..], SITE);
+    let (_page, events) = ask_for_socket(request);
+    let event = events.recv_timeout(LONG).unwrap();
+    assert!(matches!(event, WebSocketNetworkEvent::Fail), "{event:?}");
+    server.set_nonblocking(true).unwrap();
+    assert!(server.accept().is_err(), "it was asked for");
 }
 
 /// Also if a name arrives in two parts. Programs stay as they are, because they use the names for

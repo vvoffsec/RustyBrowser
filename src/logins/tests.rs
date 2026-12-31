@@ -267,6 +267,9 @@ fn only_the_last_new_login_can_be_saved() {
     assert!(!stage.logins.can_save(tab(2)));
     stage.logins.save(tab(1));
     stage.answer(&save("me", "new"), &saved(), None);
+    // The vault has it now.
+    assert!(!stage.sends("me", "new"));
+    assert!(!stage.sends("", "new"));
 
     stage.is_offered("me", "old");
     assert!(stage.fill("me", "secret").is_some());

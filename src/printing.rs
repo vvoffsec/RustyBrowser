@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::io::Read;
 use std::io::Write;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -25,6 +25,15 @@ use winit::dpi::PhysicalSize;
 mod system;
 
 pub use system::{default_paper, print};
+
+/// Held while the system gets the sheets from the browser itself, as on Windows.
+static SENDING: RwLock<()> = RwLock::new(());
+
+/// Call this when the browser closes. It waits until the system has all sheets, or a part of them
+/// would be missing on the paper.
+pub fn finish() {
+    drop(SENDING.write());
+}
 
 /// In dots per inch.
 const DENSITY: f32 = 300.0;

@@ -8662,6 +8662,19 @@ fn an_editor_saves_and_the_end_leaves_no_parts() {
         click(browser, 300, 150);
         let with_part = ["a (1).txt", "a (2).txt", "a.txt", "code.exe.part"];
         wait_for_files(&folder, &with_part);
+        // The list of files can also end one that waits for an answer.
+        // The question belongs to its tab.
+        write(browser, CONTROL, "t");
+        std::thread::sleep(Duration::from_secs(1));
+        write(browser, CONTROL, "j");
+        std::thread::sleep(Duration::from_secs(1));
+        // "Stop", below the name of the file.
+        click(browser, 445, 216);
+        wait_for_files(&folder, &names);
+        write(browser, CONTROL, "1");
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 150);
+        wait_for_files(&folder, &with_part);
         std::thread::sleep(Duration::from_secs(1));
         close_window(browser);
         std::thread::sleep(Duration::from_secs(1));

@@ -118,6 +118,8 @@ pub struct Over {
     is_still: bool,
     /// Since when the person can see it.
     seen: Option<Instant>,
+    /// How long it has to be there before it takes an answer.
+    wait: Duration,
     /// The person can write in it.
     has_fields: bool,
     /// Where it is, in points of the window. Nothing while there is nothing.
@@ -137,6 +139,7 @@ impl Over {
             input,
             is_still: wants_less_motion(),
             seen: None,
+            wait: TIME_TO_READ,
             has_fields: false,
             place: None,
         })
@@ -188,7 +191,7 @@ impl Over {
 
     fn wait_again(&mut self) {
         // Nobody should have to wait after filling in a field quickly.
-        if !self.has_fields && self.seen.is_some_and(|seen| seen.elapsed() < TIME_TO_READ) {
+        if !self.has_fields && self.seen.is_some_and(|seen| seen.elapsed() < self.wait) {
             self.seen = Some(Instant::now());
         }
     }
@@ -196,7 +199,7 @@ impl Over {
     /// Works it out again. `room` is where the page is, in points. Returns the answer, and whether
     /// something moves, so that there has to be another picture.
     pub fn update(&mut self, what: &mut What, room: Rect) -> (Option<Answer>, bool) {
-        let time = match what {
+        self.wait = match what {
             What::Question(_) => TIME_TO_READ,
             What::List(_)
             | What::Color(_)
@@ -209,7 +212,7 @@ impl Over {
         };
         self.has_fields = what.has_fields();
         let seen = self.seen.map_or(Duration::ZERO, |seen| seen.elapsed());
-        let ready = (seen.as_secs_f32() / time.as_secs_f32()).min(1.0);
+        let ready = (seen.as_secs_f32() / self.wait.as_secs_f32()).min(1.0);
         let input = self.input.take_egui_input(&self.sheet.window);
         let (mut output, place, answer) =
             view::show(&self.context, input, what, room, ready, self.is_still);

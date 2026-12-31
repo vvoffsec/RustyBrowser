@@ -121,7 +121,9 @@ impl Downloads {
     /// How much of the files that arrive now is there, from 0 to 1. Nothing if none does.
     pub fn part(&self) -> Option<f32> {
         let arriving = || self.all.iter().filter(|file| file.is_arriving());
-        let size: u64 = arriving().filter_map(|file| file.size).sum();
+        // Servers can say any size.
+        let sizes = arriving().filter_map(|file| file.size);
+        let size = sizes.fold(0, u64::saturating_add);
         let sized = arriving().filter(|file| file.size.is_some());
         let arrived: u64 = sized.map(Download::arrived).sum();
         arriving().next()?;
@@ -279,7 +281,7 @@ pub fn source_of(file: &NewFile) -> (String, bool) {
 fn size_text(bytes: u64) -> String {
     let mut size = bytes as f64;
     if bytes < 1000 {
-        return format!("{bytes} bytes");
+        return format!("{bytes} byte{}", if bytes == 1 { "" } else { "s" });
     }
     for unit in ["KB", "MB", "GB"] {
         size /= 1000.0;
@@ -556,7 +558,13 @@ pub fn keep(title: &str, ending: &str, bytes: &[u8]) -> Result<String, &'static 
     }
     let saved = fs::create_dir_all(&folder)
         .and_then(|()| create_new(&folder, &name))
-        .and_then(|(path, mut file)| file.write_all(bytes).map(|()| path));
+        .and_then(|(path, mut file)| match file.write_all(bytes) {
+            Ok(()) => Ok(path),
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                Err(error)
+            }
+        });
     saved
         .map(|path| shown_name(&path))
         .map_err(|error| reason(&error))
@@ -774,6 +782,7 @@ mod tests {
     fn sizes_have_the_unit_that_fits() {
         for (size, text) in [
             (0, "0 bytes"),
+            (1, "1 byte"),
             (999, "999 bytes"),
             (1000, "1.0 KB"),
             (999_960, "1.0 MB"),
@@ -893,6 +902,20 @@ mod tests {
         keep.yes();
         assert!(matches!(end(&mut downloads), State::Saved(_)));
         assert_eq!(files(folder.path()), [("a.exe".into(), "code".into())]);
+    }
+
+    #[test]
+    fn servers_can_say_any_size() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut downloads = in_folder(folder.path());
+        let _feeds = [(); 2].map(|()| {
+            let (feed, mut file) = new_file(None, "https://a.example/a", None);
+            file.size = Some(u64::MAX);
+            downloads.save(file, false);
+            feed
+        });
+        assert_eq!(downloads.part(), Some(0.0));
+        downloads.end();
     }
 
     #[test]
