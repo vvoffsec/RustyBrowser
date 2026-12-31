@@ -12,9 +12,8 @@ use euclid::{Point2D, Rect, Scale, Size2D};
 use servo::{
     Cursor, DevicePoint, EventLoopWaker, InputEvent, LoadStatus, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
-    OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RefreshDriver,
-    RenderingContext, Servo, ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent,
-    WindowRenderingContext,
+    OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
+    ServoBuilder, WebView, WebViewBuilder, WebViewDelegate, WheelEvent, WindowRenderingContext,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -508,7 +507,7 @@ impl Browser {
         self.follow_keyboard();
         if moves && !self.moves.replace(true) {
             let waker = self.waker.clone();
-            (self.pace).observe_next_frame(Box::new(move || waker.wake()));
+            self.pace.observe(Box::new(move || waker.wake()));
         }
         self.draw_soon();
     }

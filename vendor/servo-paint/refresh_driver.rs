@@ -4,19 +4,48 @@
 
 use std::cell::{Cell, LazyCell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
 use embedder_traits::{EventLoopWaker, RefreshDriver};
 use log::warn;
+use servo_base::id::WebViewId;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use timers::{BoxedTimerCallback, TimerEventRequest, TimerScheduler};
 
 use crate::painter::Painter;
 use crate::webview_renderer::WebViewRenderer;
+
+/// Tells the pages that a frame starts. This happens on the thread of the [`RefreshDriver`], because
+/// pages could tell from late ticks what else the embedder's event loop is doing.
+pub(crate) struct Ticks {
+    constellation_sender: Sender<EmbedderToConstellationMessage>,
+    /// The constellation knows which of their pages want a tick.
+    webviews: Mutex<Vec<WebViewId>>,
+}
+
+impl Ticks {
+    pub(crate) fn new(constellation_sender: Sender<EmbedderToConstellationMessage>) -> Arc<Self> {
+        Arc::new(Self {
+            constellation_sender,
+            webviews: Default::default(),
+        })
+    }
+
+    fn send(&self) {
+        let webviews = self.webviews.lock().unwrap().clone();
+        if webviews.is_empty() {
+            return;
+        }
+        let message = EmbedderToConstellationMessage::TickAnimation(webviews);
+        if let Err(error) = self.constellation_sender.send(message) {
+            warn!("Sending tick to constellation failed ({error:?}).");
+        }
+    }
+}
 
 /// The [`BaseRefreshDriver`] is a "base class" for [`RefreshDriver`] trait
 /// implementations. It encapsulates shared behavior so that it does not have to be
@@ -34,6 +63,7 @@ pub(crate) struct BaseRefreshDriver {
     /// The implementation of the [`RefreshDriver`]. By default this is a simple timer, but the
     /// embedder can install a custom driver, such as one that is run via the hardware vsync signal.
     refresh_driver: Rc<dyn RefreshDriver>,
+    ticks: Arc<Ticks>,
 }
 
 impl BaseRefreshDriver {
@@ -41,6 +71,7 @@ impl BaseRefreshDriver {
         event_loop_waker: Box<dyn EventLoopWaker>,
         refresh_driver: Option<Rc<dyn RefreshDriver>>,
         timer_refresh_driver: &LazyCell<Rc<TimerRefreshDriver>>,
+        ticks: Arc<Ticks>,
     ) -> Self {
         let refresh_driver = refresh_driver.unwrap_or_else(|| (**timer_refresh_driver).clone());
         Self {
@@ -48,6 +79,7 @@ impl BaseRefreshDriver {
             event_loop_waker,
             observers: Default::default(),
             refresh_driver,
+            ticks,
         }
     }
 
@@ -91,8 +123,10 @@ impl BaseRefreshDriver {
 
         let waiting_for_frame = self.waiting_for_frame.clone();
         let event_loop_waker = self.event_loop_waker.clone_box();
+        let ticks = self.ticks.clone();
         self.refresh_driver.observe_next_frame(Box::new(move || {
             waiting_for_frame.store(false, Ordering::Relaxed);
+            ticks.send();
             event_loop_waker.wake();
         }));
     }
@@ -121,18 +155,25 @@ pub(crate) trait RefreshDriverObserver {
 /// way of triggering frames using a timer. It prevents new animation frames until the
 /// timer has fired.
 pub(crate) struct AnimationRefreshDriverObserver {
-    /// The channel on which messages can be sent to the Constellation.
-    pub(crate) constellation_sender: Sender<EmbedderToConstellationMessage>,
+    ticks: Arc<Ticks>,
 
     /// Whether or not we are currently animating via a timer.
     pub(crate) animating: Cell<bool>,
+
+    /// When a WebView was animating last.
+    last_animation: Cell<Instant>,
 }
 
 impl AnimationRefreshDriverObserver {
-    pub(crate) fn new(constellation_sender: Sender<EmbedderToConstellationMessage>) -> Self {
+    /// Frames go on for this long after the last animation. Pages that stop and start would otherwise
+    /// need the event loop for each first tick.
+    const GO_ON: Duration = Duration::from_secs(1);
+
+    pub(crate) fn new(ticks: Arc<Ticks>) -> Self {
         Self {
-            constellation_sender,
+            ticks,
             animating: Default::default(),
+            last_animation: Cell::new(Instant::now()),
         }
     }
 
@@ -146,6 +187,12 @@ impl AnimationRefreshDriverObserver {
             return false;
         }
 
+        self.last_animation.set(Instant::now());
+        let mut webviews = self.ticks.webviews.lock().unwrap();
+        if !webviews.contains(&webview_renderer.id) {
+            webviews.push(webview_renderer.id);
+        }
+
         // The first tick waits for the next frame as well. If it came at once, pages could tell
         // whether another one is animating.
         !self.animating.replace(true)
@@ -154,28 +201,19 @@ impl AnimationRefreshDriverObserver {
 
 impl RefreshDriverObserver for AnimationRefreshDriverObserver {
     fn frame_started(&self, painter: &mut Painter) -> bool {
-        // If any WebViews are animating ask them to paint again for another animation tick.
-        let animating_webviews = painter.animating_webviews();
+        if painter.is_animating() {
+            self.last_animation.set(Instant::now());
+        }
 
-        // If nothing is animating any longer, update our state and exit early without requesting
-        // any new frames.
-        if animating_webviews.is_empty() {
+        // If nothing has been animating for a while, update our state and exit early without
+        // requesting any new frames.
+        if self.last_animation.get().elapsed() > Self::GO_ON {
             self.animating.set(false);
+            self.ticks.webviews.lock().unwrap().clear();
             return false;
         }
 
-        // Request new animation frames from all animating WebViews.
-        if let Err(error) =
-            self.constellation_sender
-                .send(EmbedderToConstellationMessage::TickAnimation(
-                    animating_webviews,
-                ))
-        {
-            warn!("Sending tick to constellation failed ({error:?}).");
-            return false;
-        }
-
-        self.animating.set(true);
+        *self.ticks.webviews.lock().unwrap() = painter.visible_webviews();
         true
     }
 }

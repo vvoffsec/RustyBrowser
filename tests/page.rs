@@ -21,13 +21,18 @@ use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 #[cfg(target_os = "linux")]
 use x11rb::connection::Connection;
 #[cfg(target_os = "linux")]
+use x11rb::protocol::Event;
+#[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
     AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConfigureWindowAux,
     ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply, ImageFormat, InputFocus,
-    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, WindowClass,
+    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, PropMode, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xtest::ConnectionExt as _;
+#[cfg(target_os = "linux")]
+use x11rb::wrapper::ConnectionExt as _;
 
 /// Uses fonts, compiled JavaScript, time zones, cookies, storage, an image from another site and
 /// messages, then reports to the server it came from.
@@ -6161,6 +6166,74 @@ fn keys_reach_the_page_that_is_shown() {
     let has = |text| titles.iter().any(|title| title.contains(text));
     assert!(has("the page got (12"), "{titles:?}");
     assert!(has("the frame got ()"), "{titles:?}");
+}
+
+/// The window's thread waits for whoever has copied something, each time that it's pasted into the
+/// bar. The page must not see that.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_cannot_tell_that_the_window_is_busy() {
+    const PAGE: &str = r#"<script>SAY
+        onload = async () => {
+            say("end");
+            const pauses = [];
+            let last = performance.now();
+            onblur = () => pauses.length = 0;
+            document.title = "start";
+            while (pauses.length < 300) {
+                await new Promise(requestAnimationFrame);
+                const now = performance.now();
+                pauses.push(now - last);
+                last = now;
+            }
+            const long = pauses.filter(pause => pause > 25).length;
+            document.title = long < 10 ? "end: even" : `end: ${long} long pauses`;
+        };</script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let (_, title) = say_and_look("busy-window", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("start"));
+        let (display, root) = browser.1.connect();
+        let window = display.generate_id().unwrap();
+        let options = CreateWindowAux::new();
+        let class = WindowClass::INPUT_ONLY;
+        let created = display.create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &options);
+        created.unwrap().check().unwrap();
+        let clipboard = atom(&display, b"CLIPBOARD").unwrap();
+        let owner = display.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME);
+        owner.unwrap().check().unwrap();
+        std::thread::spawn(move || {
+            while let Ok(event) = display.wait_for_event() {
+                let Event::SelectionRequest(asked) = event else {
+                    continue;
+                };
+                std::thread::sleep(Duration::from_millis(80));
+                let (to, property, kind) = (asked.requestor, asked.property, asked.target);
+                let text = display.change_property8(PropMode::REPLACE, to, property, kind, b"a");
+                text.unwrap().check().unwrap();
+                let answer = SelectionNotifyEvent {
+                    response_type: SELECTION_NOTIFY_EVENT,
+                    sequence: 0,
+                    time: asked.time,
+                    requestor: to,
+                    selection: asked.selection,
+                    target: kind,
+                    property,
+                };
+                let sent = display.send_event(false, to, EventMask::NO_EVENT, answer);
+                sent.unwrap().check().unwrap();
+            }
+        });
+        write(browser, CONTROL, "l");
+        for _ in 0..20 {
+            write(browser, CONTROL, "v");
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        titles.wait_for(|title| title.contains("end")).pop()
+    });
+    let title = title.expect("no page");
+    assert!(title.contains("even"), "{title}");
 }
 
 /// Presses the keys with these numbers, one after the other.

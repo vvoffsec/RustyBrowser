@@ -59,7 +59,7 @@ use wr_malloc_size_of::MallocSizeOfOps;
 
 use crate::Paint;
 use crate::paint::{RepaintReason, WebRenderDebugOption};
-use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
+use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver, Ticks};
 use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
@@ -193,14 +193,15 @@ impl Painter {
 
         let embedder_to_constellation_sender = paint.embedder_to_constellation_sender.clone();
         let timer_refresh_driver = LazyCell::default();
+        let ticks = Ticks::new(embedder_to_constellation_sender.clone());
         let refresh_driver = Rc::new(BaseRefreshDriver::new(
             paint.event_loop_waker.clone_box(),
             rendering_context.refresh_driver(),
             &timer_refresh_driver,
+            ticks.clone(),
         ));
-        let animation_refresh_driver_observer = Rc::new(AnimationRefreshDriverObserver::new(
-            embedder_to_constellation_sender.clone(),
-        ));
+        let animation_refresh_driver_observer =
+            Rc::new(AnimationRefreshDriverObserver::new(ticks));
 
         rendering_context.prepare_for_rendering();
         let clear_color = servo_config::pref!(shell_background_color_rgba);
@@ -400,16 +401,14 @@ impl Painter {
             .any(WebViewRenderer::animation_callbacks_running)
     }
 
-    pub(crate) fn animating_webviews(&self) -> Vec<WebViewId> {
-        self.webview_renderers
-            .values()
-            .filter_map(|webview_renderer| {
-                if webview_renderer.animating() {
-                    Some(webview_renderer.id)
-                } else {
-                    None
-                }
-            })
+    pub(crate) fn is_animating(&self) -> bool {
+        self.webview_renderers.values().any(WebViewRenderer::animating)
+    }
+
+    pub(crate) fn visible_webviews(&self) -> Vec<WebViewId> {
+        (self.webview_renderers.values())
+            .filter(|webview_renderer| !webview_renderer.hidden())
+            .map(|webview_renderer| webview_renderer.id)
             .collect()
     }
 
