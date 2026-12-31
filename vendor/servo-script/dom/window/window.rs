@@ -207,6 +207,7 @@ use crate::event_loop::timers::{IsInterval, OneshotTimers, TimerCallback};
 use crate::event_loop::webdriver_handlers::find_node_by_unique_id_in_document;
 use crate::fetch::fetch;
 use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
+use crate::layout_dom::IMAGES_WITH_CORS;
 use crate::messaging::{MainThreadScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::navigation::{inherits_policy, may_navigate};
 use crate::printing::{is_printing as is_printing_page, set_printing};
@@ -4253,6 +4254,7 @@ impl Window {
     ) {
         let pipeline_id = self.pipeline_id();
         let image_cache = self.image_cache();
+        let images_with_cors = IMAGES_WITH_CORS.take();
         for image in pending_images {
             let id = image.id;
             let node = unsafe { from_untrusted_node_address(image.node) };
@@ -4262,6 +4264,7 @@ impl Window {
                     url.clone(),
                     &node,
                     id,
+                    images_with_cors.contains(&id),
                     image.is_internal_request,
                     image_cache.clone(),
                 );

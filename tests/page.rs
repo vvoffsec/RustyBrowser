@@ -6647,6 +6647,225 @@ fn inline_drawings_fit_their_boxes_and_follow_changes() {
     );
 }
 
+/// The left half of the picture is black, and the rest is transparent.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn masks_hide_parts_of_a_box() {
+    const WHITE: [u8; 3] = [255; 3];
+    let page = r#"<style>
+        * { margin: 0 }
+        body { overflow: hidden }
+        #row > * { position: absolute; top: 0; width: 50px; height: 50px; box-sizing: border-box }
+        i, #before::before { display: block; width: 50px; height: 50px; background: lime }
+        #before::before { content: ""; mask: url(/half) no-repeat }
+        </style><body><div id="row">
+        <i style="mask: url(/half) no-repeat"></i>
+        <i style="-webkit-mask: url(/half) center / 100% 100%"></i>
+        <i style="mask: url(/half) no-repeat content-box; padding-left: 25px"></i>
+        <div style="transform-style: preserve-3d"><div>
+            <i style="mask: url(/half) no-repeat"></i></div></div>
+        <i id="drawn"></i>
+        <i style="mask-image: linear-gradient(black, transparent)"></i>
+        <i style="mask: url(FAR/allowed) no-repeat"></i>
+        <i style="background: url(FAR/half)"></i>
+        <i id="far"></i>
+        <i style="mask: url(/half) 0 0 / 16px 50px"></i>
+        <i style="mask: url(/light) no-repeat; mask-mode: luminance"></i>
+        <i style="mask: url(/half) no-repeat; font: 9px serif">text</i>
+        <b id="before"></b>
+        <i id="changes" style="mask: url(/half) no-repeat; background: red"></i>
+        <i style="mask: url(/long) 0 0 / cover; height: 1000px"></i>
+        <i style="background: url(/long) 0 0 / cover black; height: 1000px"></i>
+        <i style="mask: url(/half) no-repeat; width: 1100px"></i>
+        </div><script>SAY
+        [...row.children].forEach((box, i) => {
+            box.style.left = i % 9 * 60 + "px";
+            box.style.top = i > 8 ? "60px" : "0";
+        });
+        onload = () => {
+            // The picture is there already, but only as a background.
+            far.style.mask = "url(FAR/half) no-repeat";
+            changes.style.background = "lime";
+            const canvas = document.createElement("canvas");
+            canvas.width = canvas.height = 50;
+            canvas.getContext("2d").fillRect(0, 0, 25, 50);
+            drawn.style.maskImage = `url(${canvas.toDataURL()})`;
+            say(CSS.supports("mask-image", "url(a)"));
+            say("end");
+        };</script>"#;
+    let half = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+        <path d="M0 0h25v50H0z"/></svg>"#;
+    let light = r#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50">
+        <path d="M0 0h50v50H0z"/><path d="M0 0h25v50H0z" fill="white"/></svg>"#;
+    // At a height of 1000 pixels, its width is larger than an i32.
+    let long = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10000000" height="1">
+        <path d="M0 0h10000000v1H0z"/></svg>"#;
+    let svg = "Content-Type: image/svg+xml";
+    let allowed = "Content-Type: image/svg+xml\r\nAccess-Control-Allow-Origin: *";
+    let pages = vec![
+        ("/", "Content-Type: text/html", page),
+        ("/half", svg, half),
+        ("/light", svg, light),
+        ("/long", svg, long),
+        ("/allowed", allowed, half),
+    ];
+    let expected = [
+        [LIME, WHITE],
+        [LIME, WHITE],
+        [WHITE, LIME],
+        [LIME, WHITE],
+        [LIME, WHITE],
+        [LIME, LIME],
+        [LIME, WHITE],
+        [[0; 3], WHITE],
+        [WHITE, WHITE],
+        [WHITE, LIME],
+        [LIME, WHITE],
+        [LIME, LIME],
+        [LIME, WHITE],
+        [LIME, WHITE],
+        [LIME, LIME],
+        [[0; 3], [0; 3]],
+        [LIME, LIME],
+    ];
+    let places: Vec<_> = (0..expected.len())
+        .flat_map(|i| [12, 37].map(|x| (i % 9 * 60 + x, i / 9 * 60 + 25)))
+        .collect();
+    let (said, colors) = say_and_look("masks", pages.leak(), |browser| {
+        colors_at(browser, &places, expected.as_flattened())
+    });
+    assert_eq!(said, ["true"]);
+    assert_eq!(colors, expected.as_flattened());
+}
+
+/// Returns the colors at these places of the page, once they are as expected or after a while.
+#[cfg(target_os = "linux")]
+fn colors_at(browser: &Browser, places: &[(usize, usize)], expected: &[[u8; 3]]) -> Vec<[u8; 3]> {
+    let (display, root) = browser.1.connect();
+    let window = window_of(&display, root, browser.0.id()).unwrap();
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let area = display.get_image(ImageFormat::Z_PIXMAP, window, 0, BAR, 540, 120, !0);
+        let area = area.unwrap().reply().unwrap().data;
+        let color = |&(x, y): &(usize, usize)| area[(y * 540 + x) * 4..][..3].try_into().unwrap();
+        let colors: Vec<[u8; 3]> = places.iter().map(color).collect();
+        if colors == expected || Instant::now() > end {
+            return colors;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Each color needs a picture of 4 MB, and a page process may have four of them.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn masks_of_earlier_colors_go() {
+    let megabytes = [1, 200].map(|changes| {
+        let page = r#"<style>
+            body { margin: 0; overflow: hidden }
+            #box { width: 1000px; height: 1000px; background: red; mask: url(/hole) }
+            </style><div id="box"></div><script>SAY
+            onload = async () => {
+                await wait(1000);
+                for (let i = CHANGES; i--;) {
+                    box.style.background = `rgb(0, ${255 - i}, 0)`;
+                    await wait(50);
+                }
+                await wait(1000);
+                say("end");
+            };</script>"#;
+        let page = page.replace("CHANGES", &changes.to_string()).leak();
+        let hole = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+            <path d="M0 0h1000v1000H0zM100 0v1000h100V0z" fill-rule="evenodd"/></svg>"#;
+        let pages = vec![
+            ("/", "Content-Type: text/html", &*page),
+            ("/hole", "Content-Type: image/svg+xml", hole),
+        ];
+        let expected = [LIME, [255; 3]];
+        let name = format!("colors-{changes}");
+        let (_, megabytes) = say_and_look(&name, pages.leak(), |browser| {
+            let colors = colors_at(browser, &[(50, 50), (150, 50)], &expected);
+            assert_eq!(colors, expected, "after {changes} changes");
+            let status = std::fs::read_to_string(format!("/proc/{}/status", browser.0.id()));
+            let status = status.unwrap();
+            let memory = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+            let kilobytes = memory.unwrap().trim().trim_end_matches(" kB");
+            kilobytes.parse::<usize>().unwrap() / 1024
+        });
+        megabytes
+    });
+    // The pictures of all colors would be 800 MB.
+    assert!(megabytes[1] < megabytes[0] + 200, "{megabytes:?} MB");
+}
+
+/// The pictures of three boxes are 12 MB, so there's no room for those of another theme or page
+/// as long as these are there.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn masks_come_back_after_a_change_of_all_colors() {
+    let page = r#"<style>
+        body { margin: 0; overflow: hidden }
+        div { position: absolute; top: 0; width: 180px; height: 120px; overflow: hidden }
+        i { display: block; width: 1000px; height: 1000px; mask: url(/hole) }
+        </style><body>
+        <div><i style="background: rgb(COLOR)"></i></div>
+        <div style="left: 180px"><i style="background: rgb(COLOR)"></i></div>
+        <div style="left: 360px"><i style="background: rgb(COLOR)"></i></div>
+        <script>SAY</script>"#;
+    let [mut first, mut second] = [page.to_owned(), page.to_owned()];
+    for i in 0..3 {
+        first = first.replacen("COLOR", &format!("{}, 0, 0", 255 - i), 1);
+        second = second.replacen("COLOR", &format!("0, {}, 0", 155 - i), 1);
+    }
+    first += r#"<script>
+        let shown = 0;
+        onpageshow = async () => {
+            await wait(1000);
+            if (shown++) {
+                return say("end");
+            }
+            document.querySelectorAll("i").forEach((box, i) => {
+                box.style.background = `rgb(0, ${255 - i}, 0)`;
+            });
+            await wait(1000);
+            if (PAGES === 1) {
+                say("end");
+            } else {
+                location = "/second";
+            }
+        };</script>"#;
+    second += r#"<script>
+        onload = async () => {
+            await wait(1000);
+            if (PAGES === 2) {
+                say("end");
+            } else {
+                history.back();
+            }
+        };</script>"#;
+    let hole = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+        <path d="M0 0h1000v1000H0zM100 0v1000h100V0z" fill-rule="evenodd"/></svg>"#;
+    let places: Vec<_> = [50, 150, 230, 330, 410, 510].map(|x| (x, 50)).into();
+    // The first page with its other colors, the second page, and the first page once more.
+    for (pages, green) in [(1, 255), (2, 155), (3, 255)] {
+        let [first, second] =
+            [&first, &second].map(|page| &*page.replace("PAGES", &pages.to_string()).leak());
+        let expected: Vec<_> = (0..3).flat_map(|i| [[0, green - i, 0], [255; 3]]).collect();
+        let served = vec![
+            ("/", "Content-Type: text/html", first),
+            ("/second", "Content-Type: text/html", second),
+            ("/hole", "Content-Type: image/svg+xml", hole),
+        ];
+        let (_, colors) = say_and_look(&format!("theme-{pages}"), served.leak(), |browser| {
+            colors_at(browser, &places, &expected)
+        });
+        assert_eq!(colors, expected, "after {pages} pages");
+    }
+}
+
 /// Each of these boxes needs large textures of its own, and all sites share the memory for them.
 /// So many aren't drawn, but a normal number is, also afterwards.
 #[test]

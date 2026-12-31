@@ -359,6 +359,7 @@ impl ReplacedContents {
         let (image, width, height) = match context.image_resolver.get_or_request_image_or_meta(
             node.opaque(),
             image_url.clone().into(),
+            None,
             LayoutImageDestination::BoxTreeConstruction,
             InternalRequest::No,
         ) {

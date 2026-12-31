@@ -17,9 +17,10 @@ use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
     RasterizationResult,
 };
-use net_traits::request::InternalRequest;
+use net_traits::request::{CorsSettings, InternalRequest};
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
+use script::layout_dom::IMAGES_WITH_CORS;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::context::SharedStyleContext;
@@ -30,6 +31,8 @@ use style_traits::DevicePixel;
 use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
+
+use crate::display_list::MaskTiles;
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -158,6 +161,9 @@ pub(crate) struct ImageResolver {
     /// them, the image cache doesn't drop them.
     pub shown_vector_images: Mutex<Vec<Arc<Vec<u8>>>>,
 
+    /// The pictures of masks. They stay from one display list to the next.
+    pub mask_tiles: Arc<Mutex<MaskTiles>>,
+
     /// The current animation timeline value used to properly initialize animating images.
     pub animation_timeline_value: f64,
 }
@@ -181,13 +187,14 @@ impl ImageResolver {
         &self,
         node: OpaqueNode,
         url: ServoUrl,
+        cors_setting: Option<CorsSettings>,
         destination: LayoutImageDestination,
         is_internal_request: InternalRequest,
     ) -> LayoutImageCacheResult {
         // Check for available image or start tracking.
         let cache_result =
             self.image_cache
-                .get_cached_image_status(url.clone(), &self.origin, None);
+                .get_cached_image_status(url.clone(), &self.origin, cors_setting);
 
         match cache_result {
             ImageCacheResult::Available(img_or_meta) => {
@@ -209,6 +216,9 @@ impl ImageResolver {
             },
             // Not yet requested - request image or metadata from the cache
             ImageCacheResult::ReadyForRequest(id) => {
+                if cors_setting.is_some() {
+                    IMAGES_WITH_CORS.with_borrow_mut(|images| images.push(id));
+                }
                 let image = PendingImage {
                     state: PendingImageState::Unrequested(url),
                     node: node.into(),
@@ -246,8 +256,13 @@ impl ImageResolver {
             return entry.image.clone();
         }
 
-        let result =
-            self.get_or_request_image_or_meta(node, url.clone(), destination, is_internal_request);
+        let result = self.get_or_request_image_or_meta(
+            node,
+            url.clone(),
+            None,
+            destination,
+            is_internal_request,
+        );
         match result {
             LayoutImageCacheResult::DataAvailable(img_or_meta) => match img_or_meta {
                 ImageOrMetadataAvailable::ImageAvailable { image, .. } => {

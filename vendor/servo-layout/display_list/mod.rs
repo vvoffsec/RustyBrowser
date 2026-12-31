@@ -78,6 +78,7 @@ mod clip;
 mod conversions;
 mod gradient;
 mod hit_test;
+mod mask;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
@@ -85,6 +86,7 @@ mod stacking_context;
 
 pub(crate) use caret::Caret;
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
+pub(crate) use mask::MaskTiles;
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
@@ -1983,6 +1985,10 @@ impl<'a> BuilderForBoxFragment<'a> {
             }
         }
 
+        if self.build_masked_background(builder, state) {
+            return;
+        }
+
         let painter = BackgroundPainter {
             style: self.fragment.style(),
             painting_area_override: None,
@@ -2110,15 +2116,16 @@ impl<'a> BuilderForBoxFragment<'a> {
                         background::layout_layer(self, painter, builder, state, index, intrinsic);
 
                     let scale = builder.device_pixel_ratio.get();
-                    let default_size: DeviceIntSize =
-                        Size2D::new(size.width * scale, size.height * scale).to_i32();
-                    let preferred_size = layer.as_ref().map(|layer| {
-                        Size2D::new(
-                            layer.tile_size.width * scale,
-                            layer.tile_size.height * scale,
-                        )
-                        .to_i32()
-                    });
+                    // Vector images are drawn in their natural size if the size is zero.
+                    let device_size = |width: f32, height: f32| -> DeviceIntSize {
+                        Size2D::new(width * scale, height * scale)
+                            .try_cast()
+                            .unwrap_or_default()
+                    };
+                    let default_size = device_size(size.width, size.height);
+                    let preferred_size = layer
+                        .as_ref()
+                        .map(|layer| device_size(layer.tile_size.width, layer.tile_size.height));
 
                     let Some(image_key) = builder.image_resolver.show_cached_image(
                         &image,
@@ -2369,7 +2376,9 @@ impl<'a> BuilderForBoxFragment<'a> {
             Err(_) => return false,
             Ok(ResolvedImage::Image { image, size, .. }) => {
                 let scale = builder.device_pixel_ratio.get();
-                let raster_size = Size2D::new(size.width * scale, size.height * scale).to_i32();
+                let raster_size = Size2D::new(size.width * scale, size.height * scale)
+                    .try_cast()
+                    .unwrap_or_default();
                 let Some(key) =
                     builder
                         .image_resolver

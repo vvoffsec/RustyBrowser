@@ -27,16 +27,24 @@ mod servo_dangerous_style_shadow_root;
 mod servo_layout_element;
 mod servo_layout_node;
 
+use std::cell::RefCell;
 use std::marker::PhantomData;
 
 pub use iterators::*;
 use layout_api::LayoutDomTypeBundle;
+use net_traits::image_cache::PendingImageId;
 pub use servo_dangerous_style_document::*;
 pub use servo_dangerous_style_element::*;
 pub use servo_dangerous_style_node::*;
 pub use servo_dangerous_style_shadow_root::*;
 pub use servo_layout_element::*;
 pub use servo_layout_node::*;
+
+thread_local! {
+    /// The images of this layout that need the permission of their sites. `PendingImage` can't
+    /// say so, and layout builds display lists on the thread of its script.
+    pub static IMAGES_WITH_CORS: RefCell<Vec<PendingImageId>> = const { RefCell::new(Vec::new()) };
+}
 
 pub struct ServoLayoutDomTypeBundle<'dom> {
     phantom: PhantomData<&'dom ()>,

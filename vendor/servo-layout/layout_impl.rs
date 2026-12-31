@@ -96,7 +96,8 @@ use webrender_api::{ExternalScrollId, SpatialId};
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{ImageResolver, LayoutContext, ResolvedImageEntry};
 use crate::display_list::{
-    Caret, DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree, TopLayerContents,
+    Caret, DisplayListBuilder, HitTest, MaskTiles, PaintTimingHandler, StackingContextTree,
+    TopLayerContents,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -221,6 +222,9 @@ pub struct LayoutThread {
 
     /// The pixels of the vector images that the last display list shows.
     shown_vector_images: RefCell<Vec<Arc<Vec<u8>>>>,
+
+    /// The pictures of the masks that the last display list shows.
+    mask_tiles: Arc<Mutex<MaskTiles>>,
 
     /// The text caret in the last display list, if there was one.
     caret: RefCell<Option<Caret>>,
@@ -738,7 +742,12 @@ impl Layout for LayoutThread {
         })
     }
 
-    fn exit_now(&mut self) {}
+    /// Script also calls this for pages that stay in the history.
+    fn exit_now(&mut self) {
+        // Since the last display list, none of them was asked for.
+        self.mask_tiles.lock().drop_unused();
+        self.need_new_display_list.set(true);
+    }
 
     fn collect_reports(&self, reports: &mut Vec<Report>, ops: &mut MallocSizeOfOps) {
         // TODO: Measure more than just display list, stylist, and font context.
@@ -989,6 +998,7 @@ impl LayoutThread {
             stacking_context_tree: Default::default(),
             caret: Default::default(),
             caret_may_glide: Default::default(),
+            mask_tiles: Arc::new(Mutex::new(MaskTiles::new(config.paint_api.clone()))),
             paint_api: config.paint_api,
             stylist: Stylist::new(device, QuirksMode::NoQuirks),
             resolved_images_cache: Default::default(),
@@ -1206,6 +1216,7 @@ impl LayoutThread {
             image_cache: self.image_cache.clone(),
             resolved_images_cache: self.resolved_images_cache.clone(),
             shown_vector_images: Mutex::default(),
+            mask_tiles: self.mask_tiles.clone(),
             pending_images: Mutex::default(),
             pending_rasterization_images: Mutex::default(),
             pending_svg_elements_for_serialization: Mutex::default(),
@@ -1784,6 +1795,7 @@ impl LayoutThread {
             &stacking_context_tree.paint_info,
             built_display_list,
         );
+        let has_room_for_masks = self.mask_tiles.lock().drop_unused();
 
         let (keys, instance_keys) = self
             .font_context
@@ -1794,7 +1806,7 @@ impl LayoutThread {
         self.have_ever_generated_display_list.set(true);
         // While the caret glides, the next frame needs a display list of its own.
         self.need_new_display_list
-            .set(caret.as_ref().is_some_and(|caret| caret.glides(now)));
+            .set(has_room_for_masks || caret.as_ref().is_some_and(|caret| caret.glides(now)));
         self.previously_highlighted_dom_node
             .set(reflow_request.highlighted_dom_node);
         true
@@ -1897,6 +1909,7 @@ impl LayoutThread {
 
         self.paint_api
             .send_display_list(self.webview_id, &paint_info, empty_display_list);
+        self.mask_tiles.lock().drop_unused();
         self.last_display_list_was_empty.set(true);
         self.have_ever_generated_display_list.set(true);
 

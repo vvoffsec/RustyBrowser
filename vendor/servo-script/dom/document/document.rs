@@ -1221,6 +1221,8 @@ impl Document {
                 .clear_pending_events_and_notify_embedder(cx.no_gc());
             if !self.window_detached() {
                 self.window().suspend(cx);
+                // Pages in the history leave the memory for masks to those that are shown.
+                self.window().layout_mut().exit_now();
             }
             media.suspend(&client_context_id);
             return;

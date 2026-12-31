@@ -2373,54 +2373,54 @@ affects = "layout"
 type = "Image"
 initial = "computed::Image::None"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 parse_method = "parse_with_cors_anonymous"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-image"
 vector = {}
 extra_prefixes = ["webkit"]
 animation_type = "discrete"
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [mask-position-x]
 type = "position::HorizontalPosition"
 initial = "computed::LengthPercentage::zero_percent()"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 extra_prefixes = ["webkit"]
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-position"
 vector = { animation_type = "repeatable_list" }
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [mask-position-y]
 type = "position::VerticalPosition"
 initial = "computed::LengthPercentage::zero_percent()"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 extra_prefixes = ["webkit"]
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-position"
 vector = { animation_type = "repeatable_list" }
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [mask-repeat]
 type = "BackgroundRepeat"
 initial = "computed::BackgroundRepeat::repeat()"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 extra_prefixes = ["webkit"]
 animation_type = "discrete"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-repeat"
 vector = {}
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [mask-size]
 type = "background::BackgroundSize"
 initial = "computed::BackgroundSize::auto()"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 extra_prefixes = ["webkit"]
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-size"
 vector = { animation_type = "repeatable_list" }
 affects = "paint"
+servo_restyle_damage = "repaint"
 
 [r]
 type = "NonNegativeLengthPercentage"
@@ -4112,10 +4112,10 @@ initial = "computed::MaskType::Luminance"
 
 [mask-mode]
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-mode"
 animation_type = "discrete"
 affects = "paint"
+servo_restyle_damage = "repaint"
 vector = {}
 type = "MaskMode"
 initial = "computed::MaskMode::MatchSource"
@@ -4125,10 +4125,10 @@ type = "BackgroundClip"
 initial = "computed::BackgroundClip::BorderBox"
 parse_method = "parse_for_mask"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-clip"
 animation_type = "discrete"
 affects = "paint"
+servo_restyle_damage = "repaint"
 vector = {}
 extra_prefixes = ["webkit"]
 
@@ -4136,19 +4136,19 @@ extra_prefixes = ["webkit"]
 type = "BackgroundOrigin"
 initial = "computed::BackgroundOrigin::BorderBox"
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-origin"
 animation_type = "discrete"
 affects = "paint"
+servo_restyle_damage = "repaint"
 vector = {}
 extra_prefixes = ["webkit"]
 
 [mask-composite]
 struct = "svg"
-servo_pref = "layout.css.masking.enabled"
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-composite"
 animation_type = "discrete"
 affects = "paint"
+servo_restyle_damage = "repaint"
 vector = {}
 extra_prefixes = ["webkit"]
 type = "MaskComposite"

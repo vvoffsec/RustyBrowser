@@ -11,7 +11,7 @@ use std::sync::Arc;
 use bytes::Bytes;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::image_cache::{ImageCache, PendingImageId};
-use net_traits::request::{Destination, InternalRequest, RequestBuilder, RequestId};
+use net_traits::request::{Destination, InternalRequest, RequestBuilder, RequestId, RequestMode};
 use net_traits::{FetchMetadata, FetchResponseMsg, NetworkError, ResourceFetchTiming};
 use servo_url::ServoUrl;
 
@@ -112,6 +112,7 @@ pub(crate) fn fetch_image_for_layout(
     url: ServoUrl,
     node: &Node,
     id: PendingImageId,
+    with_cors: bool,
     is_internal_request: InternalRequest,
     cache: Arc<dyn ImageCache>,
 ) {
@@ -130,6 +131,11 @@ pub(crate) fn fetch_image_for_layout(
         global.get_referrer(),
     )
     .destination(Destination::Image)
+    .mode(if with_cors {
+        RequestMode::CorsMode
+    } else {
+        RequestMode::NoCors
+    })
     .is_internal_request(is_internal_request)
     .with_global_scope(&global);
 
