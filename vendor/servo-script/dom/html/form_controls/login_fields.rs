@@ -98,12 +98,20 @@ pub(crate) fn for_new_password(inputs: &[Input]) -> NewPasswordFields {
 }
 
 /// The login that is sent with a form. If the person changes the password, it's the new one, which
-/// comes last.
+/// comes last. Without a password, it's only the user name, if the page says which field that is: the
+/// next page may ask for the password.
 pub(crate) fn to_read(inputs: &[Input]) -> LoginFields {
     let password = (for_new_password(inputs).passwords.pop())
         .or_else(|| passwords(inputs).last().map(|(place, _)| place));
+    let name_alone = || {
+        let mut names = [Hint::Username, Hint::Email].into_iter();
+        names.find_map(|hint| hinted(inputs, hint).filter(|place| inputs[*place].is_usable))
+    };
     LoginFields {
-        username: password.and_then(|password| username(inputs, password)),
+        username: match password {
+            Some(password) => username(inputs, password),
+            None => name_alone(),
+        },
         password,
     }
 }
@@ -305,8 +313,14 @@ mod tests {
                     Some(0),
                 ),
                 ("text password password:one-time-code", Some(0), Some(1)),
-                ("text:username", None, None),
                 ("text (password)", None, None),
+                ("text", None, None),
+                // The password may come on the next page.
+                ("text:username", Some(0), None),
+                ("text:email text (password)", Some(0), None),
+                ("text:email text:username", Some(1), None),
+                ("text:email (text:username)", Some(0), None),
+                ("(text:username) (password)", None, None),
             ],
         );
     }

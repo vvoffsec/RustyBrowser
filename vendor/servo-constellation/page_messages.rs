@@ -1066,7 +1066,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 )
             },
             ScriptToConstellationMessage::LoginSent(login) => {
-                ensure(logins::can_be_saved(login), "nobody has such a login")
+                ensure(logins::can_be_sent(login), "nobody has such a login")
             },
             ScriptToConstellationMessage::AskForPasskey(request, _) => {
                 ensure(request.fits(), "no website asks for such a passkey")

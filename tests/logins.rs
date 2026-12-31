@@ -23,29 +23,26 @@ use programs::{Browser, Computer, LONG, Person, has, repeat_until};
 const USERNAME: &str = "somebody";
 const SECRET: &str = "madeuponlyfortests";
 const NEW_USERNAME: &str = "newcomer";
+const USERNAME_ALONE: &str = "separate";
 
-/// Says when the person is in the field for the user name, and when it has a password.
+/// Says when the person is in one of the fields, and when the password has been written.
 const PAGE: &str = r#"<!DOCTYPE html><style>* { margin: 0 } input, button {
     position: absolute; left: 0; width: 300px; height: 90px }</style>
-<form method="post" action="/sent"><input name="username"><input name="password" type="password"
-    style="top: 100px"><button style="top: 200px">Sign in</button></form><script>
-document.querySelector("[type=password]").oninput = event => {
-    // Not once for each letter that is typed.
-    if (event.target.value.length >= SECRET) fetch("/filled");
-};
-document.querySelector("[name=username]").onfocus = () => fetch("/focused");
-</script>"#;
+<form method="post" action="/sent"><input name="username" autocomplete="username"
+    onfocus="fetch('/focused')"><input name="password" type="password" style="top: 100px"
+    onfocus="fetch('/password-focused')" oninput="LONG_ENOUGH"><button
+    style="top: 200px">Sign in</button></form>"#;
 
-const OLD_PASSWORD: &str = r#"<input name="password" type="password"
-    style="top: 100px">"#;
-/// The two fields that a page to sign up has instead.
-const NEW_PASSWORD: &str = r#"<input name="password" type="password" style="top: 100px"
-    autocomplete="new-password"><input name="repeated" type="password" style="top: 300px"
+/// Not once for each letter that is typed.
+const LONG_ENOUGH: &str = "if (this.value.length >= SECRET) fetch('/filled')";
+/// The second field that a page to sign up has.
+const REPEATED: &str = r#"<input name="repeated" type="password" style="top: 300px"
     autocomplete="new-password">"#;
 
 // Where all of that is on the screen. There is no window manager, so the window is in its corner. The
 // bar is 84 high, and the window 800 wide.
 const NAME: (i16, i16) = (100, 84 + 45);
+const PASSWORD: (i16, i16) = (100, 84 + 145);
 const SIGN_IN: (i16, i16) = (100, 84 + 245);
 /// Whichever button for logins is there, if it's the only one.
 const LOGIN_BUTTON: (i16, i16) = (714, 61);
@@ -81,20 +78,33 @@ fn answer(mut connection: TcpStream, seen: &Sender<String>) {
         name.eq_ignore_ascii_case("content-length")
             .then(|| value.parse().unwrap())
     });
-    let mut said = path.to_owned();
-    if path == "/sent" {
-        said.clear();
-        let body = reader.take(length.unwrap_or(0));
-        { body }.read_to_string(&mut said).unwrap();
-    }
+    let mut body = String::new();
+    (reader.take(length.unwrap_or(0)))
+        .read_to_string(&mut body)
+        .unwrap();
+    let said = if path == "/sent" { &body } else { path };
     if path != "/favicon.ico" {
-        let _ = seen.send(said);
+        let _ = seen.send(said.to_owned());
     }
-    let page = PAGE.replace("SECRET", &SECRET.len().to_string());
-    let page = if path == "/new" {
-        page.replace(OLD_PASSWORD, NEW_PASSWORD)
-    } else {
-        page
+    let long_enough = LONG_ENOUGH.replace("SECRET", &SECRET.len().to_string());
+    let page = PAGE.replace("LONG_ENOUGH", &long_enough);
+    let without = |name: &str| {
+        let (before, field) = page.split_once(&format!("<input name=\"{name}\"")).unwrap();
+        // The handlers have a sign like that too.
+        let (_, after) = field.split_once("\">").unwrap();
+        format!("{before}{after}")
+    };
+    let page = match path {
+        "/new" => page
+            .replace(
+                "type=\"password\"",
+                "type=\"password\" autocomplete=\"new-password\"",
+            )
+            .replace("<button", &format!("{REPEATED}<button")),
+        // The user name and the password on two pages.
+        "/name" => without("password").replace("/sent", "/password"),
+        "/password" => without("username"),
+        _ => page,
     };
     let _ = write!(
         connection,
@@ -261,11 +271,28 @@ fn logins_are_saved_made_up_and_filled_in() {
     logs.push(browser.close());
     assert!(fs::read(&vault).unwrap() == before, "it was saved");
 
+    // The password is on the page after the user name, and they are saved together.
+    let Visit { browser, person } = site.visit(&computer, "/name");
+    person.write(USERNAME_ALONE);
+    person.click(SIGN_IN);
+    site.wait_for("/password");
+    site.repeat_until("/password-focused", |_| person.click(PASSWORD));
+    person.write(SECRET);
+    site.wait_for("/filled");
+    person.click(SIGN_IN);
+    assert_eq!(site.wait_for("password="), format!("password={SECRET}"));
+    save(&person);
+    site.focus(&person);
+    let login = format!("username={USERNAME_ALONE}&password={SECRET}");
+    assert_eq!(site.sign_in_with_the_vault(&person), login);
+    logs.push(browser.close());
+
     for log in logs {
         for secret in [
             SECRET,
             USERNAME,
             NEW_USERNAME,
+            USERNAME_ALONE,
             "unwanted",
             &secret,
             password,

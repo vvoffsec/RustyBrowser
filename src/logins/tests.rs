@@ -317,6 +317,96 @@ fn a_login_can_be_saved_for_two_minutes() {
 }
 
 #[test]
+fn a_name_from_the_page_before_belongs_to_the_password() {
+    let mut stage = Stage::new();
+    let start = Instant::now();
+    let later = |seconds| start + Duration::from_secs(seconds);
+    // Returns the user name of the login that can be saved then.
+    let send = |stage: &mut Stage, username: &str, password: &str| {
+        (stage.logins).sent(tab(1), sent(username, password), later(60));
+        let unsaved = stage.logins.tabs.get_mut(&tab(1)).unwrap().unsaved.take();
+        unsaved.map(|it| it.sent.login.username.clone())
+    };
+
+    // A name alone isn't a login to save.
+    stage.logins.sent(tab(1), sent("me", ""), start);
+    assert!(!stage.logins.check());
+    assert!(!stage.logins.can_save(tab(1)));
+    // It stays for the next try, after a wrong password.
+    assert_eq!(send(&mut stage, "", "wrong").as_deref(), Some("me"));
+    assert_eq!(send(&mut stage, "", "secret").as_deref(), Some("me"));
+    // The page with the password knows better.
+    assert_eq!(
+        send(&mut stage, "other", "secret").as_deref(),
+        Some("other")
+    );
+    // Only the last name counts.
+    assert_eq!(send(&mut stage, "you", ""), None);
+    assert_eq!(send(&mut stage, "", "secret").as_deref(), Some("you"));
+
+    // Neither another host, nor one that the connection isn't safe to, nor another tab gets it.
+    for (number, origin) in [
+        (1, "https://example.org"),
+        (1, "https://blog.example.com"),
+        (1, "http://example.com"),
+        (2, "https://example.com"),
+    ] {
+        let mut elsewhere = sent("", "secret");
+        elsewhere.origins = vec![origin.into()];
+        (stage.logins).sent(tab(number), elsewhere, later(60));
+        let unsaved = stage.logins.tabs[&tab(number)].unsaved.as_ref();
+        assert_eq!(unsaved.unwrap().sent.login.username, "", "{origin}");
+    }
+    stage.logins.forget(tab(1));
+    stage.logins.forget(tab(2));
+
+    // It's forgotten after two minutes, also if nobody has wiped it yet.
+    stage.logins.sent(tab(1), sent("me", ""), start);
+    (stage.logins).sent(tab(1), sent("", "secret"), later(120));
+    let unsaved = stage.logins.tabs.get_mut(&tab(1)).unwrap().unsaved.take();
+    assert_eq!(unsaved.unwrap().sent.login.username, "");
+    send(&mut stage, "you", "");
+    assert_eq!(
+        stage.logins.end_offers(later(179)),
+        (false, Some(later(180)))
+    );
+    assert_eq!(stage.logins.end_offers(later(180)), (false, None));
+    assert_eq!(send(&mut stage, "", "secret").as_deref(), Some(""));
+}
+
+#[test]
+fn a_login_on_two_pages_can_be_saved() {
+    let mut stage = Stage::new();
+    assert!(!stage.sends("me", ""));
+    assert!(stage.sends("", "secret"));
+    stage.checks(&may_save(), &YES);
+    stage.logins.save(tab(1));
+    stage.answer(&save("me", "secret"), &saved(), None);
+}
+
+#[test]
+fn a_login_that_was_filled_in_on_two_pages_is_not_offered() {
+    let mut stage = Stage::new();
+    assert!(stage.fill("me", "secret").is_some());
+    assert!(!stage.sends("me", ""));
+    assert!(!stage.sends("", "secret"));
+    // The person has written the name in another way.
+    assert!(!stage.sends("ME", ""));
+    assert!(!stage.sends("", "secret"));
+    assert!(!stage.logins.can_save(tab(1)));
+}
+
+#[test]
+fn a_made_up_password_gets_the_name_from_the_page_before() {
+    let mut stage = Stage::new();
+    assert!(!stage.sends("me", ""));
+    stage.make_up(&login("", "made up"), Some(&here()));
+    assert!(stage.sends("", "made up"));
+    stage.checks(&name("me"), &saved());
+    assert!(!stage.logins.can_save(tab(1)));
+}
+
+#[test]
 fn the_person_hears_why_there_is_no_login() {
     let mut stage = Stage::new();
     for (reason, words) in [
@@ -430,6 +520,7 @@ fn a_password_that_was_made_up_gets_its_user_name() {
     stage.checks(&name("me"), &saved());
     assert!(!stage.logins.can_save(tab(1)));
     assert!(!stage.sends("me", "made up"));
+    assert!(!stage.sends("", "made up"));
 
     // Another one that the vault knows already is no reason for that.
     stage.fill("", "made up");

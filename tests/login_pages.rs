@@ -197,6 +197,8 @@ impl Browser {
         Url::parse_with_params(&self.origin(host), query).unwrap()
     }
 
+    /// Drop the tab before the next one is opened: they are drawn at the same place, and the mouse is
+    /// in only one of them.
     fn open(&self, content: &str) -> Tab<'_> {
         let page = WebViewBuilder::new(&self.servo, self.context.clone())
             .delegate(Rc::new(Delegate))
@@ -415,8 +417,28 @@ fn a_page_can_ask_for_the_name_alone(browser: &Browser) {
     assert!(tab.fill(&field, "me", "secret"));
     tab.expect("log", "input user me true,change user me true");
     tab.click("go");
-    // There's no login to save yet.
+    // The next page may ask for the password.
+    tab.assert_sent("me", "");
     tab.assert_gone();
+    drop(tab);
+
+    // Nothing is sent without a name, and nobody knows whether this is one.
+    let tab = browser.open(
+        "<form action=/sent><input name=user autocomplete=username><input name=q value=words><button name=go>Go</button></form>",
+    );
+    tab.click("user");
+    tab.field();
+    tab.click("go");
+    tab.assert_gone();
+    drop(tab);
+
+    let tab = browser.open("<input name=user autocomplete=username value=me><input name=code>");
+    tab.click("code");
+    tab.press_enter();
+    tab.click("user");
+    tab.field();
+    tab.press_enter();
+    tab.assert_sent("me", "");
 }
 
 fn fields_need_no_form(browser: &Browser) {
@@ -463,6 +485,8 @@ fn a_sign_up_form_takes_a_new_password(browser: &Browser) {
     tab.click("go");
     tab.assert_sent("me", "second");
     tab.assert_gone();
+
+    drop(tab);
 
     // Nobody can write in these.
     let tab = browser.open(

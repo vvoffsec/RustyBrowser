@@ -357,6 +357,7 @@ fn export(album: &mut Album) {
     stage.reply(Reply::TransferStored {
         report: Report {
             items: 10,
+            never_save: 2,
             two_versions: 1,
             unreadable_addresses: 0,
         },

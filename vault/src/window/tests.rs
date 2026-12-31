@@ -4029,6 +4029,36 @@ fn a_double_click_takes_one_step() {
     assert!(stage.shows("Another file"));
 }
 
+#[test]
+fn says_that_a_never_came_along() {
+    for (never_save, text) in [
+        (0, None),
+        (1, Some("“never” for 1 website,")),
+        (3, Some("“never” for 3 websites,")),
+    ] {
+        let mut stage = Stage::opened(overview(Some(Vec::new())));
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.activate("Read a file…");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.input(Input::Dropped("/somewhere/a.rbmove".into()));
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.write(crate::recovery::TransferCode::generate().words().reveal());
+        stage.hit(Key::Enter);
+        let report = crate::transfer::Report {
+            items: 2,
+            never_save,
+            two_versions: 0,
+            unreadable_addresses: 0,
+        };
+        let file = Default::default();
+        stage.reply(Reply::TransferStored { report, file });
+        assert!(stage.shows("Everything has arrived"));
+        assert_eq!(stage.shows("“never”"), text.is_some());
+        assert!(text.is_none_or(|text| stage.shows(text)));
+    }
+}
+
 /// Whether `other` works right after `name`, which has changed the page.
 fn takes_the_next_click(stage: &mut Stage, name: &str, other: &str) -> bool {
     stage.activate(name);

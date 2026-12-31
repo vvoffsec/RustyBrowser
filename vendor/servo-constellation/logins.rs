@@ -32,7 +32,8 @@ pub struct Field {
     pub places: LoginPlaces,
 }
 
-/// A login that the person has sent to a website.
+/// A login that the person has sent to a website, or only its user name if the page didn't ask for
+/// the password.
 pub struct Sent {
     /// As in [`Field`].
     pub origins: Vec<String>,
@@ -94,8 +95,10 @@ pub fn fill(tab: WebViewId, field: &Field, login: LoginToFill) -> bool {
         .is_ok()
 }
 
-pub(crate) fn can_be_saved(login: &Login) -> bool {
-    !login.password.is_empty() && login.password.len() <= LONGEST && login.username.len() <= LONGEST
+pub(crate) fn can_be_sent(login: &Login) -> bool {
+    let Login { username, password } = login;
+    let is_empty = username.is_empty() && password.is_empty();
+    !is_empty && username.len() <= LONGEST && password.len() <= LONGEST
 }
 
 pub(crate) fn show(tab: WebViewId, field: Field, fill: GenericCallback<LoginToFill>) {

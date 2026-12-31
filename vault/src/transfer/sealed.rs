@@ -75,6 +75,8 @@ pub fn read_sealed(
 pub struct Report {
     /// Logins and passkeys.
     pub items: usize,
+    /// Websites where the person never wants to save a login.
+    pub never_save: usize,
     /// The vault has another version of these too.
     pub two_versions: usize,
     /// Addresses that were left out because nobody can say where they lead: see [`read_sealed`].
@@ -114,8 +116,10 @@ pub fn verify(sealed: &Contents, stored: &Contents) -> Result<Report> {
     if !all_there(moved, Zeroizing::new(left)) {
         return Err(Error::Damaged("not every item arrived"));
     }
+    let items = sealed.logins_and_passkeys().count();
     Ok(Report {
-        items: sealed.logins_and_passkeys().count(),
+        items,
+        never_save: sealed.items.len() - items,
         two_versions,
         unreadable_addresses: 0,
     })
@@ -323,6 +327,7 @@ mod tests {
         let sealed = some();
         let report = |two_versions| Report {
             items: 3,
+            never_save: 0,
             two_versions,
             unreadable_addresses: 0,
         };

@@ -291,6 +291,8 @@ impl<S: Surroundings> Session<S> {
                     setup::restore(&self.places, &backup, &code, &password, cost()?, may)?;
                 self.device = Some(restored.device);
                 self.stored_files.clear();
+                // The browser may have named them already, but not in this vault.
+                self.made_up.clear();
                 // Only the old vault opened them, and whoever restores one may not be who used that.
                 let _ = setup::remove_sign_ins(&self.places);
                 // If it can't be opened right now, the next unlock says why.
@@ -467,6 +469,8 @@ impl<S: Surroundings> Session<S> {
     /// proves that something is stored.
     fn store_all(&mut self, entries: &[Entry]) -> Result<Contents> {
         let vault = self.places.vault();
+        // One of them may come back with a password that the browser doesn't know.
+        self.made_up.clear();
         let open = self.opened()?;
         open.store.add_all(entries, &open.key)?;
         let stored = Store::load(&vault, &open.key)?.contents(&open.key)?;

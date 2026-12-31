@@ -408,8 +408,9 @@ fn never_comes_along_to_another_computer_and_back_from_a_backup() {
     else {
         panic!("not stored");
     };
-    // The window says how many logins and passkeys arrived.
-    assert_eq!((report.items, report.two_versions), (1, 0));
+    // The window says how many of both arrived.
+    assert_eq!((report.items, report.never_save), (1, 1));
+    assert_eq!(report.two_versions, 0);
     assert_eq!(other.never_save(), ["evil.net"]);
 
     let backup = setup.backups().remove(0).path;
@@ -417,6 +418,26 @@ fn never_comes_along_to_another_computer_and_back_from_a_backup() {
     let reply = setup.session.obey(command);
     assert!(matches!(reply, Reply::Restored { .. }));
     assert_eq!(setup.never_save(), ["evil.net"]);
+}
+
+#[test]
+fn only_the_browser_of_this_vault_can_name_a_login() {
+    let mut setup = setup();
+    let password = setup.made_up(SITE);
+    let path = setup.places.folder.join("moved");
+    let Reply::TransferWritten(code) = setup.session.obey(Command::WriteTransfer(path.clone()))
+    else {
+        panic!("no file");
+    };
+    let reply = (setup.session).obey(Command::ReadTransfer { path, code });
+    assert!(matches!(reply, Reply::TransferStored { .. }));
+    assert_eq!(setup.name(SITE, "someone", &password), REFUSED);
+
+    let password = setup.made_up(SITE);
+    let backup = setup.backups().remove(0).path;
+    let reply = setup.session.obey(setup.restore(backup, false));
+    assert!(matches!(reply, Reply::Restored { .. }));
+    assert_eq!(setup.name(SITE, "someone", &password), REFUSED);
 }
 
 /// Nobody has to look through older backups for it.

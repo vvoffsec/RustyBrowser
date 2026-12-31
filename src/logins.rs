@@ -91,6 +91,14 @@ struct Unsaved {
     next: Next,
 }
 
+/// A user name that was sent alone.
+struct Name {
+    /// Without a password.
+    sent: Sent,
+    /// It's forgotten then.
+    end: Instant,
+}
+
 /// What happens next with a login that was sent.
 #[derive(Clone, Copy, PartialEq)]
 enum Next {
@@ -105,6 +113,8 @@ enum Next {
 #[derive(Default)]
 struct Tab {
     unsaved: Option<Unsaved>,
+    /// The person has sent it without a password, which the next page may ask for.
+    name: Option<Name>,
     /// Numbers for the login that was filled in last, without its user name and with it. They are enough
     /// to know that login again, but don't say what it is. Many websites ask for the user name on a
     /// page of its own, and then only the password is sent.
@@ -288,6 +298,8 @@ impl<Field> Logins<Field> {
             let next = match (unsaved.next, answer) {
                 (Next::Name, Some(Answer::Saved { .. })) => {
                     tab.filled[1] = number;
+                    // From now on, it's like any other login from the vault.
+                    tab.is_made_up = false;
                     None
                 }
                 (Next::Name, _) => Some(Next::Check),
@@ -373,23 +385,38 @@ impl<Field> Logins<Field> {
 
     /// The person has sent this login. It takes the place of the last one, and isn't offered if the
     /// vault has just filled it in. A password that was made up can still get its user name.
-    fn sent(&mut self, tab: WebViewId, sent: Sent, now: Instant) {
+    fn sent(&mut self, id: WebViewId, mut sent: Sent, now: Instant) {
+        let website = self.website(&sent.origins);
+        let end = now + OFFER;
+        let is_there = self.vault.is_there();
+        let tab = self.tabs.entry(id).or_default();
+        if sent.login.password.is_empty() {
+            tab.name = is_there.then_some(Name { sent, end });
+            return;
+        }
+        let has_no_name = sent.login.username.is_empty();
+        // Another page of the website may be less careful with what it sends, above all without https.
+        let belongs = |name: &&Name| name.sent.origins == sent.origins && now < name.end;
+        if has_no_name && let Some(name) = tab.name.as_ref().filter(belongs) {
+            sent.login.username.clone_from(&name.sent.login.username);
+        }
+
         let Login { username, password } = &sent.login;
         let [without_name, number] =
             ["", username].map(|username| self.number(&sent.origins, username, password));
-        let website = self.website(&sent.origins);
-        let tab = self.tabs.entry(tab).or_default();
-        let is_new = !tab.filled.contains(&number);
-        let next = if tab.is_made_up && tab.filled[0] == without_name {
-            Next::Name
+        let tab = self.tabs.entry(id).or_default();
+        let fits = tab.filled[0] == without_name;
+        let (is_new, next) = if fits && tab.is_made_up {
+            (number != tab.filled[1], Next::Name)
         } else {
-            Next::Check
+            let is_filled_in = fits && has_no_name || number == tab.filled[1];
+            (!is_filled_in, Next::Check)
         };
-        tab.unsaved = (is_new && self.vault.is_there()).then_some(Unsaved {
+        tab.unsaved = (is_new && is_there).then_some(Unsaved {
             sent,
             number,
             website,
-            end: now + OFFER,
+            end,
             next,
         });
     }
@@ -410,15 +437,19 @@ impl<Field> Logins<Field> {
         self.vault.is_there() && unsaved.is_some_and(can_save)
     }
 
-    /// Wipes the logins that weren't saved in time. Returns whether there were any, and when the next
-    /// one has to go.
+    /// Wipes the logins that weren't saved in time, and the names that no password came for. Returns
+    /// whether there were any logins, and when the next one has to go.
     pub fn end_offers(&mut self, now: Instant) -> (bool, Option<Instant>) {
         let mut has_ended = false;
         for tab in self.tabs.values_mut() {
             has_ended |= tab.unsaved.take_if(|it| now >= it.end).is_some();
+            tab.name.take_if(|it| now >= it.end);
         }
-        let all = self.tabs.values().filter_map(|tab| tab.unsaved.as_ref());
-        (has_ended, all.map(|it| it.end).min())
+        let ends = self.tabs.values().flat_map(|tab| {
+            let name = tab.name.as_ref().map(|it| it.end);
+            [tab.unsaved.as_ref().map(|it| it.end), name]
+        });
+        (has_ended, ends.flatten().min())
     }
 
     /// The tab was closed.

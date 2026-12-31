@@ -548,6 +548,15 @@ impl MoveIn {
                          compared one by one."
                     ),
                 );
+                if report.never_save > 0 {
+                    let count = report.never_save;
+                    let websites = if count == 1 { "website" } else { "websites" };
+                    let text = format!(
+                        "So is your “never” for {count} {websites}, where the browser won't offer \
+                         to save a login. You can take that back in the settings."
+                    );
+                    look::body(ui, &text);
+                }
                 if report.two_versions > 0 {
                     let count = report.two_versions;
                     let were = if count == 1 { "was" } else { "were" };

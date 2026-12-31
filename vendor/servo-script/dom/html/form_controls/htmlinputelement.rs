@@ -2794,8 +2794,8 @@ impl HTMLInputElement {
     }
 
     /// Tells the browser which login the person sends with these inputs, because they may want to
-    /// save it. If they pressed Enter in a field, only if that is one of the login. Returns whether
-    /// there's one.
+    /// save it. If they pressed Enter in a field, only if that is one of the login. Without a password,
+    /// it only gets the user name. Returns whether there was a password.
     pub(crate) fn send_login(
         inputs: &[DomRoot<HTMLInputElement>],
         pressed: Option<&Self>,
@@ -2804,25 +2804,29 @@ impl HTMLInputElement {
             !input.internal_value.borrow().is_empty() && !input.is_form_element_disabled()
         };
         let fields = login_fields::to_read(&Self::describe_for_login(inputs, has_value));
-        let Some(password) = fields.password.map(|place| &inputs[place]) else {
+        let [username, password] =
+            [fields.username, fields.password].map(|place| place.map(|place| &inputs[place]));
+        let Some(any) = password.or(username) else {
             return false;
         };
-        let username = fields.username.map(|place| &inputs[place]);
-        if pressed.is_some_and(|field| {
-            *field != **password && username.is_none_or(|username| **username != *field)
-        }) {
+        let is = |field: &Self, other: Option<&DomRoot<Self>>| {
+            other.is_some_and(|other| **other == *field)
+        };
+        if pressed.is_some_and(|field| !is(field, username) && !is(field, password)) {
             return false;
         }
+        let value = |field: Option<&DomRoot<Self>>| {
+            field.map_or_else(String::new, |field| field.Value().into())
+        };
         let login = Login {
-            username: username.map_or_else(String::new, |username| username.Value().into()),
-            password: password.Value().into(),
+            username: value(username),
+            password: value(password),
         };
         if login.username.len() <= LONGEST_LOGIN && login.password.len() <= LONGEST_LOGIN {
-            password
-                .owner_window()
+            any.owner_window()
                 .send_to_constellation(ScriptToConstellationMessage::LoginSent(login));
         }
-        true
+        password.is_some()
     }
 }
 
