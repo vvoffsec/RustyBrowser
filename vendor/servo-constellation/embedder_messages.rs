@@ -130,7 +130,7 @@ impl PersonInput {
         self.asked.retain(|_, process| running.contains(process));
     }
 
-    pub(crate) fn chose(&mut self, process: ScriptEventLoopId, now: Instant) {
+    fn chose(&mut self, process: ScriptEventLoopId, now: Instant) {
         self.choices.insert(process, now);
     }
 

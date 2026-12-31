@@ -610,9 +610,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             return refuse("it has closed");
         };
         let (event_loop, opener_frame) = (opener.event_loop.clone(), opener.browsing_context_id);
-        let Some(mut group) = self.browsing_context_group_for_webview_id(&opener_webview_id) else {
-            return refuse("its tab has closed");
-        };
+        // Not that of its tab, because the person may be on the way to another website there.
+        let mut group = opener.group.clone();
         if noopener {
             // The tabs know nothing of each other, so the next page gets a process of its own.
             group = Default::default();
@@ -653,6 +652,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             browsing_context_id,
             webview_id,
             (!noopener).then_some(opener_frame),
+            group.clone(),
             event_loop,
             self.paint_proxy.clone(),
             false,
@@ -1173,16 +1173,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let Some(asked) = self.pipelines.get(&asked) else {
             return true;
         };
-        let group = self.browsing_context_group_for_webview_id(&asked.webview_id);
         self.pipelines
             .values()
             .filter(|page| page.event_loop.id() == process)
             .any(|page| {
-                let is_near = page.webview_id == asked.webview_id
-                    || group.as_ref().is_some_and(|group| {
-                        self.browsing_context_group_for_webview_id(&page.webview_id)
-                            .is_some_and(|other| Rc::ptr_eq(group, &other))
-                    });
+                let is_near =
+                    page.webview_id == asked.webview_id || Rc::ptr_eq(&page.group, &asked.group);
                 (is_near && self.is_shown_or_arrives(page))
                     || (page.webview_id == asked.webview_id
                         && self.is_at_or_around(asked.id, page.id))

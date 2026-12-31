@@ -3609,6 +3609,9 @@ fn say_and_look<T>(
                     found.eq_ignore_ascii_case(name).then_some(value)
                 })
             };
+            let sent_by =
+                ["sec-fetch-site", "referer"].map(|name| header(name).unwrap_or("nobody"));
+            let sent_by = sent_by.join(" ");
             if path.contains("early") {
                 let from = header("referer").map(|page| page.splitn(4, '/').nth(3).unwrap());
                 let from = from.unwrap_or("nowhere");
@@ -3645,6 +3648,7 @@ fn say_and_look<T>(
                         const wait = time => new Promise(done => setTimeout(done, time));";
             let [headers, body] = [headers, body].map(|text| {
                 text.replace("SAY", say)
+                    .replace("SENT-BY", &sent_by)
                     .replace("OWN", &format!("http://localhost:{own}"))
                     .replace("NEAR", &format!("http://localhost:{other}"))
                     .replace("FAR", &format!("http://127.0.0.1:{other}"))
@@ -10129,7 +10133,7 @@ fn write(browser: &Browser, held: &[u8], text: &str) {
 /// The same for the window that has the keyboard.
 #[cfg(target_os = "linux")]
 fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
-    const ROWS: [(u8, &str); 9] = [
+    const ROWS: [(u8, &str); 10] = [
         (9, "\x1b1234567890-"),
         (23, "\tqwertyuiop"),
         (36, "\n"),
@@ -10138,6 +10142,7 @@ fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
         (65, " "),
         (112, "⇞"),
         (113, "←"),
+        (114, "→"),
         (117, "⇟"),
     ];
     let (display, root) = browser.1.connect();
@@ -10417,6 +10422,106 @@ fn no_other_tab_follows_the_person_to_an_address() {
         let is_right = (seen.last()).is_some_and(|seen| seen.contains("frame: true"));
         assert!(is_right, "{seen:?}");
     });
+}
+
+/// The person has gone on from a page. It can still open tabs while the next page loads, or once the
+/// person comes back to it, but those can't reach the next page.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_was_left_cannot_follow_the_person() {
+    let html = "Content-Type: text/html";
+    let first = r#"<title>FAR/OTHER first got ()</title><body style="background: red"><script>SAY
+        onclick = () => open("/watches");
+        onload = () => say("end");</script>"#;
+    let watches = r#"<script>
+        const all = new Set();
+        setInterval(() => {
+            opener.postMessage("", "*");
+            all.add(opener.length);
+            document.title = "watches " + [...all];
+        }, 100);</script>"#;
+    let other = r#"<iframe></iframe><iframe></iframe><script>
+        let shown = 0, heard = false;
+        onmessage = () => heard = true;
+        onpageshow = () => setTimeout(() => document.title = `shown ${++shown} ${heard}`, 3000);
+        </script>"#;
+    for name in ["other", "slower"] {
+        let first = first.replace("OTHER", name).leak();
+        let path = format!("/{name}").leak();
+        let pages = vec![
+            ("/", html, &*first),
+            ("/watches", html, watches),
+            (path, html, other),
+        ];
+        say_and_look("page-left", pages.leak(), |browser| {
+            let titles = Titles::new(browser);
+            let next = |end: &str| {
+                let seen = titles.wait_for(|seen| seen.contains(end));
+                let is_there = seen.last().is_some_and(|last| last.contains(end));
+                assert!(is_there, "{end} isn't in {seen:?}");
+            };
+            let address = other_address(&titles);
+            wait_for_color(browser, RED);
+            write(browser, CONTROL, "l");
+            write(browser, &[], &format!("{address}\n"));
+            if name == "other" {
+                next("shown 1 false");
+                write(browser, &[64], "←");
+                wait_for_color(browser, RED);
+            } else {
+                // The next page isn't there yet.
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            click(browser, 300, 300);
+            // It can reach the page that has opened it.
+            next("watches 0");
+            write(browser, CONTROL, "1");
+            if name == "other" {
+                write(browser, &[64], "→");
+                next("shown 2 false");
+            } else {
+                next("shown 1 false");
+            }
+            write(browser, CONTROL, "2");
+            let seen = titles.wait_for(|seen| seen.contains("watches"));
+            let (_, frames) = seen.last().unwrap().split_once("watches").unwrap();
+            assert!(!frames.contains('2'), "{seen:?}");
+        });
+    }
+}
+
+/// A server that refuses what another website sends the person to must be able to refuse it again.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn reloading_a_page_says_who_sent_the_person() {
+    for method in ["get", "post"] {
+        let first = r#"<body style="background: red"><form method="METHOD" action="FAR/other"></form>
+            <script>SAY
+            onclick = () => document.forms[0].submit();
+            onload = () => say("end");</script>"#;
+        let first = first.replace("METHOD", method).leak();
+        let html = "Content-Type: text/html";
+        let other = r#"<script>
+            sessionStorage.loads = 1 + ~~sessionStorage.loads;
+            document.title = `load ${sessionStorage.loads}: SENT-BY.`;</script>"#;
+        let pages = vec![("/", html, &*first), ("/other", html, other)];
+        say_and_look("reload", pages.leak(), |browser| {
+            let titles = Titles::new(browser);
+            wait_for_color(browser, RED);
+            click(browser, 300, 300);
+            let sent_by = |load: &str| {
+                let seen = titles.wait_for(|seen| seen.contains(load));
+                let last = seen.last().unwrap();
+                last.split_once(load).expect(last).1.to_owned()
+            };
+            let first = sent_by("load 1: ");
+            assert!(first.starts_with("cross-site http://localhost:"), "{first}");
+            type_keys(browser, &[71]);
+            assert_eq!(sent_by("load 2: "), first);
+        });
+    }
 }
 
 /// The browser remembers the field, but that must not keep the page.

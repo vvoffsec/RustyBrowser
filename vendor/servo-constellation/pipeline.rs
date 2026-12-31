@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use servo_constellation_traits::{
 use servo_url::ServoUrl;
 
 use crate::Constellation;
+use crate::constellation::BrowsingContextGroup;
 use crate::event_loop::EventLoop;
 
 /// A `Pipeline` is the constellation's view of a `Window`. Each pipeline has an event loop
@@ -37,6 +39,10 @@ pub struct Pipeline {
     pub webview_id: WebViewId,
 
     pub opener: Option<BrowsingContextId>,
+
+    /// The tabs that the page can reach are those that show a page with the same one. Its tab can
+    /// have another one by now.
+    pub(crate) group: Rc<RefCell<BrowsingContextGroup>>,
 
     /// The event loop handling this pipeline.
     pub event_loop: Rc<EventLoop>,
@@ -110,6 +116,7 @@ impl Pipeline {
         mut new_pipeline_info: NewPipelineInfo,
         event_loop: Rc<EventLoop>,
         constellation: &Constellation<STF, SWF>,
+        group: Rc<RefCell<BrowsingContextGroup>>,
         webview_hidden: bool,
     ) -> Result<Self, SendError> {
         if new_pipeline_info.load_data.is_foreign.is_none() {
@@ -150,6 +157,7 @@ impl Pipeline {
             new_pipeline_info.browsing_context_id,
             new_pipeline_info.webview_state.id,
             new_pipeline_info.opener,
+            group,
             event_loop,
             constellation.paint_proxy.clone(),
             webview_hidden,
@@ -161,11 +169,12 @@ impl Pipeline {
 
     /// Creates a new `Pipeline`, after it has been spawned in its [`EventLoop`].
     #[expect(clippy::too_many_arguments)]
-    pub fn new_already_spawned(
+    pub(crate) fn new_already_spawned(
         id: PipelineId,
         browsing_context_id: BrowsingContextId,
         webview_id: WebViewId,
         opener: Option<BrowsingContextId>,
+        group: Rc<RefCell<BrowsingContextGroup>>,
         event_loop: Rc<EventLoop>,
         paint_proxy: PaintProxy,
         webview_hidden: bool,
@@ -176,6 +185,7 @@ impl Pipeline {
             browsing_context_id,
             webview_id,
             opener,
+            group,
             event_loop,
             paint_proxy,
             url: load_data.url.clone(),

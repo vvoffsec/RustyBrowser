@@ -149,12 +149,9 @@ impl ConstellationWebView {
         self.browsing_context_group.clone()
     }
 
-    /// The pages in other tabs can't reach those in this one any more, nor the other way around.
-    pub(crate) fn leave_group(&mut self) {
-        // A tab that is alone can go on with its processes.
-        if Rc::strong_count(&self.browsing_context_group) > 1 {
-            self.browsing_context_group = Default::default();
-        }
+    /// The next pages of the tab belong to this one.
+    pub(crate) fn set_browsing_context_group(&mut self, group: Rc<RefCell<BrowsingContextGroup>>) {
+        self.browsing_context_group = group;
     }
 
     pub(crate) fn theme(&self) -> Theme {

@@ -200,7 +200,7 @@ use crate::logins;
 use crate::paint_messages::PaintRules;
 use crate::pipeline::Pipeline;
 use crate::page_loads::{
-    change_address, is_sandboxed, keep_what_fits, may_have_address, shorten_referrer,
+    change_address, is_sandboxed, keep_what_fits, may_have_address, shorten_referrer, take_out_form,
 };
 use crate::ports::{Ports, Queue, TransferState};
 use crate::questions;
@@ -1253,12 +1253,17 @@ where
         keep_what_fits(&mut load_data);
 
         debug!("Creating new pipeline ({new_pipeline_id:?}) in {browsing_context_id}");
-        let (webview_hidden, webview_state) = {
+        let (webview_hidden, webview_state, group) = {
             let Some(webview) = self.webviews.get(&webview_id) else {
                 warn!("Tried to create Pipeline for unknown WebViewId: {webview_id:?}");
                 return;
             };
-            (webview.hidden(), webview.state())
+            let parent = parent_pipeline_id.and_then(|parent| self.pipelines.get(&parent));
+            let group = parent.map_or_else(
+                || webview.browsing_context_group(),
+                |parent| parent.group.clone(),
+            );
+            (webview.hidden(), webview.state(), group)
         };
 
         let event_loop = match self.get_or_create_event_loop_for_new_pipeline(
@@ -1295,7 +1300,9 @@ where
             target_snapshot_params,
             frame_name: name,
         };
-        let pipeline = match Pipeline::spawn(new_pipeline_info, event_loop, self, webview_hidden) {
+        let pipeline =
+            Pipeline::spawn(new_pipeline_info, event_loop, self, group, webview_hidden);
+        let pipeline = match pipeline {
             Ok(pipeline) => pipeline,
             Err(error) => return self.handle_send_error(new_pipeline_id, error),
         };
@@ -1635,9 +1642,7 @@ where
                     // The person goes there, and not the page that opened this tab, or one that this
                     // tab opened.
                     self.forget_opener(webview_id);
-                    if let Some(webview) = self.webviews.get_mut(&webview_id) {
-                        webview.leave_group();
-                    }
+                    self.leave_group(webview_id);
                 }
                 load_data.headers.extend(headers);
                 let ctx_id = BrowsingContextId::from(webview_id);
@@ -4045,6 +4050,30 @@ where
         );
     }
 
+    /// The next pages of the tab and those in others can't reach each other. The ones that it has shown
+    /// until now stay in their group, also if the person comes back to them.
+    fn leave_group(&mut self, webview_id: WebViewId) {
+        if let Some(webview) = self.webviews.get_mut(&webview_id) {
+            // A website can go on in the same process.
+            let event_loops = webview.browsing_context_group().borrow().event_loops.clone();
+            let group = BrowsingContextGroup {
+                event_loops,
+                ..Default::default()
+            };
+            webview.set_browsing_context_group(Rc::new(RefCell::new(group)));
+        }
+    }
+
+    /// The tab shows this page now.
+    fn join_group_of(&mut self, page: PipelineId) {
+        if let Some(page) = self.pipelines.get(&page)
+            && page.browsing_context_id == page.webview_id
+            && let Some(webview) = self.webviews.get_mut(&page.webview_id)
+        {
+            webview.set_browsing_context_group(page.group.clone());
+        }
+    }
+
     /// Pages that come later in this tab, or again, mustn't find it either.
     fn forget_opener(&mut self, webview_id: WebViewId) {
         for page in self.pipelines.values_mut() {
@@ -4391,13 +4420,17 @@ where
         if self.pipelines.contains_key(&new_pipeline_id) {
             return error!("{new_pipeline_id}: The id for a new frame's page is taken");
         }
-        let (script_sender, parent_browsing_context_id) =
+        let (script_sender, parent_browsing_context_id, group) =
             match self
                 .pipelines
                 .get(&parent_pipeline_id)
                 .filter(|pipeline| !pipeline.is_closing)
             {
-                Some(pipeline) => (pipeline.event_loop.clone(), pipeline.browsing_context_id),
+                Some(pipeline) => (
+                    pipeline.event_loop.clone(),
+                    pipeline.browsing_context_id,
+                    pipeline.group.clone(),
+                ),
                 None => {
                     return warn!(
                         "{}: Script loaded url in closed iframe pipeline",
@@ -4436,6 +4469,7 @@ where
             browsing_context_id,
             webview_id,
             None,
+            group,
             script_sender,
             self.paint_proxy.clone(),
             webview_hidden,
@@ -5000,6 +5034,10 @@ where
                     self.is_loading_for_person(webview_id)
                 {
                     return None;
+                }
+                if starter == LoadStarter::Page {
+                    // The tab may already have left it for a load that this one replaces.
+                    self.join_group_of(pipeline_id);
                 }
                 self.drop_waiting_steps(webview_id);
                 self.return_to_shown_page(webview_id);
@@ -5765,13 +5803,7 @@ where
                 // Pages can go back too.
                 load_data.has_transient_activation = false;
 
-                // Going back must not send a form again, and what it held is gone after the first
-                // load. The server would wait for it, and the tab with it.
-                if load_data.method != Method::GET {
-                    load_data.method = Method::GET;
-                    load_data.headers = HeaderMap::new();
-                    load_data.data = None;
-                }
+                take_out_form(&mut load_data);
 
                 let (webview_id, old_pipeline_id, parent_pipeline_id, viewport_details, is_private) =
                     match self.browsing_contexts.get(&browsing_context_id) {
@@ -5799,6 +5831,8 @@ where
                         webview_id,
                         WebDriverLoadStatus::NavigationStart,
                     );
+                    // The group of the page that was closed isn't kept.
+                    self.leave_group(webview_id);
                 }
                 self.new_pipeline(
                     new_pipeline_id,
@@ -5862,6 +5896,7 @@ where
             };
 
         self.unload_document(old_pipeline_id);
+        self.join_group_of(new_pipeline_id);
         if browsing_context_id == webview_id {
             self.drop_waiting_steps(webview_id);
         }
@@ -6038,19 +6073,32 @@ where
             },
         };
 
-        // The page does this itself, and the person has chosen it.
-        if let Some(page) = self.pipelines.get(&pipeline_id) {
-            (self.person_input).chose(page.event_loop.id(), Instant::now());
+        // Not by the page itself, because then it would ask its server for itself, whoever brought
+        // the person there.
+        let Some(mut load_data) = self.refresh_load_data(pipeline_id) else {
+            return warn!("{pipeline_id}: Got reload event after closure");
+        };
+        if load_data.crash.take().is_some() {
+            load_data.js_eval_result = None;
         }
-
-        self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStart);
-        if !self.send_message_to_pipeline(
+        take_out_form(&mut load_data);
+        load_data.reload_navigation = true;
+        load_data.history_navigation = false;
+        load_data.has_transient_activation = true;
+        let target_snapshot_params = TargetSnapshotParams {
+            sandboxing_flags: load_data.creation_sandboxing_flag_set,
+            ..Default::default()
+        };
+        self.forget_choices_in(webview_id);
+        self.join_group_of(pipeline_id);
+        self.load_url(
+            webview_id,
             pipeline_id,
-            ScriptThreadMessage::Reload(pipeline_id),
-            "Got reload event after closure",
-        ) {
-            self.send_webdriver_load_status(webview_id, WebDriverLoadStatus::NavigationStop);
-        }
+            load_data,
+            NavigationHistoryBehavior::Replace,
+            target_snapshot_params,
+            LoadStarter::Embedder,
+        );
     }
 
     /// <https://html.spec.whatwg.org/multipage/#window-post-message-steps>
@@ -6530,6 +6578,7 @@ where
         if change.browsing_context_id == change.webview_id {
             self.drop_waiting_steps(change.webview_id);
         }
+        self.join_group_of(change.new_pipeline_id);
         self.leave_frames_of(change.browsing_context_id);
 
         let (old_reloader, webview_id) =

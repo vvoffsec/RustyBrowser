@@ -13,11 +13,11 @@ use content_security_policy::{
     Policy, PolicyDisposition, Request,
 };
 use headers::HeaderMapExt;
-use http::Method;
 use http::header::{
     AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION,
     CONTENT_TYPE,
 };
+use http::{HeaderMap, Method};
 use net::http_loader::determine_requests_referrer;
 use net_traits::ReferrerPolicy;
 use net_traits::policy_container::PolicyContainer;
@@ -322,6 +322,16 @@ pub(crate) fn change_address(load_data: &mut LoadData, url: ServoUrl) {
         load_data.headers.clear();
     }
     load_data.url = url;
+}
+
+/// Loading a page again must not send its form again, and what the form held is gone after the first
+/// load. The server would wait for it, and the tab with it.
+pub(crate) fn take_out_form(load_data: &mut LoadData) {
+    if load_data.method != Method::GET {
+        load_data.method = Method::GET;
+        load_data.headers = HeaderMap::new();
+        load_data.data = None;
+    }
 }
 
 /// Whether an entry of the history can give the page at `page` this address:
