@@ -6271,17 +6271,20 @@ fn keys_reach_the_page_that_is_shown() {
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
 fn a_page_cannot_tell_that_the_window_is_busy() {
-    const PAGE: &str = r#"<script>SAY
+    const PAGE: &str = r#"<canvas id="canvas"></canvas><script>SAY
         onload = async () => {
             say("end");
             const pauses = [];
             let last = performance.now();
+            const context = canvas.getContext("2d");
             onblur = () => pauses.length = 0;
             document.title = "start";
             while (pauses.length < 300) {
                 await new Promise(requestAnimationFrame);
                 const now = performance.now();
                 pauses.push(now - last);
+                // A page goes on when the browser has its new pictures.
+                context.fillRect(pauses.length % 300, 0, 1, 1);
                 last = now;
             }
             const long = pauses.filter(pause => pause > 25).length;

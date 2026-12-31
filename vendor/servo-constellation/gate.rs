@@ -1771,7 +1771,9 @@ mod tests {
         let claims = Claims::default();
         claims.add_namespace(OWN_NAMESPACE, TEST_SCRIPT_EVENT_LOOP_ID);
         let (pages, _) = paint_messages::tests::rules();
-        let _paint = pages.start(TEST_SCRIPT_EVENT_LOOP_ID, &site).unwrap();
+        let _paint = pages
+            .start(TEST_SCRIPT_EVENT_LOOP_ID, &site, |_| ())
+            .unwrap();
         pages.page_opened(
             TEST_PIPELINE_ID,
             TEST_SCRIPT_EVENT_LOOP_ID,
@@ -2926,7 +2928,7 @@ mod tests {
         // A frame in a page of another site, in the same tab.
         let other_process = ScriptEventLoopId::new();
         let site = Site::for_origin(&origin(OTHER));
-        let _paint = between.pages.start(other_process, &site).unwrap();
+        let _paint = between.pages.start(other_process, &site, |_| ()).unwrap();
         let page = |number| PipelineId {
             namespace_id: PipelineNamespaceId(1),
             index: Index::new(number).unwrap(),

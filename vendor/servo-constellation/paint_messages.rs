@@ -56,13 +56,16 @@ pub(crate) const MOST_FONT_VARIATIONS: usize = 100;
 /// For the images and the web fonts of a process together.
 const MOST_BYTES: u64 = 4 << 30;
 
-/// After this many messages, the window is asked to say when it has handled them.
+/// After this many messages, or a part of [`MOST_UNHANDLED_BYTES`], the window is asked to say when
+/// it has handled them.
 const MESSAGES_PER_BATCH: usize = 256;
 /// A process waits once this many batches, or this many bytes of display lists, are unhandled, so
 /// that it can't send them faster than the browser handles them. A page that has to wait notices
 /// when the window is busy with other sites, so that must not happen to one that sends little.
 const MOST_UNHANDLED_BATCHES: usize = 16;
 const MOST_UNHANDLED_BYTES: usize = 16 << 20;
+/// A frame of a large canvas has many bytes, but they are quickly handled.
+const IMAGE_BYTES_PER_COUNTED_BYTE: usize = 8;
 
 const BROWSER_ONLY: Refused = "only the browser itself may send it";
 const OTHER_PAGE: Refused = "it's about a page that the process doesn't have";
@@ -234,6 +237,14 @@ impl Process {
         self.bytes = self.bytes - image.bytes + new_bytes;
         image.bytes = new_bytes;
         Ok(())
+    }
+}
+
+fn image_bytes(update: &ImageUpdate) -> usize {
+    match update {
+        ImageUpdate::AddImage(_, _, SerializableImageData::Raw(data), _)
+        | ImageUpdate::UpdateImage(_, _, SerializableImageData::Raw(data), _) => data.len(),
+        _ => 0,
     }
 }
 
@@ -786,7 +797,7 @@ impl Rules {
             let is_missing = |image: &Image| image.seen < Some(*epoch);
             keys.retain(|key| process.images.get(key).is_some_and(is_missing));
             if keys.is_empty() {
-                // `Paint` tells the page with the next frame.
+                // This one goes to the page, see `Checkpoint::handle`.
                 let (tab, epoch) = (page.tab, *epoch);
                 messages.push(PaintMessage::DelayNewFrameForCanvas(
                     tab,
@@ -891,6 +902,7 @@ impl PaintRules {
         &self,
         process: ScriptEventLoopId,
         site: &Site,
+        go_on: impl Fn(PipelineId) + Send + 'static,
     ) -> Result<CrossProcessPaintApi, SendError> {
         let (sender, receiver) = GenericCallback::new_blocking()?;
         let details = Process {
@@ -900,6 +912,7 @@ impl PaintRules {
         self.lock().processes.insert(process, details);
         let checkpoint = Checkpoint {
             process,
+            go_on: Box::new(go_on),
             rules: self.clone(),
             unhandled_messages: 0,
             unhandled_bytes: 0,
@@ -1121,6 +1134,8 @@ type FontKeys = (Vec<FontKey>, Vec<FontInstanceKey>);
 /// Reads the messages of one process.
 struct Checkpoint {
     process: ScriptEventLoopId,
+    /// Tells one of its pages that the canvases that it waits for have been drawn.
+    go_on: Box<dyn Fn(PipelineId) + Send>,
     rules: PaintRules,
     /// The messages and bytes since the last batch.
     unhandled_messages: usize,
@@ -1183,9 +1198,24 @@ impl Checkpoint {
                 self.add_font(painter, key, &data, index)
             }
             message => {
+                if let PaintMessage::UpdateImages(_, updates) = &message {
+                    let bytes: usize = updates.iter().map(image_bytes).sum();
+                    self.unhandled_bytes += bytes / IMAGE_BYTES_PER_COUNTED_BYTE;
+                }
                 let mut rules = self.rules.lock();
-                let messages = rules.check(self.process, message)?;
+                let mut messages = rules.check(self.process, message)?;
+                // The window would tell the page later while it's busy with other sites.
+                let is_for_page =
+                    |message: &mut _| matches!(message, PaintMessage::DelayNewFrameForCanvas(..));
+                let for_pages: Vec<_> = messages.extract_if(.., is_for_page).collect();
                 self.rules.send_all(&rules, messages);
+                // Only this process may have to wait if it doesn't read its messages.
+                drop(rules);
+                for message in for_pages {
+                    if let PaintMessage::DelayNewFrameForCanvas(_, page, ..) = message {
+                        (self.go_on)(page);
+                    }
+                }
                 Ok(())
             }
         }
@@ -1261,7 +1291,7 @@ impl Checkpoint {
     fn wait_if_far_ahead(&mut self) {
         self.unhandled_messages += 1;
         if self.unhandled_messages < MESSAGES_PER_BATCH
-            && self.unhandled_bytes < MOST_UNHANDLED_BYTES
+            && self.unhandled_bytes < MOST_UNHANDLED_BYTES / MOST_UNHANDLED_BATCHES
         {
             return;
         }
@@ -1340,6 +1370,7 @@ pub(crate) mod tests {
         rules.add_namespace(PipelineNamespaceId(namespace), process);
         Checkpoint {
             process,
+            go_on: Box::new(|_| ()),
             rules: rules.clone(),
             unhandled_messages: 0,
             unhandled_bytes: 0,
@@ -2141,10 +2172,58 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_process_waits_only_for_what_it_sent_long_ago() {
+        let mut browser = Browser::new();
+        let part = MOST_UNHANDLED_BYTES / MOST_UNHANDLED_BATCHES;
+        for _ in 1..MOST_UNHANDLED_BATCHES {
+            browser.a.unhandled_bytes = part;
+            browser.a.wait_if_far_ahead();
+        }
+        let answer = || {
+            let mut messages = browser.paint.try_iter().flatten();
+            let Some(PaintMessage::GenerateFontKeys(_, _, answer, _)) = messages.next() else {
+                panic!("not asked");
+            };
+            answer.send((vec![], vec![])).unwrap();
+        };
+        // The window is only one step behind each time.
+        for _ in 0..3 {
+            answer();
+            browser.a.unhandled_bytes = part;
+            browser.a.wait_if_far_ahead();
+        }
+    }
+
+    #[test]
+    fn a_page_goes_on_without_the_window() {
+        // Nobody handles the messages for the window here.
+        let mut browser = Browser::new();
+        let (sender, told) = unbounded();
+        browser.a.go_on = Box::new(move |page| sender.send(page).unwrap());
+        let key = browser.image_key(&browser.a, 1);
+        let (tab, page) = (browser.tab, browser.page_a);
+        let (descriptor, data) = pixels(2, 2, 16);
+        let add = ImageUpdate::AddImage(key, descriptor, copy(&data), false);
+        let mut handle = |message| browser.a.handle(message).unwrap();
+        handle(update(tab.into(), add));
+        let wait = PaintMessage::DelayNewFrameForCanvas(tab, page, Epoch(1), vec![key]);
+        handle(wait);
+        assert!(told.try_recv().is_err());
+        let drawn = ImageUpdate::UpdateImage(key, descriptor, copy(&data), Some(Epoch(1)));
+        handle(update(tab.into(), drawn));
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [page]);
+        let names = ["UpdateImages", "UpdateImages", "GenerateFrame"];
+        assert_eq!(browser.sent(), names);
+    }
+
+    #[test]
     fn the_channels_work() {
         let browser = Browser::new();
         let process = browser.a.process;
-        let api = browser.rules.start(process, &Site::default()).unwrap();
+        let api = browser
+            .rules
+            .start(process, &Site::default(), |_| ())
+            .unwrap();
         browser
             .rules
             .page_opened(page(1, 7), process, browser.tab, None);

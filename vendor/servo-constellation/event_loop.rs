@@ -123,7 +123,14 @@ impl EventLoop {
                 gated.namespaces,
                 gated.resources,
                 gated.storage,
-                constellation.paint_rules.start(event_loop_id, &site)?,
+                constellation.paint_rules.start(event_loop_id, &site, {
+                    let script = script_chan.clone();
+                    move |page| {
+                        let _ = script.send(
+                            ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(page),
+                        );
+                    }
+                })?,
                 font_messages::start(
                     event_loop_id,
                     constellation.paint_rules.clone(),

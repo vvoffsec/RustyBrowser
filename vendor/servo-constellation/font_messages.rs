@@ -212,7 +212,7 @@ pub(crate) mod tests {
             event_loop_waker: Box::new(NoWaker),
         });
         let process = ScriptEventLoopId::new();
-        let _paint_api = rules.start(process, &Site::default()).unwrap();
+        let _paint_api = rules.start(process, &Site::default(), |_| ()).unwrap();
         let tab = WebViewId::mock_for_testing(TEST_BROWSING_CONTEXT_ID);
         let page = PipelineId {
             namespace_id: PipelineNamespaceId(1),

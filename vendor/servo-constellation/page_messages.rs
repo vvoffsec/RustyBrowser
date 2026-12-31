@@ -191,7 +191,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let id = ScriptEventLoopId::new();
         // Service workers have no pages, so there's nothing that they may load or draw.
         let site = Site::for_origin(origin);
-        let paint = self.paint_rules.start(id, &site)?;
+        let paint = self.paint_rules.start(id, &site, |_| ())?;
         let gated = gate::start(id, site, GivenLoads::default(), real)?;
         let fonts = self.system_font_service.to_sender();
         let fonts = font_messages::start(id, self.paint_rules.clone(), fonts)?;
