@@ -124,6 +124,10 @@ impl Places {
         place.address = address.clone();
         self.changed.insert(address);
         self.version += 1;
+        // Nothing else does it where the files can't be written.
+        if self.all.len() > MOST + MOST_OF_ONE {
+            self.trim(now);
+        }
     }
 
     /// The page has a new title.

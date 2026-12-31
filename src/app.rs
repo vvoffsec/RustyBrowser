@@ -1999,10 +1999,11 @@ impl Browser {
                     let number = self.tabs.borrow().front().number;
                     self.close(number);
                 }
-                key if is_first && self.bar.borrow().has_keyboard() && self.late(key).is_some() => {
-                    if let Some(order) = self.late(key) {
-                        self.carry_out(order);
-                    }
+                key if is_first
+                    && self.bar.borrow().has_keyboard()
+                    && let Some(order) = self.late(key) =>
+                {
+                    self.carry_out(order)
                 }
                 "j" | "l" | "t" | "w" => {}
                 // The last one always is the last tab.

@@ -10,6 +10,8 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
 - Drop-down lists, messages from pages, colour choosers, file uploads and server sign-ins
 - Files that you drag into a page. What the page has no use for opens in a new tab
+- History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list.
+- Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
 - Downloads, with a list of them behind a button next to the address bar
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
 - Printing pages and PDFs, in the system's own window for it
@@ -22,6 +24,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Keys (Cmd instead of Ctrl on macOS, except with Tab) | |
 | --- | --- |
 | Ctrl+T, Ctrl+W | Open and close a tab |
+| Ctrl+Shift+T | Open the last closed tab again, or the tabs from the last time |
 | Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
 | Ctrl+1 to Ctrl+8, Ctrl+9 | Go to that tab, or to the last one |
 | Ctrl+L or F6 | Type an address |
@@ -31,6 +34,9 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0, or Ctrl and the mouse wheel | Zoom |
 | Ctrl+J | List of downloads |
 | Ctrl+F, then Enter, or F3 | Find words in the page, and go to the next place |
+| Ctrl+H (Cmd+Y on macOS) | History |
+| Ctrl+D | Bookmark the page, or remove its bookmark |
+| Ctrl+Shift+O | Bookmarks |
 | Ctrl+S | Save the page or the PDF |
 | Ctrl+P | Print the page or the PDF |
 | F11 | Full screen |
@@ -55,6 +61,7 @@ There are no settings yet.
 - Connections use post-quantum encryption (ML-KEM together with an older method) with every website that supports it, so that nobody can record them now and read them with a quantum computer later. Websites still prove who they are with older signatures.
 - Only the browser itself draws the tabs and the address, and what you type there never reaches a page.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk. Only the vault keeps sign-ins longer, encrypted.
+- The history, the bookmarks and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept.
 - Page processes end with the browser, even if it crashes.
 
 ## Build and run
