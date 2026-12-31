@@ -24,7 +24,10 @@ use net_traits::request::CorsSettings;
 use net_traits::{FetchResponseMsg, Metadata, NetworkError};
 use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
 use parking_lot::Mutex;
-use pixels::{CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, load_from_memory};
+use pixels::{
+    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, has_allowed_size,
+    load_from_memory,
+};
 use profile_traits::mem::{Report, ReportKind};
 use profile_traits::path;
 use resvg::tiny_skia;
@@ -846,6 +849,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
             // Do not try to load `href` in <image> as local file path.
             None
         });
+        let resolve_data = usvg::ImageHrefResolver::default_data_resolver();
         let font_resolver2 = font_resolver.clone();
         let font_resolver3 = font_resolver.clone();
         let usvg_font_resolver = usvg::FontResolver {
@@ -857,7 +861,11 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
 
         let opt = usvg::Options {
             image_href_resolver: usvg::ImageHrefResolver {
-                resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
+                resolve_data: Box::new(move |mime, data, options| {
+                    resolve_data(mime, data.clone(), options).filter(|image| {
+                        matches!(image, usvg::ImageKind::SVG(_)) || has_allowed_size(&data)
+                    })
+                }),
                 resolve_string: image_string_href_resolver,
             },
             font_resolver: usvg_font_resolver,

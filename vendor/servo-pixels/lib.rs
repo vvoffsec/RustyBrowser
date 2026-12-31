@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use euclid::default::{Point2D, Rect, Size2D};
 use image::imageops::{self, FilterType};
-use image::{ImageBuffer, ImageFormat, Rgba};
+use image::{AnimationDecoder, ImageBuffer, ImageFormat, Rgba};
 use log::{debug, error};
 use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
@@ -597,6 +597,22 @@ pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<Raster
             }
         },
     }
+}
+
+/// Whether another decoder can unpack this picture without taking too much memory.
+pub fn has_allowed_size(buffer: &[u8]) -> bool {
+    let Ok(format) = detect_image_format(buffer) else {
+        return false;
+    };
+    decoding::DefaultImageDecoder::make_decoder(format, buffer).is_ok_and(|decoder| {
+        // Only the first frame says how large it is.
+        format != ImageFormat::Gif ||
+            decoder
+                .animated_decoder()
+                .into_frames()
+                .next()
+                .is_some_and(|frame| frame.is_ok())
+    })
 }
 
 // https://developer.mozilla.org/en-US/docs/Web/HTML/Element/img

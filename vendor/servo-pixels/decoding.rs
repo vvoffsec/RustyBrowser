@@ -8,10 +8,11 @@ use std::time::Duration;
 use std::{cmp, fmt, vec};
 
 use image::codecs::{bmp, gif, ico, jpeg, png, webp};
-use image::error::ImageFormatHint;
+use image::error::{ImageFormatHint, LimitError, LimitErrorKind};
 use image::metadata::LoopCount;
 use image::{
-    AnimationDecoder, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageResult, Limits,
+    AnimationDecoder, ColorType, DynamicImage, ImageDecoder, ImageError, ImageFormat, ImageResult,
+    Limits,
 };
 use log::debug;
 
@@ -215,8 +216,18 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
                     GenericImageDecoder::Png(Box::new(png_decoder))
                 }
             },
-            ImageFormat::Gif => GenericImageDecoder::Gif(Box::new(gif::GifDecoder::new(reader)?)),
+            ImageFormat::Gif => {
+                let mut decoder = gif::GifDecoder::new(reader)?;
+                // A frame can be larger than the picture.
+                decoder.set_limits(Limits::default())?;
+                GenericImageDecoder::Gif(Box::new(decoder))
+            },
             ImageFormat::WebP => {
+                if claims_too_much_exif(buffer) {
+                    return Err(ImageError::Limits(LimitError::from_kind(
+                        LimitErrorKind::InsufficientMemory,
+                    )));
+                }
                 GenericImageDecoder::Webp(Box::new(webp::WebPDecoder::new(reader)?))
             },
             ImageFormat::Jpeg => {
@@ -230,6 +241,14 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
                 ));
             },
         };
+        // Animated PNG pictures have the limits from above.
+        if !matches!(decoder, GenericImageDecoder::Apng(_)) {
+            let (width, height) = decoder.dimensions();
+            let color = cmp::max_by_key(decoder.color_type(), ColorType::Rgba8, |color| {
+                color.bytes_per_pixel()
+            });
+            Limits::default().reserve_buffer(width, height, color)?;
+        }
         Ok(DefaultImageDecoder { decoder })
     }
 
@@ -251,6 +270,22 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
     fn animated_decoder(self) -> impl AnimationDecoder<'a> {
         self.decoder
     }
+}
+
+/// Whether the EXIF part of a WebP file claims to be longer than the file.
+fn claims_too_much_exif(buffer: &[u8]) -> bool {
+    let mut rest = buffer.get(12..).unwrap_or_default();
+    while let Some((header, data)) = rest.split_first_chunk::<8>() {
+        let [name @ .., a, b, c, d] = *header;
+        let size = u32::from_le_bytes([a, b, c, d]) as usize;
+        if name == *b"EXIF" && size > data.len() {
+            return true;
+        }
+        rest = data
+            .get(size.saturating_add(size % 2)..)
+            .unwrap_or_default();
+    }
+    false
 }
 
 pub(crate) fn decode_static_image(
@@ -312,8 +347,7 @@ where
     // This uses `map_while`, because the first non-decodable frame seems to
     // send the frame iterator into an infinite loop. See
     // <https://github.com/image-rs/image/issues/2442>.
-    let mut frame_data = vec![];
-    let mut total_number_of_bytes = 0;
+    let mut bytes: Vec<u8> = vec![];
     let mut is_opaque = true;
     let loop_count = match animated_image_decoder.loop_count() {
         LoopCount::Finite(repeat_time) => Repeat::Finite(repeat_time),
@@ -330,13 +364,20 @@ where
                 },
             };
 
+            // Every frame is as large as the whole picture. An animation that would need too much
+            // memory ends early.
+            let frame_start = bytes.len();
+            if (frame_start + animated_frame.buffer().len()) as u64 >
+                Limits::default().max_alloc.unwrap_or(u64::MAX)
+            {
+                return None;
+            }
+
             // Store pre-multiplied data as that prevents having to do conversions of the data at later
             // times. This does cause an issue with some canvas APIs. See:
             // https://github.com/servo/servo/issues/40257
             is_opaque = rgba8_premultiply_inplace(animated_frame.buffer_mut()) && is_opaque;
-
-            let frame_start = total_number_of_bytes;
-            total_number_of_bytes += animated_frame.buffer().len();
+            bytes.extend_from_slice(animated_frame.buffer());
 
             // The image size should be at least as large as the largest frame.
             let frame_width = animated_frame.buffer().width();
@@ -345,13 +386,11 @@ where
             height = cmp::max(height, frame_height);
 
             let frame = ImageFrame {
-                byte_range: frame_start..total_number_of_bytes,
+                byte_range: frame_start..bytes.len(),
                 delay: Some(Duration::from(animated_frame.delay())),
                 width: frame_width,
                 height: frame_height,
             };
-
-            frame_data.push(animated_frame);
 
             Some(frame)
         })
@@ -360,12 +399,6 @@ where
     if frames.is_empty() {
         debug!("Animated Image decoding error");
         return None;
-    }
-
-    // Coalesce the frame data into one single shared memory region.
-    let mut bytes = Vec::with_capacity(total_number_of_bytes);
-    for frame in frame_data {
-        bytes.extend_from_slice(frame.buffer());
     }
 
     Some(RasterImage {
