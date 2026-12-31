@@ -212,6 +212,8 @@ mod tests {
             ("https://connect.facebook.net/en_US/fbevents.js", Script),
             ("https://alb.reddit.com/a.gif", Image),
             ("https://ad.doubleclick.net/ddm/adi/a", IFrame),
+            // YouTube's player asks here for ads in the middle of a video.
+            ("https://www.youtube.com/youtubei/v1/player/ad_break", None),
         ] {
             assert!(blocks(url, "www.reddit.com", kind), "{url}");
         }
@@ -229,6 +231,7 @@ mod tests {
             ),
             ("https://upload.wikimedia.org/a.png", Image),
             ("https://fonts.gstatic.com/s/a.woff2", Font),
+            ("https://www.youtube.com/youtubei/v1/player", None),
             // The person wants to go there.
             ("https://ad.doubleclick.net/ddm/adi/a", Document),
         ] {
