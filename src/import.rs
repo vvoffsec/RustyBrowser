@@ -73,8 +73,7 @@ fn find(html: &str, now: u64) -> Found {
             }
             "h3" => {
                 let mut is_bar = false;
-                while let Some((name, value, after)) = attribute(rest) {
-                    rest = after;
+                while let Some((name, value)) = attribute(&mut rest) {
                     is_bar |= name.eq_ignore_ascii_case("personal_toolbar_folder")
                         && value.eq_ignore_ascii_case("true");
                 }
@@ -91,8 +90,7 @@ fn find(html: &str, now: u64) -> Found {
             }
             "a" => {
                 let (mut address, mut time) = (None, None);
-                while let Some((name, value, after)) = attribute(rest) {
-                    rest = after;
+                while let Some((name, value)) = attribute(&mut rest) {
                     if name.eq_ignore_ascii_case("href") {
                         address = Some(value);
                     } else if name.eq_ignore_ascii_case("add_date") {
@@ -136,24 +134,29 @@ fn text(rest: &str) -> String {
     decode(&words.join(" "))
 }
 
-/// The next name and value in a tag, and what comes after them. Nothing at its end.
-fn attribute(tag: &str) -> Option<(&str, &str, &str)> {
-    let tag = tag.trim_start();
+/// Takes the next name and value of a tag from what is left of the file. Nothing at the tag's end. If
+/// the file ends first, nothing is left: looking for the same end again after each tag would take
+/// forever.
+fn attribute<'a>(rest: &mut &'a str) -> Option<(&'a str, &'a str)> {
+    let tag = std::mem::take(rest).trim_start();
     let end = tag.find(|letter: char| letter.is_ascii_whitespace() || "<=>".contains(letter))?;
-    let (name, rest) = tag.split_at(end);
-    let Some(value) = rest.trim_start().strip_prefix('=') else {
-        return (!name.is_empty()).then_some((name, "", rest));
+    let (name, after) = tag.split_at(end);
+    let Some(value) = after.trim_start().strip_prefix('=') else {
+        *rest = after;
+        return (!name.is_empty()).then_some((name, ""));
     };
     let value = value.trim_start();
     for quote in ['"', '\''] {
         if let Some(value) = value.strip_prefix(quote) {
-            let (value, rest) = value.split_once(quote)?;
-            return Some((name, value, rest));
+            let (value, after) = value.split_once(quote)?;
+            *rest = after;
+            return Some((name, value));
         }
     }
     let end = value.find(|letter: char| letter.is_ascii_whitespace() || letter == '>')?;
-    let (value, rest) = value.split_at(end);
-    Some((name, value, rest))
+    let (value, after) = value.split_at(end);
+    *rest = after;
+    Some((name, value))
 }
 
 /// Puts letters in the place of the entities that browsers write.
@@ -277,6 +280,17 @@ mod tests {
             ]
         );
         assert_eq!(find(html, NOW).others, 4);
+    }
+
+    /// Anybody can have written the file, and looking for the same end after each tag takes forever.
+    #[test]
+    fn a_file_without_ends_is_read_quickly() {
+        let start = std::time::Instant::now();
+        for part in ["<a", "<a\n", "<a b='\"", "<h3 b=\"", "<a b=<a"] {
+            let html = "<a href=https://one.example>One</a>".to_owned() + &part.repeat(1 << 20);
+            assert_eq!(links(&html).len(), 1, "{part}");
+        }
+        assert!(start.elapsed().as_secs() < 30);
     }
 
     #[test]

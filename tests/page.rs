@@ -12206,6 +12206,100 @@ fn drag_files(browser: &Browser, files: &[&Path], places: &[(i16, i16)], drops: 
     std::thread::sleep(Duration::from_millis(200));
 }
 
+/// Otherwise the page would get what the person types there, or their next click.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_cannot_close_the_lists_of_the_browser() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>* { margin: 0 } html { background: red } iframe { position: fixed; bottom: 0 }</style>
+            <iframe src="FAR/frame"></iframe><script src="/moves"></script><script>SAY
+            let heard = "";
+            onkeydown = event => { heard += event.key; };
+            setInterval(() => { document.title = `heard ${heard};`; }, 50);
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<script src="/moves"></script>"#,
+        ),
+        (
+            "/moves",
+            "Content-Type: text/javascript",
+            "let number = 0;
+            setInterval(() => {
+                number += 1;
+                if (number % 3 == 0) location.hash = number;
+                else if (number % 3 == 1) history.pushState(number, '');
+                else history.back();
+            }, 150);",
+        ),
+    ];
+    say_and_look("own-lists", pages, |browser| {
+        let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
+        type_keys(browser, &[]);
+        let pause = || std::thread::sleep(Duration::from_millis(700));
+        write(browser, CONTROL, "h");
+        pause();
+        for letter in ["a", "b", "c", "d"] {
+            write(browser, &[], letter);
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        write(browser, &[], "\x1b");
+        pause();
+        write(browser, &[], "z");
+        let seen = titles.wait_for(|title| title.ends_with("z; - RustyBrowser"));
+        let last = seen.last().unwrap();
+        // The page hears of the shortcut before the browser does.
+        assert!(last.contains("heard Controlhz;"), "{seen:?}");
+    });
+}
+
+/// A page can take its time before it wants a menu, and the mouse is over another one by then.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_late_menu_is_where_the_person_pressed() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>* { margin: 0 } html { background: red } iframe { border: 0; width: 300px; height: 300px }</style>
+            <iframe src="FAR/frame"></iframe><script>SAY onload = () => say("end");</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<style>html { background: blue }</style><script>
+            oncontextmenu = () => { const end = Date.now() + 1500; while (Date.now() < end); };
+            </script>"#,
+        ),
+    ];
+    say_and_look("late-menu", pages, |browser| {
+        const BLUE: [u8; 3] = [255, 0, 0];
+        let end = Instant::now() + Duration::from_secs(60);
+        while color_at(browser, 120, 84 + 120) != BLUE {
+            assert!(Instant::now() < end, "the frame never came");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        type_keys(browser, &[]);
+        click_with(browser, 3, 100, 84 + 100);
+        let (display, root) = browser.1.connect();
+        let moved = display.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, 500, 84 + 100, 0);
+        moved.unwrap().check().unwrap();
+        while color_at(browser, 120, 84 + 120) == BLUE {
+            assert!(Instant::now() < end, "the menu never came there");
+            assert_eq!(color_at(browser, 520, 84 + 120), RED);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+}
+
 /// The words that the person looks for are found as they're shown, the page moves to them, also in
 /// boxes that scroll, and the page can't find out what they are.
 #[test]

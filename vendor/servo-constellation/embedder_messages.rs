@@ -76,7 +76,9 @@ pub(crate) struct PersonInput {
     /// where in the tab that was.
     presses: HashMap<ScriptEventLoopId, (Instant, Option<DevicePoint>)>,
     /// The same, for the button that opens the menu of what is under the mouse.
-    menu_presses: HashMap<ScriptEventLoopId, Instant>,
+    menu_presses: HashMap<ScriptEventLoopId, (Instant, Option<DevicePoint>)>,
+    /// Where the last menu that may be shown belongs, until the window hears of it.
+    menu_place: Option<DevicePoint>,
     /// Processes where the person pressed something since they last showed a dialog.
     may_ask: HashSet<ScriptEventLoopId>,
     /// The main pages that have already shown a dialog.
@@ -100,7 +102,7 @@ impl PersonInput {
             self.may_ask.insert(to);
         }
         if opens_menu(&event.event) {
-            self.menu_presses.insert(to, now);
+            self.menu_presses.insert(to, (now, place_of(&event.event)));
         }
         match clipboard_action(&event.event) {
             Some(ClipboardAction::Copy | ClipboardAction::Cut) => {
@@ -174,7 +176,13 @@ impl PersonInput {
 
     fn take_menu_press(&mut self, process: ScriptEventLoopId, now: Instant) -> bool {
         let press = self.menu_presses.remove(&process);
-        press.is_some_and(|pressed| is_active(pressed, now))
+        let press = press.filter(|(pressed, _)| is_active(*pressed, now));
+        self.menu_place = press.and_then(|(_, place)| place);
+        press.is_some()
+    }
+
+    pub(crate) fn take_menu_place(&mut self) -> Option<DevicePoint> {
+        self.menu_place.take()
     }
 
     /// A page can show one dialog by itself, one more after the person did something in it, however

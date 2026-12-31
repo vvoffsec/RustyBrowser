@@ -154,10 +154,10 @@ impl Ask {
         }
     }
 
-    /// The menu is where the pointer is, wherever the page says that it belongs.
-    pub fn menu(number: u64, page: WebView, menu: ContextMenu, pointer: Pos2) -> Self {
+    /// The menu is where the person pressed, wherever the page says that it belongs.
+    pub fn menu(number: u64, page: WebView, menu: ContextMenu, press: Pos2) -> Self {
         let lines = menu_lines(&menu, page.can_go_back(), page.can_go_forward());
-        let beside = Rect::from_min_max(pointer, pointer);
+        let beside = Rect::from_min_max(press, press);
         Self {
             number,
             page: Some(page),

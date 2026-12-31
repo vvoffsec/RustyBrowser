@@ -400,9 +400,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     }
 
     /// Tells the window who asks, before the question arrives there.
-    fn note_asker(&self, id: EmbedderControlId) {
+    fn note_asker(&mut self, id: EmbedderControlId) {
+        let press = self.person_input.take_menu_place();
         if let Some((asker, _)) = self.asker(id.pipeline_id) {
-            questions::ask(id, asker);
+            questions::ask(id, Asker { press, ..asker });
         }
     }
 
@@ -440,7 +441,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             let address = origin.is_tuple().then(|| origin.ascii_serialization());
             address.and_then(|address| ServoUrl::parse(&address).ok())
         };
-        Some((Asker { main_page, address }, is_shown))
+        let asker = Asker {
+            main_page,
+            address,
+            press: None,
+        };
+        Some((asker, is_shown))
     }
 
     /// Has to be called before the window hears of a new page in the tab.

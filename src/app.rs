@@ -199,7 +199,8 @@ enum Part {
     Over,
 }
 
-/// After a page brought another tab to the front, what the person does was meant for the one before.
+/// After a page brought another tab to the front, or closed a list, what the person does was meant for
+/// what was there before.
 const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
@@ -1517,7 +1518,7 @@ impl Browser {
         if opener.is_some() && tabs.close(number) && is_front {
             tabs.show(opener.unwrap_or_default());
             // The page chose this moment, and the next click may have been meant for it.
-            self.calm_until.set(Some(Instant::now() + CALM));
+            self.keep_calm();
         }
         drop(tabs);
         if is_front {
@@ -2201,10 +2202,14 @@ impl Browser {
     /// Drops what the pages before asked.
     fn drop_old_asks(&self, page: &WebView) {
         let is_shown = |asker: &Asker| questions::is_shown(page.id(), asker);
-        self.take_asks(|ask| {
-            let is_kept = ask.is_about_file() || ask.asker.as_ref().is_some_and(is_shown);
-            ask.page.as_ref() == Some(page) && !is_kept
+        let were_open = self.take_asks(|ask| {
+            // Nobody asked for the browser's own lists but the person.
+            let is_over = |asker| !is_shown(asker);
+            ask.page.as_ref() == Some(page) && ask.asker.as_ref().is_some_and(is_over)
         });
+        if were_open && self.page().as_ref() == Some(page) {
+            self.keep_calm();
+        }
         if let Some(picking) = &mut *self.picking.borrow_mut()
             && picking.page == page.id()
             && !is_shown(&picking.asker)
@@ -2328,7 +2333,10 @@ impl Browser {
             (Some(logins::Then::Show(offers, more)), Some((field, page))) => {
                 let button = self.bar.borrow().login_button();
                 let number = self.next_ask();
-                self.ask(Ask::logins(number, page, field, &offers, more, button));
+                if let Some(asker) = questions::shown_page(page.id()) {
+                    let list = Ask::logins(number, page, field, &offers, more, button);
+                    self.ask(list.by(asker));
+                }
             }
             (Some(logins::Then::Fill(field, login)), Some((_, page))) => {
                 let is_new = login.is_new;
@@ -2742,6 +2750,11 @@ impl Browser {
         } else {
             self.bar.borrow().height()
         }
+    }
+
+    /// Something in front of the person has gone or come by itself.
+    fn keep_calm(&self) {
+        self.calm_until.set(Some(Instant::now() + CALM));
     }
 
     fn is_calm(&self) -> bool {
@@ -3731,7 +3744,7 @@ impl WebViewDelegate for Browser {
         let comes_to_front = is_front && is_for_later == modifiers.shift_key();
         if comes_to_front {
             tabs.show(new);
-            self.calm_until.set(Some(Instant::now() + CALM));
+            self.keep_calm();
         }
         drop(tabs);
         if comes_to_front {
@@ -3752,11 +3765,13 @@ impl WebViewDelegate for Browser {
         let scale = self.window.scale_factor() as f32;
         let place = |place| asks::in_window(place, bar, scale);
         let number = self.next_ask();
-        let pointer = self.pointer.get();
-        let pointer = egui::pos2(pointer.x, pointer.y) / scale;
         let ask = match control {
             EmbedderControl::SelectElement(list) => Ask::list(number, page, list, place),
-            EmbedderControl::ContextMenu(menu) => Ask::menu(number, page, menu, pointer),
+            EmbedderControl::ContextMenu(menu) => {
+                let Some(press) = asker.press else { return };
+                let press = egui::pos2(press.x, press.y + bar as f32) / scale;
+                Ask::menu(number, page, menu, press)
+            }
             EmbedderControl::ColorPicker(picker) => Ask::color(number, page, picker, place),
             EmbedderControl::SimpleDialog(dialog) => {
                 let asks_again = self.answered.get() == Some(page.id());
@@ -3791,7 +3806,10 @@ impl WebViewDelegate for Browser {
     }
 
     fn hide_embedder_control(&self, page: WebView, id: EmbedderControlId) {
-        self.take_asks(|ask| ask.page.as_ref() == Some(&page) && ask.id == Some(id));
+        let is_it = |ask: &Ask| ask.page.as_ref() == Some(&page) && ask.id == Some(id);
+        if self.take_asks(is_it) && self.page().as_ref() == Some(&page) {
+            self.keep_calm();
+        }
         let is_it = |tooltip: &mut Tooltip| tooltip.id == id;
         if self.tooltip.borrow_mut().take_if(is_it).is_some() {
             self.draw_soon();

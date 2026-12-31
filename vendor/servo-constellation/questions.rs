@@ -14,6 +14,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use embedder_traits::EmbedderControlId;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
+use webrender_api::units::DevicePoint;
 
 #[derive(Clone, Debug)]
 pub struct Asker {
@@ -21,6 +22,9 @@ pub struct Asker {
     pub(crate) main_page: PipelineId,
     /// Where the asker comes from. None for a frame without an origin of its own.
     pub address: Option<ServoUrl>,
+    /// Where in the tab the person pressed for the menu that the asker wants to show. The mouse can
+    /// be over another page by now.
+    pub press: Option<DevicePoint>,
 }
 
 /// What happens to a page that wants to be printed.
@@ -93,6 +97,7 @@ pub fn shown_page(tab: WebViewId) -> Option<Asker> {
     Some(Asker {
         main_page,
         address: None,
+        press: None,
     })
 }
 
@@ -215,6 +220,7 @@ mod tests {
         let asker = Asker {
             main_page: TEST_PIPELINE_ID,
             address: None,
+            press: None,
         };
         assert_eq!(show(tab, Some(TEST_PIPELINE_ID)), None);
         for number in 0..2 {
