@@ -84,7 +84,7 @@ use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::documenttype::DocumentType;
 use crate::dom::domstringlist::DOMStringList;
 use crate::dom::element::create::create_element;
-use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator};
+use crate::dom::element::{CustomElementCreationMode, Element, ElementCreator, holds_start_of_tag};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::document_metadata::processingoptions::{
     LinkHeader, LinkProcessingPhase, extract_links_from_headers, process_link_headers,
@@ -672,6 +672,14 @@ impl ServoParser {
         };
         let has = |name| attribute(tag, name).is_some();
         let is_script = tag.name == local_name!("script");
+        // The element's nonce won't count, see `Element::is_nonceable`.
+        let is_unclear = tag.had_duplicate_attributes ||
+            is_script &&
+                (tag.attrs.iter())
+                    .any(|it| holds_start_of_tag(&it.name.local) || holds_start_of_tag(&it.value));
+        if is_unclear {
+            return;
+        }
         let kind = value(local_name!("type"));
         let (address, is_needed) = if is_script {
             let mime = kind.trim_matches(HTML_SPACE_CHARACTERS);
@@ -720,7 +728,7 @@ impl ServoParser {
                 ScriptFetchOptions {
                     referrer_policy,
                     integrity_metadata,
-                    cryptographic_nonce: value(local_name!("nonce")).to_owned(),
+                    cryptographic_nonce: value(local_name!("nonce")).trim().to_owned(),
                     fetch_priority: Default::default(),
                     credentials_mode: CredentialsMode::CredentialsSameOrigin,
                     parser_metadata: ParserMetadata::ParserInserted,
@@ -738,6 +746,7 @@ impl ServoParser {
                 global.get_referrer(),
             )
             .referrer_policy(referrer_policy)
+            .cryptographic_nonce_metadata(value(local_name!("nonce")).trim().to_owned())
             .integrity_metadata(integrity_metadata)
         }
         .with_global_scope(&global);

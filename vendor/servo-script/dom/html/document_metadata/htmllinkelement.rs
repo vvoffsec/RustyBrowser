@@ -559,7 +559,7 @@ impl HTMLLinkElement {
             destination: Destination::None,
             integrity: String::new(),
             link_type: String::new(),
-            cryptographic_nonce_metadata: self.upcast::<Element>().nonce_value(),
+            cryptographic_nonce_metadata: self.upcast::<Element>().nonce_for_loads(),
             cross_origin: cors_setting_for_element(element),
             referrer_policy: referrer_policy_for_element(element),
             policy_container: document.policy_container().clone(),
@@ -995,7 +995,7 @@ impl HTMLLinkElement {
         let credentials_mode = cors_settings_attribute_credential_mode(el);
 
         // Step 8. Let cryptographic nonce be el.[[CryptographicNonce]].
-        let cryptographic_nonce = el.nonce_value();
+        let cryptographic_nonce = el.nonce_for_loads();
 
         // Step 9. Let integrity metadata be the value of el's integrity attribute, if it is specified, or the empty string otherwise.
         // Step 10. If el does not have an integrity attribute, then set integrity metadata to

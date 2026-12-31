@@ -5641,7 +5641,7 @@ fn early_loads_follow_the_rules_of_the_page() {
                 "/",
                 "Content-Type: text/html",
                 r#"<script>SAY
-                const pages = ["policy", "inherits", "policy-first", "policy-later", "base-first",
+                const pages = ["policy", "nonces", "inherits", "policy-first", "policy-later", "base-first",
                     "base-later", "referrer-first", "referrer-later", "skips", "drawing",
                     "writes-policy", "writes-comment"];
                 for (const page of pages) document.write(`<iframe src="/${page}"></iframe>`);
@@ -5655,6 +5655,20 @@ fn early_loads_follow_the_rules_of_the_page() {
                 <script src="/early-wrong"></script>
                 <script src="/early-right" nonce="good"></script>
                 <link rel="stylesheet" href="/early-wrong-style">"#,
+            ),
+            (
+                "/nonces",
+                "Content-Type: text/html\r\nContent-Security-Policy: \
+                 script-src OWN/early-slower 'nonce-good'; style-src 'nonce-good'",
+                r#"<script src="/early-slower"></script>
+                <script src="/early-wrong-1" nonce="good" title="<SCRIPT"></script>
+                <script src="/early-wrong-2" nonce="good" <style></script>
+                <script src="/early-wrong-3" nonce="good" nonce="good"></script>
+                <link rel="stylesheet" href="/early-wrong-4" nonce="good" nonce="good">
+                <link rel="stylesheet" href="/early-wrong-5">
+                <link rel="stylesheet" href="/early-wrong-6" nonce="bad">
+                <link rel="stylesheet" href="/early-right-style" nonce="good">
+                <script src="/early-right" nonce="good"></script>"#,
             ),
             (
                 "/inherits",
@@ -5758,11 +5772,13 @@ fn early_loads_follow_the_rules_of_the_page() {
         "early-open from referrer-first",
         "early-right from base-later",
         "early-right from drawing",
+        "early-right from nonces",
         "early-right from policy",
         "early-right from policy-later",
         "early-right from referrer-later",
         "early-right from skips",
         "early-right from writes-comment",
+        "early-right-style from nonces",
         "early-right-style from policy-first",
         "early-silent from nowhere",
         "early-silent-style from nowhere",
@@ -5770,6 +5786,7 @@ fn early_loads_follow_the_rules_of_the_page() {
         "early-slower from base-later",
         "early-slower from drawing",
         "early-slower from inherits",
+        "early-slower from nonces",
         "early-slower from policy",
         "early-slower from policy-first",
         "early-slower from policy-later",
@@ -5778,6 +5795,75 @@ fn early_loads_follow_the_rules_of_the_page() {
         "early-slower from writes-comment",
         "early-slower from writes-policy",
         "early-slower?referrer-first from nowhere",
+    ];
+    assert_eq!(said, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn a_style_sheet_loads_with_the_nonce_of_the_policy() {
+    let said = visit(
+        "style-nonce",
+        &[
+            (
+                "/",
+                "Content-Type: text/html\r\nContent-Security-Policy: \
+                 style-src 'nonce-good'; script-src-elem 'nonce-good'",
+                r#"<script nonce="good">SAY</script>
+                <link rel="stylesheet" href="/style?1" nonce="good"
+                    onload="say('right')" onerror="say('right-fails')">
+                <link rel="stylesheet" href="/style?2" nonce="bad"
+                    onload="say('wrong')" onerror="say('wrong-fails')">
+                <link rel="stylesheet" href="/style?3"
+                    onload="say('none')" onerror="say('none-fails')">
+                <link rel="stylesheet" href="/style?4" nonce="good" nonce="good"
+                    onload="say('twice')" onerror="say('twice-fails')">
+                <link rel="preload" as="style" href="/style?5" nonce="good"
+                    onload="say('preload')" onerror="say('preload-fails')">
+                <link rel="preload" as="style" href="/style?6" nonce="good" nonce="good"
+                    onload="say('preload-twice')" onerror="say('preload-twice-fails')">
+                <link rel="preload" as="script" href="/script?1" nonce="good"
+                    onload="say('preload-script')" onerror="say('preload-script-fails')">
+                <link rel="preload" as="script" href="/script?2" nonce="good" nonce="good"
+                    onload="say('preload-script-twice')" onerror="say('preload-script-twice-fails')">
+                <link rel="modulepreload" href="/script?3" nonce="good" nonce="good"
+                    onload="say('module-twice')" onerror="say('module-twice-fails')">
+                <script nonce="good">
+                const link = document.createElement("link");
+                Object.assign(link, { rel: "stylesheet", href: "/style?7", nonce: "good" });
+                link.onload = () => say("made");
+                link.onerror = () => say("made-fails");
+                document.head.append(link);
+                onload = async () => {
+                    // The page can't read the nonce there, but the element still has it.
+                    const first = document.querySelector("link");
+                    say(`attribute-${first.getAttribute("nonce")}`);
+                    await new Promise((done) => {
+                        first.onload = () => done(say("again"));
+                        first.onerror = () => done(say("again-fails"));
+                        first.href = "/style?8";
+                    });
+                    say("end");
+                };
+                </script>"#,
+            ),
+            ("/style", "Content-Type: text/css", "p { color: red }"),
+            ("/script", "Content-Type: text/javascript", ""),
+        ],
+    );
+    let expected = [
+        "again",
+        "attribute-",
+        "made",
+        "module-twice-fails",
+        "none-fails",
+        "preload",
+        "preload-script",
+        "preload-script-twice-fails",
+        "preload-twice-fails",
+        "right",
+        "twice-fails",
+        "wrong-fails",
     ];
     assert_eq!(said, expected);
 }

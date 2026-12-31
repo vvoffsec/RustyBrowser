@@ -554,6 +554,7 @@ impl ElementStylesheetLoader<'_> {
         )
         .with_global_scope(&global)
         .referrer_policy(referrer_policy)
+        .cryptographic_nonce_metadata(element.upcast::<Element>().nonce_for_loads())
         .integrity_metadata(integrity_metadata);
 
         document.fetch_blocking(LoadType::Stylesheet(url), request, context);

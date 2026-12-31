@@ -62,7 +62,6 @@ use style::properties::{
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::selector_parser::{RestyleDamage, SelectorImpl, SelectorParser, Snapshot};
 use style::shared_lock::Locked;
-use style::str::string_as_ascii_lowercase;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::stylesheets::{CssRuleType, UrlExtraData};
 use style::values::computed::{Overflow, UserSelect};
@@ -2828,23 +2827,9 @@ impl Element {
                 // Step 2.1: If attribute’s name contains an ASCII case-insensitive match
                 // for "<link", "<script", or "<style", return "Not Nonceable".
 
-                // to_ascii_lowercase is already optimized for `LocalName`.
-                let attr_name = attr.name().to_ascii_lowercase();
-                if attr_name.contains("<link") ||
-                    attr_name.contains("<script") ||
-                    attr_name.contains("<style")
-                {
-                    return false;
-                }
-
                 // Step 2.2: If attribute’s value contains an ASCII case-insensitive match
                 // for "<link", "<script", or "<style", return "Not Nonceable".
-                let attr_value = attr.value();
-                let attr_value = string_as_ascii_lowercase(&attr_value);
-                if attr_value.contains("<link") ||
-                    attr_value.contains("<script") ||
-                    attr_value.contains("<style")
-                {
+                if holds_start_of_tag(attr.name()) || holds_start_of_tag(&attr.value()) {
                     return false;
                 }
             }
@@ -2859,6 +2844,19 @@ impl Element {
         }
         // Step 4: Return "Nonceable".
         true
+    }
+
+    /// The nonce for what the element loads.
+    ///
+    /// If the element has a nonce content attribute but is not nonceable strip the nonce to prevent injection attacks.
+    /// Elements without a nonce content attribute (e.g. JS-created with .nonce = "abc")
+    /// use the internal slot directly — the nonceable check only applies to parser-created elements.
+    pub(crate) fn nonce_for_loads(&self) -> String {
+        if self.is_nonceable() || !self.has_attribute(&local_name!("nonce")) {
+            self.nonce_value().trim().to_owned()
+        } else {
+            String::new()
+        }
     }
 
     /// <https://dom.spec.whatwg.org/#insert-adjacent>
@@ -6197,6 +6195,14 @@ pub(crate) fn parse_a_selector(
             .insert(selectors.to_owned(), selector_list.clone());
         Some(selector_list)
     })
+}
+
+/// Whether an attribute's name or value shows that its tag took in the start of another one.
+pub(crate) fn holds_start_of_tag(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["<link", "<script", "<style"]
+        .iter()
+        .any(|start| text.contains(start))
 }
 
 /// <https://html.spec.whatwg.org/multipage/#cors-settings-attribute>
