@@ -19,6 +19,7 @@ use http::header::{
 use http::{HeaderMap, HeaderValue, Method, Response};
 use ipc_channel::ipc::{self, IpcReceiver};
 use ipc_channel::router::ROUTER;
+use net::blocker::{self, Blocker, Load, Style};
 use net::cookie::ServoCookie;
 use net::hsts::HstsEntry;
 use net::http_loader::serialize_origin;
@@ -52,6 +53,7 @@ use servo_base::generic_channel::{self, GenericSharedMemory, LazyCallback, lazy_
 use servo_base::id::{TEST_PIPELINE_ID, TEST_WEBVIEW_ID};
 use servo_url::{Host, ImmutableOrigin, ServoUrl};
 use tokio_rustls::TlsAcceptor;
+use url::Url;
 
 /// Long enough for a slow and busy computer.
 const LONG: Duration = Duration::from_secs(60);
@@ -2005,4 +2007,74 @@ fn nobody_can_replace_a_file_of_another_site() {
         panic!("the file is gone: {answer:?}");
     };
     assert_eq!(file.bytes, b"own");
+}
+
+/// Hides two fields in the answers with this path.
+struct Hiding;
+
+const HIDING: &str = "/hiding";
+
+impl Blocker for Hiding {
+    fn blocks(&self, _: &Load) -> bool {
+        false
+    }
+
+    fn hidden_fields(&self, load: &Load) -> &'static [&'static str] {
+        if load.url.path() == HIDING {
+            &["ads", "adSlots"]
+        } else {
+            &[]
+        }
+    }
+
+    fn style(&self, _: Option<&Host>, _: &Url, _: Option<&[String]>) -> Style {
+        Style::default()
+    }
+}
+
+/// Also if a name arrives in two parts. Programs stay as they are, because they use the names for
+/// something else.
+#[test]
+fn fields_can_be_hidden_in_an_answer() {
+    const PARTS: [&str; 4] = [
+        r#"{"ads":1,"ad":"the ads","a":"\"ads\"","ad"#,
+        r#"s":[],"#,
+        r#""adSlot"#,
+        r#"s":{}}"#,
+    ];
+    const HIDDEN: &str = r#"{"ad_":1,"ad":"the ads","a":"\"ad_\"","ad_":[],"adSlot_":{}}"#;
+    let whole = PARTS.concat();
+    blocker::block_with(&Hiding);
+    for (path, kind, expected) in [
+        (HIDING, "application/json; charset=UTF-8", HIDDEN),
+        (HIDING, "Text/HTML", HIDDEN),
+        (HIDING, "text/javascript", &whole),
+        ("/other", "application/json", &whole),
+    ] {
+        let (port, _requests) = serve_with(move |_, connection| {
+            let kind = format!("Content-Type: {kind}\r\n");
+            let answer = answer_with(&kind, &PARTS.concat());
+            let (start, mut rest) = answer.split_at(answer.len() - PARTS.concat().len());
+            connection.write_all(start)?;
+            for part in PARTS {
+                connection.write_all(&rest[..part.len()])?;
+                rest = &rest[part.len()..];
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(())
+        });
+        let (sender, results) = channel();
+        let mut body = vec![];
+        let callback = move |message| match message {
+            FetchResponseMsg::ProcessResponseChunk(_, chunk) => body.extend_from_slice(&chunk),
+            FetchResponseMsg::ProcessResponseEOF(..) => {
+                let _ = sender.send(std::mem::take(&mut body));
+            }
+            _ => {}
+        };
+        let request = get(port, &path[1..], SITE);
+        fetch_async(&NETWORK.lock().unwrap(), request, None, Box::new(callback));
+        let body = String::from_utf8(results.recv_timeout(LONG).unwrap()).unwrap();
+        assert_eq!(body, expected, "{path} {kind}");
+    }
 }

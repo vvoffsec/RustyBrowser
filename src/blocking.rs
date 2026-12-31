@@ -15,6 +15,10 @@ use url::{Host, Url};
 /// busy. Hardly any rule is about what comes this late.
 const LONGEST: usize = 8192;
 
+/// YouTube's player reads from these fields which ads to show, and when. The ads come from the same
+/// servers as the videos, so the filter lists can't tell them apart.
+const YOUTUBE_ADS: [&str; 3] = ["adPlacements", "adSlots", "playerAds"];
+
 pub struct Blocking {
     /// The first page makes it ready, which takes a few milliseconds.
     engine: LazyLock<Engine>,
@@ -108,6 +112,20 @@ impl Blocker for Blocking {
         true
     }
 
+    fn hidden_fields(&self, load: &Load) -> &'static [&'static str] {
+        let is_youtube = load.url.host_str().map(reg_suffix).is_some_and(|site| {
+            matches!(
+                site,
+                "youtube.com" | "youtube-nocookie.com" | "youtubekids.com"
+            )
+        });
+        if is_youtube && !self.is_off(load.top_site) {
+            &YOUTUBE_ADS
+        } else {
+            &[]
+        }
+    }
+
     fn style(&self, top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> Style {
         if self.is_off(top_site) {
             return Style::default();
@@ -156,6 +174,26 @@ mod tests {
             destination,
             is_web_socket: false,
         })
+    }
+
+    #[test]
+    fn only_youtube_has_fields_to_hide() {
+        for (url, is_youtube) in [
+            ("https://www.youtube.com/watch?v=a", true),
+            ("https://www.youtube-nocookie.com/embed/a", true),
+            ("https://youtube.com.example.com/watch?v=a", false),
+            ("https://example.com/youtube.com", false),
+        ] {
+            let fields = BLOCKING.hidden_fields(&Load {
+                tab: None,
+                top_site: None,
+                from: None,
+                url: &Url::parse(url).unwrap(),
+                destination: Destination::None,
+                is_web_socket: false,
+            });
+            assert_eq!(!fields.is_empty(), is_youtube, "{url}");
+        }
     }
 
     fn style(page: &str, names: Option<&[String]>) -> Style {
@@ -253,6 +291,11 @@ mod tests {
         assert_eq!(BLOCKING.count(tab, &page), None);
         assert!(!BLOCKING.blocks(&load));
         assert!(BLOCKING.style(Some(&site), &page, None).rules.is_empty());
+        let video = Load {
+            url: &Url::parse("https://www.youtube.com/embed/a").unwrap(),
+            ..load
+        };
+        assert!(BLOCKING.hidden_fields(&video).is_empty());
         BLOCKING.switch(&page);
         assert!(BLOCKING.blocks(&load));
         assert_eq!(BLOCKING.count(tab, &page), Some(2));

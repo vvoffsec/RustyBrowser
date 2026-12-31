@@ -5,9 +5,15 @@
 //! Asks the browser about each request, before it goes to the cache or to a server. The browser
 //! doesn't want some of them, such as those for ads and trackers. This is for every address on the
 //! way, so also for those that a server sends a request on to.
+//!
+//! Some players get a list of the ads to show together with the video. The browser names the fields
+//! of these lists, and the answer arrives with other names, so the player finds no ads.
 
 use std::sync::OnceLock;
 
+use bytes::{Bytes, BytesMut};
+use http::HeaderMap;
+use http::header::CONTENT_TYPE;
 use net_traits::pub_domains::Site;
 use net_traits::request::{Destination, Origin, Request};
 use servo_base::id::WebViewId;
@@ -37,6 +43,9 @@ pub trait Blocker: Send + Sync {
     /// Has to be quick, because it holds up a thread of the network code.
     fn blocks(&self, load: &Load) -> bool;
 
+    /// The names of the JSON fields that the page must not find in the answer. Has to be quick, too.
+    fn hidden_fields(&self, load: &Load) -> &'static [&'static str];
+
     /// What to hide in a page or a frame. Without `names`, it's for the start of the page. After that,
     /// `names` are the classes and ids that are new in it, each with its `.` or `#` in front.
     fn style(&self, top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> Style;
@@ -56,31 +65,82 @@ pub fn style(top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> S
 }
 
 pub(crate) fn blocks(request: &Request) -> bool {
-    let Some(blocker) = BLOCKER.get() else {
-        return false;
-    };
+    ask(request, |blocker, load| blocker.blocks(load)).unwrap_or(false)
+}
+
+/// Nothing if the browser has no say in this request.
+fn ask<T>(request: &Request, question: impl FnOnce(&dyn Blocker, &Load) -> T) -> Option<T> {
+    let blocker = BLOCKER.get()?;
     let url = request.current_url();
     if !matches!(url.scheme(), "http" | "https" | "ws" | "wss") {
-        return false;
+        return None;
     }
     // The checkpoint sets this for every page, which has no say in it. Without it, the browser itself
     // asks.
     let partition = (request.client.as_ref()).and_then(|it| it.network_partition_key.as_ref());
-    let top_site = match partition {
-        Some(Site::Tuple { host, .. }) => Some(host),
-        Some(Site::Opaque(_)) => None,
-        None => return false,
+    let top_site = match partition? {
+        Site::Tuple { host, .. } => Some(host),
+        Site::Opaque(_) => None,
     };
     let from = match &request.origin {
         Origin::Origin(origin) => origin.host(),
         Origin::Client => None,
     };
-    blocker.blocks(&Load {
+    let load = Load {
         tab: request.target_webview_id,
         top_site,
         from: from.or(top_site),
         url: url.as_url(),
         destination: request.destination,
         is_web_socket: matches!(url.scheme(), "ws" | "wss"),
-    })
+    };
+    Some(question(*blocker, &load))
+}
+
+/// Renames fields in an answer while it arrives. Its length stays the same, and nothing waits. Texts
+/// that start with such a name change too.
+pub(crate) struct Renamer {
+    /// Each with how much of it, and of the quotation mark before it, was at the end of what arrived.
+    fields: Vec<(&'static [u8], usize)>,
+}
+
+impl Renamer {
+    pub(crate) fn new(request: &Request, headers: &HeaderMap) -> Self {
+        // Programs that read these fields stay as they are.
+        let kind = headers.get(CONTENT_TYPE).map_or(&[][..], |it| it.as_bytes());
+        let has_data = [&b"application/json"[..], b"text/html"]
+            .iter()
+            .any(|it| kind.get(..it.len()).is_some_and(|kind| kind.eq_ignore_ascii_case(it)));
+        let names = has_data.then(|| ask(request, |blocker, load| blocker.hidden_fields(load)));
+        let names = names.flatten().unwrap_or_default();
+        Self {
+            fields: names.iter().map(|name| (name.as_bytes(), 0)).collect(),
+        }
+    }
+
+    pub(crate) fn rename(&mut self, chunk: Bytes) -> Bytes {
+        let mut ends = vec![];
+        for (name, found) in &mut self.fields {
+            for (at, &byte) in chunk.iter().enumerate() {
+                *found = match *found {
+                    _ if byte == b'"' => 1,
+                    0 => 0,
+                    length if name[length - 1] != byte => 0,
+                    length if length == name.len() => {
+                        ends.push(at);
+                        0
+                    },
+                    length => length + 1,
+                };
+            }
+        }
+        if ends.is_empty() {
+            return chunk;
+        }
+        let mut chunk = BytesMut::from(chunk);
+        for at in ends {
+            chunk[at] = b'_';
+        }
+        chunk.freeze()
+    }
 }

@@ -2046,6 +2046,10 @@ mod tests {
             false
         }
 
+        fn hidden_fields(&self, _: &blocker::Load) -> &'static [&'static str] {
+            &[]
+        }
+
         fn style(&self, top_site: Option<&Host>, page: &Url, names: Option<&[String]>) -> Style {
             Style {
                 rules: format!("{top_site:?} {page} {:?}", names.map(<[_]>::len)),

@@ -79,6 +79,7 @@ use tracing::Instrument;
 use uuid::Uuid;
 
 use crate::async_runtime::spawn_task;
+use crate::blocker::Renamer;
 use crate::connector::{
     CertificateErrorOverrideManager, ServoClients, TlsHandshakeInfo, create_tls_config,
 };
@@ -2512,9 +2513,11 @@ async fn http_network_fetch(
     let has_known_end = possible_length.is_some() ||
         response_stream.version() >= http::Version::HTTP_2 ||
         response_stream.headers().contains_key(header::TRANSFER_ENCODING);
+    let mut renamer = Renamer::new(request, response_stream.headers());
     let arrive =
         response_stream
             .into_body()
+            .map_ok(move |chunk| renamer.rename(chunk))
             .and_then(move |chunk| {
                 let (space, size) = (space.clone(), chunk.len().min(MOST_ON_THE_WAY));
                 async move { Ok((chunk, space.acquire_many_owned(size as u32).await.ok())) }
