@@ -691,7 +691,7 @@ pub enum ScriptToConstellationMessage {
     RerouteMessagePort(
         MessagePortId,
         PortMessageTask,
-        /* Whether it arrived here after the port was shipped, instead of being posted here */
+        /* Whether it had reached this page because the port was here, instead of being posted here */
         bool,
     ),
     /// A message-port was shipped, let the entangled port know.

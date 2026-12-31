@@ -30,8 +30,8 @@ pub enum GlyphCacheEntry {
     // but is still pending a result.
     #[allow(dead_code)]
     Pending,
-    // A glyph that was too much for this frame. The next one tries it again.
-    Skipped(FrameId),
+    // A glyph that was too much for this frame, and its size in bytes. The next frame tries it again.
+    Skipped(FrameId, usize),
 }
 
 impl GlyphCacheEntry {
@@ -40,7 +40,7 @@ impl GlyphCacheEntry {
             GlyphCacheEntry::Cached(ref glyph) => {
                 !texture_cache.is_allocated(&glyph.texture_cache_handle)
             }
-            GlyphCacheEntry::Pending | GlyphCacheEntry::Blank | GlyphCacheEntry::Skipped(_) => false,
+            GlyphCacheEntry::Pending | GlyphCacheEntry::Blank | GlyphCacheEntry::Skipped(..) => false,
         }
     }
 }

@@ -82,8 +82,7 @@ type WaitingMessage = (Option<ScriptEventLoopId>, PortMessageTask);
 /// The messages that wait for a port.
 #[derive(Debug, Default)]
 pub(crate) struct Queue {
-    /// These were already sent to a page that didn't have the port any more, so they are older
-    /// than the others.
+    /// These had already reached a page that has sent the port on, so they are older than the others.
     returned: VecDeque<WaitingMessage>,
     others: VecDeque<WaitingMessage>,
 }
