@@ -231,6 +231,9 @@ struct Browser {
     is_page_full: Cell<bool>,
     /// The window had the whole screen before the page took it.
     was_full: Cell<bool>,
+    /// The window has to leave the full screen, but some systems give it the keyboard then. So it
+    /// waits until it has that.
+    gets_small: Cell<bool>,
     /// How far the wheel was turned for the next step of the zoom.
     turned: Cell<f64>,
     /// Until when no input goes to pages.
@@ -365,6 +368,7 @@ impl Browser {
             answered: Cell::new(None),
             is_page_full: Cell::new(false),
             was_full: Cell::new(false),
+            gets_small: Cell::new(false),
             turned: Cell::new(0.0),
             calm_until: Cell::new(None),
             last_button: Cell::new(None),
@@ -632,11 +636,16 @@ impl Browser {
             return;
         }
         if is_full {
-            self.was_full.set(self.window.fullscreen().is_some());
+            let was_full = !self.gets_small.take() && self.window.fullscreen().is_some();
+            self.was_full.set(was_full);
         }
-        if !self.was_full.get() {
+        if self.was_full.get() {
+            // It was the person who made the window large.
+        } else if is_full {
             self.window
-                .set_fullscreen(is_full.then_some(Fullscreen::Borderless(None)));
+                .set_fullscreen(Some(Fullscreen::Borderless(None)));
+        } else {
+            self.gets_small.set(true);
         }
         if is_full {
             let address = address(self.tabs.borrow().front());
@@ -652,6 +661,13 @@ impl Browser {
         }
         // The page gets the room of the bar, or gives it back.
         self.resize();
+    }
+
+    /// Whether a page may show something that takes the keyboard. The person may be typing a password
+    /// into another window.
+    fn has_keyboard(&self) -> bool {
+        // The window can hear late that the vault's has come up.
+        self.window.has_focus() && !self.vault.is_asking()
     }
 
     fn leave_full_screen(&self) {
@@ -755,7 +771,8 @@ impl Browser {
     /// Opens the system's window for choosing files.
     fn pick_files(&self, page: WebView, picker: FilePicker, asker: Asker) {
         // One at a time, and only for what the person looks at.
-        if self.picking.borrow().is_some() || self.page().as_ref() != Some(&page) {
+        let is_front = self.page().as_ref() == Some(&page) && self.has_keyboard();
+        if self.picking.borrow().is_some() || !is_front {
             return;
         }
         self.leave_full_screen();
@@ -1683,7 +1700,7 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_fullscreen_state_changed(&self, page: WebView, is_full: bool) {
-        let is_asked = !is_full || questions::is_filling(page.id());
+        let is_asked = !is_full || questions::is_filling(page.id()) && self.has_keyboard();
         if self.page().as_ref() != Some(&page) || self.shown_question() || !is_asked {
             if is_full {
                 page.exit_fullscreen();
@@ -1786,6 +1803,10 @@ impl ApplicationHandler<Wake> for App {
             && browser.window.fullscreen().is_none()
         {
             browser.leave_full_screen();
+        }
+        if browser.gets_small.get() && browser.has_keyboard() {
+            browser.gets_small.set(false);
+            browser.window.set_fullscreen(None);
         }
         let end = browser.end_notice();
         event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

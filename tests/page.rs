@@ -7502,12 +7502,7 @@ fn a_page_cannot_tell_that_the_window_is_busy() {
     let (_, title) = say_and_look("busy-window", pages, |browser| {
         let titles = Titles::new(browser);
         titles.wait_for(|title| title.contains("start"));
-        let (display, root) = browser.1.connect();
-        let window = display.generate_id().unwrap();
-        let options = CreateWindowAux::new();
-        let class = WindowClass::INPUT_ONLY;
-        let created = display.create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &options);
-        created.unwrap().check().unwrap();
+        let (display, window) = other_window(browser);
         let clipboard = atom(&display, b"CLIPBOARD").unwrap();
         let owner = display.set_selection_owner(window, clipboard, x11rb::CURRENT_TIME);
         owner.unwrap().check().unwrap();
@@ -7559,6 +7554,19 @@ fn type_keys(browser: &Browser, keys: &[u8]) {
             std::thread::sleep(Duration::from_millis(100));
         }
     }
+}
+
+/// A small window of another program.
+#[cfg(target_os = "linux")]
+fn other_window(browser: &Browser) -> (impl Connection + use<>, u32) {
+    let (display, root) = browser.1.connect();
+    let window = display.generate_id().unwrap();
+    let options = CreateWindowAux::new();
+    let class = WindowClass::INPUT_ONLY;
+    let created = display.create_window(0, window, root, 0, 0, 1, 1, 0, class, 0, &options);
+    created.unwrap().check().unwrap();
+    display.map_window(window).unwrap().check().unwrap();
+    (display, window)
 }
 
 /// Each of these pages asks for pictures faster than they can be drawn.
@@ -8941,6 +8949,56 @@ if (location.pathname === "/") onload = () => setTimeout(() => {
         drop(browser);
         let _ = std::fs::remove_dir_all(&temporary);
     }
+}
+
+/// The person may be typing a password there.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_does_not_take_the_keyboard_from_another_window() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<body style="height: 100vh"><script>SAY
+            let keys = 0, asked = 0;
+            const tell = () => document.title = `asked ${asked} keys ${keys} height ${innerHeight}`;
+            onkeydown = () => { keys++; tell(); };
+            onclick = () => {
+                document.title = "clicked";
+                for (const time of [1000, 3000]) setTimeout(() => {
+                    asked++;
+                    document.documentElement.requestFullscreen().catch(() => {});
+                    setTimeout(tell, 500);
+                }, time);
+            };
+            onload = () => { asked = 0; tell(); say("end"); };</script>"#,
+    )];
+    say_and_look("keyboard", pages, |browser| {
+        let titles = Titles::new(browser);
+        let seen = titles.wait_for(|title| title.contains("height"));
+        let height = seen
+            .last()
+            .unwrap()
+            .split("height ")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        type_keys(browser, &[]);
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("clicked"));
+        let (display, window) = other_window(browser);
+        let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+        focus.unwrap().check().unwrap();
+        let seen = titles.wait_for(|title| title.contains("asked 2"));
+        assert!(
+            seen.last()
+                .unwrap()
+                .contains(&format!("asked 2 keys 0 height {height}")),
+            "{seen:?}"
+        );
+        let focus = display.get_input_focus().unwrap().reply().unwrap();
+        assert_eq!(focus.focus, window);
+    });
 }
 
 /// It could look like the whole browser, with any address in it.

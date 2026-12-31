@@ -206,6 +206,11 @@ impl Vault {
         !self.state().is_gone
     }
 
+    /// Whether the person may be typing the master password.
+    pub fn is_asking(&self) -> bool {
+        self.state().is_asking
+    }
+
     /// Brings the vault's own window to the front. If it has asked the person something, that
     /// window is there already.
     pub fn show_window(&'static self) {
