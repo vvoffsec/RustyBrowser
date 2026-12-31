@@ -944,7 +944,7 @@ impl GlobalScope {
         };
         if let Some(message_buffer) = message_buffer {
             for task in message_buffer {
-                self.route_task_to_port(cx, *port_id, task, false);
+                self.route_task_to_port(cx, *port_id, task, true);
             }
             if dom_port.disentangled() {
                 // <https://html.spec.whatwg.org/multipage/#disentangle>
@@ -1194,8 +1194,8 @@ impl GlobalScope {
         ));
     }
 
-    /// `from_constellation` says that the message was sent here because the port was here, so if it
-    /// has moved on, the message comes back to the constellation.
+    /// `was_here` says that the message has reached this global because the port was here. If the
+    /// port has moved on, the message is older than those that wait in the constellation.
     ///
     /// Custom routing logic, followed by the task steps of
     /// <https://html.spec.whatwg.org/multipage/#message-port-post-message-steps>
@@ -1204,7 +1204,7 @@ impl GlobalScope {
         cx: &mut JSContext,
         port_id: MessagePortId,
         task: PortMessageTask,
-        from_constellation: bool,
+        was_here: bool,
     ) {
         rooted!(&in(cx) let mut cross_realm_transform = None);
 
@@ -1212,7 +1212,7 @@ impl GlobalScope {
             &mut *self.message_port_state.borrow_mut()
         {
             if !message_ports.contains_key(&port_id) {
-                self.re_route_port_task(port_id, task, from_constellation);
+                self.re_route_port_task(port_id, task, was_here);
                 return;
             }
             match message_ports.get_mut(&port_id) {
@@ -1232,7 +1232,7 @@ impl GlobalScope {
                 },
             }
         } else {
-            self.re_route_port_task(port_id, task, from_constellation);
+            self.re_route_port_task(port_id, task, was_here);
             return;
         };
 

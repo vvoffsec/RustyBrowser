@@ -1095,6 +1095,32 @@ fn a_port_can_be_sent_on_before_it_has_arrived() {
     }
 }
 
+/// The first of four messages makes the frame send the port on. Two more wait in the port, and the
+/// last one is on its way to it.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_port_can_be_sent_on_while_it_is_read() {
+    let html = "Content-Type: text/html";
+    let page = r#"<iframe src="FAR/frame"></iframe><script>SAY
+        const { port1, port2 } = new MessageChannel();
+        onload = () => {
+            frames[0].postMessage("", "*", [port2]);
+            setTimeout(() => [1, 2, 3].forEach(i => port1.postMessage(i)), 500);
+            setTimeout(() => port1.postMessage(4), 1500);
+        };
+        let got = "";
+        onmessage = ({ ports: [port] }) => port.onmessage = ({ data }) => {
+            got += data;
+            if (got.length === 3) say(got), say("end");
+        };</script>"#;
+    let frame = r#"<script>onmessage = ({ ports: [port] }) => setTimeout(() => {
+        for (const end = Date.now() + 1000; Date.now() < end;);
+        port.onmessage = () => parent.postMessage("", "*", [port]);
+        }, 1000);</script>"#;
+    let pages = vec![("/", html, page), ("/frame", html, frame)];
+    assert_eq!(say_in_order("read-port", pages.leak()), ["234"]);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn a_port_still_works_if_its_last_page_ends_too_early() {
