@@ -423,6 +423,10 @@ pub struct Session<S> {
     is_screen_locked: Arc<dyn Fn() -> bool + Send + Sync>,
     items: Option<OpenItems>,
     sign_ins: Option<OpenSignIns>,
+    /// The key for them, if their file is of another vault. They stay locked until the person decides.
+    unfit_sign_ins: Option<Key>,
+    /// Whether the next start would need the recovery code.
+    device_does_not_fit: bool,
     /// A print of the key for the items, once they or the sign-ins were open. It stays when they are
     /// locked: until the browser closes, no other vault may open unless the person has just made it.
     known: Option<Key>,
@@ -483,6 +487,8 @@ impl<S: Surroundings> Session<S> {
             is_screen_locked: Arc::new(away::is_screen_locked),
             items: None,
             sign_ins: None,
+            unfit_sign_ins: None,
+            device_does_not_fit: false,
             known: None,
             sealed: None,
             filled: Vec::new(),
@@ -640,9 +646,12 @@ impl<S: Surroundings> Session<S> {
             Request::MightHaveSignIn { site } => {
                 let page = parse_site(&site)?;
                 self.search_sign_ins(&page, false)?;
-                let device = self.device.as_ref().ok_or(Reason::Failed)?;
-                let file = self.places.sign_ins();
-                let might = might_have(&file, &page.origin(), &device.key);
+                let might = if let Some(open) = &self.sign_ins {
+                    open.all.has(&page.origin())
+                } else {
+                    let device = self.device.as_ref().ok_or(Reason::Failed)?;
+                    might_have(&self.places.sign_ins(), &page.origin(), &device.key)?
+                };
                 Ok(Answer::MightHaveSignIn(might))
             }
             Request::LoadSignIn { site } => {
@@ -1114,8 +1123,7 @@ impl<S: Surroundings> Session<S> {
         self.is_known(&items)?;
         self.refusals.by_cause.remove(&Cause::Broken);
         self.person_is_here(&items, store.header(), sign_ins.is_some());
-        // Its file may have vanished, and the next start needs it. Not worth more than a try.
-        let _ = self.device();
+        self.look_at_device();
         // Finishes what a crash may have interrupted. The person can go on without it.
         let found = setup::check_backups(&self.places, &mut store, &items);
         let is_checked = found.is_ok();
@@ -1155,15 +1163,50 @@ impl<S: Surroundings> Session<S> {
 
     /// If they are open already, those in memory are the right ones, whatever is in the file.
     fn load_sign_ins(&mut self, key: Key) -> crate::Result<()> {
+        // It may be of another vault, which must not get this one's sign-ins later.
+        self.unfit_sign_ins = None;
         if let Some(open) = self.sign_ins.as_mut().filter(|open| open.key == key) {
             // If this fails, such as on a full disk, they are still of use.
             let _ = open.all.repair();
             return Ok(());
         }
         let device = self.device.as_ref().ok_or(Error::NotFound)?;
-        let all = setup::open_sign_ins(&self.places, &key, &device.key)?;
-        self.sign_ins = Some(OpenSignIns { all, key });
-        Ok(())
+        match setup::open_sign_ins(&self.places, &key, &device.key) {
+            Ok(all) => {
+                self.sign_ins = Some(OpenSignIns { all, key });
+                Ok(())
+            }
+            Err(error) => {
+                let is_unfit = matches!(error, Error::WrongKey);
+                if is_unfit {
+                    self.unfit_sign_ins = Some(key);
+                    // The password wouldn't help.
+                    self.sign_ins_wait = true;
+                }
+                self.surroundings.hears_about_backups(Ok(Notices {
+                    sign_ins_do_not_fit: is_unfit,
+                    sign_ins_are_unreadable: !is_unfit,
+                    ..Notices::default()
+                }));
+                Err(error)
+            }
+        }
+    }
+
+    /// The next start needs the file with the device secret, and it may have vanished or changed.
+    fn look_at_device(&mut self) {
+        // Writes it again if it's gone. Without a secret, nothing is open.
+        let folder = self.places.folder.clone();
+        let Ok(device) = self.device() else {
+            return;
+        };
+        self.device_does_not_fit = !device::fits(&folder, device);
+        if self.device_does_not_fit {
+            self.surroundings.hears_about_backups(Ok(Notices {
+                device_does_not_fit: true,
+                ..Notices::default()
+            }));
+        }
     }
 
     /// Counts that the vault couldn't be opened, so that the person isn't asked over and over.
@@ -1191,6 +1234,7 @@ impl<S: Surroundings> Session<S> {
         }
         self.person_is_here(&proof.items, store::header(&proof.file)?, was_typed);
         self.sign_ins_wait = false;
+        self.look_at_device();
         Ok(())
     }
 

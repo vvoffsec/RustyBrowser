@@ -48,6 +48,8 @@ pub fn overview(items: Option<Vec<Summary>>) -> Overview {
         protection: Some(Protection::Chip),
         keys_may_be_swapped: false,
         restore_not_confirmed: false,
+        sign_ins_do_not_fit: false,
+        device_does_not_fit: false,
         backups: Vec::new(),
     }
 }
@@ -2877,6 +2879,9 @@ fn files_that_need_a_decision_are_named() {
             line: [0; 16],
         }],
         unfinished_exports: one("passwords.csv"),
+        sign_ins_do_not_fit: true,
+        sign_ins_are_unreadable: true,
+        device_does_not_fit: true,
         ..Default::default()
     })));
     for text in [
@@ -2886,6 +2891,9 @@ fn files_that_need_a_decision_are_named() {
         "can't be read, so nobody can tell whether an older recovery code opens them: notes.txt.",
         "These backups have something that is missing in your vault: newer (made on",
         "passwords.csv in the folder /somewhere.",
+        "Your saved sign-ins are of another vault",
+        "The file with your saved sign-ins can't be read",
+        "only your recovery code would open it.",
     ] {
         assert!(stage.shows(text), "{text}");
     }
@@ -3690,6 +3698,7 @@ fn restore_with_good_password(stage: &mut Stage) -> SecretString {
 #[test]
 fn letters_count_at_once_on_the_next_page() {
     let mut stage = after_the_words();
+    assert!(stage.shows("you have to sign in to your websites again"));
     stage.write(GOOD_PASSWORD);
     stage.pass(ABOVE_TIME_TO_READ);
     stage.hit(Key::Enter);
@@ -4481,4 +4490,30 @@ fn a_big_window_is_drawn_in_parts_that_fit() {
     let page = whole[0];
     let last = &whole[(width * (height - 100)) as usize..];
     assert!(last.iter().filter(|pixel| **pixel != page).count() > 500);
+}
+
+#[test]
+fn what_does_not_fit_can_be_repaired_in_the_settings() {
+    type Case = (&'static str, fn(&mut Overview), fn(&Command) -> bool);
+    let cases: [Case; 2] = [
+        (
+            "Start without them",
+            |overview| overview.sign_ins_do_not_fit = true,
+            |command| matches!(command, Command::ForgetSignIns),
+        ),
+        (
+            "Repair it",
+            |overview| overview.device_does_not_fit = true,
+            |command| matches!(command, Command::RepairDevice),
+        ),
+    ];
+    for (action, change, is_right) in cases {
+        let mut overview = overview(Some(Vec::new()));
+        change(&mut overview);
+        let mut stage = Stage::opened(overview);
+        stage.activate("Settings");
+        stage.pass(ABOVE_TIME_TO_READ);
+        stage.activate(action);
+        assert!(is_right(&stage.reply(Reply::Done)));
+    }
 }

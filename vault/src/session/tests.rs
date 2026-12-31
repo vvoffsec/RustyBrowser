@@ -2246,6 +2246,159 @@ fn an_exchanged_vault_does_not_open_after_the_sign_ins() {
     assert!(setup.session.unlock_by_person().is_err());
 }
 
+/// Before the first unlock, nothing in memory says which vault is the person's.
+#[test]
+fn sign_ins_of_another_vault_stay_until_the_person_decides() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let own = std::fs::read(setup.places.vault()).unwrap();
+    let saved = std::fs::read(setup.places.sign_ins()).unwrap();
+    setup.restart();
+    exchange_vault_for(&setup, "something else");
+    setup.person.password.replace(Some("something else"));
+    setup.person.backups.take();
+    setup.questions();
+    let failed = Answer::Refused(Reason::Failed);
+    assert_eq!(setup.session.handle(load(SITE)), failed);
+    let notices = setup.person.backups.take();
+    assert!(matches!(&notices[..], [Some(notice)] if notice.contains("sign_ins_do_not_fit: true")));
+    let locked = Answer::Refused(Reason::Locked);
+    let save = || save_sign_in(SITE, b"newer");
+    assert_eq!(setup.session.handle(save()), locked);
+    assert!(setup.overview().sign_ins_do_not_fit);
+    // Also with an open vault, and nobody asks about it again.
+    setup.unlock();
+    setup.questions();
+    let paused = Answer::Refused(Reason::Paused);
+    assert_eq!(setup.session.handle(load(SITE)), paused);
+    assert_eq!(setup.session.handle(save()), locked);
+    assert_eq!(setup.questions(), 0);
+    assert_eq!(std::fs::read(setup.places.sign_ins()).unwrap(), saved);
+
+    // The person puts their own vault back.
+    std::fs::write(setup.places.vault(), own).unwrap();
+    setup.person.password.replace(Some(PASSWORD));
+    setup.restart();
+    assert!(matches!(
+        setup.session.handle(load(SITE)),
+        Answer::SignIn(Some(_))
+    ));
+    assert!(!setup.overview().sign_ins_do_not_fit);
+}
+
+#[test]
+fn the_person_can_start_without_sign_ins_that_do_not_fit() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    exchange_vault(&setup);
+    let failed = Answer::Refused(Reason::Failed);
+    assert_eq!(setup.session.handle(load(SITE)), failed);
+    let forget = || Command::ForgetSignIns;
+    // Whoever does this has to open the vault first.
+    assert!(matches!(
+        setup.session.obey(forget()),
+        Reply::Failed(Error::Locked)
+    ));
+    assert!(setup.places.sign_ins().exists());
+    setup.unlock();
+    assert!(matches!(setup.session.obey(forget()), Reply::Done));
+    assert!(!setup.overview().sign_ins_do_not_fit);
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+    let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
+    assert_eq!(answer, all_saved());
+    // Only those that don't fit.
+    assert!(matches!(
+        setup.session.obey(forget()),
+        Reply::Failed(Error::NotFound)
+    ));
+}
+
+/// The other vault was tried first, and then the person's own one can't read the file either.
+#[cfg(unix)]
+#[test]
+fn another_vault_does_not_get_the_sign_ins_of_a_new_start() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let own = std::fs::read(setup.places.vault()).unwrap();
+    setup.restart();
+    exchange_vault(&setup);
+    let failed = Answer::Refused(Reason::Failed);
+    assert_eq!(setup.session.handle(load(SITE)), failed);
+    assert!(setup.overview().sign_ins_do_not_fit);
+    std::fs::write(setup.places.vault(), own).unwrap();
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
+    std::os::unix::fs::symlink("sign-ins", setup.places.sign_ins()).unwrap();
+    setup.person.backups.take();
+    setup.unlock();
+    let heard = setup.person.backups.take();
+    let is_told = |it: &Option<String>| {
+        (it.as_ref()).is_some_and(|it| it.contains("sign_ins_are_unreadable: true"))
+    };
+    assert!(heard.iter().any(is_told));
+    assert!(!setup.overview().sign_ins_do_not_fit);
+    assert!(matches!(
+        setup.session.obey(Command::ForgetSignIns),
+        Reply::Failed(Error::NotFound)
+    ));
+    assert!(setup.session.sign_ins.is_none());
+}
+
+#[test]
+fn the_person_can_try_again_to_start_without_sign_ins() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    exchange_vault(&setup);
+    setup.unlock();
+    setup.questions();
+    assert!(setup.overview().sign_ins_do_not_fit);
+    // The password wouldn't help, so nobody asks for it.
+    let paused = Answer::Refused(Reason::Paused);
+    assert_eq!(setup.session.handle(load(SITE)), paused);
+    assert_eq!(setup.questions(), 0);
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
+    std::fs::create_dir(setup.places.sign_ins()).unwrap();
+    let forget = || Command::ForgetSignIns;
+    assert!(matches!(setup.session.obey(forget()), Reply::Failed(_)));
+    assert!(setup.overview().sign_ins_do_not_fit);
+    std::fs::remove_dir(setup.places.sign_ins()).unwrap();
+    assert!(matches!(setup.session.obey(forget()), Reply::Done));
+    assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
+}
+
+/// Most days, the first unlock is the one for the sign-ins.
+#[test]
+fn the_device_secret_is_looked_at_with_the_sign_ins_too() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    std::fs::write(setup.places.folder.join(device::FILE_NAME), "broken").unwrap();
+    assert!(matches!(
+        setup.session.handle(load(SITE)),
+        Answer::SignIn(Some(_))
+    ));
+    assert!(setup.overview().device_does_not_fit);
+}
+
+/// Otherwise the browser would take the website for a new one, and overwrite what is saved.
+#[test]
+fn a_moment_without_the_file_of_sign_ins_is_not_a_no() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let might_have = || Request::MightHaveSignIn { site: SITE.into() };
+    std::fs::remove_file(setup.places.sign_ins()).unwrap();
+    let yes = Answer::MightHaveSignIn(true);
+    assert_eq!(setup.session.handle(might_have()), yes);
+    #[cfg(unix)]
+    {
+        setup.restart();
+        std::os::unix::fs::symlink("sign-ins", setup.places.sign_ins()).unwrap();
+        let failed = Answer::Refused(Reason::Failed);
+        assert_eq!(setup.session.handle(might_have()), failed);
+    }
+}
+
 #[test]
 fn a_paused_site_does_not_learn_whether_it_has_a_passkey() {
     let mut setup = setup();

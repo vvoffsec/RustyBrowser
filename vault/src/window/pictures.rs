@@ -250,9 +250,11 @@ fn settings(album: &mut Album) {
         method: None,
         keys_may_be_swapped: true,
         restore_not_confirmed: true,
+        sign_ins_do_not_fit: true,
+        device_does_not_fit: true,
         ..overview(Some(items()))
     });
-    stage.size[1] = 1300;
+    stage.size[1] = 1600;
     stage.view.resize(stage.size, 1.0, stage.now);
     stage.step("Settings");
     album.add("settings-warnings", &mut stage);

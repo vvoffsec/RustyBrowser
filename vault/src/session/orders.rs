@@ -130,6 +130,8 @@ impl<S: Surroundings> Session<S> {
                 let (store, keys) =
                     setup::create(&places, &password, device, cost()?, &code, anyway)?;
                 self.stored_files.clear();
+                // Of a vault that is gone. If this fails, the person hears that they don't fit.
+                let _ = setup::remove_sign_ins(&places);
                 self.start_with(Ok(store), keys)
             }
             Command::Unlock => {
@@ -264,6 +266,8 @@ impl<S: Surroundings> Session<S> {
                     setup::restore(&self.places, &backup, &code, &password, cost()?, may)?;
                 self.device = Some(restored.device);
                 self.stored_files.clear();
+                // Only the old vault opened them, and whoever restores one may not be who used that.
+                let _ = setup::remove_sign_ins(&self.places);
                 // If it can't be opened right now, the next unlock says why.
                 let store = Store::load(&self.places.vault(), &restored.keys.items);
                 let _ = self.start_with(store, restored.keys);
@@ -277,6 +281,25 @@ impl<S: Surroundings> Session<S> {
                 let places = self.places.clone();
                 let open = self.opened()?;
                 setup::confirm_restore(&places, &mut open.store, &open.key)?.into()
+            }
+            Command::ForgetSignIns => {
+                self.opened()?;
+                if self.unfit_sign_ins.is_some() {
+                    // First, so that the person can try again if this fails.
+                    setup::remove_sign_ins(&self.places)?;
+                }
+                let key = self.unfit_sign_ins.take().ok_or(Error::NotFound)?;
+                self.load_sign_ins(key)?;
+                self.sign_ins_wait = false;
+                Reply::Done
+            }
+            Command::RepairDevice => {
+                self.opened()?;
+                let folder = self.places.folder.clone();
+                let device = self.device.as_mut().ok_or(Error::NotFound)?;
+                device::repair(&folder, device)?;
+                self.device_does_not_fit = false;
+                Reply::Done
             }
         })
     }
@@ -303,6 +326,8 @@ impl<S: Surroundings> Session<S> {
                 // In doubt, the person looks once more.
                 !setup::is_confirmed(&self.places, &open.store).unwrap_or(false)
             }),
+            sign_ins_do_not_fit: self.unfit_sign_ins.is_some(),
+            device_does_not_fit: self.device_does_not_fit,
             backups: backup::list(&self.places.backups).unwrap_or_default(),
         }
     }

@@ -96,6 +96,7 @@ pub enum For {
     Changing,
     Restoring,
     Confirming,
+    Repairing,
 }
 
 impl For {
@@ -117,6 +118,7 @@ impl For {
             Self::Changing => "Your master password is still the old one.",
             Self::Restoring => "The backup couldn't be restored.",
             Self::Confirming => "The older vaults and backups are still there.",
+            Self::Repairing => "That didn't work.",
         }
     }
 }
@@ -529,6 +531,7 @@ impl App {
                     .toast("Done. Older vaults and backups are cleaned up from now on.");
                 self.start_again();
             }
+            (_, For::Repairing, Reply::Done) => desk.toast("Done."),
             (_, For::Saving, Reply::Done) => {
                 self.draft = None;
                 desk.toast("Saved.");
@@ -935,6 +938,31 @@ impl News {
                  an older one in place of it. If you need what is missing, restore the right one before \
                  you say in the settings that everything is there."
             ));
+        }
+        if found.sign_ins_do_not_fit {
+            self.add(
+                "Your saved sign-ins are of another vault, so websites don't know you for now, and new \
+                 sign-ins aren't saved. Somebody may have put their own vault in place of yours, so don't \
+                 save any passwords for now. Open your vault. If your password works and everything is \
+                 there, say so in the settings. Otherwise restore your newest backup."
+                    .into(),
+            );
+        }
+        if found.sign_ins_are_unreadable {
+            self.add(
+                "The file with your saved sign-ins can't be read, so websites don't know you for now, \
+                 and new sign-ins aren't saved. If this doesn't go away \
+                 when you start the browser again, something may be wrong with the vault's folder."
+                    .into(),
+            );
+        }
+        if found.device_does_not_fit {
+            self.add(
+                "A part of your key on this computer was changed or is damaged. Your vault is open now, \
+                 but after you close the browser, only your recovery code would open it. You can repair \
+                 this in the settings."
+                    .into(),
+            );
         }
         for path in &found.unfinished_exports {
             self.add(format!(

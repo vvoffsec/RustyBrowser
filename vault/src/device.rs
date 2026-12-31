@@ -90,12 +90,40 @@ pub fn load_or_create(folder: &Path, vault_exists: bool) -> Result<DeviceSecret>
 pub fn create(folder: &Path) -> Result<DeviceSecret> {
     files::make_private_folder(folder)?;
     let key = Key::random();
+    let protection = write_in_place(folder, &key)?;
+    Ok(DeviceSecret { key, protection })
+}
+
+/// Writes the secret in place of whatever is there, which is set aside.
+fn write_in_place(folder: &Path, key: &Key) -> Result<Protection> {
     let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
-    let protection = write(folder, &key, || {
+    write(folder, key, || {
         set_kept_aside(folder)?;
         files::set_aside(&folder.join(FILE_NAME))
-    })?;
-    Ok(DeviceSecret { key, protection })
+    })
+}
+
+/// Whether the next start would get this secret from the file. If the file can't be read just now, that
+/// says nothing, so then it's a yes.
+pub fn fits(folder: &Path, secret: &DeviceSecret) -> bool {
+    let fits = || match load(folder) {
+        Ok(found) => found.key == secret.key,
+        Err(Error::Io(_)) => true,
+        Err(_) => false,
+    };
+    // Mostly it does, and then nobody has to wait for a change. During one, the two files that `load`
+    // reads may not belong together.
+    fits() || {
+        let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+        fits()
+    }
+}
+
+/// Writes the secret again, although there is something else in its place. That may belong to another
+/// vault, so the person has to agree, and it's only set aside.
+pub fn repair(folder: &Path, secret: &mut DeviceSecret) -> Result<()> {
+    secret.protection = write_in_place(folder, &secret.key)?;
+    Ok(())
 }
 
 /// Writes the secret again if its file has vanished while the vault runs, because the next start needs
@@ -162,9 +190,13 @@ fn set_kept_aside(folder: &Path) -> Result<()> {
     }
 }
 
-/// Removes the secrets that were set aside.
+/// Removes the secrets that were set aside, and those that a crash has left.
 pub fn remove_old(folder: &Path) -> Result<()> {
-    let results = [KEPT, FILE_NAME].map(|name| files::remove_old(&folder.join(name)));
+    let _alone = CHANGING.lock().unwrap_or_else(PoisonError::into_inner);
+    let results = [KEPT, FILE_NAME].map(|name| {
+        let path = folder.join(name);
+        files::without_left_over(&path).and(files::remove_old(&path))
+    });
     results.into_iter().collect()
 }
 
@@ -496,6 +528,19 @@ mod tests {
     }
 
     #[test]
+    fn what_a_crash_has_left_goes_with_the_old_secrets() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let first = create(folder).unwrap();
+        let path = folder.join(FILE_NAME);
+        let left = folder.join(format!("{FILE_NAME}.new"));
+        fs::copy(&path, &left).unwrap();
+        remove_old(folder).unwrap();
+        assert!(!left.exists());
+        assert_eq!(load(folder).unwrap().key, first.key);
+    }
+
+    #[test]
     fn a_kept_file_with_another_secret_is_not_put_back() {
         let folder = tempfile::tempdir().unwrap();
         let folder = folder.path();
@@ -741,6 +786,8 @@ mod tests {
 
         let elsewhere = folder.path().join("elsewhere");
         fs::rename(&path, &elsewhere).unwrap();
+        // Something else is wrong, and that says nothing about the file.
+        assert!(fits(&elsewhere, &first));
         symlink(&elsewhere, &path).unwrap();
         assert!(load_or_create(folder.path(), true).is_err());
     }

@@ -164,6 +164,11 @@ impl SignIns {
             .transpose()
     }
 
+    /// The same as [`might_have`], but whatever happened to the file since.
+    pub fn has(&self, site: &str) -> bool {
+        self.sites.contains_key(&name(site, &self.name_key))
+    }
+
     /// Saves one, or an error if it's refused.
     #[cfg(test)]
     pub fn put(&mut self, site: &str, cookies: &[u8], key: &Key) -> Result<()> {
@@ -274,8 +279,8 @@ impl SignIns {
     ///
     /// Open the sign-ins with the old key first, then change the password, then call this. If it
     /// fails, it can be tried again while the old key is in memory. After a crash in between, the
-    /// old key is gone for good, and `open` fails with [`Error::WrongKey`]. Then delete the file:
-    /// the person has to sign in to websites again, and loses nothing else. Keeping the old key
+    /// old key is gone for good, and `open` fails with [`Error::WrongKey`]. Then the person decides
+    /// about the file, and has to sign in to websites again, but loses nothing else. Keeping the old key
     /// somewhere for this rare case would defeat the reason for replacing it.
     ///
     /// Cookies that are damaged are left out, so that they don't stand in the way of the others.
@@ -317,10 +322,13 @@ impl SignIns {
 }
 
 /// Whether a website may have a saved sign-in, for a locked vault. No if the file is missing or
-/// damaged, because then an unlock wouldn't help.
-pub fn might_have(path: &Path, site: &str, device: &Key) -> bool {
-    let file = files::read(path, MOST_IN_FILE as u64).unwrap_or_default();
-    parse(&file).is_ok_and(|(_, sites)| sites.contains_key(&name(site, &name_key(device))))
+/// damaged, because then an unlock wouldn't help. If it can't be read just now, nobody knows.
+pub fn might_have(path: &Path, site: &str, device: &Key) -> Result<bool> {
+    let file = match files::read(path, MOST_IN_FILE as u64) {
+        Err(Error::NotFound | Error::Damaged(_)) => return Ok(false),
+        file => file?,
+    };
+    Ok(parse(&file).is_ok_and(|(_, sites)| sites.contains_key(&name(site, &name_key(device)))))
 }
 
 /// How much of the space is used.
@@ -420,7 +428,7 @@ mod tests {
         }
 
         fn might_have(&self, site: &str) -> bool {
-            might_have(&self.path, site, &self.device)
+            might_have(&self.path, site, &self.device).unwrap()
         }
     }
 
@@ -446,11 +454,7 @@ mod tests {
         assert!(setup.might_have("https://a.example") && setup.might_have("https://b.example"));
         assert!(!setup.might_have("https://example"));
         // Without the device secret, the hints give nothing away.
-        assert!(!might_have(
-            &setup.path,
-            "https://a.example",
-            &Key::random()
-        ));
+        assert!(!might_have(&setup.path, "https://a.example", &Key::random()).unwrap());
 
         sign_ins.remove("https://a.example").unwrap();
         sign_ins.remove("https://a.example").unwrap();

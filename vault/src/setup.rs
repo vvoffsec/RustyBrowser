@@ -173,6 +173,14 @@ pub struct Notices {
     pub with_more: Vec<Backup>,
     /// Exports that never finished. Their files may have passwords without encryption.
     pub unfinished_exports: Vec<PathBuf>,
+    /// The saved sign-ins are of another vault, and stay until the person decides: see
+    /// [`crate::desk::Command::ForgetSignIns`].
+    pub sign_ins_do_not_fit: bool,
+    /// Their file can't be read right now, or is something else.
+    pub sign_ins_are_unreadable: bool,
+    /// The file with the device secret wouldn't open this vault at the next start: see
+    /// [`crate::desk::Command::RepairDevice`].
+    pub device_does_not_fit: bool,
 }
 
 impl Notices {
@@ -237,7 +245,7 @@ pub fn change_password(
     let results = [
         sign_ins
             .and_then(|mut all| all.change_key(&old_keys.sign_ins, &keys.sign_ins))
-            .or_else(|_| remove(&places.sign_ins())),
+            .or_else(|_| remove_sign_ins(places)),
         check_backups(places, &mut store, &keys.items).and_then(Notices::finished),
     ];
     let problem = results.into_iter().find_map(Result::err);
@@ -305,6 +313,10 @@ fn check_newest(places: &Places, store: &mut Store, items_key: &Key) -> Result<N
         unreadable,
         with_more: with_more(places, &key, &replaced, &contents)?,
         unfinished_exports: transfer::unfinished_exports(&places.folder),
+        // The session finds out about these.
+        sign_ins_do_not_fit: false,
+        sign_ins_are_unreadable: false,
+        device_does_not_fit: false,
     })
 }
 
@@ -662,19 +674,28 @@ fn remove_left_over(folder: &Path) -> Result<()> {
     })
 }
 
-/// Opens the saved sign-ins. If they don't belong to this vault any more or are damaged, it
-/// starts again without any, because all that is lost is having to sign in again.
+/// Opens the saved sign-ins. If they are damaged, it starts again without any, because all that is
+/// lost is having to sign in again.
+///
+/// If they are of another vault, this fails with [`Error::WrongKey`], and the file stays: somebody may
+/// have put their own vault in place of the person's, to get the next sign-ins. See
+/// [`remove_sign_ins`].
 pub fn open_sign_ins(places: &Places, key: &Key, device: &Key) -> Result<SignIns> {
     let path = places.sign_ins();
     // An earlier key may still open what a crash has left.
     files::without_left_over(&path)?;
     match SignIns::open(&path, key, device) {
-        Err(Error::WrongKey | Error::Damaged(_)) => {
+        Err(Error::Damaged(_)) => {
             remove(&path)?;
             SignIns::open(&path, key, device)
         }
         result => result,
     }
+}
+
+/// For sign-ins that no vault opens any more, after the person has said so, or has made another vault.
+pub fn remove_sign_ins(places: &Places) -> Result<()> {
+    remove(&places.sign_ins())
 }
 
 /// What [`restore`] did.
@@ -2472,9 +2493,14 @@ mod tests {
         fs::write(places.sign_ins(), &before).unwrap();
         fs::write(&new, &before).unwrap();
         let (_, keys) = open(places, "new", &setup.device);
+        let result = open_sign_ins(places, &keys.sign_ins, device);
+        assert!(matches!(result, Err(Error::WrongKey)));
+        // They stay for the person to decide, but not in a second file that nobody would hear of.
+        assert!(places.sign_ins().exists() && !new.exists());
+        remove_sign_ins(places).unwrap();
         let all = open_sign_ins(places, &keys.sign_ins, device).unwrap();
         assert!(all.get(site, &keys.sign_ins).unwrap().is_none());
-        assert!(!places.sign_ins().exists() && !new.exists());
+        assert!(!places.sign_ins().exists());
     }
 
     /// Without any backups here, there is still the old vault.

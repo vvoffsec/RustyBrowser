@@ -140,7 +140,7 @@ fn files_of_earlier_builds_open() {
     let new_key = Key::random();
     all.change_key(&keys.sign_ins, &new_key).unwrap();
     for (site, cookies) in SITES {
-        assert!(might_have(&sign_ins, site, &device()));
+        assert!(might_have(&sign_ins, site, &device()).unwrap());
         let found = all.get(site, &new_key).unwrap().unwrap();
         assert_eq!(found.reveal(), cookies);
     }

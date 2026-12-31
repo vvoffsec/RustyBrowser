@@ -1,7 +1,7 @@
 //! What the person does in the vault's own window, and what others may try at the same time.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::backup::Named;
@@ -31,7 +31,7 @@ impl Setup {
         matches!(self.session.obey(command), Reply::Declined)
     }
 
-    fn overview(&mut self) -> Overview {
+    pub(super) fn overview(&mut self) -> Overview {
         match self.session.obey(Command::Look) {
             Reply::Overview(overview) => *overview,
             _ => panic!("no overview"),
@@ -789,6 +789,22 @@ fn a_new_vault_does_not_need_the_old_device_secret() {
 }
 
 #[test]
+fn a_new_vault_does_not_keep_the_sign_ins_of_one_that_is_gone() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    fs::remove_file(setup.places.vault()).unwrap();
+    setup.done(Command::Create {
+        password: NEW.into(),
+        code: RecoveryCode::generate(),
+        although_backups_exist: true,
+    });
+    assert!(!setup.overview().sign_ins_do_not_fit);
+    let load = Request::LoadSignIn { site: SITE.into() };
+    assert_eq!(setup.session.handle(load), Answer::SignIn(None));
+}
+
+#[test]
 fn a_new_vault_opens_again_after_the_device_secret_was_gone() {
     let mut setup = setup();
     setup.done(Command::Unlock);
@@ -830,6 +846,78 @@ fn a_device_secret_that_vanishes_is_written_again_without_the_password() {
     setup.done(Command::Unlock);
     let again = device::load_or_create(&setup.places.folder, true).unwrap();
     assert_eq!(again.key, setup.device.key);
+}
+
+#[test]
+fn a_device_secret_that_was_exchanged_can_be_repaired() {
+    let changes: [fn(&Path); 3] = [
+        |path| {
+            let other = tempfile::tempdir().unwrap();
+            device::create(other.path()).unwrap();
+            fs::copy(other.path().join(device::FILE_NAME), path).unwrap();
+        },
+        |path| fs::write(path, "broken").unwrap(),
+        |path| {
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+        },
+    ];
+    for change in changes {
+        let mut setup = setup();
+        setup.save(SITE, "someone", "hunter2");
+        assert!(!setup.overview().device_does_not_fit);
+        let path = setup.places.folder.join(device::FILE_NAME);
+        change(&path);
+        setup.done(Command::Lock);
+        setup.person.backups.take();
+        setup.done(Command::Unlock);
+        let heard = setup.person.backups.take();
+        let is_told = |it: &Option<String>| {
+            (it.as_ref()).is_some_and(|it| it.contains("device_does_not_fit: true"))
+        };
+        assert!(heard.iter().any(is_told));
+        assert!(setup.overview().device_does_not_fit);
+        // It may be of another vault, so only the person decides, and not while the vault is locked.
+        setup.done(Command::Lock);
+        assert!(matches!(setup.error(Command::RepairDevice), Error::Locked));
+        setup.done(Command::Unlock);
+        let start = device::load_or_create(&setup.places.folder, true);
+        assert!(!start.is_ok_and(|it| it.key == setup.device.key));
+
+        setup.done(Command::RepairDevice);
+        assert!(!setup.overview().device_does_not_fit);
+        setup.device = device::load_or_create(&setup.places.folder, true).unwrap();
+        setup.restart();
+        assert_eq!(setup.found(SITE).len(), 1);
+        assert!(!setup.overview().device_does_not_fit);
+        assert_eq!(set_aside(&setup), 1);
+    }
+}
+
+/// How many device secrets have another name now.
+fn set_aside(setup: &Setup) -> usize {
+    let names = fs::read_dir(&setup.places.folder).unwrap();
+    let names = names.map(|it| it.unwrap().file_name().into_string().unwrap());
+    names
+        .filter(|it| it.starts_with("device-secret.old-"))
+        .count()
+}
+
+/// The next vault may be somebody else's.
+#[test]
+fn a_restore_takes_no_sign_ins_along() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    let backup = setup.backups().remove(0).path;
+    let restore = setup.restore(backup, false);
+    assert!(matches!(
+        setup.session.obey(restore),
+        Reply::Restored { .. }
+    ));
+    assert!(!setup.places.sign_ins().exists());
+    assert!(!setup.overview().sign_ins_do_not_fit);
+    let load = Request::LoadSignIn { site: SITE.into() };
+    assert_eq!(setup.session.handle(load), Answer::SignIn(None));
 }
 
 #[test]
