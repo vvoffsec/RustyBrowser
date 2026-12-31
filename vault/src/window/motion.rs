@@ -141,34 +141,36 @@ pub struct Glide {
     away: Vec2,
     speed: Vec2,
     start: f64,
+    /// How hard the spring pulls. With 90, one jump takes about a twentieth of a second.
+    pull: f32,
 }
 
-/// How hard the spring pulls. One jump takes about a tenth of a second.
-const PULL: f32 = 45.0;
-/// When nobody can see that it's still moving, in seconds.
-const GLIDES_FOR: f64 = 0.2;
-
 impl Glide {
-    pub const fn resting(place: Vec2) -> Self {
+    pub const fn resting(place: Vec2, pull: f32) -> Self {
         Self {
             to: place,
             away: Vec2::ZERO,
             speed: Vec2::ZERO,
             start: f64::NEG_INFINITY,
+            pull,
         }
+    }
+
+    /// Later than this after the start, nobody can see that it's still moving.
+    fn glides(&self, time: f64) -> bool {
+        (time - self.start) * f64::from(self.pull) < 9.0
     }
 
     /// How far away it is, and how fast it goes.
     fn at(&self, time: f64) -> (Vec2, Vec2) {
-        let passed = time - self.start;
-        if passed >= GLIDES_FOR {
+        if !self.glides(time) {
             return (Vec2::ZERO, Vec2::ZERO);
         }
-        let passed = passed as f32;
-        let push = self.speed + self.away * PULL;
-        let left = (-PULL * passed).exp();
+        let passed = (time - self.start) as f32;
+        let push = self.speed + self.away * self.pull;
+        let left = (-self.pull * passed).exp();
         let away = (self.away + push * passed) * left;
-        (away, push * left - away * PULL)
+        (away, push * left - away * self.pull)
     }
 
     fn go(&mut self, time: f64, target: Vec2) {
@@ -178,6 +180,7 @@ impl Glide {
             away: away + self.to - target,
             speed,
             start: time,
+            ..*self
         };
     }
 
@@ -185,11 +188,11 @@ impl Glide {
     pub fn follow(&mut self, ui: &Ui, target: Vec2) -> Vec2 {
         let time = ui.input(|input| input.time);
         if is_still(ui) {
-            *self = Self::resting(target);
+            *self = Self::resting(target, self.pull);
         } else if self.to != target {
             self.go(time, target);
         }
-        if time - self.start < GLIDES_FOR {
+        if self.glides(time) {
             go_on(ui);
         }
         self.to + self.at(time).0
@@ -225,22 +228,24 @@ mod tests {
     #[test]
     fn a_glide_never_jerks() {
         let step = 0.001;
-        let mut glide = Glide::resting(Vec2::ZERO);
-        let (mut time, mut place, mut speed) = (0.0, 0.0, 0.0_f32);
-        // Somebody types and then deletes quickly, faster than it can follow.
-        for letter in [1, 2, 3, 4, 5, 4, 3, 2, 1, 1, 1, 1] {
-            glide.go(time, Vec2::new(letter as f32 * 10.0, 0.0));
-            for _ in 0..60 {
-                time += step;
-                let (away, _) = glide.at(time);
-                let now = glide.to.x + away.x;
-                let new = (now - place) / step as f32;
-                // Neither a jump, nor a sudden stop.
-                assert!((now - place).abs() < 0.5, "{place} to {now}");
-                assert!((new - speed).abs() < 60.0, "{speed} to {new}");
-                (place, speed) = (now, new);
+        for pull in [45.0_f32, 90.0] {
+            let mut glide = Glide::resting(Vec2::ZERO, pull);
+            let (mut time, mut place, mut speed) = (0.0, 0.0, 0.0_f32);
+            // Somebody types and then deletes quickly, faster than it can follow.
+            for letter in [1, 2, 3, 4, 5, 4, 3, 2, 1, 1, 1, 1] {
+                glide.go(time, Vec2::new(letter as f32 * 10.0, 0.0));
+                for _ in 0..60 {
+                    time += step;
+                    let (away, _) = glide.at(time);
+                    let now = glide.to.x + away.x;
+                    let new = (now - place) / step as f32;
+                    // Neither a jump, nor a sudden stop.
+                    assert!((now - place).abs() < 0.5, "{place} to {now}");
+                    assert!((new - speed).abs() < 0.03 * pull * pull, "{speed} to {new}");
+                    (place, speed) = (now, new);
+                }
             }
+            assert!((place - 10.0).abs() < 0.01);
         }
-        assert!((place - 10.0).abs() < 0.01);
     }
 }

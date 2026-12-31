@@ -10,10 +10,12 @@ use webrender_api::units::{LayoutPoint, LayoutVector2D};
 /// The id of the text node that the caret is in, and the character that it's in front of.
 type Position = (usize, Utf32CodeUnits);
 
-/// How hard the spring pulls. One jump takes about a tenth of a second.
-const PULL: f32 = 45.0;
+/// How hard the spring pulls. One jump takes about a twentieth of a second, so that it keeps up with
+/// somebody who types fast. The one in the address bar and the vault is as quick, in
+/// `vault/src/window/look.rs`.
+const PULL: f32 = 90.0;
 /// When nobody can see that it's still moving, in seconds.
-const GLIDES_FOR: f64 = 0.2;
+const GLIDES_FOR: f64 = 0.1;
 
 /// A caret on its way. It moves like a spring that is damped just enough not to swing: it starts and
 /// ends gently, and keeps its speed when its place changes on the way, so that it doesn't stop at each
@@ -104,7 +106,7 @@ mod tests {
         assert_eq!(caret.away(1.0).x, -10.0);
         let mut last = -10.0;
         for step in 1..20 {
-            let now = 1.0 + f64::from(step) * 0.01;
+            let now = 1.0 + f64::from(step) * 0.005;
             // A display list of its own for each frame changes nothing.
             caret = Caret::after(Some(caret), position, place, now);
             assert!(caret.glides(now));
@@ -113,8 +115,8 @@ mod tests {
             last = away;
         }
         assert!(last > -0.02, "{last}");
-        assert!(!caret.glides(1.21));
-        assert_eq!(caret.away(1.21), LayoutVector2D::zero());
+        assert!(!caret.glides(1.11));
+        assert_eq!(caret.away(1.11), LayoutVector2D::zero());
     }
 
     #[test]
@@ -125,18 +127,18 @@ mod tests {
         assert!(!caret.glides(0.01));
         assert_eq!(caret.away(0.01), LayoutVector2D::zero());
         // Nor does it glide once more when the old time comes again.
-        let caret = Caret::after(Some(caret), position, place, 100.1);
-        assert!(!caret.glides(100.1));
+        let caret = Caret::after(Some(caret), position, place, 100.05);
+        assert!(!caret.glides(100.05));
     }
 
     #[test]
     fn it_does_not_stop_at_each_letter() {
         let (position, place) = at(1, 1);
         let caret = Caret::after(resting(1, 0), position, place, 1.0);
-        let (away, speed) = caret.motion(1.04);
+        let (away, speed) = caret.motion(1.02);
         let (position, place) = at(1, 2);
-        let caret = Caret::after(Some(caret), position, place, 1.04);
-        let next = caret.motion(1.04);
+        let caret = Caret::after(Some(caret), position, place, 1.02);
+        let next = caret.motion(1.02);
         assert!((next.0.x - (away.x - 10.0)).abs() < 0.001);
         assert!(speed.x > 100.0 && (next.1.x - speed.x).abs() < 0.01);
     }

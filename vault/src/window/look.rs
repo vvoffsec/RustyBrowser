@@ -679,11 +679,17 @@ pub fn edit_field(ui: &mut Ui, name: &str, edit: TextEdit<'_>, left: i8) -> Resp
     response.accessible_name(name)
 }
 
+/// Keeps up with somebody who types fast. The caret on web pages is as quick, in
+/// `vendor/servo-layout/display_list/caret.rs`.
+const CARET_PULL: f32 = 90.0;
+
 /// Shows where the next letter goes, in a field that begins at `field`. It glides there within the
 /// field, and moves along with it at once.
 pub fn caret(ui: &Ui, painter: &Painter, field: Pos2, at: Pos2, glide: &mut Option<Glide>) {
     let to = at - field;
-    let to = glide.get_or_insert(Glide::resting(to)).follow(ui, to);
+    let to = glide
+        .get_or_insert(Glide::resting(to, CARET_PULL))
+        .follow(ui, to);
     let scale = painter.pixels_per_point();
     let size = vec2((1.5 * scale).round().max(1.0) / scale, 20.0);
     let rect = Rect::from_center_size(at, size).round_to_pixels(scale);

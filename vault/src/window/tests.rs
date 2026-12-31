@@ -4062,20 +4062,22 @@ fn draws(stage: &mut Stage) -> usize {
 #[test]
 fn typing_and_deleting_move_only_for_a_moment() {
     for field in ["User name", "Password", "Note"] {
+        // The pins of a password take longer than the caret.
+        let few = if field == "Password" { 8..15 } else { 4..10 };
         let mut stage = Stage::opened(overview(Some(Vec::new())));
         stage.activate("New login");
         stage.pass(ABOVE_TIME_TO_READ);
         stage.act(field, Action::Focus);
         stage.write("ab");
-        assert!((8..15).contains(&draws(&mut stage)), "{field}");
+        assert!(few.contains(&draws(&mut stage)), "{field}");
         assert_eq!(draws(&mut stage), 0, "{field}");
         let before = stage.pixels();
         stage.write("c");
-        assert!((8..15).contains(&draws(&mut stage)), "{field}");
+        assert!(few.contains(&draws(&mut stage)), "{field}");
         assert!(stage.pixels() != before, "{field}");
         stage.hit(Key::Backspace);
         assert!(stage.pixels() != before, "{field}");
-        assert!((8..15).contains(&draws(&mut stage)), "{field}");
+        assert!(few.contains(&draws(&mut stage)), "{field}");
         assert!(stage.pixels() == before, "{field}");
         // Everything is in its place at once if the person wants that.
         stage.view.set_still(true, stage.now);

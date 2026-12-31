@@ -29,6 +29,8 @@ const ROOM_FOR_TEXT: f32 = 480.0;
 /// In letters. Laying out much more would take long, and a page can have an address of any length.
 const LONGEST: usize = 4096;
 const FONT: FontId = FontId::proportional(15.0);
+/// How hard the spring pulls that moves the tabs. One jump takes about a tenth of a second.
+const PULL: f32 = 45.0;
 
 /// What the person wants.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -237,9 +239,9 @@ impl View {
                 let to = vec2(8.0 - left + f32::from(place) * width, width);
                 let from = if is_first { to } else { vec2(to.x, 0.0) };
                 let glide = self.places.entry(tab.number);
-                let now = glide.or_insert(Glide::resting(from)).follow(ui, to);
+                let now = glide.or_insert(Glide::resting(from, PULL)).follow(ui, to);
                 if tab.number == shown.front {
-                    let plate = self.plate.get_or_insert(Glide::resting(to));
+                    let plate = self.plate.get_or_insert(Glide::resting(to, PULL));
                     let plate = rect(plate.follow(ui, to));
                     let painter = ui.painter_at(all.with_max_x(8.0 + room).with_min_x(8.0));
                     let round = CornerRadius {
