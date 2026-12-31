@@ -11318,10 +11318,10 @@ fn tabs_can_be_moved_and_pinned() {
         write(browser, CONTROL, "⇟");
         next("] two");
 
-        // The third line of the second tab's menu pins it, so it's the first.
+        // The fourth line of the second tab's menu pins it, so it's the first.
         click_with(browser, 3, 400, 20);
         std::thread::sleep(Duration::from_millis(500));
-        click(browser, 300, BAR + 84);
+        click(browser, 300, BAR + 114);
         std::thread::sleep(Duration::from_millis(500));
         write(browser, CONTROL, "1");
         next("] one");
@@ -11448,6 +11448,17 @@ fn several_windows_work_side_by_side() {
         let again = new(&[second]);
         wait_until("it didn't come back", &|| title(again).contains("] first"));
         wait_until("no picture after that", &|| shows(again, RED));
+
+        write_in_front(browser, CONTROL, "t");
+        write_in_front(browser, &[], "127.0.0.1:1\n");
+        wait_until("no second tab", &|| title(again).contains("Error"));
+        // The third line of its menu moves it.
+        click_with(browser, 3, 400, 20);
+        std::thread::sleep(WAIT);
+        click(browser, 300, BAR + 84);
+        let moved = new(&[second, again]);
+        wait_until("no page there", &|| title(moved).contains("Error"));
+        wait_until("it's still here", &|| title(again).contains("] first"));
     });
 }
 

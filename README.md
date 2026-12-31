@@ -12,12 +12,13 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Files that you drag into a page. What the page has no use for opens in a new tab
 - History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list. Bookmarks from another browser can be imported: export them there as an HTML file, then open the list of bookmarks. All that came from files can be removed together there. Bookmarks can be in folders, and have a bar below the address if you want: press Ctrl+Shift+B, or switch it on in the settings.
 - New tabs show the websites that you open most, and your bookmarks. The browser draws this itself, and no website hears of it. The cross on a website removes it from there, and the settings switch that part off. The arrow down leads from the empty address to the first one.
+- Several windows. The menu of a link can open it in a new one, and the menu of a tab can move the tab there, where its page loads again. After a restart, all windows come back.
 - Private windows, which forget the pages, cookies and sign-ins once they close. They start without those of your other windows, and have no saved passwords, passkeys or bookmarks. Downloaded files stay, and what you copy stays in the clipboard. Websites and your network can still see what you do.
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
 - Downloads, with a list of them behind a button next to the address bar
 - Searching the open tabs, and muting a tab: click the speaker on it, or use its menu. Tabs that opened each other can only be muted together.
 - Deleting what a website has stored, or what all have, in the settings
-- Links from other programs, which open in the window that is there already. On Windows and Linux, the settings have a button that makes RustyBrowser your default browser. Not on macOS yet.
+- Links from other programs, which open in the window that you used last. On Windows and Linux, the settings have a button that makes RustyBrowser your default browser. Not on macOS yet.
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
 - Printing pages and PDFs, in the system's own window for it
 - A menu on the right mouse button, links that open in new tabs, full screen, and zoom for each tab
@@ -30,7 +31,8 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Keys (Cmd instead of Ctrl on macOS, except with Tab and Page Up or Down) | |
 | --- | --- |
 | Ctrl+T, Ctrl+W | Open and close a tab |
-| Ctrl+Shift+T | Open the last closed tab again, or the tabs from the last time |
+| Ctrl+Shift+T | Open the last closed tab or window again, or the tabs from the last time |
+| Ctrl+N | Open a window. From a private window, it's private too, and they share what they know |
 | Ctrl+Shift+N | Open a private window |
 | Ctrl+Shift+A | Search the open tabs |
 | Ctrl+Tab, Ctrl+Shift+Tab, or Ctrl+Page Down, Ctrl+Page Up | Next and previous tab |

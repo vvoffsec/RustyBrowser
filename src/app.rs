@@ -290,6 +290,12 @@ enum Start {
     Tabs(Session, bool),
 }
 
+impl Start {
+    fn is_behind(&self) -> bool {
+        matches!(self, Self::Tabs(_, false))
+    }
+}
+
 /// What all windows share.
 struct Common {
     /// The one that the person used last comes last.
@@ -454,7 +460,7 @@ impl App {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop, all: &Rc<Common>, start: Start) {
-        let is_behind = matches!(start, Start::Tabs(_, false));
+        let is_behind = start.is_behind();
         let window = Browser::open(event_loop, all.clone(), start);
         let mut windows = all.windows.borrow_mut();
         let place = if is_behind { 0 } else { windows.len() };
@@ -555,9 +561,7 @@ impl Common {
             starts_again: Cell::new(false),
         }
     }
-}
 
-impl Common {
     /// The one that the person used last comes last.
     fn windows(&self) -> Vec<Rc<Browser>> {
         self.windows
@@ -661,8 +665,10 @@ impl Browser {
         let mut attributes = Window::default_attributes()
             .with_title("RustyBrowser")
             .with_min_inner_size(LogicalSize::new(400.0, 240.0))
-            .with_active(!matches!(start, Start::Tabs(_, false)));
-        if let Some(last) = all.windows().last() {
+            .with_active(!start.is_behind());
+        // A small one has no size on Windows.
+        let has_size = |window: &&Rc<Browser>| window.window.inner_size().width > 0;
+        if let Some(last) = all.windows().last().filter(has_size) {
             let is_large = last.window.is_maximized() || last.window.fullscreen().is_some();
             attributes = if is_large {
                 attributes.with_maximized(true)
@@ -1096,7 +1102,7 @@ impl Browser {
                 }
             }
             (Order::MoveToWindow(number), _) => {
-                if let Some(address) = self.address_in(number)
+                if let Some(address) = self.address_in(number).filter(policy::may_open)
                     && self.drop_tab(number)
                 {
                     let tabs = Session {
@@ -1807,7 +1813,9 @@ impl Browser {
         let Some(tab) = tabs.iter().find(|tab| tab.number == number) else {
             return;
         };
-        let (is_pinned, has_address) = (tab.is_pinned, address(tab).is_some());
+        let (is_pinned, address) = (tab.is_pinned, address(tab));
+        let has_address = address.is_some();
+        let can_move = address.as_ref().is_some_and(policy::may_open);
         let can_close = |only_after| !tabs.others(number, only_after).is_empty();
         let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
         let is_muted = tab.is_muted;
@@ -1818,7 +1826,7 @@ impl Browser {
             Some((
                 "Move to new window",
                 Order::MoveToWindow(number),
-                has_address && tabs.iter().count() > 1,
+                can_move && tabs.iter().count() > 1,
             )),
             Some((pin, Order::PinTab(number, !is_pinned), true)),
             Some((mute, Order::MuteTab(number, !is_muted), true)),
