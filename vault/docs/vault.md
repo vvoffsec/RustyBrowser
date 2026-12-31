@@ -19,7 +19,7 @@ It is **not ready for real passwords**, and still needs a review by people outsi
 
 A browser has to ask whether there is something for a website, so a hacked one can try names from a list. The vault counts the websites, whatever is asked about them:
 
-- **Logins, passkeys and where the person never wants to save a login**: 30 websites in 5 minutes, and only while the vault is open. For more, the person has to prove who they are. The answers can have the user names, names and ids of what is there, but no password and no key. An answer about logins also names those of related websites, such as Google and YouTube, so each of them counts too.
+- **Logins, passkeys and where the person never wants to save a login**: 30 websites in 5 minutes, and only while the vault is open. For more, the person has to prove who they are. The answers can have the user names, names and ids of what is there, but no password and no key. An answer about logins also names those of related websites, such as Google and YouTube, so each of them counts too. On servers without a registrable domain, such as `192.168.1.5` or `nas.local`, each port is a website of its own, as it is for the logins there. Only 80 and 443 are the same one.
 - **Sign-ins**: 300 websites in 5 minutes, also while the vault is locked, because the browser has to know whether unlocking is worth it. That's enough to open all tabs of last time. For more, the person has to prove who they are.
 - After a no to the question about sign-ins, or a wrong password there, the answer is the same for every website until the vault is unlocked in another way, or the person proves for something else who they are. As long as the saved sign-ins don't fit the vault, neither ends it, only the person's decision about them.
 - After 10 refusals in 15 minutes, everything is paused and the answer is the same for every website, until some of that time has passed or the person proves who they are.
@@ -47,7 +47,7 @@ The vault can also make up a password for a new login (`passwords.rs`). It alway
 
 ### Never for this website
 
-When the vault asks whether to save a new login, the person can also say "Never for this website". That counts for the whole website with all its subdomains, with or without https. The browser asks the vault before it offers to save a login. That counts like every other question about a website, and while the vault is locked there is no answer. If the person saves a login there anyway or lets the vault make one up, the "never" is gone. They can also take it back in the settings.
+When the vault asks whether to save a new login, the person can also say "Never for this website". That counts for the whole website with all its subdomains, with or without https. On a server without a registrable domain, such as `192.168.1.5`, it only counts for the same port, but 80 and 443 are the same there. The browser asks the vault before it offers to save a login. That counts like every other question about a website, and while the vault is locked there is no answer. If the person saves a login there anyway or lets the vault make one up, the "never" is gone. They can also take it back in the settings.
 
 Each such website is an encrypted item in the vault. So it's in backups and in files for another RustyBrowser, but not in a CSV file, and it isn't in the list of logins. It's nothing that could be missing: if only a backup has it, the vault doesn't say anything about that. An older RustyBrowser from before this can't read a vault, a backup or a file with such a website in it.
 

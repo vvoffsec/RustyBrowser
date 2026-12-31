@@ -337,6 +337,38 @@ fn never_covers_the_whole_website_until_the_person_saves_there() {
 }
 
 #[test]
+fn never_covers_one_port_of_a_home_server() {
+    let mut setup = setup();
+    setup.unlock();
+    setup.never("http://192.168.1.5:5000");
+    let may_save = |setup: &mut Setup, url| setup.may_save(url) == Answer::MaySaveLogin(true);
+    assert!(!may_save(&mut setup, "http://192.168.1.5:5000"));
+    assert!(!may_save(&mut setup, "https://192.168.1.5:5000"));
+    assert!(may_save(&mut setup, "http://192.168.1.5:8080"));
+    assert!(may_save(&mut setup, "http://192.168.1.5"));
+    assert_eq!(setup.never_save(), ["192.168.1.5:5000"]);
+    // As with the logins there, a website that moves to https stays the same one.
+    setup.never("http://192.168.1.5");
+    assert!(!may_save(&mut setup, "https://192.168.1.5"));
+
+    // An answer for each of them is no reason for a pause.
+    for port in [5001, 5002, 5003] {
+        setup.never(&format!("http://192.168.1.5:{port}"));
+    }
+    setup.save("http://192.168.1.5:8080", "someone", "typed");
+}
+
+#[test]
+fn never_counts_as_a_refusal_for_all_websites_together() {
+    let mut setup = setup();
+    setup.unlock();
+    for number in 0..MOST_REFUSALS_ANYWHERE {
+        setup.never(&format!("https://site{number}.com"));
+    }
+    assert_eq!(setup.try_to_save(SITE), Answer::Refused(Reason::Paused));
+}
+
+#[test]
 fn never_is_only_an_answer_where_it_was_offered() {
     let mut setup = setup();
     let id = setup.save("https://google.com", "someone", "typed");

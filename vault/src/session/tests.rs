@@ -590,6 +590,30 @@ fn a_lock_does_not_end_the_limits() {
 }
 
 #[test]
+fn each_port_of_a_home_server_counts() {
+    let refused = Answer::Refused(Reason::Locked);
+    for host in ["192.168.1.5", "[fe80::1]", "localhost", "nas.local"] {
+        let mut setup = setup();
+        setup.unlock();
+        setup.questions();
+        let url = |port: usize| format!("http://{host}:{port}");
+        for port in 0..MOST_SITES {
+            assert_ne!(setup.look(&url(8000 + port), false), refused);
+        }
+        assert_eq!(setup.look(&url(9000), false), refused);
+        assert_ne!(setup.look(&url(8001), false), refused);
+        assert_eq!(setup.questions(), 0);
+    }
+    // The saved logins of these are the same for all ports.
+    let mut setup = setup();
+    setup.unlock();
+    for port in 1..=2 * MOST_SITES {
+        let url = format!("https://www.example.com:{}", 8000 + port);
+        assert_ne!(setup.look(&url, false), refused);
+    }
+}
+
+#[test]
 fn a_lock_does_not_end_the_limit_of_sign_ins() {
     let mut setup = setup();
     have_everything(&mut setup);
@@ -1089,6 +1113,18 @@ fn each_site_has_its_own_pause_which_grows() {
         assert_eq!(setup.find("https://evil.net"), declined);
     }
     assert_eq!(setup.find("https://evil.net"), paused);
+}
+
+#[test]
+fn a_server_cannot_go_on_from_another_port() {
+    let mut setup = setup();
+    setup.person.password.replace(None);
+    for _ in 0..3 {
+        let answer = setup.find("https://192.168.1.5:5000");
+        assert_eq!(answer, Answer::Refused(Reason::Declined));
+    }
+    let answer = setup.find("https://192.168.1.5:8080");
+    assert_eq!(answer, Answer::Refused(Reason::Paused));
 }
 
 #[test]

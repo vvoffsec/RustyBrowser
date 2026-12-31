@@ -658,9 +658,12 @@ impl<S: Surroundings> Session<S> {
                 // The person did what they were asked, and the website isn't to blame.
                 Err(Reason::Failed) => {}
                 // Whatever the reason was, the person was bothered for nothing.
-                Err(_) => {
+                Err(refused) => {
                     let now = self.surroundings.time().steady;
-                    self.refusals.add(site, now);
+                    // This was an answer to the question, and the same server may have more websites.
+                    if refused != Reason::Never {
+                        self.refusals.add(site, now);
+                    }
                     self.refusals.anywhere.push(now);
                 }
             }
@@ -815,12 +818,12 @@ impl<S: Surroundings> Session<S> {
             return Err(Reason::NotFound);
         }
         let now = self.surroundings.time().steady;
-        if !self.searched.count(sites::site(page), MOST_SITES, now) {
+        if !self.searched.count(&sites::website(page), MOST_SITES, now) {
             if !ask {
                 return Err(Reason::Locked);
             }
             self.check_person(page, &Question::ManySites(sites::display(page)))?;
-            self.searched.count(sites::site(page), MOST_SITES, now);
+            self.searched.count(&sites::website(page), MOST_SITES, now);
             just_checked = true;
         }
         Ok(just_checked)
@@ -850,7 +853,7 @@ impl<S: Surroundings> Session<S> {
             return Err(Reason::Locked);
         }
         self.check_person(page, &Question::ManySites(sites::display(page)))?;
-        self.searched.count(sites::site(page), MOST_SITES, now);
+        self.searched.count(&sites::website(page), MOST_SITES, now);
         count(&mut self.searched);
         Ok(())
     }
@@ -1095,8 +1098,8 @@ impl<S: Surroundings> Session<S> {
 
     /// What says that the person wants no offers to save a login on this website.
     fn never_save(&mut self, page: &Page) -> Outcome<Option<ItemId>> {
-        let is_it =
-            |about: &About| matches!(about, About::NeverSave { site } if site == sites::site(page));
+        let website = sites::website(page);
+        let is_it = |about: &About| matches!(about, About::NeverSave { site } if *site == website);
         let mut all = self.summaries()?.iter();
         Ok(all.find(|it| is_it(&it.about)).map(|it| it.id))
     }
@@ -1298,7 +1301,10 @@ impl<S: Surroundings> Session<S> {
         let page_shown = sites::display(page);
         let question = if self.were_many_filled(now) {
             Question::ManyLogins(page_shown)
-        } else if !self.searched.has_room(sites::site(page), MOST_SITES, now) {
+        } else if !self
+            .searched
+            .has_room(&sites::website(page), MOST_SITES, now)
+        {
             Question::ManySites(page_shown)
         } else {
             Question::Unlock(page_shown)
@@ -1686,7 +1692,7 @@ impl<S: Surroundings> Session<S> {
             return Ok(());
         }
         if self.never_save(page)?.is_none() {
-            let site = sites::site(page).to_owned();
+            let site = sites::website(page);
             let open = self.opened()?;
             (open.store)
                 .put(None, &Item::NeverSave { site }, &open.key)

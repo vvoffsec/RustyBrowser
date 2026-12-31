@@ -115,7 +115,7 @@ pub struct Passkey {
 pub enum Item {
     Login(Login),
     Passkey(Passkey),
-    /// The person wants no offers to save a login on this website: see [`crate::sites::site`].
+    /// The person wants no offers to save a login on this website: see [`crate::sites::website`].
     NeverSave {
         site: String,
     },

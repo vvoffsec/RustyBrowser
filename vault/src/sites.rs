@@ -224,8 +224,27 @@ fn parse_origin(origin: &str) -> Result<Place> {
 }
 
 /// The registrable domain of the page, such as `example.co.uk`, or the whole host if there is none.
+/// All ports are the same here, as they are for cookies, and whoever has a server can use them all.
+/// What is about logins goes by [`website`].
 pub fn site(page: &Page) -> &str {
     &page.0.site
+}
+
+/// The website of the page, as [`fits`] sees it: a login for one website is never named on another,
+/// except for those of the same organization. So without a registrable domain, the port is a part of
+/// it, such as in `nas.local:5000`.
+pub fn website(page: &Page) -> String {
+    let Place {
+        site,
+        port,
+        only_exact,
+        ..
+    } = &page.0;
+    if *only_exact && !matches!(port, 80 | 443) {
+        format!("{site}:{port}")
+    } else {
+        site.clone()
+    }
 }
 
 pub fn is_https(page: &Page) -> bool {
@@ -716,6 +735,27 @@ mod tests {
     }
 
     #[test]
+    fn a_login_is_for_pages_of_one_website() {
+        let all: Vec<_> = ["nas.local", "192.168.1.5", "www.example.com", "example.com"]
+            .iter()
+            .flat_map(|host| [80, 443, 5000, 8080].map(|port| format!("{host}:{port}")))
+            .flat_map(|place| [format!("http://{place}"), format!("https://{place}")])
+            .collect();
+        for saved in &all {
+            for origin in &all {
+                let is_one = website(&page(saved)) == website(&page(origin));
+                assert!(is_one || !whole(saved, origin), "{saved} on {origin}");
+            }
+        }
+        assert_eq!(
+            website(&page("https://www.example.com:5000")),
+            "example.com"
+        );
+        assert_eq!(website(&page("https://nas.local:80")), "nas.local");
+        assert_eq!(website(&page("http://[fe80::1]:5000")), "[fe80::1]:5000");
+    }
+
+    #[test]
     fn people_who_share_a_suffix_are_different_sites() {
         assert_eq!(site(&page("https://www.example.co.uk")), "example.co.uk");
         assert_eq!(site(&page("https://x.alice.github.io")), "alice.github.io");
@@ -796,6 +836,7 @@ mod tests {
                 assert!(!whole(&other, &saved), "{other}");
             }
             assert_eq!(site(&page(&saved)), host);
+            assert_eq!(website(&page(&saved)), format!("{host}:5000"));
             assert!(whole(&format!("http://{host}"), &format!("https://{host}")));
         }
         assert!(whole("http://192.168.1.1", "https://192.168.1.1"));
