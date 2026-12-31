@@ -7,7 +7,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -2747,8 +2747,12 @@ fn handle_connections(
     }
 }
 
+/// Several tests may use the same `name` at the same time.
 fn temporary_folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("rustybrowser-{}-{name}", std::process::id()));
+    static NUMBER: AtomicUsize = AtomicUsize::new(0);
+    let number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let name = format!("rustybrowser-{}-{number}-{name}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
     std::fs::create_dir(&folder).unwrap();
     folder
 }
