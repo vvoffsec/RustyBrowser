@@ -22,11 +22,13 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - [Automatic updates](docs/updates.md) for releases. There is no release yet.
 - When a page crashes, only that page, or the frame in it, is replaced with a message and a reload button
 
-| Keys (Cmd instead of Ctrl on macOS, except with Tab) | |
+| Keys (Cmd instead of Ctrl on macOS, except with Tab and Page Up or Down) | |
 | --- | --- |
 | Ctrl+T, Ctrl+W | Open and close a tab |
 | Ctrl+Shift+T | Open the last closed tab again, or the tabs from the last time |
-| Ctrl+Tab, Ctrl+Shift+Tab | Next and previous tab |
+| Ctrl+Tab, Ctrl+Shift+Tab, or Ctrl+Page Down, Ctrl+Page Up | Next and previous tab |
+| Ctrl+Shift+Page Up, Ctrl+Shift+Page Down | Move the tab. The mouse can drag it too |
+| Right click on a tab | Pin it, open it twice, or close the others |
 | Ctrl+1 to Ctrl+8, Ctrl+9 | Go to that tab, or to the last one |
 | Ctrl+L or F6 | Type an address |
 | Ctrl+R or F5 | Reload |

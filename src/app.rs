@@ -793,6 +793,10 @@ impl Browser {
             }
             (Order::CloseOthers(number, only_after), _) => {
                 let others = self.tabs.borrow().others(number, only_after);
+                // First, or each one that comes to the front in between would load its page.
+                if others.contains(&self.tabs.borrow().front().number) {
+                    self.go_to(|tabs| tabs.show(number));
+                }
                 for other in others {
                     self.close(other);
                 }

@@ -87,6 +87,28 @@ pub enum Then {
     KeepHistory(bool),
 }
 
+/// Each line has a text, what it does, and whether it can be done now. Nothing is a gap.
+fn menu<'a>(
+    lines: impl Iterator<Item = Option<(&'a str, Order, bool)>>,
+    beside: Rect,
+) -> (What, Vec<Option<Order>>) {
+    let lines = lines.enumerate().map(|(key, line)| match line {
+        Some((text, order, is_enabled)) => {
+            let line = Line::Choice {
+                key,
+                text: text.into(),
+                is_enabled,
+                is_inset: false,
+            };
+            (line, Some(order))
+        }
+        None => (Line::Gap, None),
+    });
+    let (lines, orders) = lines.unzip();
+    let list = List::new(lines, Vec::new(), false, beside);
+    (What::List(list), orders)
+}
+
 impl Ask {
     /// `place` turns a part of the page into one of the window, in points.
     pub fn list(
@@ -372,49 +394,28 @@ impl Ask {
         has_vault: bool,
         beside: Rect,
     ) -> Self {
-        let lines = BROWSER.iter().enumerate().map(|(key, (text, order))| {
-            let Some(order) = order else { return Line::Gap };
-            Line::Choice {
-                key,
-                text: (*text).into(),
-                is_enabled: match order {
-                    Order::Reopen => can_reopen,
-                    Order::ShowVault => has_vault,
-                    Order::Search | Order::Print | Order::Save => page.is_some(),
-                    _ => true,
-                },
-                is_inset: false,
-            }
+        let lines = BROWSER.iter().map(|(text, order)| {
+            let order = order.clone()?;
+            let is_enabled = match order {
+                Order::Reopen => can_reopen,
+                Order::ShowVault => has_vault,
+                Order::Search | Order::Print | Order::Save => page.is_some(),
+                _ => true,
+            };
+            Some((*text, order, is_enabled))
         });
-        let what = What::List(List::new(lines.collect(), Vec::new(), false, beside));
-        let orders = BROWSER.iter().map(|(_, order)| order.clone()).collect();
+        let (what, orders) = menu(lines, beside);
         Self::own(number, page, what, From::Browser(orders))
     }
 
-    /// The menu of a tab. Each line has a text, what it does, and whether it can be done now.
+    /// The menu of a tab, with lines as for `menu`.
     pub fn tab(
         number: u64,
         page: Option<WebView>,
         lines: Vec<Option<(&str, Order, bool)>>,
         beside: Rect,
     ) -> Self {
-        let mut orders = Vec::new();
-        let mut shown = Vec::new();
-        for (key, line) in lines.into_iter().enumerate() {
-            let Some((text, order, is_enabled)) = line else {
-                shown.push(Line::Gap);
-                orders.push(None);
-                continue;
-            };
-            shown.push(Line::Choice {
-                key,
-                text: text.into(),
-                is_enabled,
-                is_inset: false,
-            });
-            orders.push(Some(order));
-        }
-        let what = What::List(List::new(shown, Vec::new(), false, beside));
+        let (what, orders) = menu(lines.into_iter(), beside);
         Self::own(number, page, what, From::Tab(orders))
     }
 

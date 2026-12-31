@@ -476,16 +476,16 @@ impl View {
             let from = if is_first { to } else { vec2(to.x, 0.0) };
             let glide = self.places.entry(tab.number);
             let glide = glide.or_insert(Glide::resting(from, PULL));
-            let ground = self.plate.get_or_insert(Glide::resting(to, PULL));
             if is_held.is_some() {
                 // It stays at the mouse.
                 *glide = Glide::resting(to, PULL);
-                if place == front {
-                    *ground = *glide;
-                }
             }
             places.push(rect(glide.follow(ui, to)));
             if place == front {
+                if is_held.is_some() {
+                    self.plate = None;
+                }
+                let ground = self.plate.get_or_insert(Glide::resting(to, PULL));
                 plate = rect(ground.follow(ui, to));
             }
         }

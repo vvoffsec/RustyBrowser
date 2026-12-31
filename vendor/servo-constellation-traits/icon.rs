@@ -5,11 +5,10 @@
 //! The small picture of a website for its tab. A page process makes it as large as all others, so
 //! that the browser process only gets a fixed number of pixels and never opens a picture for it.
 
-use malloc_size_of_derive::MallocSizeOf;
 use serde::{Deserialize, Serialize};
 
 /// A square of pixels with red, green, blue and alpha, which the colors are multiplied with.
-#[derive(Clone, Deserialize, MallocSizeOf, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct Icon(Vec<u8>);
 
 impl Icon {
@@ -96,7 +95,9 @@ mod tests {
 
     #[test]
     fn an_icon_of_the_right_size_stays_as_it_is() {
-        let pixels: Vec<_> = (0..=255).map(|place| [place, 0, 255 - place, 255]).collect();
+        let pixels: Vec<_> = (0..=255)
+            .map(|place| [place, 0, 255 - place, 255])
+            .collect();
         let icon = Icon::new(16, 16, |place| pixels[place]).unwrap();
         assert!(icon.fits());
         assert_eq!(icon.with_side(16), pixels);
@@ -106,7 +107,12 @@ mod tests {
     fn a_wide_picture_keeps_its_shape() {
         let icon = Icon::new(200, 100, |place| if place % 200 < 100 { RED } else { BLUE }).unwrap();
         let small = icon.with_side(4);
-        let expected = [[[0; 4]; 4], [RED, RED, BLUE, BLUE], [RED, RED, BLUE, BLUE], [[0; 4]; 4]];
+        let expected = [
+            [[0; 4]; 4],
+            [RED, RED, BLUE, BLUE],
+            [RED, RED, BLUE, BLUE],
+            [[0; 4]; 4],
+        ];
         assert_eq!(small, expected.as_flattened());
         // A thin line can still be seen.
         let line = Icon::new(1, 5000, |_| RED).unwrap();

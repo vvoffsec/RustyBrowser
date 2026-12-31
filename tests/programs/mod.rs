@@ -83,6 +83,7 @@ impl Computer {
     }
 
     /// From now on, the vault's questions stay open until the person knows the password again.
+    #[allow(dead_code, reason = "only the test for passkeys needs it")]
     pub fn person_is_away(&self) {
         fs::remove_file(self.vault_folder.join("test-password")).unwrap();
     }
