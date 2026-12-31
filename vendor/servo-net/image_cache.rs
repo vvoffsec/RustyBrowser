@@ -88,12 +88,78 @@ const MOST_UNUSED_BYTES: usize = 128 << 20;
 fn parse_svg_document_in_memory(
     bytes: &[u8],
     usvg_options: Arc<usvg::Options>,
-) -> Result<usvg::Tree, &'static str> {
-    usvg::Tree::from_data(bytes, &usvg_options)
-        .inspect_err(|error| {
-            warn!("Error when parsing SVG data: {error}");
+) -> Result<(usvg::Tree, Option<Fit>), usvg::Error> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        // shortcut: a compressed drawing is stretched, read its attributes too when a page needs it.
+        return usvg::Tree::from_data(bytes, &usvg_options).map(|tree| (tree, None));
+    };
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let document = usvg::roxmltree::Document::parse_with_options(text, options)
+        .map_err(usvg::Error::ParsingFailed)?;
+    let tree = usvg::Tree::from_xmltree(&document, &usvg_options)?;
+    let root = document.root_element();
+    // Browsers stretch a drawing that doesn't say what its view box is.
+    let fit = root
+        .attribute("viewBox")
+        .and_then(|_| Fit::parse(root.attribute("preserveAspectRatio").unwrap_or_default()));
+    Ok((tree, fit))
+}
+
+/// Where a drawing goes in a box of other proportions.
+/// <https://svgwg.org/svg2-draft/coords.html#PreserveAspectRatioAttribute>
+#[derive(Clone, Copy)]
+struct Fit {
+    /// The share of the free space on the left and at the top.
+    x: f32,
+    y: f32,
+    covers: bool,
+}
+
+impl Fit {
+    /// Returns None if the drawing is to be stretched.
+    fn parse(value: &str) -> Option<Self> {
+        let mut words = value.split_ascii_whitespace();
+        let align = words.next().unwrap_or("xMidYMid");
+        if align == "none" {
+            return None;
+        }
+        let share = |start, end| {
+            if align.contains(start) {
+                0.0
+            } else if align.contains(end) {
+                1.0
+            } else {
+                0.5
+            }
+        };
+        Some(Self {
+            x: share("xMin", "xMax"),
+            y: share("YMin", "YMax"),
+            covers: words.next() == Some("slice"),
         })
-        .map_err(|_| "Not a valid SVG document")
+    }
+
+    fn transform(
+        fit: Option<Self>,
+        from: usvg::Size,
+        to: tiny_skia::IntSize,
+    ) -> tiny_skia::Transform {
+        let (width, height) = (to.width() as f32, to.height() as f32);
+        let (x, y) = (width / from.width(), height / from.height());
+        let Some(fit) = fit else {
+            return tiny_skia::Transform::from_scale(x, y);
+        };
+        // shortcut: a drawing with a width and a height of other proportions than its view box
+        // gets free space for both, leave out its size here when a page needs it.
+        let scale = if fit.covers { x.max(y) } else { x.min(y) };
+        tiny_skia::Transform::from_scale(scale, scale).post_translate(
+            (width - from.width() * scale) * fit.x,
+            (height - from.height() * scale) * fit.y,
+        )
+    }
 }
 
 fn decode_bytes_sync(
@@ -113,10 +179,12 @@ fn decode_bytes_sync(
 
     let image = if is_svg_document {
         parse_svg_document_in_memory(bytes, usvg_options)
+            .inspect_err(|error| warn!("Error when parsing SVG data: {error}"))
             .ok()
-            .map(|svg_tree| {
+            .map(|(svg_tree, fit)| {
                 DecodedImage::Vector(VectorImageData {
                     svg_tree: Arc::new(svg_tree),
+                    fit,
                     cors_status: cors,
                 })
             })
@@ -252,6 +320,8 @@ impl CompletedLoad {
 struct VectorImageData {
     #[conditional_malloc_size_of]
     svg_tree: Arc<usvg::Tree>,
+    #[ignore_malloc_size_of = "Holds no memory of its own"]
+    fit: Option<Fit>,
     cors_status: CorsStatus,
 }
 
@@ -1059,10 +1129,8 @@ impl ImageCache for ImageCacheImpl {
 
         let store = self.store.clone();
         self.thread_pool.spawn(move || {
-            let transform = tiny_skia::Transform::from_scale(
-                tinyskia_requested_size.width() as f32 / natural_size.width() as f32,
-                tinyskia_requested_size.height() as f32 / natural_size.height() as f32,
-            );
+            let natural_size = vector_image.svg_tree.size();
+            let transform = Fit::transform(vector_image.fit, natural_size, tinyskia_requested_size);
             let mut pixmap = tiny_skia::Pixmap::new(
                 tinyskia_requested_size.width(),
                 tinyskia_requested_size.height(),

@@ -9527,6 +9527,24 @@ fn wait_for_color(browser: &Browser, expected: [u8; 3]) {
     }
 }
 
+/// The circle is as wide as its box, which is twice as high.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn drawings_keep_their_proportions() {
+    let page = r#"<body style="margin: 0; background: lime">
+        <svg viewBox="0 0 24 24" style="display: block; width: 600px; height: 1200px">
+            <circle cx="12" cy="12" r="12" fill="red" />
+        </svg><script>SAY onload = () => setTimeout(() => say("end"), 1000);</script>"#;
+    let round = [("/", "Content-Type: text/html", page)];
+    let stretched = page.replace("viewBox", r#"preserveAspectRatio="none" viewBox"#);
+    let stretched = [("/", "Content-Type: text/html", &*stretched.leak())];
+    let round = Vec::from(round).leak();
+    assert_eq!(say_and_look("round", round, color).1, LIME);
+    let stretched = Vec::from(stretched).leak();
+    assert_eq!(say_and_look("stretched", stretched, color).1, RED);
+}
+
 /// It asked for these steps before, and its server answers after that.
 #[test]
 #[ignore = "opens a browser window"]
