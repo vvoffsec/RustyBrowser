@@ -822,7 +822,7 @@ impl HTMLScriptElement {
             self.from_an_external_file.set(true);
 
             // Step 31.5-31.6. Parse URL.
-            let url = match base_url.join(&src) {
+            let url = match doc.encoding_parse_a_url(&src) {
                 Ok(url) => url,
                 Err(_) => {
                     warn!("error parsing URL for script {}", src);

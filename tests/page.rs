@@ -6116,6 +6116,28 @@ fn a_script_that_is_on_its_way_is_not_asked_for_again() {
     assert_eq!(said, expected);
 }
 
+/// The address has a letter that depends on the encoding of the page.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_script_has_one_address_in_any_encoding() {
+    const SCRIPT: &str = "Content-Type: text/javascript\r\nCache-Control: max-age=60";
+    let mut said = say_in_order(
+        "early-encoding",
+        &[
+            (
+                "/",
+                "Content-Type: text/html; charset=windows-1252",
+                r#"<script>SAY</script><script src="/early-slow"></script>
+                <script src="/early?&auml;"></script><script>say("end")</script>"#,
+            ),
+            ("/early-slow", SCRIPT, ""),
+            ("/early", SCRIPT, "say('ran')"),
+        ],
+    );
+    said.sort();
+    assert_eq!(said, ["early-slow from ", "early?%E4 from ", "ran"]);
+}
+
 /// The server has to confirm the second script on each page, which is long after the page needs it.
 #[test]
 #[ignore = "opens a browser window"]
