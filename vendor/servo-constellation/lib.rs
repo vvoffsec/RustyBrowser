@@ -56,6 +56,9 @@ pub const STOP: &str = "window.stop()";
 /// isn't sent.
 pub const SAVE: &str = "x-rustybrowser-save";
 
+/// The title of a tab starts with this if its page couldn't be loaded. Pages can't have it in theirs.
+pub const FAILED: char = '\0';
+
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;
 pub use crate::event_loop::EventLoop;

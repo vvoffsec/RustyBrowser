@@ -2,6 +2,8 @@
 
 use url::Url;
 
+use crate::places::Cause;
+
 /// There is always at least one tab.
 pub struct Tabs<Page> {
     all: Vec<Tab<Page>>,
@@ -20,6 +22,8 @@ pub struct Tab<Page> {
     pub is_waiting: bool,
     /// The address that the history has already.
     pub visited: Option<Url>,
+    /// Who the next address comes from.
+    pub cause: Cause,
     /// The number of the tab whose page opened this one.
     pub opener: Option<u64>,
     pub files: Files,
@@ -59,6 +63,15 @@ impl<Page> Tab<Page> {
         *self = Self::new(self.number);
     }
 
+    /// The person does something here.
+    pub fn begin_deed(&mut self) {
+        self.files = Files::default();
+        // An address that they've typed can still be on its way.
+        if self.cause == Cause::Page {
+            self.cause = Cause::Person;
+        }
+    }
+
     fn new(number: u64) -> Self {
         Self {
             number,
@@ -66,6 +79,7 @@ impl<Page> Tab<Page> {
             opened: None,
             is_waiting: false,
             visited: None,
+            cause: Cause::Page,
             opener: None,
             files: Files::default(),
         }

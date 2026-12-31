@@ -241,9 +241,10 @@ partial interface Document {
 };
 
 // The window calls this before and after it prints the page. A page that does so itself only changes
-// its own look. It says whether this is the page for PDFs, which draws its sheets itself.
+// its own look. It says whether this is the page for PDFs, which draws its sheets itself. No other page
+// can say so, because it can't put something else in its place.
 partial interface Document {
-  boolean servoSetPrinting(boolean isPrinting);
+  [LegacyUnforgeable] boolean servoSetPrinting(boolean isPrinting);
 };
 
 // The window calls this while the person holds files over the page, and when they let go of them. A
@@ -254,8 +255,9 @@ partial interface Document {
 
 // The window calls this for the words that the person looks for. A page can't put something else in
 // its place, which would tell it what these are. If it calls this itself, it only marks its own text.
+// The answer is text, such as "1/4", because a page can change what happens to lists on their way.
 partial interface Document {
-  [LegacyUnforgeable] sequence<unsigned long> servoFind(DOMString text, long step);
+  [LegacyUnforgeable] DOMString servoFind(DOMString text, long step);
 };
 
 // https://html.spec.whatwg.org/multipage/#dom-document-nameditem-filter

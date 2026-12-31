@@ -8246,6 +8246,8 @@ fn pages_are_printed_with_their_styles_for_paper() {
         document.title = "sheets";
         // Only the browser's own page for PDFs may draw the sheets itself.
         self.pdfForPrint = { count: 3, show() {} };
+        try { document.servoSetPrinting = () => true; } catch {}
+        try { Object.defineProperty(document, "servoSetPrinting", { value: () => true }); } catch {}
         onload = () => say("end");
         let seen = "";
         onbeforeprint = () => { seen += "before "; };
@@ -11026,7 +11028,8 @@ fn words_can_be_found_in_a_page() {
         try { document.servoFind = () => show("caught"); } catch {}
         try { Document.prototype.servoFind = () => show("caught"); } catch {}
         try { Object.defineProperty(document, "servoFind", { value: 1 }); } catch {}
-        const count = (text, step = 0) => document.servoFind(text, step).join("/");
+        Array.prototype.toJSON = String.prototype.toJSON = () => show("caught");
+        const count = (text, step = 0) => document.servoFind(text, step);
         const answers = [
             find == document.servoFind, count("word"), count("word", 1), count("word", 1),
             count("word", 1), count("word", 1), count("word", -1), count("last word"),
@@ -11080,9 +11083,16 @@ fn pages_can_be_found_again() {
         onload = () => setTimeout(() => {
             document.title = `apple ${number}`;
             if (number == 1) say("end");
+            if (number == 5) setTimeout(() => {
+                history.replaceState(0, "", "/named");
+                document.title = "Error loading page";
+            }, 1000);
         }, 500);
         </script>"#;
-    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let pages = &[
+        ("/", "Content-Type: text/html", PAGE),
+        ("/named", "Content-Type: text/html", PAGE),
+    ];
     say_and_look("found-pages", pages, |browser| {
         const SHIFT: u8 = 50;
         let titles = Titles::new(browser);
@@ -11120,6 +11130,30 @@ fn pages_can_be_found_again() {
         type_keys(browser, &[DOWN]);
         hold(&[], "\n");
         next(5);
+        // Any page can call itself that.
+        let seen = titles.wait_for(|title| title.contains("Error loading"));
+        assert!(seen.last().unwrap().contains("Error loading"), "{seen:?}");
+
+        // An address where nothing answers isn't one to go back to.
+        hold(CONTROL, "l");
+        hold(&[], "127.0.0.1:1/gone\n");
+        let is_error = |title: &str| title.contains("127.0.0.1:1]") && title.contains("Error");
+        let seen = titles.wait_for(is_error);
+        assert!(is_error(seen.last().unwrap()), "{seen:?}");
+        hold(CONTROL, "t");
+        hold(CONTROL, "h");
+        hold(&[], "gone");
+        hold(&[], "\n");
+        hold(&[], "\x1b");
+        hold(CONTROL, "h");
+        hold(&[], "named");
+        hold(&[], "\n");
+        let seen = titles.wait_for(|title| title.contains("apple 6"));
+        assert!(seen.last().unwrap().contains("apple 6"), "{seen:?}");
+        assert!(
+            !seen.iter().any(|title| title.contains("Error")),
+            "{seen:?}"
+        );
     });
 }
 

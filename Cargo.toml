@@ -16,7 +16,7 @@ test-updates = []
 [dependencies]
 # Knows from filter lists what is an ad or a tracker. The same one makes them ready in build.rs.
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver"] }
-# Checks who made an update. Its version and features are those of rustls.
+# Checks who made an update, and encrypts the history and the bookmarks. Its version and features are those of rustls.
 aws-lc-rs = { version = "1.20", default-features = false }
 constellation = { package = "servo-constellation", version = "=0.9.0" }
 # Works out the bar, as in the vault's window. Its version is the vault's too.
@@ -36,9 +36,9 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "logging", "std", "tls12"] }
 rustybrowser-vault = { path = "vault", default-features = false }
+serde = { version = "1", features = ["derive"] }
 # The default features without "bundled_freetype". That's an old FreeType with known holes, and the
 # browser process opens fonts with it. The FreeType of the Linux system gets security updates.
-serde = { version = "1", features = ["derive"] }
 servo = { version = "=0.9.0", default-features = false, features = ["aws-lc-rs", "baked-in-resources", "clipboard", "default_tooling", "harfrust", "js_jit", "multiprocess"] }
 servo-constellation-traits = "=0.9.0"
 tar = { version = "0.4", default-features = false }

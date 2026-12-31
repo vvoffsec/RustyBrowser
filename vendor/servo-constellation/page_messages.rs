@@ -40,6 +40,7 @@ use servo_constellation_traits::{
 use servo_url::{ImmutableOrigin, MutableOrigin, OriginSnapshot, ServoUrl};
 
 use super::{Constellation, NeedsToReload, SessionHistoryChange, is_page_sandboxed};
+use crate::FAILED;
 use crate::blob_tokens;
 use crate::browsingcontext::BrowsingContext;
 use crate::constellation_webview::ConstellationWebView;
@@ -712,9 +713,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             .unwrap_or_default()
     }
 
-    /// Whether this page is in a sandbox that keeps it from saving files.
+    /// Whether this page is in a sandbox that keeps it from saving files. If it's gone, nobody knows.
     fn saves_no_files(&self, page: PipelineId) -> bool {
-        self.pipelines.get(&page).is_some_and(|page| {
+        self.pipelines.get(&page).is_none_or(|page| {
             let from_server = page.event_loop.given_loads().sandbox_from_server(page.id);
             (page.load_data.creation_sandboxing_flag_set | from_server)
                 .contains(SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG)
@@ -762,9 +763,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             _ => return,
         };
         load_data.creation_sandboxing_flag_set = flags;
-        // The page around a frame doesn't say that it's the one.
+        // The page around a frame doesn't say that it's the one. Only a hacked process leaves out who
+        // starts another load.
         let starter = load_data.creator_pipeline_id.or(around);
-        load_data.starter_saves_no_files = starter.is_some_and(|page| self.saves_no_files(page));
+        load_data.starter_saves_no_files = starter.is_none_or(|page| self.saves_no_files(page));
 
         let event_loop = self.event_loop(process);
         let no_site = Site::default();
@@ -1211,7 +1213,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let Some(pipeline) = self.pipelines.get_mut(&page) else {
             return;
         };
-        pipeline.title = title.chars().take(LONGEST_TITLE).collect();
+        let title = title.chars().take(LONGEST_TITLE);
+        pipeline.title = title.collect::<String>().replace(FAILED, " ");
         let webview_id = pipeline.webview_id;
         self.notify_title(webview_id);
     }
@@ -1224,7 +1227,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             .get(&BrowsingContextId::from(webview_id))
             .and_then(|tab| self.pipelines.get(&tab.pipeline_id));
         if let Some(page) = shown {
-            let title = Some(page.title.clone()).filter(|title| !title.is_empty());
+            let has_failed = page.event_loop.given_loads().has_failed(page.id);
+            let mark = has_failed.then_some(FAILED).into_iter();
+            let title: String = mark.chain(page.title.chars()).collect();
+            let title = Some(title).filter(|title| !title.is_empty());
             self.embedder_proxy
                 .send(EmbedderMsg::ChangePageTitle(webview_id, title));
         }

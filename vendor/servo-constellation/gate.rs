@@ -1286,6 +1286,7 @@ impl Gate {
                 return Ok(());
             }
             Ok(Redirect::Failed(error)) => {
+                self.given_loads.fail(pipeline_id);
                 fail(&page, request_id, error);
                 return Ok(());
             }

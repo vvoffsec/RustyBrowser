@@ -45,6 +45,8 @@ pub struct Memory {
     tabs: Session,
     kept_tabs: Session,
     has_news: bool,
+    /// The person has forgotten something before the disk was read, so its tabs are gone too.
+    has_forgotten: bool,
     next: Instant,
 }
 
@@ -67,6 +69,7 @@ impl Memory {
             tabs: Session::default(),
             kept_tabs: Session::default(),
             has_news: false,
+            has_forgotten: false,
             next: Instant::now(),
         }
     }
@@ -89,6 +92,10 @@ impl Memory {
         self.history.load(&history, now());
         self.bookmarks.load(&bookmarks, now());
         self.has_news = true;
+        if self.has_forgotten {
+            self.write_tabs();
+            return None;
+        }
         let last = tabs
             .last()
             .and_then(|it| postcard::from_bytes::<Session>(it).ok())?;
@@ -154,6 +161,13 @@ impl Memory {
         self.kept_tabs = self.tabs.clone();
         if self.works() {
             self.write_tabs();
+        } else {
+            self.has_forgotten = true;
+        }
+        if time == 0 {
+            // This comes in time even if the disk isn't read yet.
+            self.keeper.forget_old(Name::History);
+            self.keeper.forget_old(Name::Tabs);
         }
         self.has_news = true;
     }

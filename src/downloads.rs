@@ -690,14 +690,17 @@ mod tests {
         let from = |site: &str, is_secure| (site.to_owned(), is_secure);
         assert_eq!(source("https://a.example/b", evil), from("a.example", true));
         assert_eq!(source("http://a.example/b", evil), from("a.example", false));
+        // After a redirect from another site, the starter has no name any more.
+        let nobody = Some("data:,");
+        assert_eq!(
+            source("https://a.example/b", nobody),
+            from("a.example", true)
+        );
         for url in ["data:,x", "blob:null/1"] {
             assert_eq!(source(url, evil), from("evil.example", true));
             let plain = Some("http://evil.example/");
             assert_eq!(source(url, plain), from("evil.example", false));
-            assert_eq!(
-                source(url, Some("data:,")),
-                from("a page without a name", true)
-            );
+            assert_eq!(source(url, nobody), from("a page without a name", true));
         }
         let blob = "blob:http://a.example/1";
         assert_eq!(source(blob, evil), from("a.example", false));

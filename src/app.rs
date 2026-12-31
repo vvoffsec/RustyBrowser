@@ -13,6 +13,7 @@ use std::task::Poll;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use constellation::FAILED;
 use constellation::connections::{self, Connection};
 use constellation::downloads::NewFile;
 use constellation::logins::{Field as LoginField, field_in, fill};
@@ -46,7 +47,7 @@ use crate::logins::{self, Logins};
 use crate::memory::{Memory, Session};
 use crate::over::{self, Answer, Deed, Note, Over, Places, Row, Spot, What, Wish};
 use crate::pace::{Pace, Timer};
-use crate::places::{self, now};
+use crate::places::{self, Cause, now};
 use crate::printing::{self, Document, Job};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Files, Tab, Tabs, Verdict};
@@ -60,9 +61,6 @@ pub struct Wake;
 
 /// The person holds files over the window, but not over this page any more.
 const LEAVE: &str = "document.servoDragFiles(-1, -1, false)";
-
-/// The title that Servo gives to its own page about an error.
-const ERROR: &str = "Error loading page";
 
 /// The longest time that is left for other things between two turns of Servo.
 const LONGEST_PAUSE: Duration = Duration::from_millis(5);
@@ -558,6 +556,7 @@ impl Browser {
         tab.opened = Some(url);
         tab.is_waiting = true;
         tab.files = Files::default();
+        tab.cause = Cause::Person;
         drop(tabs);
         if is_new {
             self.show_front();
@@ -599,6 +598,7 @@ impl Browser {
         if let Some(tab) = tabs.of(&page) {
             tab.opened = Some(url);
             tab.is_waiting = true;
+            tab.cause = Cause::Person;
         }
         drop(tabs);
         self.show_pages();
@@ -650,7 +650,10 @@ impl Browser {
         let page = self.page();
         match (order, page) {
             (Order::Open(text), _) => match policy::destination(&text) {
-                Some(url) => self.load(url),
+                Some(url) => {
+                    self.load(url);
+                    self.tabs.borrow_mut().front_mut().cause = Cause::Address;
+                }
                 None => self.bar.borrow_mut().edit(&text),
             },
             (Order::NewTab, _) => {
@@ -755,13 +758,18 @@ impl Browser {
         };
         let script = format!("document.servoFind('{}', {step})", words.escape_unicode());
         let this = self.this.clone();
+        let asked = page.id();
+        self.searched.replace(Some(page.clone()));
         page.evaluate_javascript(script, move |answer| {
             let Some(this) = this.upgrade() else { return };
+            // The person can be in another tab by now.
+            if this.searched.borrow().as_ref().map(WebView::id) != Some(asked) {
+                return;
+            }
             this.found.set(answer.ok().and_then(found));
             this.is_changed.set(true);
             this.waker.wake();
         });
-        self.searched.replace(Some(page));
     }
 
     /// Prints the page in front, once it has drawn all of its sheets.
@@ -1356,9 +1364,9 @@ impl Browser {
         if memory.bookmarks.has(&url) {
             memory.bookmarks.remove_url(&url);
         } else {
-            let title = page.page_title().filter(|title| title != ERROR);
+            let title = page.page_title().filter(|title| !title.starts_with(FAILED));
             let title = title.unwrap_or_default();
-            memory.bookmarks.visit(&url, &title, now());
+            memory.bookmarks.visit(&url, &title, now(), Cause::Person);
         }
         memory.has_changed();
     }
@@ -1390,14 +1398,21 @@ impl Browser {
                 };
                 let title = tab.page.as_ref().and_then(WebView::page_title);
                 let title = title.unwrap_or_default();
-                if let Some(url) = url
-                    .as_ref()
-                    .filter(|_| tab.page.is_some() && title != ERROR)
-                {
+                // The title never comes later than the address.
+                let is_page = tab.page.is_some() && !title.starts_with(FAILED);
+                if let Some(url) = url.as_ref().filter(|_| is_page) {
                     if tab.visited.as_ref() == Some(url) {
                         memory.history.call(url, &title);
                     } else {
-                        memory.history.visit(url, &title, now());
+                        // What another site makes of the way there isn't what the person typed.
+                        let site = |url: &Url| Address::of(url).site;
+                        let cause = match std::mem::take(&mut tab.cause) {
+                            Cause::Address if tab.opened.as_ref().map(site) != Some(site(url)) => {
+                                Cause::Person
+                            }
+                            cause => cause,
+                        };
+                        memory.history.visit(url, &title, now(), cause);
                         tab.visited = Some(url.clone());
                     }
                     memory.has_changed();
@@ -1905,7 +1920,7 @@ impl Browser {
     /// The person does something in the page, so it can ask again and save another file.
     fn begin_deed(&self) {
         self.answered.set(None);
-        self.tabs.borrow_mut().front_mut().files = Files::default();
+        self.tabs.borrow_mut().front_mut().begin_deed();
     }
 
     fn page_input(&self, event: InputEvent) -> Option<InputEventId> {
@@ -2120,7 +2135,7 @@ impl Browser {
         let is_order = is_new && self.is_command();
         // An editor may save a file with the key for that.
         if is_new && is_choice || is_order && matches!(order, Some(Order::Save)) {
-            self.tabs.borrow_mut().front_mut().files = Files::default();
+            self.tabs.borrow_mut().front_mut().begin_deed();
         }
         let event = input::keyboard_event(&marked, self.modifiers.get());
         let sent = self.page_input(InputEvent::Keyboard(event));
@@ -2508,15 +2523,13 @@ fn connection(tab: &Tab<WebView>) -> Option<Connection> {
     (answered.as_url().origin() == shown.origin()).then_some(connection)
 }
 
-/// What a page says about the words that the person looks for: two numbers.
+/// What a page says about the words that the person looks for, such as "1/4".
 fn found(answer: JSValue) -> Option<[u32; 2]> {
-    let JSValue::Array(values) = answer else {
+    let JSValue::String(answer) = answer else {
         return None;
     };
-    match values[..] {
-        [JSValue::Number(number), JSValue::Number(count)] => Some([number as u32, count as u32]),
-        _ => None,
-    }
+    let (number, count) = answer.split_once('/')?;
+    Some([number.parse().ok()?, count.parse().ok()?])
 }
 
 fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {

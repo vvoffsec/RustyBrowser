@@ -1359,16 +1359,16 @@ impl Fragment {
             return;
         };
         let origin = fragment.base.rect().origin + state.origin.to_vector();
-        for mark in found.marks_in(tag.node) {
-            let Some((start, end)) = fragment.advances_of(&mark.part) else {
-                continue;
-            };
+        let mut places = fragment.places_of(found.marks_in(tag.node));
+        // Another one can have a part of the same glyph, such as in "ffi".
+        places.sort_by_key(|place| place.is_current);
+        for place in places {
             let rect = Rect::new(
-                Point2D::new(origin.x + start, line_box_rect.min_y()),
-                Size2D::new(end - start, line_box_rect.height()),
+                Point2D::new(origin.x + place.start, line_box_rect.min_y()),
+                Size2D::new(place.end - place.start, line_box_rect.height()),
             )
             .to_webrender();
-            let color = if mark.is_current {
+            let color = if place.is_current {
                 wr::ColorF::new(1.0, 0.59, 0.2, 1.0)
             } else {
                 wr::ColorF::new(1.0, 0.95, 0.3, 1.0)
@@ -1378,7 +1378,7 @@ impl Fragment {
             builder.webrender_display_list_builder.push_text(
                 &common,
                 rect,
-                &builder.glyph_buffer,
+                &builder.glyph_buffer[place.glyphs],
                 fragment.font_key,
                 wr::ColorF::BLACK,
                 None,

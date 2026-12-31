@@ -49,7 +49,7 @@ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
-use script::finding::{PLACE_IN, forget};
+use script::finding::{Mark, PLACE_IN, forget};
 use script::printing::is_printing;
 use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
 use servo_arc::Arc as ServoArc;
@@ -111,7 +111,7 @@ use crate::query::{
 };
 use crate::selection::PositionInInlineFormattingContext;
 use crate::traversal::{RecalcStyle, compute_damage_and_rebuild_box_tree};
-use crate::fragment_tree::Fragment;
+use crate::fragment_tree::{Fragment, PlacedMark};
 use crate::{BoxTree, FragmentTree};
 
 // This mutex is necessary due to syncronisation issues between two different types of thread-local storage
@@ -306,7 +306,12 @@ fn place_in(
     ) -> Option<Rect<Au, CSSPixel>> {
         if let Fragment::Text(fragment) = fragment {
             let tag = fragment.base.tag.filter(|tag| tag.node == text);
-            let (start, end) = tag.and_then(|_| fragment.advances_of(part))?;
+            tag?;
+            let mark = Mark {
+                part: part.clone(),
+                is_current: true,
+            };
+            let PlacedMark { start, end, .. } = fragment.places_of(&[mark]).pop()?;
             let size = Size2D::new(end - start, fragment.base.rect().height());
             return Some(Rect::new(origin + Vector2D::new(start, Au(0)), size));
         }

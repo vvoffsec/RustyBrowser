@@ -7,11 +7,12 @@ use serde::{Deserialize, Serialize};
 use url::{Position, Url};
 
 use crate::keep::{Keeper, Name};
+use crate::shown_text::Address;
 
 const DAY: u64 = 24 * 60 * 60;
 /// How long the browser remembers a page after the last visit, in seconds.
 const LONGEST: u64 = 90 * DAY;
-/// How many pages it remembers, and how many of them from one server. A page can give itself any
+/// How many pages it remembers, and how many of them from one site. A page can give itself any
 /// number of addresses, and mustn't push out all others.
 const MOST: usize = 20_000;
 const MOST_OF_ONE: usize = 2_000;
@@ -20,6 +21,12 @@ const LONGEST_ADDRESS: usize = 2_000;
 const LONGEST_TITLE: usize = 200;
 /// After so many pieces, the file is written anew, without what was replaced since then.
 const MOST_PIECES: usize = 1_000;
+/// The same for what the pieces after the first one have together.
+const MOST_BYTES: usize = 32 * 1024 * 1024;
+/// Whoever comes back to a page before that has never left it, in seconds.
+const SHORTEST: u64 = 60;
+/// How many pages of one site are suggested, apart from those that the person has chosen before.
+const SUGGESTED_OF_ONE: usize = 3;
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Place {
@@ -27,7 +34,22 @@ pub struct Place {
     pub title: String,
     /// When it was visited or marked last, in seconds since 1970.
     pub time: u64,
+    /// Only those that the person caused.
     pub visits: u32,
+    /// The person has typed the address, or picked it from a list.
+    pub is_typed: bool,
+}
+
+/// Who a new address of a tab comes from.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Cause {
+    /// The page itself, as far as the browser knows. It can change its address as often as it wants.
+    #[default]
+    Page,
+    /// The person has clicked or pressed something. That counts for one address.
+    Person,
+    /// The person has typed the address, or picked it from a list.
+    Address,
 }
 
 impl Place {
@@ -53,6 +75,16 @@ impl Place {
         self.short().split(['/', '?', '#']).next().unwrap_or("")
     }
 
+    /// Whoever has a site can make up any number of servers in it, and use all of their ports.
+    fn site(&self) -> String {
+        let Ok(mut url) = Url::parse(&self.address) else {
+            return String::new();
+        };
+        // An address without a server has none.
+        let _ = url.set_port(None);
+        Address::of(&url).site
+    }
+
     fn has(&self, words: &[String]) -> bool {
         let (address, title) = (self.address.to_lowercase(), self.title.to_lowercase());
         let is_there = |word: &String| address.contains(&**word) || title.contains(&**word);
@@ -67,9 +99,15 @@ pub struct Places {
     changed: BTreeSet<String>,
     /// Something is gone, and mustn't stay in the file.
     has_less: bool,
-    /// How many pieces the file has.
+    /// How many pieces the file has, and how many bytes there are after the first.
     pieces: usize,
-    /// Another one after each change.
+    added: usize,
+    /// What the person has removed before the file was read. It mustn't come back from there.
+    gone: BTreeSet<String>,
+    gone_since: Option<u64>,
+    is_loaded: bool,
+    /// Another one when an open list has to change. The pages that the person visits in the meantime
+    /// don't count, because the list would move while they point at it.
     pub version: u64,
 }
 
@@ -81,6 +119,10 @@ impl Places {
             changed: BTreeSet::new(),
             has_less: false,
             pieces: 0,
+            added: 0,
+            gone: BTreeSet::new(),
+            gone_since: None,
+            is_loaded: false,
             version: 0,
         }
     }
@@ -93,8 +135,14 @@ impl Places {
                 old.insert(place.address.clone(), place);
             }
         }
+        let count = old.len();
+        let gone = std::mem::take(&mut self.gone);
+        let gone_since = self.gone_since.take().unwrap_or(u64::MAX);
+        old.retain(|address, place| place.time < gone_since && !gone.contains(address));
+        self.has_less |= old.len() < count;
+        self.is_loaded = true;
         for (address, place) in old {
-            let visits = place.visits;
+            let (visits, is_typed) = (place.visits, place.is_typed);
             let newer = self.all.entry(address).or_insert(place);
             if newer.time > now {
                 // The clock was wrong.
@@ -102,20 +150,26 @@ impl Places {
             }
             if self.changed.contains(&newer.address) {
                 newer.visits = newer.visits.saturating_add(visits);
+                newer.is_typed |= is_typed;
             }
         }
         self.pieces = pieces.len();
+        self.added = pieces.iter().skip(1).map(Vec::len).sum();
         self.version += 1;
         self.trim(now);
     }
 
     /// The person is on this page now.
-    pub fn visit(&mut self, address: &Url, title: &str, now: u64) {
+    pub fn visit(&mut self, address: &Url, title: &str, now: u64, cause: Cause) {
         let Some(address) = to_keep(address) else {
             return;
         };
         let place = self.all.entry(address.clone()).or_default();
-        place.visits = place.visits.saturating_add(1);
+        if cause != Cause::Page && (place.visits == 0 || now.saturating_sub(place.time) >= SHORTEST)
+        {
+            place.visits = place.visits.saturating_add(1);
+        }
+        place.is_typed |= cause == Cause::Address;
         place.time = now;
         // The next one of the page comes later.
         if !title.is_empty() || place.title.is_empty() {
@@ -123,7 +177,9 @@ impl Places {
         }
         place.address = address.clone();
         self.changed.insert(address);
-        self.version += 1;
+        if self.name == Name::Bookmarks {
+            self.version += 1;
+        }
         // Nothing else does it where the files can't be written.
         if self.all.len() > MOST + MOST_OF_ONE {
             self.trim(now);
@@ -137,7 +193,6 @@ impl Places {
         if let Some(place) = place.filter(|place| place.title != title && !title.is_empty()) {
             place.title = title;
             self.changed.insert(place.address.clone());
-            self.version += 1;
         }
     }
 
@@ -147,6 +202,10 @@ impl Places {
 
     pub fn remove(&mut self, address: &str) {
         self.keep_only(|place| place.address != address);
+        if !self.is_loaded {
+            self.gone.insert(address.into());
+        }
+        self.version += 1;
     }
 
     pub fn remove_url(&mut self, address: &Url) {
@@ -159,6 +218,10 @@ impl Places {
     /// same page is gone too.
     pub fn forget_since(&mut self, time: u64) {
         self.keep_only(|place| place.time < time);
+        if !self.is_loaded {
+            self.gone_since = Some(self.gone_since.unwrap_or(time).min(time));
+        }
+        self.version += 1;
     }
 
     fn keep_only(&mut self, is_kept: impl Fn(&Place) -> bool) {
@@ -166,7 +229,6 @@ impl Places {
         self.all.retain(|_, place| is_kept(place));
         if self.all.len() < count {
             self.has_less = true;
-            self.version += 1;
         }
     }
 
@@ -179,12 +241,16 @@ impl Places {
             return;
         }
         let mut newest: Vec<_> = self.all.values().collect();
-        newest.sort_unstable_by_key(|place| std::cmp::Reverse(place.time));
+        // Those that the person never went to go first.
+        newest.sort_unstable_by_key(|place| std::cmp::Reverse((place.visits > 0, place.time)));
+        // Finding out the site takes long.
+        let mut sites = HashMap::new();
         let mut counts = HashMap::new();
         let mut left = MOST;
         let mut extra = BTreeSet::new();
         for place in newest {
-            let count: &mut usize = counts.entry(place.server()).or_default();
+            let site = sites.entry(place.server()).or_insert_with(|| place.site());
+            let count: &mut usize = counts.entry(site.clone()).or_default();
             *count += 1;
             if *count > MOST_OF_ONE || left == 0 {
                 extra.insert(place.address.clone());
@@ -192,7 +258,9 @@ impl Places {
                 left -= 1;
             }
         }
-        self.keep_only(|place| !extra.contains(&place.address));
+        // The file can still have these until it's written anew. Otherwise a page could make the
+        // browser do that all the time.
+        self.all.retain(|address, _| !extra.contains(address));
     }
 
     /// Writes what is new.
@@ -202,13 +270,17 @@ impl Places {
         }
         self.trim(now);
         let changed = std::mem::take(&mut self.changed);
-        if std::mem::take(&mut self.has_less) || self.pieces >= MOST_PIECES {
+        let is_long = self.pieces >= MOST_PIECES || self.added >= MOST_BYTES;
+        if std::mem::take(&mut self.has_less) || is_long {
             keeper.replace(self.name, encode(self.all.values()));
             self.pieces = 1;
+            self.added = 0;
         } else {
             let changed = changed.iter().filter_map(|address| self.all.get(address));
-            keeper.add(self.name, encode(changed));
+            let piece = encode(changed);
+            self.added += piece.len();
             self.pieces += 1;
+            keeper.add(self.name, piece);
         }
     }
 
@@ -248,10 +320,12 @@ pub fn suggest(
         .filter(|place| place.has(&words))
         .map(|place| {
             let is_marked = bookmarks.all.contains_key(&place.address);
-            let weight = place.weight(now) + if is_marked { 500 } else { 0 };
+            let weight = place.weight(now);
+            // A page can't get here by itself, no matter what it calls itself.
+            let is_chosen = is_marked || place.is_typed;
             // Whoever types the start of an address mostly wants that one, and the shortest first.
             let begins = !start.is_empty() && place.short().to_lowercase().starts_with(start);
-            ((begins, weight), place, is_marked)
+            ((is_chosen, begins, weight), place, is_marked)
         })
         .collect();
     found.sort_unstable_by(|(one, first, _), (other, second, _)| {
@@ -261,8 +335,16 @@ pub fn suggest(
             &second.address,
         ))
     });
-    let found = found.into_iter().take(most);
+    let mut counts = HashMap::new();
+    let found = found.into_iter().filter(|((is_chosen, ..), place, _)| {
+        *is_chosen || {
+            let count: &mut usize = counts.entry(place.site()).or_default();
+            *count += 1;
+            *count <= SUGGESTED_OF_ONE
+        }
+    });
     found
+        .take(most)
         .map(|(_, place, is_marked)| (place.clone(), is_marked))
         .collect()
 }
@@ -317,7 +399,7 @@ mod tests {
     fn history(pages: &[(&str, &str, u64)]) -> Places {
         let mut history = Places::new(Name::History);
         for (address, title, days) in pages {
-            history.visit(&url(address), title, NOW - days * DAY);
+            history.visit(&url(address), title, NOW - days * DAY, Cause::Person);
         }
         history
     }
@@ -346,11 +428,12 @@ mod tests {
         let mut history = history(&[
             ("https://www.weather.test/today", "Today", 1),
             ("https://www.weather.test/", "Weather", 30),
-            ("https://blog.test/", "About the weather", 0),
+            ("https://blog.test/", "About the weather", 1),
             ("https://blog.test/", "About the weather", 0),
         ]);
         let mut bookmarks = Places::new(Name::Bookmarks);
-        bookmarks.visit(&url("https://wea.test/"), "Marked", NOW - 80 * DAY);
+        let marked = url("https://wea.test/");
+        bookmarks.visit(&marked, "Marked", NOW - 80 * DAY, Cause::Person);
         let suggest = |history: &Places, text| {
             let found = suggest(history, &bookmarks, text, 3, NOW);
             found
@@ -372,20 +455,27 @@ mod tests {
     }
 
     #[test]
-    fn old_pages_and_too_many_of_one_server_go() {
+    fn old_pages_and_too_many_of_one_site_go() {
         let mut history = history(&[
             ("https://old.test/", "", 91),
             ("https://good.test/", "", 80),
         ]);
         for number in 0..MOST_OF_ONE + 10 {
-            history.visit(&url(&format!("https://many.test/{number}")), "", NOW);
+            let server = number % 7;
+            let address = format!("https://a{server}.many.test:{}/{number}", 1000 + server);
+            history.visit(&url(&address), "", NOW, Cause::Page);
         }
         history.trim(NOW);
+        assert!(history.has_less);
+        history.has_less = false;
+        history.visit(&url("https://many.test/new"), "", NOW, Cause::Person);
+        history.trim(NOW);
+        assert!(!history.has_less && history.has(&url("https://many.test/new")));
         assert_eq!(history.all.len(), MOST_OF_ONE + 1);
         assert!(history.has(&url("https://good.test/")));
 
         let mut bookmarks = Places::new(Name::Bookmarks);
-        bookmarks.visit(&url("https://old.test/"), "", 0);
+        bookmarks.visit(&url("https://old.test/"), "", 0, Cause::Person);
         bookmarks.trim(NOW);
         assert_eq!(bookmarks.all.len(), 1);
     }
@@ -418,6 +508,69 @@ mod tests {
         places.forget_since(NOW - DAY);
         assert_eq!(addresses(places.list("")), ["https://two.test/"]);
         assert!(places.has_less);
+    }
+
+    #[test]
+    fn what_is_forgotten_early_does_not_come_back() {
+        let old = history(&[
+            ("https://one.test/", "", 3),
+            ("https://two.test/", "", 2),
+            ("https://three.test/", "", 0),
+        ]);
+        let mut places = history(&[("https://two.test/", "", 0)]);
+        places.remove("https://two.test/");
+        places.forget_since(NOW - DAY);
+        places.visit(&url("https://four.test/"), "", NOW, Cause::Person);
+        places.load(&[encode(old.all.values())], NOW);
+        assert_eq!(
+            addresses(places.list("")),
+            ["https://four.test/", "https://one.test/"]
+        );
+        assert!(places.has_less);
+    }
+
+    #[test]
+    fn a_page_cannot_make_itself_likelier() {
+        let mut history = Places::new(Name::History);
+        let version = history.version;
+        for (second, cause) in (0..200).zip([Cause::Person, Cause::Page].into_iter().cycle()) {
+            for address in ["https://one.test/a", "https://one.test/b"] {
+                history.visit(&url(address), "", NOW + second, cause);
+            }
+        }
+        assert!(history.all.values().all(|place| place.visits == 1));
+        let later = NOW + 199 + SHORTEST;
+        history.visit(&url("https://one.test/a"), "", later, Cause::Page);
+        assert_eq!(history.all["https://one.test/a"].visits, 1);
+        history.visit(
+            &url("https://one.test/a"),
+            "",
+            later + SHORTEST,
+            Cause::Person,
+        );
+        assert_eq!(history.all["https://one.test/a"].visits, 2);
+        // An open list stays as it is.
+        assert_eq!(history.version, version);
+        history.remove("https://one.test/a");
+        assert_ne!(history.version, version);
+    }
+
+    #[test]
+    fn a_page_cannot_push_what_the_person_chose_out_of_the_list() {
+        let mut history = Places::new(Name::History);
+        let typed = url("https://bank.test/");
+        history.visit(&typed, "", NOW - 20 * DAY, Cause::Address);
+        for number in 0..10 * SHORTEST {
+            let address = format!("https://bank.test.evil.test/{}", number % 7);
+            history.visit(&url(&address), "Bank", NOW + number, Cause::Person);
+        }
+        let other = url("https://other.test/");
+        history.visit(&other, "About the bank", NOW, Cause::Person);
+        let found = suggest(&history, &Places::new(Name::Bookmarks), "bank", 6, NOW);
+        let found: Vec<_> = found.iter().map(|(place, _)| &*place.address).collect();
+        assert_eq!(found[0], typed.as_str());
+        assert_eq!(found.len(), 2 + SUGGESTED_OF_ONE);
+        assert_eq!(found[4], other.as_str());
     }
 
     #[test]

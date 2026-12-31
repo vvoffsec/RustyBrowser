@@ -151,7 +151,7 @@ impl Document {
     /// Marks this text everywhere in the page and moves to one of the places: with a `step` of 0 to
     /// the first from the current one or from what is in view, otherwise to the next or the last
     /// one. Returns the number of the current one, from 1, and how many there are.
-    pub(crate) fn find_text(&self, cx: &mut JSContext, text: &str, step: i32) -> Vec<u32> {
+    pub(crate) fn find_text(&self, cx: &mut JSContext, text: &str, step: i32) -> [u32; 2] {
         let window = self.window();
         let page = window.pipeline_id();
         let last = found_in(page).and_then(|found| found.current);
@@ -159,7 +159,7 @@ impl Document {
         window.layout().set_needs_new_display_list();
         let wanted: Vec<char> = text.chars().map(fold).collect();
         if wanted.is_empty() {
-            return vec![0, 0];
+            return [0, 0];
         }
         window.layout_reflow(cx, QueryMsg::BoxAreas);
 
@@ -240,7 +240,7 @@ impl Document {
             };
             let index = if index < count { index } else { 0 };
             let Some(current) = places.get(index).copied() else {
-                return vec![0, 0];
+                return [0, 0];
             };
 
             let mut found = Found::default();
@@ -255,7 +255,7 @@ impl Document {
                 }
             }
             let Some(run) = runs_of(&runs, &range(current)).next() else {
-                return vec![0, 0];
+                return [0, 0];
             };
             let part = run.part(&range(current));
             found.current = Some((run.node.to_opaque(), part.start));
@@ -264,7 +264,7 @@ impl Document {
             (
                 run.node.as_rooted(),
                 part,
-                vec![index as u32 + 1, count as u32],
+                [index as u32 + 1, count as u32],
             )
         };
 

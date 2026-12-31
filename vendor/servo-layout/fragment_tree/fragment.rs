@@ -12,6 +12,7 @@ use euclid::{Point2D, Rect, Size2D};
 use fonts::{FontMetrics, ShapedTextSlice};
 use layout_api::BoxAreaType;
 use malloc_size_of_derive::MallocSizeOf;
+use script::finding::Mark;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
@@ -31,6 +32,14 @@ use crate::flow::inline::text_run::SharedTextRunData;
 use crate::fragment_tree::FragmentStatus;
 use crate::geom::{LogicalRect, LogicalSides, LogicalVec2, PhysicalPoint, PhysicalRect};
 use crate::layout_impl::LayoutThread;
+
+/// Where words are in a text fragment that the person looks for.
+pub(crate) struct PlacedMark {
+    pub is_current: bool,
+    pub start: Au,
+    pub end: Au,
+    pub glyphs: Range<usize>,
+}
 
 #[derive(Clone, MallocSizeOf)]
 pub(crate) enum Fragment {
@@ -587,10 +596,56 @@ impl TextFragment {
         )
     }
 
-    /// The same, if this fragment has any of them.
-    pub(crate) fn advances_of(&self, range: &Range<Utf32CodeUnits>) -> Option<(Au, Au)> {
+    /// Which of these marks are in this fragment, from where to where each one goes, and the numbers
+    /// of its glyphs. The marks have to be in the order of the text. A glyph that stands for several
+    /// characters can be in more than one.
+    pub(crate) fn places_of(&self, marks: &[Mark]) -> Vec<PlacedMark> {
         let own = &self.character_range_in_dom_node;
-        (own.start < range.end && range.start < own.end).then(|| self.advances(range))
+        let first = marks.partition_point(|mark| mark.part.end <= own.start);
+        let end = marks.partition_point(|mark| mark.part.start < own.end);
+        let marks = marks.get(first..end).unwrap_or_default();
+        let mut placed: Vec<PlacedMark> = Vec::with_capacity(marks.len());
+        let mut passed = 0;
+        let mut characters = own.start..own.start;
+        let mut advance = Au::zero();
+        let glyphs = self.glyphs.iter().flat_map(|slice| slice.glyphs());
+        for (number, glyph) in glyphs.enumerate() {
+            let start = advance;
+            advance += glyph.advance();
+            if glyph.char_is_word_separator() {
+                advance += self.justification_adjustment;
+            }
+            // Otherwise it's one more for the same characters.
+            if glyph.character_count() > Utf32CodeUnits(0) {
+                characters = characters.end..characters.end + glyph.character_count();
+            }
+            while marks
+                .get(passed)
+                .is_some_and(|mark| mark.part.end <= characters.start)
+            {
+                passed += 1;
+            }
+            if passed == marks.len() {
+                break;
+            }
+            for (at, mark) in marks.iter().enumerate().skip(passed) {
+                if mark.part.start >= characters.end {
+                    break;
+                }
+                if let Some(place) = placed.get_mut(at) {
+                    place.end = advance;
+                    place.glyphs.end = number + 1;
+                } else {
+                    placed.push(PlacedMark {
+                        is_current: mark.is_current,
+                        start,
+                        end: advance,
+                        glyphs: number..number + 1,
+                    });
+                }
+            }
+        }
+        placed
     }
 
     /// Like [`Self::character_offset`], but returning the character offset in layout text (after

@@ -681,9 +681,25 @@ fn words_in_the_page_can_be_looked_for() {
     assert!(!stage.view.has_keyboard());
     assert_eq!(stage.view.height(), closed);
 
-    // The last words are there again, and what the person types replaces them.
+    // The last words are there again, but the page doesn't hear of them yet. What the person types
+    // replaces them.
     stage.view.search();
-    assert_eq!(stage.input(Vec::new()), [find("two", 0)]);
+    assert_eq!(stage.input(Vec::new()), []);
+    assert_eq!(stage.input(write("x")), [find("x", 0)]);
+    assert_eq!(stage.press(Key::Escape), [find("", 0)]);
+    stage.view.step(1);
+    assert_eq!(stage.input(Vec::new()), [find("x", 1)]);
+    // Another site doesn't hear of them at all.
+    stage.shown.address = Some(Url::parse("https://evil.test/").unwrap());
+    stage.view.step(1);
+    assert_eq!(stage.input(Vec::new()), [find("", 0)]);
+    assert_eq!(stage.press(Key::Enter), [find("", 1)]);
+    assert_eq!(stage.input(write("x")), [find("x", 0)]);
+    assert_eq!(stage.press(Key::Escape), [find("", 0)]);
+    stage.shown.address = Some(Url::parse("http://evil.test/").unwrap());
+    stage.view.search();
+    stage.view.step(1);
+    assert_eq!(stage.input(Vec::new()), [find("", 0)]);
     assert_eq!(stage.input(write("x")), [find("x", 0)]);
     // They were for this tab only.
     stage.shown.front = 2;
@@ -731,6 +747,12 @@ fn pages_from_before_can_be_chosen_below_the_address() {
     for key in [Key::ArrowUp, Key::ArrowUp, Key::ArrowUp] {
         assert_eq!(stage.press(key), []);
     }
+    assert_eq!(stage.press(Key::Enter), open("ne"));
+    start(&mut stage);
+    stage.settle();
+    // The mouse can be there by accident.
+    stage.input(vec![Event::PointerMoved(news.center() - vec2(5.0, 0.0))]);
+    stage.input(vec![Event::PointerMoved(news.center())]);
     assert_eq!(stage.press(Key::Enter), open("ne"));
     start(&mut stage);
     stage.settle();

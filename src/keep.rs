@@ -3,8 +3,9 @@
 //! A copy of the disk or a backup says nothing without that key. Programs that run as the person can
 //! ask the system for it too, so what needs more than that belongs in the vault.
 //!
-//! The encryption is AES-256, which quantum computers don't break. The systems keep the key with
-//! symmetric encryption too.
+//! The encryption is AES-256, which quantum computers don't break. How the key itself is encrypted is
+//! up to the system. That can be weaker: KWallet can use GPG, a Windows domain keeps a way to restore
+//! keys with RSA, and the file of the macOS keychain uses 3DES.
 
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -32,6 +33,8 @@ type Key = Zeroizing<[u8; KEY_LENGTH]>;
 
 /// Far more than there can be. A damaged file can say anything.
 const LARGEST: u64 = 256 * 1024 * 1024;
+/// How many files with other keys are kept for each name.
+const MOST_OLD: usize = 9;
 
 /// One file for each of these.
 const NAMES: [&str; 3] = ["history", "bookmarks", "tabs"];
@@ -49,6 +52,7 @@ pub type Found = [Vec<Vec<u8>>; NAMES.len()];
 enum Order {
     Add(Name, Vec<u8>),
     Replace(Name, Vec<u8>),
+    ForgetOld(Name),
     End,
 }
 
@@ -72,6 +76,7 @@ impl Keeper {
                         let result = match order {
                             Order::Add(name, piece) => files[name as usize].add(&piece),
                             Order::Replace(name, all) => files[name as usize].replace(&all),
+                            Order::ForgetOld(name) => files[name as usize].forget_old(),
                             Order::End => break,
                         };
                         if let Err(error) = result {
@@ -93,6 +98,11 @@ impl Keeper {
     /// All that was in the file before is gone.
     pub fn replace(&self, name: Name, all: Vec<u8>) {
         let _ = self.orders.send(Order::Replace(name, all));
+    }
+
+    /// Deletes what was written with other keys. Nobody knows what is in there.
+    pub fn forget_old(&self, name: Name) {
+        let _ = self.orders.send(Order::ForgetOld(name));
     }
 
     /// Waits until all is written.
@@ -150,6 +160,17 @@ fn new_key() -> Result<Key, String> {
     Ok(key)
 }
 
+/// What is in a file, or nothing if there is none.
+fn read_all(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    match File::open(path) {
+        Ok(file) => file.take(LARGEST).read_to_end(&mut bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    Ok(bytes)
+}
+
 /// A file with encrypted pieces, one after the other: its length, a number that is used once, and the
 /// piece.
 struct Kept {
@@ -176,34 +197,72 @@ impl Kept {
         Aad::from([name.as_encoded_bytes(), b" ", &place.to_le_bytes()].concat())
     }
 
+    /// The files that were written with other keys.
+    fn old(&self) -> impl Iterator<Item = PathBuf> {
+        // One more, so that two files can always change places.
+        (1..=MOST_OLD + 1).map(|number| self.path.with_extension(format!("old{number}")))
+    }
+
     /// Reads all pieces up to the first that isn't whole, such as after a power cut.
+    ///
+    /// If none of them opens, the system has given another key, for example because the person signed
+    /// in to another desktop. The file then makes room for a new one, and comes back with its key.
     fn read(&mut self) -> io::Result<Vec<Vec<u8>>> {
-        let mut bytes = Vec::new();
-        match File::open(&self.path) {
-            Ok(file) => file.take(LARGEST).read_to_end(&mut bytes)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
-            Err(error) => return Err(error),
-        };
-        let mut pieces = Vec::new();
-        let mut rest = &*bytes;
-        while let Some((piece, after)) = self.open_first(rest) {
-            pieces.push(piece);
-            rest = after;
-            self.count += 1;
+        let bytes = read_all(&self.path)?;
+        let (mut pieces, mut length) = self.open(&bytes);
+        if pieces.is_empty() {
+            let mut own = None;
+            for path in self.old() {
+                let (old, end) = self.open(&read_all(&path)?);
+                if !old.is_empty() {
+                    (pieces, length) = (old, end);
+                    own = Some(path);
+                    break;
+                }
+            }
+            if !bytes.is_empty() {
+                let mut free = self.old().filter(|path| !path.exists());
+                let first = free.next();
+                let has_room = own.is_some() || free.next().is_some();
+                let first = first.filter(|_| has_room);
+                let first =
+                    first.ok_or_else(|| io::Error::other("too many old files are there"))?;
+                fs::rename(&self.path, first)?;
+            }
+            if let Some(own) = own {
+                fs::rename(own, &self.path)?;
+            }
         }
-        self.length = (bytes.len() - rest.len()) as u64;
+        self.count = pieces.len() as u64;
+        self.length = length as u64;
         Ok(pieces)
     }
 
-    fn open_first<'a>(&self, bytes: &'a [u8]) -> Option<(Vec<u8>, &'a [u8])> {
+    fn forget_old(&self) -> io::Result<()> {
+        for path in self.old().filter(|path| path.exists()) {
+            fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    /// The pieces, and where they end.
+    fn open(&self, bytes: &[u8]) -> (Vec<Vec<u8>>, usize) {
+        let mut pieces = Vec::new();
+        let mut rest = bytes;
+        while let Some((piece, after)) = self.open_first(rest, pieces.len() as u64) {
+            pieces.push(piece);
+            rest = after;
+        }
+        (pieces, bytes.len() - rest.len())
+    }
+
+    fn open_first<'a>(&self, bytes: &'a [u8], place: u64) -> Option<(Vec<u8>, &'a [u8])> {
         let (length, rest) = bytes.split_first_chunk()?;
         let (piece, after) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
         let (nonce, piece) = piece.split_first_chunk::<NONCE_LEN>()?;
         let mut piece = piece.to_vec();
         let nonce = Nonce::assume_unique_for_key(*nonce);
-        let opened = self
-            .key
-            .open_in_place(nonce, self.about(self.count), &mut piece);
+        let opened = self.key.open_in_place(nonce, self.about(place), &mut piece);
         let length = opened.ok()?.len();
         piece.truncate(length);
         Some((piece, after))
@@ -270,12 +329,44 @@ mod tests {
             [b"https://one.test", b"https://two.test"]
         );
         assert!(pieces("history", 2).is_empty());
+        // It's back with its key.
+        assert_eq!(pieces("history", 1).len(), 2);
         // Nor as another file, or in another order.
         fs::write(folder.join("bookmarks"), &bytes).unwrap();
         assert!(pieces("bookmarks", 1).is_empty());
         let (one, two) = bytes.split_at(bytes.len() / 2);
         fs::write(&file.path, [two, one].concat()).unwrap();
         assert!(pieces("history", 1).is_empty());
+    }
+
+    #[test]
+    fn another_key_leaves_the_files_of_the_first() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        for key in 1..=3 {
+            let mut file = kept(folder, "bookmarks", key);
+            assert!(file.read().unwrap().is_empty());
+            file.add(&[key]).unwrap();
+        }
+        // One of them writes everything anew.
+        let mut file = kept(folder, "bookmarks", 2);
+        assert_eq!(file.read().unwrap(), [[2]]);
+        file.replace(b"all").unwrap();
+        for (key, piece) in [(1, &[1][..]), (3, &[3]), (2, b"all")] {
+            assert_eq!(kept(folder, "bookmarks", key).read().unwrap(), [piece]);
+        }
+        file.forget_old().unwrap();
+        assert!(kept(folder, "bookmarks", 1).read().unwrap().is_empty());
+        assert_eq!(kept(folder, "bookmarks", 2).read().unwrap(), [b"all"]);
+
+        for key in 3..=MOST_OLD as u8 + 2 {
+            let mut file = kept(folder, "bookmarks", key);
+            assert!(file.read().unwrap().is_empty());
+            file.add(&[key]).unwrap();
+        }
+        // Nothing is lost when there's no room any more.
+        assert!(kept(folder, "bookmarks", 99).read().is_err());
+        assert_eq!(kept(folder, "bookmarks", 2).read().unwrap(), [b"all"]);
     }
 
     #[test]

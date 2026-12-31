@@ -5,7 +5,7 @@
 //! The page loads that the browser gave to a process. A process can only ask the network for
 //! these pages, in the way that the browser knows, and only follow redirects that a server sent.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use content_security_policy::sandboxing_directive::{
@@ -40,6 +40,8 @@ struct Loads {
     sandboxes: HashMap<PipelineId, SandboxingFlagSet>,
     /// The pages that came encrypted.
     encrypted: HashMap<PipelineId, Answered>,
+    /// The pages that couldn't be loaded, so that the browser shows an error in their place.
+    failed: HashSet<PipelineId>,
 }
 
 struct GivenLoad {
@@ -108,6 +110,18 @@ impl GivenLoads {
         loads.running.remove(&page);
         loads.sandboxes.remove(&page);
         loads.encrypted.remove(&page);
+        loads.failed.remove(&page);
+    }
+
+    pub(crate) fn fail(&self, page: PipelineId) {
+        self.loads().failed.insert(page);
+    }
+
+    /// Whether there's only an error in the place of this page. Also if it's shown although nobody
+    /// has answered it, because the checkpoint refused it.
+    pub(crate) fn has_failed(&self, page: PipelineId) -> bool {
+        let loads = self.loads();
+        loads.failed.contains(&page) || loads.running.contains_key(&page)
     }
 
     /// Whether this page has an origin of its own because of the server's answer.
@@ -191,6 +205,9 @@ impl GivenLoads {
             }
             if !sandbox.is_empty() {
                 loads.sandboxes.insert(page, sandbox);
+            }
+            if answer.is_err() {
+                loads.failed.insert(page);
             }
             if let Ok(answer) = answer
                 && (!is_replaced || is_pdf(answer.metadata()))
@@ -443,7 +460,9 @@ mod tests {
             answer.status = http::StatusCode::from_u16(status).unwrap().into();
             let answer = Ok(FetchMetadata::Unfiltered(answer));
             let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
+            assert!(loads.has_failed(TEST_PIPELINE_ID));
             loads.answered(TEST_PIPELINE_ID, &answer);
+            assert!(!loads.has_failed(TEST_PIPELINE_ID));
             loads.is_sandboxed(TEST_PIPELINE_ID)
         };
         for shown in [
@@ -509,6 +528,20 @@ mod tests {
         let flag = SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG;
         let refused = Some(("name".into(), false));
         assert_eq!(names(&by_page, &[], flag), refused);
+    }
+
+    #[test]
+    fn a_page_that_could_not_be_loaded_is_known() {
+        let loads = GivenLoads::default();
+        let address = ServoUrl::parse("https://a.example").unwrap();
+        let load_data = LoadData::new_for_new_unrelated_webview(address);
+        loads.give(TEST_PIPELINE_ID, &load_data);
+        let answer = Err(NetworkError::ConnectionFailure);
+        let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
+        assert!(loads.answered(TEST_PIPELINE_ID, &answer).is_none());
+        assert!(loads.has_failed(TEST_PIPELINE_ID));
+        loads.forget(TEST_PIPELINE_ID);
+        assert!(!loads.has_failed(TEST_PIPELINE_ID));
     }
 
     #[test]

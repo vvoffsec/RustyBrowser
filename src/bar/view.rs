@@ -190,6 +190,8 @@ pub struct View {
     /// The pages in the list below the address, and which one the arrow keys are at.
     suggested: Vec<Suggestion>,
     at: Option<usize>,
+    /// The one under the mouse. Enter doesn't open it, because the mouse can get there by accident.
+    pointed: Option<usize>,
     /// The person has changed the address, so that the list helps.
     has_typed: bool,
     list: Tween,
@@ -198,6 +200,8 @@ pub struct View {
     search: Option<Search>,
     /// What the person looked for the last time.
     words: String,
+    /// The site that they were for, and whether it was encrypted. Others mustn't hear of them.
+    words_for: Option<(String, bool)>,
 }
 
 impl View {
@@ -230,11 +234,13 @@ impl View {
             login_button: Rect::ZERO,
             suggested: Vec::new(),
             at: None,
+            pointed: None,
             has_typed: false,
             list: Tween::resting(0.0),
             field: Rect::NOTHING,
             search: None,
             words: String::new(),
+            words_for: None,
         }
     }
 
@@ -257,7 +263,8 @@ impl View {
         HEIGHT + if self.search.is_some() { STRIP } else { 0.0 }
     }
 
-    /// Lets the person type words to look for, with the last ones selected.
+    /// Lets the person type words to look for, with the last ones selected. The page doesn't hear of
+    /// those yet: it could tell by where it's scrolled to what they are.
     pub fn search(&mut self) {
         let mut state = TextEditState::default();
         let all = CCursorRange::select_all_str(&self.words);
@@ -268,15 +275,17 @@ impl View {
         self.search.get_or_insert(Search {
             open: Tween::resting(0.0),
             caret: None,
-            step: (!self.words.is_empty()).then_some(0),
+            step: None,
         });
     }
 
     /// Goes to the next place with the words, or to the one before.
     pub fn step(&mut self, by: i32) {
-        match &mut self.search {
-            Some(search) => search.step = Some(by),
-            None => self.search(),
+        if self.search.is_none() {
+            self.search();
+        }
+        if let Some(search) = &mut self.search {
+            search.step = (!self.words.is_empty()).then_some(by);
         }
     }
 
@@ -305,6 +314,7 @@ impl View {
         self.typed = Some(text.into());
         self.has_typed = false;
         self.at = None;
+        self.pointed = None;
         self.typed_in_click = self.context.input(|input| input.pointer.any_down());
         self.caret = None;
     }
@@ -653,6 +663,7 @@ impl View {
         if *typed != before {
             self.has_typed = true;
             self.at = None;
+            self.pointed = None;
             orders.push(Order::Suggest(typed.clone()));
         }
         let count = self.suggested.len();
@@ -706,6 +717,16 @@ impl View {
         let buttons = 3.0 * (BUTTON + 2.0);
         let width = (row.width() - buttons - 120.0).clamp(80.0, 340.0);
         let field = Rect::from_min_size(pos2(left, row.top() + 5.0), vec2(width, STRIP - 11.0));
+        let site = shown.address.as_ref().map(Address::of);
+        let site = site.map(|address| (address.site, address.is_secure));
+        if self.words_for != site {
+            self.words_for = site;
+            if !self.words.is_empty() {
+                self.words.clear();
+                search.step = None;
+                orders.push(Order::Find(String::new(), 0));
+            }
+        }
         let before = self.words.clone();
         let names = ["Words to find in this page", "Find in this page"];
         let response = show_text(
@@ -810,11 +831,13 @@ impl View {
             let moves = input.pointer.delta() != Vec2::ZERO;
             input.pointer.latest_pos().filter(|_| moves)
         });
-        if let Some(line) = pointer.and_then(|at| self.line_at(at)).filter(|_| is_open) {
-            self.at = Some(line);
+        if let Some(at) = pointer.filter(|_| is_open) {
+            self.pointed = self.line_at(at);
         }
         for (number, suggestion) in self.suggested.iter().enumerate() {
-            show_suggestion(ui, self.line(number), suggestion, self.at == Some(number));
+            let is_at = self.at == Some(number);
+            let is_pointed = self.pointed == Some(number);
+            show_suggestion(ui, self.line(number), suggestion, is_at, is_pointed);
         }
         let edge = Stroke::new(1.0, look.line);
         ui.painter().hline(all.x_range(), self.reach - 0.5, edge);
@@ -1061,8 +1084,16 @@ fn shield() -> Id {
     Id::unique("shield")
 }
 
-fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool) {
+fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool, is_pointed: bool) {
     let look = Look::of(ui);
+    // Only the one that Enter opens stands out clearly.
+    let ground = if is_at {
+        look.quiet_hovered
+    } else if is_pointed {
+        look.page.lerp_to_gamma(look.quiet_hovered, 0.4)
+    } else {
+        look.page
+    };
     let address = shown_text::link(&suggestion.address);
     let title = look::readable(ui, &suggestion.title).into_owned();
     ui.interact(
@@ -1074,10 +1105,8 @@ fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool) {
         let name = format!("{title}, {address}");
         WidgetInfo::selected(Role::ListBoxOption, true, is_at, name)
     });
-    if is_at {
-        let plate = rect.shrink2(vec2(0.0, 1.0));
-        ui.painter().rect_filled(plate, 7, look.quiet_hovered);
-    }
+    let plate = rect.shrink2(vec2(0.0, 1.0));
+    ui.painter().rect_filled(plate, 7, ground);
     let sign = rect.left_center() + vec2(18.0, 0.0);
     if suggestion.is_marked {
         star(ui.painter(), sign, look.accent, true);
@@ -1102,7 +1131,6 @@ fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool) {
         let is_cut = left + galley.size().x > end + 0.5;
         painter.galley(at, galley, color);
         if is_cut {
-            let ground = if is_at { look.quiet_hovered } else { look.page };
             fade_out(&painter, part, ground);
         }
         left = end + 12.0;
