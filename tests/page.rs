@@ -5700,6 +5700,31 @@ fn the_screen_has_an_orientation() {
     assert_eq!(said, expected);
 }
 
+/// It has to look as if it weren't there. Pages compare values with it.
+#[test]
+#[ignore = "opens a browser window"]
+fn document_all_looks_undefined() {
+    let said = say_in_order(
+        "document-all",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<p id="row">text</p>
+            <script>SAY
+            onload = async () => {
+                const all = document.all;
+                await say(`${typeof all}-${!all}-${all == null}-${all === undefined}`);
+                await say(`${all?.length === document.querySelectorAll("*").length}`);
+                await say(`${all?.item(0).tagName}-${all?.namedItem("row").id}-${all?.item(999)}`);
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    let expected = ["undefined-true-true-false", "true", "HTML-row-null"];
+    assert_eq!(said, expected);
+}
+
 /// What comes after a script loads while the page waits for it, and still runs in order.
 #[test]
 #[ignore = "opens a browser window"]

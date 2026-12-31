@@ -2700,6 +2700,9 @@ class CGDOMJSClass(CGThing):
             "slots": slots,
             "traceHook": f"{TRACE_HOOK_NAME}::<D>",
         }
+        if self.descriptor.interface.identifier.name == "HTMLAllCollection":
+            # JSCLASS_EMULATES_UNDEFINED
+            args["flags"] += " | (1 << 6)"
         if self.descriptor.isGlobal():
             assert not self.descriptor.weakReferenceable
             args["flags"] = "JSCLASS_IS_GLOBAL | JSCLASS_DOM_GLOBAL | JSCLASS_FOREGROUND_FINALIZE"
