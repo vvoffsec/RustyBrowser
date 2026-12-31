@@ -6,21 +6,27 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use constellation::connections::{self, Connection};
+use constellation::downloads::NewFile;
 use constellation::logins::{Field as LoginField, field_in, fill};
-use constellation::questions::{self, Asker};
+use constellation::questions::{self, Asker, Print};
 use euclid::{Point2D, Rect, Scale, Size2D};
+use http::{HeaderMap, HeaderValue};
 use servo::{
     AuthenticationRequest, CompositionEvent, CompositionState, CreateNewWebViewRequest, Cursor,
     DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
-    ImeEvent, InputEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
-    MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, OffscreenRenderingContext, Opts,
-    PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder, Theme, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
+    ImeEvent, InputEvent, InputEventId, InputEventResult, LoadStatus, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
+    OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
+    ServoBuilder, Theme, UrlRequest, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
+    WheelEvent, WindowRenderingContext,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
@@ -34,11 +40,13 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::asks::{self, Ask, Then};
 use crate::bar::{self, Bar, Order, Shown};
 use crate::blocking::BLOCKING;
+use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::logins::{self, Logins};
-use crate::over::{Note, Over, Spot};
+use crate::over::{Answer, Deed, Note, Over, Row, Spot, What};
 use crate::pace::{Pace, Timer};
+use crate::printing::{self, Document, Job};
 use crate::shown_text::{self, Address};
-use crate::tabs::{Tab, Tabs};
+use crate::tabs::{Files, Tab, Tabs, Verdict};
 use crate::updates::Updates;
 use crate::vault::Vault;
 use crate::{input, lifetime, policy};
@@ -189,6 +197,11 @@ struct Field {
     place: DeviceIntRect,
 }
 
+enum Printed {
+    Ready(Document),
+    Says(String),
+}
+
 struct Tooltip {
     id: EmbedderControlId,
     text: String,
@@ -223,6 +236,17 @@ struct Browser {
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
     picking: RefCell<Option<Picking>>,
+    /// The page that is being printed.
+    printing: RefCell<Option<Job>>,
+    /// What to print, once its sheets are ready, and what other threads say about it.
+    printed: (Sender<Printed>, Receiver<Printed>),
+    downloads: RefCell<Downloads>,
+    /// Files that have come since the window last looked.
+    new_files: Arc<Mutex<Vec<NewFile>>>,
+    /// More of a file has arrived, or it has ended.
+    has_file_news: Arc<AtomicBool>,
+    /// The mouse button that is down closed the list of files, so its button doesn't open it again.
+    closed_files: Cell<bool>,
     /// A closed page ends only if nothing here keeps it, so this only has its id.
     field: RefCell<Option<Field>>,
     writes: Cell<Writes>,
@@ -230,6 +254,9 @@ struct Browser {
     is_composing: Cell<bool>,
     /// The page whose question the person answered, without doing anything in a page since.
     answered: Cell<Option<WebViewId>>,
+    /// The key that saves or prints the page, unless the page does something else with it, as editors
+    /// do.
+    asked_to: RefCell<Option<(InputEventId, Order)>>,
     /// A page has the whole screen.
     is_page_full: Cell<bool>,
     /// The window had the whole screen before the page took it.
@@ -350,6 +377,23 @@ impl Browser {
             Logins::new(vault, move || waker.wake())
         };
         logins.listen();
+        let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
+        let (files, wake) = (new_files.clone(), waker.clone());
+        constellation::downloads::listen(move |file| {
+            let mut files = files.lock().unwrap_or_else(PoisonError::into_inner);
+            files.push(file);
+            drop(files);
+            wake.wake();
+        });
+        let wake = waker.clone();
+        questions::listen_for_prints(move || wake.wake());
+        let has_file_news = Arc::<AtomicBool>::default();
+        let (news, wake) = (has_file_news.clone(), waker.clone());
+        let downloads = Downloads::new(move || {
+            news.store(true, Ordering::Relaxed);
+            wake.wake();
+        });
+
         let browser = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             window,
@@ -371,10 +415,17 @@ impl Browser {
             notice: RefCell::default(),
             tooltip: RefCell::default(),
             picking: RefCell::default(),
+            printing: RefCell::default(),
+            printed: channel(),
+            downloads: RefCell::new(downloads),
+            new_files,
+            has_file_news,
+            closed_files: Cell::new(false),
             field: RefCell::default(),
             writes: Cell::new(Writes::Nobody),
             is_composing: Cell::new(false),
             answered: Cell::new(None),
+            asked_to: RefCell::default(),
             is_page_full: Cell::new(false),
             was_full: Cell::new(false),
             gets_small: Cell::new(false),
@@ -448,6 +499,7 @@ impl Browser {
         tab.page = Some(page);
         tab.opened = Some(url);
         tab.is_waiting = true;
+        tab.files = Files::default();
         drop(tabs);
         if is_new {
             self.show_front();
@@ -468,7 +520,7 @@ impl Browser {
             if front.as_ref() != Some(page) {
                 page.hide();
                 page.set_focused(false);
-            } else if self.is_hidden.get() {
+            } else if self.is_hidden.get() && self.printing.borrow().is_none() {
                 page.hide();
             }
         }
@@ -497,6 +549,7 @@ impl Browser {
 
     /// Brings everything in line with the tabs after another one came to the front.
     fn show_front(&self) {
+        self.end_print();
         self.leave_full_screen();
         // Lists belong to what the person was just doing.
         self.close_lists();
@@ -549,6 +602,7 @@ impl Browser {
                 }
             }
             (Order::SaveLogin, Some(page)) => self.logins.borrow_mut().save(page.id()),
+            (Order::ShowFiles, page) => self.show_files(page),
             (Order::Reload, Some(page)) => {
                 self.drop_asks(&page);
                 page.reload();
@@ -560,6 +614,12 @@ impl Browser {
                     return self.carry_out(Order::Reload);
                 }
             }
+            (Order::Save, Some(page)) => {
+                if let Some(url) = page.url() {
+                    self.fetch(&page, url);
+                }
+            }
+            (Order::Print, _) => self.print(),
             (Order::Back, Some(page)) if page.can_go_back() => {
                 self.drop_asks(&page);
                 page.go_back(1);
@@ -591,6 +651,117 @@ impl Browser {
         }
     }
 
+    /// Prints the page in front, once it has drawn all of its sheets.
+    fn print(&self) {
+        let Some(page) = self.page() else { return };
+        if self.printing.borrow().is_some() || self.shown_question() {
+            return;
+        }
+        self.leave_full_screen();
+        self.close_lists();
+        let url = page.url();
+        let title = shown_text::clean(&page.page_title().unwrap_or_default(), 100);
+        let title = if title.is_empty() {
+            url.map_or("Page".into(), |url| Address::of(&url).site)
+        } else {
+            title
+        };
+        let waker = self.waker.clone();
+        let paper = printing::default_paper();
+        let job = Job::begin(page, title, paper, move || waker.wake());
+        self.printing.replace(Some(job));
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    /// Shows the page as before. Without a job, nothing happens.
+    fn end_print(&self) -> Option<printing::Unpacked> {
+        let job = self.printing.take()?;
+        let scale = Scale::new(self.window.scale_factor() as f32);
+        job.page.set_hidpi_scale_factor(scale);
+        let sheets = job.end();
+        self.resize();
+        Some(sheets)
+    }
+
+    fn go_on_printing(&self) {
+        while let Ok(printed) = self.printed.1.try_recv() {
+            match printed {
+                Printed::Ready(document) => {
+                    let (sender, waker) = (self.printed.0.clone(), self.waker.clone());
+                    printing::print(&self.window, document, move |text| {
+                        let _ = sender.send(Printed::Says(text));
+                        waker.wake();
+                    });
+                }
+                Printed::Says(text) => self.tell(text, LONG),
+            }
+        }
+        for (tab, (print, asker)) in questions::take_prints() {
+            let page = self.tabs.borrow().iter().find_map(|it| {
+                let page = it.page.clone();
+                page.filter(|page| page.id() == tab)
+            });
+            let Some(page) = page.filter(|_| questions::is_shown(tab, &asker)) else {
+                continue;
+            };
+            let is_front = self.page().as_ref() == Some(&page);
+            match print {
+                Print::Now if is_front && self.printing.borrow().is_none() => self.print(),
+                Print::Now | Print::Ask => {
+                    // A page that another one wrote into has no address.
+                    let site = match &asker.address {
+                        Some(url) if url.scheme() != "about" => address_of(&asker).site,
+                        _ => "The page in this tab".into(),
+                    };
+                    self.ask(Ask::print(self.next_ask(), page, &site).by(asker));
+                }
+                Print::No => page.evaluate_javascript(printing::DONE, |_| {}),
+                Print::Part => self.tell("Only whole pages can be printed so far.".into(), LONG),
+            }
+        }
+        let mut printing = self.printing.borrow_mut();
+        let Some(job) = &mut *printing else { return };
+        let number = job.number();
+        let state = job.go_on();
+        let has_more = job.number() != number;
+        drop(printing);
+        match state {
+            printing::State::Working if has_more => self.draw_soon(),
+            printing::State::Working => {}
+            printing::State::Done => {
+                let Some(sheets) = self.end_print() else {
+                    return;
+                };
+                let (sender, waker) = (self.printed.0.clone(), self.waker.clone());
+                thread::spawn(move || {
+                    if let Some(document) = sheets.finish() {
+                        let _ = sender.send(Printed::Ready(document));
+                        waker.wake();
+                    }
+                });
+            }
+            printing::State::Failed(reason) => {
+                self.end_print();
+                self.tell(reason.into(), LONG);
+            }
+        }
+    }
+
+    /// Gets the file at this address, as if it were a link of the page.
+    fn fetch(&self, page: &WebView, url: Url) {
+        if !downloads::can_fetch(&url) {
+            return;
+        }
+        self.vault.person_opens(url.host_str());
+        if let Some(tab) = self.tabs.borrow_mut().of(page) {
+            tab.files = Files::default();
+        }
+        let mut headers = HeaderMap::new();
+        headers.insert(constellation::SAVE, HeaderValue::from_static("1"));
+        page.load_request(UrlRequest::new(url).headers(headers));
+    }
+
     /// Stops the page that loads, and the one that is on its way.
     fn stop(&self, page: &WebView) {
         self.drop_asks(page);
@@ -609,7 +780,8 @@ impl Browser {
     }
 
     fn zoom(&self, change: impl FnOnce(f32) -> f32) {
-        let Some(page) = self.page() else { return };
+        let page = self.page().filter(|_| self.printing.borrow().is_none());
+        let Some(page) = page else { return };
         let zoom = change(page.page_zoom());
         page.set_page_zoom(zoom);
         self.close_lists();
@@ -629,6 +801,12 @@ impl Browser {
         let now = Instant::now();
         if notice.take_if(|(_, end)| now >= *end).is_some() {
             self.draw_soon();
+        }
+        if let Some(job) = &*self.printing.borrow() {
+            if now >= job.end {
+                self.waker.wake();
+            }
+            return Some(job.end);
         }
         let end = notice.as_ref().map(|(_, end)| *end);
         let mut tooltip = self.tooltip.borrow_mut();
@@ -724,7 +902,7 @@ impl Browser {
     }
 
     fn ask(&self, ask: Ask) {
-        let is_front = self.page().as_ref() == Some(&ask.page);
+        let is_front = ask.fits(self.page().as_ref());
         if ask.is_question() {
             // The person has to see whose question it is.
             if is_front {
@@ -746,14 +924,14 @@ impl Browser {
     fn shown_question(&self) -> bool {
         let front = self.page();
         let asks = self.asks.borrow();
-        (asks.iter()).any(|ask| ask.is_question() && Some(&ask.page) == front.as_ref())
+        (asks.iter()).any(|ask| ask.is_question() && ask.fits(front.as_ref()))
     }
 
     /// Looks at what is over the page now, if there is something.
     fn look_at_ask<T>(&self, look: impl FnOnce(&Ask) -> T) -> Option<T> {
         let front = self.page();
         let asks = self.asks.borrow();
-        let ask = asks.iter().find(|ask| Some(&ask.page) == front.as_ref());
+        let ask = asks.iter().find(|ask| ask.fits(front.as_ref()));
         ask.map(look)
     }
 
@@ -776,7 +954,7 @@ impl Browser {
     }
 
     fn drop_asks(&self, page: &WebView) {
-        self.take_asks(|ask| ask.page == *page);
+        self.take_asks(|ask| ask.page.as_ref() == Some(page) && !ask.is_about_file());
         if let Some(picking) = &mut *self.picking.borrow_mut()
             && picking.page == page.id()
         {
@@ -784,10 +962,161 @@ impl Browser {
         }
     }
 
+    /// The tab closes, so not even a question about a file can stay, nor a login that was sent. No
+    /// answer means no.
+    fn drop_all_asks(&self, page: &WebView) {
+        self.drop_asks(page);
+        self.logins.borrow_mut().forget(page.id());
+        self.take_asks(|ask| ask.page.as_ref() == Some(page));
+    }
+
+    /// Looks at the files that have come, and at those that have ended.
+    fn look_at_files(&self) {
+        let new = {
+            let mut new = self.new_files.lock();
+            let new = new.as_deref_mut().map(std::mem::take);
+            new.unwrap_or_default()
+        };
+        for file in new {
+            self.judge_file(file);
+        }
+        if !self.has_file_news.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let mut downloads = self.downloads.borrow_mut();
+        for file in downloads.take_ended() {
+            let text = match &file.state {
+                FileState::Saved(_) => format!("“{}” is in your Downloads folder.", file.name),
+                FileState::Failed(reason) => format!("“{}”: {reason}.", file.name),
+                FileState::Arriving | FileState::Stopped => continue,
+            };
+            self.notice.replace(Some((text, Instant::now() + LONG)));
+        }
+        self.is_changed.set(true);
+    }
+
+    /// A tab got a file in the place of a page.
+    fn judge_file(&self, file: NewFile) {
+        let mut tabs = self.tabs.borrow_mut();
+        let is_it = |tab: &&mut Tab<WebView>| {
+            let page = tab.page.as_ref();
+            page.is_some_and(|page| Some(page.id()) == file.tab)
+        };
+        let Some(tab) = tabs.iter_mut().find(is_it) else {
+            return;
+        };
+        tab.is_waiting = false;
+        let Some(page) = tab.page.clone() else { return };
+        // The person clicked on a link that opened the tab only for this file.
+        let is_empty = page.url().is_none_or(|url| url.as_str() == "about:blank");
+        let is_over = tab.opener.is_some() && is_empty;
+        let verdict = tab.files.judge(file.was_chosen || is_over);
+        drop(tabs);
+        match verdict {
+            Verdict::Save if is_over => {
+                self.end_tab(&page);
+                self.save_file(file, None, false);
+            }
+            Verdict::Save => self.save_file(file, Some(page), false),
+            Verdict::Ask => self.ask(Ask::file(self.next_ask(), page, file)),
+            Verdict::Refuse => {
+                let site = downloads::site_of(file.url.as_url());
+                self.tell(format!("{site} wanted to save more files."), LONG);
+            }
+        }
+    }
+
+    /// Nobody needs the tab any more. If another page opened it, that one comes back. Otherwise the tab
+    /// stays, empty.
+    fn end_tab(&self, page: &WebView) {
+        self.drop_all_asks(page);
+        let is_front = self.page().as_ref() == Some(page);
+        let mut tabs = self.tabs.borrow_mut();
+        let Some(tab) = tabs.of(page) else { return };
+        let (number, opener) = (tab.number, tab.opener);
+        tab.empty();
+        if opener.is_some() && tabs.close(number) && is_front {
+            tabs.show(opener.unwrap_or_default());
+            // The page chose this moment, and the next click may have been meant for it.
+            self.calm_until.set(Some(Instant::now() + CALM));
+        }
+        drop(tabs);
+        if is_front {
+            self.show_front();
+        }
+        self.is_changed.set(true);
+    }
+
+    fn save_file(&self, file: NewFile, page: Option<WebView>, is_confirmed: bool) {
+        let is_secure = file.url.scheme() != "http";
+        let is_program = downloads::is_program(&downloads::name_of(&file));
+        let mut downloads = self.downloads.borrow_mut();
+        let keep = downloads.save(file, is_program && !is_confirmed);
+        let ask = keep
+            .zip(downloads.iter().next_back())
+            .map(|(keep, file)| Ask::program(self.next_ask(), page, file, is_secure, keep));
+        drop(downloads);
+        if let Some(ask) = ask {
+            self.ask(ask);
+        }
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    fn has_file_list(&self) -> bool {
+        self.look_at_ask(|ask| matches!(ask.what, What::Files(_))) == Some(true)
+    }
+
+    /// Shows the list of files, or takes it away.
+    fn show_files(&self, page: Option<WebView>) {
+        if self.has_file_list() {
+            self.close_lists();
+            return;
+        }
+        if self.closed_files.get() {
+            return;
+        }
+        let room = self.room();
+        let corner = egui::pos2(room.right() - 8.0, room.top() + 4.0);
+        let beside = egui::Rect::from_min_max(corner, corner);
+        self.ask(Ask::files(self.next_ask(), page, self.file_rows(), beside));
+    }
+
+    fn file_rows(&self) -> Vec<Row> {
+        self.downloads.borrow().iter().rev().map(file_row).collect()
+    }
+
+    fn do_with_file(&self, number: u64, deed: Deed) {
+        let mut downloads = self.downloads.borrow_mut();
+        let path = match downloads.get(number).map(|file| &file.state) {
+            Some(FileState::Saved(path)) => Some(path),
+            _ => None,
+        };
+        match (deed, path) {
+            (Deed::Open, Some(path)) => downloads::open(path),
+            (Deed::Show, Some(path)) => downloads::show(path),
+            (Deed::Stop, _) => downloads.stop(number),
+            _ => {}
+        }
+    }
+
+    /// The person wants to close the window.
+    fn finish(&self) {
+        let was_asked = self.asks.borrow().iter().any(Ask::is_about_closing);
+        if was_asked || !self.downloads.borrow().are_arriving() {
+            self.is_over.set(true);
+        } else {
+            self.ask(Ask::close(self.next_ask()));
+        }
+    }
+
     /// Drops what the pages before asked.
     fn drop_old_asks(&self, page: &WebView) {
         let is_shown = |asker: &Asker| questions::is_shown(page.id(), asker);
-        self.take_asks(|ask| ask.page == *page && !ask.asker.as_ref().is_some_and(is_shown));
+        self.take_asks(|ask| {
+            let is_kept = ask.is_about_file() || ask.asker.as_ref().is_some_and(is_shown);
+            ask.page.as_ref() == Some(page) && !is_kept
+        });
         if let Some(picking) = &mut *self.picking.borrow_mut()
             && picking.page == page.id()
             && !is_shown(&picking.asker)
@@ -1011,7 +1340,7 @@ impl Browser {
     fn update_over(self: &Rc<Self>) {
         let front = self.page();
         let mut asks = self.asks.borrow_mut();
-        let place = (asks.iter()).position(|ask| Some(&ask.page) == front.as_ref());
+        let place = asks.iter().position(|ask| ask.fits(front.as_ref()));
         let number = place.map(|place| asks[place].number);
         let mut over = self.over.borrow_mut();
         if self.shown_ask.replace(number) != number {
@@ -1022,29 +1351,50 @@ impl Browser {
             }
         }
         let Some(place) = place else { return };
+        if let What::Files(files) = &mut asks[place].what {
+            files.rows = self.file_rows();
+        }
         let (answer, moves) = over.update(&mut asks[place].what, self.room());
         drop(over);
+        if let Some(Answer::File(number, deed)) = answer {
+            // The list stays, because there can be more to do.
+            drop(asks);
+            self.do_with_file(number, deed);
+            self.is_changed.set(true);
+            return self.draw_soon();
+        }
         let answered = answer.map(|answer| (asks.remove(place), answer));
         drop(asks);
         if moves {
             self.go_on();
         }
         if let Some((ask, answer)) = answered {
-            let page = ask.page.id();
+            let page = ask.page.clone();
             match ask.answer(answer) {
                 Then::Nothing => {}
-                Then::MayAskAgain => self.answered.set(Some(page)),
+                Then::MayAskAgain => self.answered.set(page.map(|page| page.id())),
                 Then::OpenTab(url) => {
                     if policy::page_may_navigate_to(&url, None) {
                         self.load_behind(url);
                     }
                 }
+                Then::Fetch(url) => {
+                    if let Some(page) = page {
+                        self.fetch(&page, url);
+                    }
+                }
                 Then::Do(order) => self.carry_out(order),
                 Then::FillLogin(field, id) => {
-                    let (tab, origins) = (page, field.origins.clone());
-                    let page = logins::Page { tab, origins };
-                    self.logins.borrow_mut().fill(page, field, id);
+                    if let Some(page) = page {
+                        let (tab, origins) = (page.id(), field.origins.clone());
+                        let page = logins::Page { tab, origins };
+                        self.logins.borrow_mut().fill(page, field, id);
+                    }
                 }
+                // The question said already what the file can do.
+                Then::Save(file) => self.save_file(file, page, true),
+                Then::Print => self.print(),
+                Then::Close => self.is_over.set(true),
             }
             self.update_over();
         }
@@ -1063,6 +1413,10 @@ impl Browser {
 
     /// The note that matters most now.
     fn current_note(&self) -> Option<(String, Spot)> {
+        if let Some(job) = &*self.printing.borrow() {
+            let text = format!("Getting sheet {} ready. Press Esc to cancel.", job.number());
+            return Some((text, Spot::Top));
+        }
         if let Some((text, _)) = &*self.notice.borrow() {
             return Some((text.clone(), Spot::Top));
         }
@@ -1106,11 +1460,16 @@ impl Browser {
         self.calm_until.get().as_ref().is_some_and(is_calm)
     }
 
-    /// Something was done in a page, so it can ask again.
-    fn page_input(&self, event: InputEvent) {
-        if let Some(page) = self.page() {
-            page.notify_input_event(event);
-        }
+    /// The person does something in the page, so it can ask again and save another file.
+    fn begin_deed(&self) {
+        self.answered.set(None);
+        self.tabs.borrow_mut().front_mut().files = Files::default();
+    }
+
+    fn page_input(&self, event: InputEvent) -> Option<InputEventId> {
+        // While a page is as large as paper, nobody can see what is where.
+        let page = self.page().filter(|_| self.printing.borrow().is_none())?;
+        Some(page.notify_input_event(event))
     }
 
     fn close(&self, number: u64) {
@@ -1120,29 +1479,39 @@ impl Browser {
             tab.and_then(|tab| tab.page.clone())
         };
         if let Some(page) = page {
-            self.drop_asks(&page);
-            self.logins.borrow_mut().forget(page.id());
+            self.drop_all_asks(&page);
         }
         let mut is_last = false;
         self.go_to(|tabs| is_last = !tabs.close(number));
-        self.is_over.set(is_last);
+        if is_last {
+            self.finish();
+        }
+    }
+
+    /// Whether the keys are down that make a shortcut out of a letter.
+    fn is_command(&self) -> bool {
+        let modifiers = self.modifiers.get();
+        if cfg!(target_os = "macos") {
+            modifiers.super_key()
+        } else {
+            // Control and Alt together write a letter on many keyboards.
+            modifiers.control_key() && !modifiers.alt_key()
+        }
     }
 
     /// Handles the browser's own shortcuts. Returns false for all other keys.
     fn handle_shortcut(self: &Rc<Self>, event: &KeyEvent) -> bool {
         let modifiers = self.modifiers.get();
         let (control, alt) = (modifiers.control_key(), modifiers.alt_key());
-        // Control and Alt together write a letter on many keyboards.
-        let command = if cfg!(target_os = "macos") {
-            modifiers.super_key()
-        } else {
-            control && !alt
-        };
+        let command = self.is_command();
         // These go from word to word on macOS.
         let moves_in_text = cfg!(target_os = "macos") && self.bar.borrow().has_keyboard();
         // Holding the keys down doesn't close one tab after the other.
         let is_first = !event.repeat;
         match &event.logical_key {
+            Key::Named(NamedKey::Escape) if self.printing.borrow().is_some() => {
+                self.end_print();
+            }
             Key::Named(NamedKey::Escape) if self.is_page_full.get() => self.leave_full_screen(),
             Key::Named(NamedKey::Escape)
                 if !self.bar.borrow().has_keyboard() && !self.is_asked() && self.is_loading() =>
@@ -1172,11 +1541,18 @@ impl Browser {
                 "l" if !modifiers.shift_key() => self.edit_address(),
                 "l" if is_first => self.carry_out(Order::ShowVault),
                 "t" if is_first => self.carry_out(Order::NewTab),
+                "j" if is_first => self.carry_out(Order::ShowFiles),
                 "w" if is_first => {
                     let number = self.tabs.borrow().front().number;
                     self.close(number);
                 }
-                "l" | "t" | "w" => {}
+                "s" if is_first && self.bar.borrow().has_keyboard() => {
+                    self.carry_out(Order::Save);
+                }
+                "p" if is_first && self.bar.borrow().has_keyboard() => {
+                    self.carry_out(Order::Print);
+                }
+                "j" | "l" | "t" | "w" => {}
                 // The last one always is the last tab.
                 "9" => self.go_to(|tabs| tabs.show_place(usize::MAX)),
                 digit @ ("1" | "2" | "3" | "4" | "5" | "6" | "7" | "8") => {
@@ -1257,8 +1633,27 @@ impl Browser {
                 return;
             }
         }
+        let is_choice = matches!(
+            event.logical_key,
+            Key::Named(NamedKey::Enter | NamedKey::Space)
+        );
+        if is_choice && event.state == ElementState::Pressed && !marked.repeat {
+            self.tabs.borrow_mut().front_mut().files = Files::default();
+        }
+        let order = match &event.logical_key {
+            Key::Character(text) => match &*text.to_lowercase() {
+                "s" => Some(Order::Save),
+                "p" => Some(Order::Print),
+                _ => None,
+            },
+            _ => None,
+        };
+        let is_order = event.state == ElementState::Pressed && !marked.repeat && self.is_command();
         let event = input::keyboard_event(&marked, self.modifiers.get());
-        self.page_input(InputEvent::Keyboard(event));
+        let sent = self.page_input(InputEvent::Keyboard(event));
+        if let Some(order) = order.filter(|_| is_order) {
+            self.asked_to.replace(sent.zip(Some(order)));
+        }
     }
 
     fn hear_over(self: &Rc<Self>, event: &WindowEvent) {
@@ -1292,6 +1687,7 @@ impl Browser {
         let tabs = self.tabs.borrow();
         let front = tabs.front();
         let page = front.page.as_ref();
+        let downloads = self.downloads.borrow();
         Shown {
             tabs: tabs.iter().map(shown_tab).collect(),
             front: front.number,
@@ -1305,6 +1701,8 @@ impl Browser {
             can_fill: self.vault.is_there()
                 && page.is_some_and(|page| field_in(page.id()).is_some()),
             can_save: page.is_some_and(|page| self.logins.borrow().can_save(page.id())),
+            has_files: downloads.iter().next().is_some(),
+            arriving: downloads.part(),
         }
     }
 
@@ -1353,6 +1751,10 @@ impl Browser {
     ) {
         let is_down = action == MouseButtonAction::Down;
         let mut part = self.part.get();
+        if is_down {
+            self.closed_files
+                .set(part == Part::Bar && self.has_file_list());
+        }
         if is_down && part != Part::Over && self.close_lists() {
             // The click was for closing it, but another menu may come in its place.
             if part == Part::Page && button != MouseButton::Secondary {
@@ -1361,7 +1763,12 @@ impl Browser {
             part = self.part.get();
         }
         match part {
-            Part::Bar => self.hear_bar(whole),
+            Part::Bar => {
+                self.hear_bar(whole);
+                if !is_down {
+                    self.closed_files.set(false);
+                }
+            }
             Part::Over => self.hear_over(whole),
             Part::Page => {
                 if is_down {
@@ -1373,7 +1780,7 @@ impl Browser {
                     return;
                 }
                 if is_down {
-                    self.answered.set(None);
+                    self.begin_deed();
                 }
                 let at = self.point_in_page().into();
                 let event = MouseButtonEvent::new(action, button, at);
@@ -1434,6 +1841,12 @@ impl Browser {
         let size = self.window.inner_size();
         let (width, height) = (size.width.max(1), size.height.max(1));
         self.window_context.resize(PhysicalSize::new(width, height));
+        self.is_changed.set(true);
+        self.draw_soon();
+        if self.printing.borrow().is_some() {
+            // The page is as large as the paper, and gets this size at the end.
+            return;
+        }
         let size = page_size(size, self.bar_height());
         // One of them changes the size for all.
         match self.any_page() {
@@ -1443,8 +1856,6 @@ impl Browser {
                 self.page_context.resize(size);
             }
         }
-        self.is_changed.set(true);
-        self.draw_soon();
     }
 
     fn draw(self: &Rc<Self>) {
@@ -1459,7 +1870,8 @@ impl Browser {
         self.note
             .borrow_mut()
             .show(self.current_note(), self.room());
-        let copy = (self.page()).and_then(|_| self.page_context.render_to_parent_callback());
+        let page = self.page().filter(|_| self.printing.borrow().is_none());
+        let copy = page.and_then(|_| self.page_context.render_to_parent_callback());
         let window = &self.window_context;
         let _ = window.make_current();
         window.prepare_for_rendering();
@@ -1506,6 +1918,8 @@ impl Browser {
         }
         self.look_for_files();
         self.look_at_logins();
+        self.look_at_files();
+        self.go_on_printing();
         if self.pace.is_due() {
             if self.moves.take() {
                 self.is_changed.set(true);
@@ -1532,6 +1946,18 @@ impl Browser {
             }
             self.draw_soon();
         }
+    }
+}
+
+fn file_row(file: &Download) -> Row {
+    Row {
+        number: file.number,
+        name: file.name.clone(),
+        about: file.about(),
+        part: file.part(),
+        is_arriving: file.is_arriving(),
+        is_saved: matches!(file.state, FileState::Saved(_)),
+        is_program: file.is_program,
     }
 }
 
@@ -1608,6 +2034,22 @@ fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
 }
 
 impl WebViewDelegate for Browser {
+    fn notify_input_event_handled(
+        &self,
+        page: WebView,
+        id: InputEventId,
+        result: InputEventResult,
+    ) {
+        let asked = self.asked_to.borrow_mut().take_if(|(key, _)| *key == id);
+        if let Some((_, order)) = asked
+            && !result.contains(InputEventResult::DefaultPrevented)
+            && self.page() == Some(page)
+            && let Some(this) = self.this.upgrade()
+        {
+            this.carry_out(order);
+        }
+    }
+
     fn notify_new_frame_ready(&self, _: WebView) {
         self.draw_soon();
     }
@@ -1623,6 +2065,9 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_load_status_changed(&self, page: WebView, status: LoadStatus) {
+        if status == LoadStatus::Started && self.page().as_ref() == Some(&page) {
+            self.end_print();
+        }
         // The page before can still finish while the tab waits for the next one.
         if status == LoadStatus::Started
             && let Some(tab) = self.tabs.borrow_mut().of(&page)
@@ -1646,26 +2091,9 @@ impl WebViewDelegate for Browser {
         }
     }
 
-    /// The page closed itself. If another one opened its tab, that one comes back. Otherwise the tab
-    /// stays, empty.
+    /// The page closed itself.
     fn notify_closed(&self, page: WebView) {
-        self.drop_asks(&page);
-        self.logins.borrow_mut().forget(page.id());
-        let is_front = self.page().as_ref() == Some(&page);
-        let mut tabs = self.tabs.borrow_mut();
-        let Some(tab) = tabs.of(&page) else { return };
-        let (number, opener) = (tab.number, tab.opener);
-        tab.empty();
-        if opener.is_some() && tabs.close(number) && is_front {
-            tabs.show(opener.unwrap_or_default());
-            // The page chose this moment, and the next click may have been meant for it.
-            self.calm_until.set(Some(Instant::now() + CALM));
-        }
-        drop(tabs);
-        if is_front {
-            self.show_front();
-        }
-        self.is_changed.set(true);
+        self.end_tab(&page);
     }
 
     /// The person has pressed something in the page, which now wants another tab.
@@ -1747,7 +2175,7 @@ impl WebViewDelegate for Browser {
     }
 
     fn hide_embedder_control(&self, page: WebView, id: EmbedderControlId) {
-        self.take_asks(|ask| ask.page == page && ask.id == Some(id));
+        self.take_asks(|ask| ask.page.as_ref() == Some(&page) && ask.id == Some(id));
         let is_it = |tooltip: &mut Tooltip| tooltip.id == id;
         if self.tooltip.borrow_mut().take_if(is_it).is_some() {
             self.draw_soon();
@@ -1860,6 +2288,9 @@ impl ApplicationHandler<Wake> for App {
             }
         };
         lifetime::exit_within(Duration::from_secs(2), finish);
+        if let Some(browser) = &self.browser {
+            browser.downloads.borrow_mut().end();
+        }
         if let Some(updates) = updates {
             updates.works();
         }
@@ -1906,10 +2337,11 @@ impl ApplicationHandler<Wake> for App {
             browser.draw_soon();
         }
         match &event {
-            WindowEvent::CloseRequested => browser.is_over.set(true),
+            WindowEvent::CloseRequested => browser.finish(),
             WindowEvent::RedrawRequested => browser.draw(),
             WindowEvent::Resized(_) => browser.resize(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                browser.end_print();
                 let scale = Scale::new(*scale_factor as f32);
                 for tab in browser.tabs.borrow().iter() {
                     if let Some(page) = &tab.page {

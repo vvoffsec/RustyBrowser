@@ -8,7 +8,7 @@
 //! page.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use embedder_traits::EmbedderControlId;
 use servo_base::id::{PipelineId, WebViewId};
@@ -22,6 +22,19 @@ pub struct Asker {
     pub address: Option<ServoUrl>,
 }
 
+/// What happens to a page that wants to be printed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Print {
+    /// The person has just pressed something in it.
+    Now,
+    /// The person has to be asked.
+    Ask,
+    /// Nothing, but it waits for an end.
+    No,
+    /// It's only a part of the page in the tab, and can't be printed by itself.
+    Part,
+}
+
 struct Questions {
     /// The page in this tab may ask once more.
     answered: BTreeSet<WebViewId>,
@@ -32,6 +45,8 @@ struct Questions {
     filling: BTreeSet<WebViewId>,
     /// The page or frame that the mouse is over in each tab.
     under_mouse: BTreeMap<WebViewId, PipelineId>,
+    /// The tabs whose page wants to be printed.
+    prints: BTreeMap<WebViewId, (Print, Asker)>,
 }
 
 static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
@@ -40,7 +55,10 @@ static QUESTIONS: Mutex<Questions> = Mutex::new(Questions {
     asked: Vec::new(),
     filling: BTreeSet::new(),
     under_mouse: BTreeMap::new(),
+    prints: BTreeMap::new(),
 });
+
+static PRINT_LISTENER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 fn questions() -> MutexGuard<'static, Questions> {
     QUESTIONS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -99,6 +117,23 @@ pub(crate) fn move_mouse(tab: WebViewId, page: Option<PipelineId>) {
     };
 }
 
+/// Calls this when a page wants to be printed, on a thread that may not wait.
+pub fn listen_for_prints(listener: impl Fn() + Send + Sync + 'static) {
+    let _ = PRINT_LISTENER.set(Box::new(listener));
+}
+
+/// The pages that want to be printed, except for those that were left.
+pub fn take_prints() -> BTreeMap<WebViewId, (Print, Asker)> {
+    std::mem::take(&mut questions().prints)
+}
+
+pub(crate) fn print(tab: WebViewId, print: Print, asker: Asker) {
+    questions().prints.insert(tab, (print, asker));
+    if let Some(listener) = PRINT_LISTENER.get() {
+        listener();
+    }
+}
+
 pub(crate) fn ask(id: EmbedderControlId, asker: Asker) {
     questions().asked.push((id, asker));
 }
@@ -125,6 +160,7 @@ pub(crate) fn show(tab: WebViewId, main_page: Option<PipelineId>) -> Option<Pipe
     questions.asked.retain(|(id, _)| id.webview_id != tab);
     questions.filling.remove(&tab);
     questions.under_mouse.remove(&tab);
+    questions.prints.remove(&tab);
     Some(last)
 }
 
@@ -165,6 +201,7 @@ mod tests {
         assert!(!is_under_mouse(id(0)));
         move_mouse(tab, Some(TEST_PIPELINE_ID));
         assert!(is_under_mouse(id(0)));
+        print(tab, Print::Now, asker);
         let taken = take_asker(id(0)).unwrap();
         assert!(is_shown(tab, &taken));
         assert!(take_asker(id(0)).is_none());
@@ -174,6 +211,7 @@ mod tests {
         assert!(take_asker(id(1)).is_none());
         assert!(!is_filling(tab));
         assert!(!is_under_mouse(id(0)));
+        assert!(!take_prints().contains_key(&tab));
         assert_eq!(show(tab, None), Some(next_page));
     }
 }

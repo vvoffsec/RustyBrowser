@@ -7,7 +7,11 @@ mod app;
 mod asks;
 mod bar;
 mod blocking;
+mod downloads;
 mod input;
+#[allow(dead_code, unused_imports)]
+#[path = "../vault/src/window/known_folders.rs"]
+mod known_folders;
 #[path = "../vault/src/window/less_motion.rs"]
 mod less_motion;
 mod lifetime;
@@ -15,6 +19,7 @@ mod logins;
 mod over;
 mod pace;
 mod policy;
+mod printing;
 mod sandbox;
 mod shown_text;
 mod tabs;

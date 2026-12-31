@@ -52,7 +52,7 @@ use crate::page_loads::{add_rules_around, check_load, clean_load, keep_what_rule
 use crate::ports::{self, Process};
 use crate::pipeline::Pipeline;
 use crate::posted_data;
-use crate::questions::{self, Asker};
+use crate::questions::{self, Asker, Print};
 use crate::site::{Site, is_blank_or_srcdoc, site_of_origin};
 
 /// The same limit as for redirects within a site.
@@ -365,13 +365,38 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
 
     /// Tells the window who asks, before the question arrives there.
     fn note_asker(&self, id: EmbedderControlId) {
-        let Some((main_page, _)) = self.main_page_around(id.pipeline_id) else {
+        if let Some((asker, _)) = self.asker(id.pipeline_id) {
+            questions::ask(id, asker);
+        }
+    }
+
+    /// A page wants to be printed.
+    pub(super) fn print(&mut self, page: PipelineId) {
+        let flags = self.sandboxing_flags(page);
+        if flags.contains(SandboxingFlagSet::SANDBOXED_MODALS_FLAG) {
+            return;
+        }
+        let Some((asker, true)) = self.asker(page) else {
             return;
         };
-        let Some(page) = self.pipelines.get(&id.pipeline_id) else {
+        let Some(source) = self.pipelines.get(&page) else {
             return;
         };
-        let address = if id.pipeline_id == main_page {
+        let (tab, process) = (source.webview_id, source.event_loop.id());
+        let input = &mut self.person_input;
+        let print = match input.judge_print(process, tab, page, Instant::now()) {
+            print if page == asker.main_page => print,
+            Print::Now => Print::Part,
+            _ => return,
+        };
+        questions::print(tab, print, asker);
+    }
+
+    /// Whose question it is, and whether the tab shows that page.
+    fn asker(&self, id: PipelineId) -> Option<(Asker, bool)> {
+        let (main_page, is_shown) = self.main_page_around(id)?;
+        let page = self.pipelines.get(&id)?;
+        let address = if id == main_page {
             // As in the address bar.
             Some(page.url.clone())
         } else {
@@ -379,7 +404,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             let address = origin.is_tuple().then(|| origin.ascii_serialization());
             address.and_then(|address| ServoUrl::parse(&address).ok())
         };
-        questions::ask(id, Asker { main_page, address });
+        Some((Asker { main_page, address }, is_shown))
     }
 
     /// Has to be called before the window hears of a new page in the tab.

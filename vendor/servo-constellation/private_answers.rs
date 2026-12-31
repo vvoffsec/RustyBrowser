@@ -114,6 +114,8 @@ pub(crate) struct AnswerFilter {
     mode: RequestMode,
     known_media: KnownMedia,
     was_cut_off: bool,
+    /// The page only wants to have it saved.
+    is_download: bool,
     state: State,
 }
 
@@ -132,6 +134,7 @@ impl AnswerFilter {
             mode: mode.clone(),
             known_media,
             was_cut_off: false,
+            is_download: false,
             state: State::Waiting,
         }
     }
@@ -139,6 +142,12 @@ impl AnswerFilter {
     /// The process wants no more of this answer, so its end won't be the real one.
     pub(crate) fn cut_off(&mut self) {
         self.was_cut_off = true;
+    }
+
+    /// This has turned out to be a file. `is_wanted` says that the page asked for one, so that not
+    /// even an error takes its place.
+    pub(crate) fn keep_file(&mut self, is_wanted: bool) {
+        self.is_download = is_wanted;
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
@@ -150,6 +159,14 @@ impl AnswerFilter {
         match &mut self.state {
             State::Open => vec![message],
             State::Waiting => match message {
+                FetchResponseMsg::ProcessResponse(id, _) if self.is_download => {
+                    self.state = State::Blocked;
+                    let mut answer = Metadata::default(self.request_url.clone());
+                    // This status keeps the page that is there.
+                    answer.status = http::StatusCode::NO_CONTENT.into();
+                    let answer = Ok(FetchMetadata::Unfiltered(answer));
+                    vec![FetchResponseMsg::ProcessResponse(id, answer)]
+                }
                 FetchResponseMsg::ProcessResponse(id, Ok(metadata)) => self.start(id, metadata),
                 // The network code has refused the answer, so nobody gets its body.
                 FetchResponseMsg::ProcessResponseChunk(..) => vec![],
@@ -187,17 +204,11 @@ impl AnswerFilter {
         }
         if self.mode == RequestMode::Navigate {
             let answer = whole(&mut metadata);
-            if is_download(answer) {
-                // There are no downloads yet.
+            if is_file(answer) {
                 self.state = State::Blocked;
                 *answer = Metadata::default(answer.final_url.clone());
-                if self.destination == Destination::IFrame {
-                    // The page around it waits until there's something in the frame.
-                    answer.set_content_type("text/plain".parse().ok().as_ref());
-                } else {
-                    // This status keeps the page that is there.
-                    answer.status = http::StatusCode::NO_CONTENT.into();
-                }
+                // As above.
+                answer.status = http::StatusCode::NO_CONTENT.into();
                 return vec![FetchResponseMsg::ProcessResponse(id, Ok(metadata))];
             }
             clean_type(answer);
@@ -463,16 +474,31 @@ fn start_of_type(headers: &HeaderMap) -> Option<Mime> {
 /// Whether the browser shows a page of its own instead of this answer, because of its type. That
 /// page has an origin of its own.
 pub(crate) fn cannot_be_shown(answer: &Metadata) -> bool {
-    let mut answer = answer.clone();
-    clean_type(&mut answer);
-    answer.content_type.is_some_and(|content_type| {
-        let kind = Mime::from(content_type.0);
-        let kind = kind.essence_str().parse().unwrap_or(mime::TEXT_PLAIN);
+    type_for_page(answer).is_some_and(|kind| {
         matches!(
             MimeClassifier::get_media_type(&kind),
             None | Some(MediaType::Font)
         )
     })
+}
+
+/// The browser's own page shows what is in it, and has nothing else to do with the site.
+pub(crate) fn is_pdf(answer: &Metadata) -> bool {
+    type_for_page(answer) == Some(mime::APPLICATION_PDF)
+}
+
+/// The type that the page code gets, without its parameters.
+fn type_for_page(answer: &Metadata) -> Option<Mime> {
+    let mut answer = answer.clone();
+    clean_type(&mut answer);
+    let kind = Mime::from(answer.content_type?.0);
+    Some(kind.essence_str().parse().unwrap_or(mime::TEXT_PLAIN))
+}
+
+/// Whether this goes to the person as a file, see `downloads.rs`. An error stays a page, and for PDFs
+/// the browser has a page of its own.
+pub(crate) fn is_file(answer: &Metadata) -> bool {
+    is_download(answer) || answer.status.is_success() && cannot_be_shown(answer) && !is_pdf(answer)
 }
 
 /// Leaves only what the other site shows to scripts, and what the page code needs.
@@ -1237,16 +1263,8 @@ mod tests {
 
     /// What the page code gets for a page load of its own site.
     fn load(status: u16, headers: &[(&'static str, &'static str)]) -> Received {
-        load_as(Destination::Document, status, headers)
-    }
-
-    fn load_as(
-        destination: Destination,
-        status: u16,
-        headers: &[(&'static str, &'static str)],
-    ) -> Received {
         let mut own = send(headers, &[b"<p>"]);
-        own.destination = destination;
+        own.destination = Destination::Document;
         own.address = "http://192.0.2.1/answer";
         own.mode = RequestMode::Navigate;
         own.status = status;
@@ -1289,24 +1307,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_to_save_leaves_a_frame_empty() {
-        let headers = [
-            ("content-type", "text/html"),
-            ("content-disposition", "attachment"),
-        ];
-        let received = load_as(Destination::IFrame, 200, &headers);
-        let shown = received.metadata.unwrap().metadata().clone();
-        assert_eq!(shown.status.raw_code(), 200);
-        assert_eq!(shown.content_type.unwrap().0.to_string(), "text/plain");
-        assert!(
-            shown
-                .headers
-                .is_none_or(|headers| !headers.contains_key("content-disposition"))
-        );
-        assert!(received.body.is_empty() && !received.failed);
-    }
-
-    #[test]
     fn a_page_without_a_type_is_not_guessed_if_the_server_says_so() {
         let kind = |headers: &[_]| {
             let received = load(200, headers);
@@ -1334,7 +1334,6 @@ mod tests {
             "text/plain; charset=\"\"",
             "image/png; name=\"a\\\"b.png\"",
             "application/json; charset=\"\"",
-            "text/csv; header=\"\"",
             "text/css; name=\"a\tb\"",
         ] {
             let received = load(200, &[("content-type", value)]);
@@ -1362,7 +1361,6 @@ mod tests {
         for (value, expected) in [
             ("text/plain charset=utf-8", "text/plain"),
             ("image/png x", "image/png"),
-            ("application/octet-stream x", "application/octet-stream"),
             ("application/json charset=utf-8", "application/json"),
             ("text/plain (notes)", "text/plain"),
             ("text/plain:charset=utf-8", "text/plain"),
@@ -1379,6 +1377,28 @@ mod tests {
                 expected,
                 "{value}"
             );
+        }
+    }
+
+    #[test]
+    fn what_no_page_can_show_is_a_file() {
+        for (value, is_file) in [
+            ("application/octet-stream", true),
+            ("application/octet-stream x", true),
+            ("text/csv; header=\"\"", true),
+            ("application/zip", true),
+            ("font/woff2", true),
+            ("application/pdf", false),
+            ("text/plain", false),
+            ("image/png", false),
+            ("nothing", false),
+        ] {
+            for status in [200, 404] {
+                let received = load(status, &[("content-type", value)]);
+                let shown = received.metadata.unwrap().metadata().clone();
+                let is_kept = shown.status.raw_code() == 204;
+                assert_eq!(is_kept, is_file && status == 200, "{value} {status}");
+            }
         }
     }
 

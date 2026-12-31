@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::default::Default;
 use std::mem;
 use std::ops::Deref;
+use std::ptr;
 use std::rc::Rc;
 use std::str::FromStr;
 use std::sync::{Arc as StdArc, LazyLock};
@@ -38,6 +39,7 @@ use js::context::{JSContext, NoGC};
 use js::jsapi::JSObject;
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
+use js::typedarray::HeapUint8Array;
 use layout_api::{
     ContainerTimingRecord, LCPCandidate, PendingRestyle, ReflowGoal, ReflowPhasesRun,
     ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, TrustedNodeAddress,
@@ -99,6 +101,7 @@ use crate::css::stylesheet_set::StylesheetSetRef;
 use crate::dom::animationtimeline::AnimationTimeline;
 use crate::dom::attr::Attr;
 use crate::dom::beforeunloadevent::BeforeUnloadEvent;
+use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::callback::{ExceptionHandling, TracedCallback};
 use crate::dom::bindings::codegen::Bindings::AnimationFrameProviderBinding::FrameRequestCallback;
 use crate::dom::bindings::codegen::Bindings::BeforeUnloadEventBinding::BeforeUnloadEvent_Binding::BeforeUnloadEventMethods;
@@ -138,6 +141,7 @@ use crate::dom::bindings::root::{
     Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout, ToLayoutOptional, UnrootedDom,
 };
 use crate::dom::bindings::str::{DOMString, USVString};
+use crate::dom::bindings::trace::RootedTraceableBox;
 use crate::dom::bindings::trace::{HashMapTracedValues, NoTrace};
 use crate::dom::bindings::weakref::DOMTracker;
 use crate::dom::bindings::xmlname::matches_name_production;
@@ -627,6 +631,9 @@ pub(crate) struct Document {
     /// where `id` needs to match any of the registered ShadowRoots
     /// hosting the media controls UI.
     media_controls: DomRefCell<HashMap<String, Dom<ShadowRoot>>>,
+    /// The PDF that this page shows, until its script takes it.
+    pdf: RefCell<Option<Vec<u8>>>,
+    shows_pdf: Cell<bool>,
     /// A set of dirty HTML canvas elements that need their WebRender images updated the
     /// next time the rendering is updated.
     dirty_canvases: DomRefCell<Vec<Dom<HTMLCanvasElement>>>,
@@ -1287,6 +1294,12 @@ impl Document {
 
     /// Part of <https://html.spec.whatwg.org/multipage/#navigate-ua-inline>
     /// TODO: Remove this when we create documents after processing headers
+    /// Makes this the page around a PDF, see `servoGetPdfFile`.
+    pub(crate) fn show_pdf(&self, pdf: Vec<u8>) {
+        self.pdf.replace(Some(pdf));
+        self.shows_pdf.set(true);
+    }
+
     pub(crate) fn mark_as_internal(&self) {
         *self.origin.borrow_mut() = MutableOrigin::new(ImmutableOrigin::new_opaque());
         self.window().update_jsprincipals_from_document(self);
@@ -2572,6 +2585,8 @@ impl Document {
         // Note: this will also result in the "iframe-load-event-steps" being run.
         // https://html.spec.whatwg.org/multipage/#iframe-load-event-steps
         self.notify_constellation_that_load_finished(false /* aborted */);
+        // https://html.spec.whatwg.org/multipage/#print-when-loaded
+        self.window.print_when_loaded();
 
         // Step 5. Otherwise, if container is non-null, then queue an element task on the DOM manipulation task source
         // given container to fire an event named load at container.
@@ -4505,6 +4520,8 @@ impl Document {
             shadow_roots: Default::default(),
             shadow_roots_styles_changed: Cell::new(false),
             media_controls: DomRefCell::new(HashMap::new()),
+            pdf: Default::default(),
+            shows_pdf: Cell::new(false),
             dirty_canvases: DomRefCell::new(Default::default()),
             has_pending_animated_image_update: Cell::new(false),
             selection: MutNullableDom::new(None),
@@ -7571,6 +7588,26 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 "No registered media controls exist with provided id".into(),
             ))),
         }
+    }
+
+    /// Gives the page for PDFs what it needs. The PDF itself has no name, and is only there once.
+    fn ServoGetPdfFile(
+        &self,
+        cx: &mut JSContext,
+        name: DOMString,
+    ) -> Option<RootedTraceableBox<HeapUint8Array>> {
+        if !self.shows_pdf.get() {
+            return None;
+        }
+        let name = name.str();
+        let pdf = name.is_empty().then(|| self.pdf.take()).flatten();
+        let bytes = pdf.as_deref().or_else(|| pdfjs::file(&name))?;
+        rooted!(&in(cx) let mut array = ptr::null_mut::<JSObject>());
+        create_buffer_source(cx, bytes, array.handle_mut()).ok()
+    }
+
+    fn ServoSetPrinting(&self, cx: &mut JSContext, is_printing: bool) {
+        self.window.set_printing(cx, is_printing);
     }
 
     /// <https://w3c.github.io/selection-api/#dom-document-getselection>

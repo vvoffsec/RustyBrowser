@@ -48,6 +48,7 @@ use script::HTML_INPUT_TYPE_SUBMIT_DEFAULT_VALUE;
 use script::layout_dom::{
     ServoDangerousStyleDocument, ServoDangerousStyleElement, ServoLayoutElement, ServoLayoutNode,
 };
+use script::printing::is_printing;
 use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
@@ -314,13 +315,20 @@ impl Layout for LayoutThread {
         let device = self.stylist.device_mut();
         let device_pixel_ratio = Scale::new(viewport_details.hidpi_scale_factor.get());
         let device_size = viewport_details.device_size.cast_unit();
-        if device.viewport_size() == viewport_details.size &&
+        let media_type = if is_printing(self.id) {
+            MediaType::print()
+        } else {
+            MediaType::screen()
+        };
+        if device.media_type() == media_type &&
+            device.viewport_size() == viewport_details.size &&
             device.device_pixel_ratio() == device_pixel_ratio &&
             device.device_size() == device_size
         {
             return false;
         }
 
+        device.set_media_type(media_type);
         device.set_viewport_size(viewport_details.size);
         device.set_device_pixel_ratio(device_pixel_ratio);
         device.set_device_size(device_size);

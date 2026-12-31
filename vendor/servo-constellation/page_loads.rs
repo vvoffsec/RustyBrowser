@@ -125,6 +125,13 @@ pub(crate) fn clean_load(
     if !site.may_act_as(&load_data.url.origin()) {
         load_data.blob_policy = None;
     }
+    // Otherwise a page could give a file of another origin a name that makes it dangerous.
+    if let LoadOrigin::Script(origin) = &load_data.load_origin
+        && !matches!(load_data.url.scheme(), "blob" | "data")
+        && load_data.url.origin() != *origin.immutable()
+    {
+        load_data.download = None;
+    }
     if let Referrer::Client(url) | Referrer::ReferrerUrl(url) = &load_data.referrer {
         let is_own = registered_domain_name(url).is_some()
             && (site.may_show(url) || site.may_use_data_of(url));
@@ -675,6 +682,23 @@ mod tests {
         load_data.referrer = Referrer::Client(url("https://a.example/private"));
         shorten_referrer(&mut load_data);
         assert_eq!(load_data.referrer, Referrer::NoReferrer);
+    }
+
+    #[test]
+    fn a_page_cannot_name_the_files_of_others() {
+        let site = Site::for_load(&load("https://a.example", "https://a.example"));
+        for (address, may) in [
+            ("https://a.example/file", true),
+            ("data:,file", true),
+            ("blob:https://a.example/file", true),
+            ("https://www.a.example/file", false),
+            ("https://b.example/file", false),
+        ] {
+            let mut load_data = load("https://a.example", address);
+            load_data.download = Some("setup.exe".into());
+            clean_load(&mut load_data, &site, || true, |_| true);
+            assert_eq!(load_data.download.is_some(), may, "{address}");
+        }
     }
 
     #[test]

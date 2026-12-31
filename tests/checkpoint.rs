@@ -18,6 +18,8 @@ mod claims;
 mod connections;
 #[path = "../vendor/servo-constellation/display_lists.rs"]
 mod display_lists;
+#[path = "../vendor/servo-constellation/downloads.rs"]
+mod downloads;
 #[path = "../vendor/servo-constellation/embedder_messages.rs"]
 mod embedder_messages;
 #[path = "../vendor/servo-constellation/font_messages.rs"]

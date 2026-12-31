@@ -20,6 +20,35 @@ pub struct Tab<Page> {
     pub is_waiting: bool,
     /// The number of the tab whose page opened this one.
     pub opener: Option<u64>,
+    pub files: Files,
+}
+
+/// What came of files from a tab since the person last did something in it. One click may save one
+/// file, and a page may ask once for more.
+#[derive(Default)]
+pub struct Files {
+    has_saved: bool,
+    has_asked: bool,
+}
+
+/// What to do with a file that a tab got.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Save,
+    Ask,
+    Refuse,
+}
+
+impl Files {
+    pub fn judge(&mut self, was_chosen: bool) -> Verdict {
+        if was_chosen && !std::mem::replace(&mut self.has_saved, true) {
+            Verdict::Save
+        } else if !std::mem::replace(&mut self.has_asked, true) {
+            Verdict::Ask
+        } else {
+            Verdict::Refuse
+        }
+    }
 }
 
 impl<Page> Tab<Page> {
@@ -35,6 +64,7 @@ impl<Page> Tab<Page> {
             opened: None,
             is_waiting: false,
             opener: None,
+            files: Files::default(),
         }
     }
 }
@@ -52,6 +82,10 @@ impl<Page> Tabs<Page> {
         self.all.iter()
     }
 
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut Tab<Page>> {
+        self.all.iter_mut()
+    }
+
     pub fn front(&self) -> &Tab<Page> {
         &self.all[self.front]
     }
@@ -65,7 +99,7 @@ impl<Page> Tabs<Page> {
     where
         Page: PartialEq,
     {
-        (self.all.iter_mut()).find(|tab| tab.page.as_ref() == Some(page))
+        self.iter_mut().find(|tab| tab.page.as_ref() == Some(page))
     }
 
     /// Opens an empty tab next to the one in front, and shows it.
@@ -133,6 +167,18 @@ impl<Page> Tabs<Page> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_page_saves_one_file_for_each_click_and_asks_once() {
+        let mut files = Files::default();
+        let all = [true, true, true, false].map(|was_chosen| files.judge(was_chosen));
+        let refuse = Verdict::Refuse;
+        assert_eq!(all, [Verdict::Save, Verdict::Ask, refuse, Verdict::Refuse]);
+        files = Files::default();
+        assert_eq!(files.judge(false), Verdict::Ask);
+        assert_eq!(files.judge(true), Verdict::Save);
+        assert_eq!(files.judge(false), Verdict::Refuse);
+    }
 
     fn numbers(tabs: &Tabs<()>) -> (Vec<u64>, u64) {
         let all = tabs.iter().map(|tab| tab.number).collect();

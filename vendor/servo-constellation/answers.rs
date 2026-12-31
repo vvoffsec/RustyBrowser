@@ -24,8 +24,9 @@ use net_traits::{
     ResourceFetchTiming, ResourceTimingType,
 };
 use servo_base::generic_channel::{GenericCallback, SendError};
-use servo_base::id::PipelineId;
+use servo_base::id::{PipelineId, WebViewId};
 
+use crate::downloads::Saving;
 use crate::given_loads::GivenLoads;
 use crate::private_answers::{AnswerFilter, KnownMedia};
 use crate::site::Site;
@@ -80,7 +81,10 @@ struct Answer {
     page: Option<Page>,
     /// If this is a page load, which page it's for.
     page_load: Option<(GivenLoads, PipelineId)>,
+    tab: Option<WebViewId>,
     filter: AnswerFilter,
+    /// It's a file, so the page gets nothing of it and can't end it.
+    saving: Option<Saving>,
     queue: Queue,
     /// Whether the page knows yet if there is an answer.
     has_started: bool,
@@ -125,17 +129,27 @@ impl Answer {
     /// This runs on a thread that all channels share, so it may never wait for the page.
     fn next(&mut self, message: FetchResponseMsg) {
         // This has to see what the network says itself, because redirects depend on it.
-        if let Some((given_loads, id)) = &self.page_load {
-            given_loads.answered(*id, &message);
+        if let Some((given_loads, page)) = &self.page_load
+            && let Some(file) = given_loads.answered(*page, &message)
+            && let FetchResponseMsg::ProcessResponse(_, answer) = &message
+        {
+            self.filter.keep_file(file.name.is_some());
+            let answer = answer.as_ref().ok().map(|answer| answer.metadata());
+            self.saving = Saving::start(answer, self.tab, file);
         }
         if self.is_stopped {
             return;
         }
         let is_start = matches!(message, FetchResponseMsg::ProcessResponse(..));
         let id = message.request_id();
+        let is_unwanted = match &mut self.saving {
+            Some(saving) if !is_start => !saving.next(&message),
+            saving => is_start && saving.is_none(),
+        };
         let messages = self.filter.next(message);
-        // Nobody gets the rest of a file that isn't opened, and it can be large.
-        if is_start && self.page_load.is_some() && self.filter.is_blocked() {
+        // The rest of a file can be large.
+        if self.page_load.is_some() && self.filter.is_blocked() && is_unwanted {
+            self.saving = None;
             cancel(self.queue.network.clone(), id);
         }
         for message in messages {
@@ -283,6 +297,7 @@ impl Answers {
         Answer {
             page,
             page_load,
+            tab: request.target_webview_id,
             filter: AnswerFilter::new(
                 self.site.clone(),
                 request.url.url(),
@@ -291,6 +306,7 @@ impl Answers {
                 self.known_media.clone(),
             ),
             queue: self.queue.clone(),
+            saving: None,
             has_started: false,
             is_stopped: false,
             outlives_page: request.keep_alive,
@@ -307,17 +323,17 @@ impl Answers {
         let running = self.running.lock().unwrap();
         let load = running.iter().filter(|(_, answer)| {
             let load = answer.page_load.as_ref();
-            load.is_some_and(|(_, id)| *id == page)
+            answer.saving.is_none() && load.is_some_and(|(_, id)| *id == page)
         });
         load.map(|(id, _)| *id).collect()
     }
 
-    /// The process has ended. Returns the requests that have to end with it. The others end a
-    /// little later.
+    /// The process has ended. Returns the requests that have to end with it. Files go on, and the
+    /// others end a little later.
     pub(crate) fn end(&self) -> Vec<RequestId> {
         let running = self.running.lock().unwrap();
         let ids = |outlives_page| -> Vec<_> {
-            let answers = running.iter();
+            let answers = running.iter().filter(|(_, answer)| answer.saving.is_none());
             let ids = answers.filter(|(_, answer)| answer.outlives_page == outlives_page);
             ids.map(|(id, _)| *id).collect()
         };
@@ -334,13 +350,16 @@ impl Answers {
         ids(false)
     }
 
-    /// The process wants no more of these.
-    pub(crate) fn cut_off(&self, ids: &[RequestId]) {
+    /// The process wants no more of these. Takes out those that it has no say in, because they are
+    /// files.
+    pub(crate) fn cut_off(&self, ids: &mut Vec<RequestId>) {
         let mut running = self.running.lock().unwrap();
-        for id in ids {
-            if let Some(answer) = running.get_mut(id) {
-                answer.filter.cut_off();
-            }
-        }
+        ids.retain(|id| {
+            let Some(answer) = running.get_mut(id) else {
+                return true;
+            };
+            answer.filter.cut_off();
+            answer.saving.is_none()
+        });
     }
 }

@@ -136,6 +136,13 @@ impl ScreenshotTaker {
         }
     }
 
+    pub(crate) fn is_waiting_on_frame(&self) -> bool {
+        let requests = self.requests.borrow();
+        requests
+            .iter()
+            .any(|request| request.phase == ScreenshotRequestPhase::WaitingOnFrame)
+    }
+
     pub(crate) fn maybe_trigger_paint_for_screenshot(&self, renderer: &Painter) {
         if renderer.has_pending_frames() {
             return;

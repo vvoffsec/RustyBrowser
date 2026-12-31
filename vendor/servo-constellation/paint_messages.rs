@@ -110,6 +110,9 @@ struct Page {
     exited: PipelineExitSource,
     /// The canvases that the page waits for before it goes on, and the update that they need.
     waits_for: Option<(Epoch, Vec<ImageKey>)>,
+    /// The update that it has told while it waited. Pictures of the page are taken once `Paint` knows
+    /// of the right one.
+    told: Option<Epoch>,
     /// Frames of this page that have closed.
     closed_frames: VecDeque<PipelineId>,
     shows: Shown,
@@ -136,6 +139,7 @@ impl Page {
             is_shown: false,
             exited: PipelineExitSource::empty(),
             waits_for: None,
+            told: None,
             closed_frames: VecDeque::new(),
             shows: Shown::default(),
         }
@@ -572,8 +576,15 @@ impl Rules {
             PaintMessage::UpdateEpoch {
                 webview_id,
                 pipeline_id,
-                ..
-            } => self.own_page(process, webview_id, pipeline_id)?,
+                epoch,
+            } => {
+                self.own_page(process, webview_id, pipeline_id)?;
+                let page = self.pages.get_mut(&pipeline_id);
+                if let Some(page) = page.filter(|page| page.waits_for.is_some()) {
+                    page.told = Some(epoch);
+                    return Ok(Vec::new());
+                }
+            },
             PaintMessage::ScrollNodeByDelta(tab, page, delta, node) => {
                 ensure(node.1 == page, OTHER_PAGE)?;
                 ensure(finite_vector(delta), NOT_A_NUMBER)?;
@@ -953,6 +964,13 @@ impl Rules {
             if keys.is_empty() {
                 // This one goes to the page, see `Checkpoint::handle`.
                 let (tab, epoch) = (page.tab, *epoch);
+                if let Some(epoch) = page.told.take() {
+                    messages.push(PaintMessage::UpdateEpoch {
+                        webview_id: tab,
+                        pipeline_id: *page_id,
+                        epoch,
+                    });
+                }
                 messages.push(PaintMessage::DelayNewFrameForCanvas(
                     tab,
                     *page_id,
@@ -2172,12 +2190,20 @@ pub(crate) mod tests {
             )));
         }
 
+        let told = || PaintMessage::UpdateEpoch {
+            webview_id: tab,
+            pipeline_id: page,
+            epoch: Epoch(5),
+        };
+        assert_eq!(names(told()), ["UpdateEpoch"]);
         assert!(names(delay(5, &[first, second, other])).is_empty());
+        assert!(names(told()).is_empty());
         let frame = || PaintMessage::GenerateFrame(vec![browser.painter()]);
         assert!(names(frame()).is_empty());
         assert_eq!(names(drawn(first, 5)), ["UpdateImages"]);
         assert_eq!(names(drawn(second, 4)), ["UpdateImages"]);
-        assert_eq!(names(drawn(second, 5)), updated);
+        let all_updated = ["UpdateImages", "UpdateEpoch", goes_on[0], goes_on[1]];
+        assert_eq!(names(drawn(second, 5)), all_updated);
         assert_eq!(names(frame()), ["GenerateFrame"]);
         assert_eq!(names(drawn(second, 6)), ["UpdateImages"]);
         // This one was drawn first.

@@ -36,6 +36,7 @@ mod drag;
 mod engine;
 mod event_loop;
 pub mod layout_dom;
+pub mod printing;
 pub(crate) mod messaging;
 pub(crate) mod mime;
 mod navigation;

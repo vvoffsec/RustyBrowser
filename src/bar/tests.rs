@@ -628,3 +628,23 @@ fn the_site_can_be_read_beside_the_buttons_for_logins() {
         }
     }
 }
+
+#[test]
+fn the_button_for_downloads_comes_with_the_first_one() {
+    let mut stage = Stage::new("https://example.com/");
+    // Beside the key at the right end.
+    let place = pos2(942.0, 60.0);
+    assert!(
+        !stage
+            .click(place, PointerButton::Primary)
+            .contains(&Order::ShowFiles)
+    );
+    stage.shown.has_files = true;
+    stage.settle();
+    stage.shown.arriving = Some(0.5);
+    stage.settle();
+    assert_eq!(
+        stage.click(place, PointerButton::Primary),
+        [Order::ShowFiles]
+    );
+}

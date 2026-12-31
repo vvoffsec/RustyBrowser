@@ -1,0 +1,569 @@
+//! Prints pages. The engine draws each sheet as it does on the screen, and the system gets pictures of
+//! them. So no program for printing ever reads something that a website wrote.
+
+use std::cell::RefCell;
+#[cfg(any(windows, test))]
+use std::io::Read;
+use std::io::Write;
+use std::rc::Rc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use euclid::Scale;
+use flate2::Compression;
+#[cfg(any(windows, test))]
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use servo::{JSValue, WebView};
+use winit::dpi::PhysicalSize;
+
+#[cfg_attr(target_os = "linux", path = "printing/linux.rs")]
+#[cfg_attr(target_os = "macos", path = "printing/macos.rs")]
+#[cfg_attr(windows, path = "printing/windows.rs")]
+mod system;
+
+pub use system::{default_paper, print};
+
+/// In dots per inch.
+const DENSITY: f32 = 300.0;
+/// CSS counts 96 pixels for an inch.
+const PIXELS: f32 = 96.0;
+/// The sizes of paper are in points.
+const POINTS: f32 = 72.0;
+/// Around a page, in points. It's one centimetre.
+const MARGIN: f32 = 28.35;
+/// How long a page can take to get ready for one sheet.
+const PATIENCE: Duration = Duration::from_secs(20);
+const MOST_SHEETS: usize = 300;
+/// How far a page is made smaller if it's too wide for the paper.
+const SMALLEST: f64 = 0.5;
+/// So many rows that are all alike lie between two lines of text.
+const GAP: usize = 4;
+
+/// Tells the page that the person has decided, and how to look like on the screen again.
+pub const DONE: &str = "document.servoSetPrinting(false)";
+/// The viewer for PDFs says how many sheets it has, and draws them itself.
+const BEGIN: &str = "(() => {
+    const at = [scrollX, scrollY, self.pdfForPrint?.count ?? 0];
+    document.servoSetPrinting(true);
+    return at;
+})()";
+
+/// The size of a sheet, in points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Paper {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Paper {
+    pub const A4: Self = Self {
+        width: 595.3,
+        height: 841.9,
+    };
+    #[cfg(any(not(target_os = "macos"), test))]
+    pub const LETTER: Self = Self {
+        width: 612.0,
+        height: 792.0,
+    };
+}
+
+/// A picture of what is on one sheet, with three bytes for each dot, packed with zlib.
+pub struct Sheet {
+    pub width: usize,
+    pub height: usize,
+    pub packed: Vec<u8>,
+    is_empty: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Sheet {
+    /// Always as many as the size says.
+    fn dots(&self) -> Vec<u8> {
+        let mut dots = Vec::new();
+        // It was packed here, so it can't be damaged.
+        let _ = ZlibDecoder::new(&*self.packed).read_to_end(&mut dots);
+        dots.resize(self.width * self.height * 3, 255);
+        dots
+    }
+}
+
+/// What goes to the printer.
+pub struct Document {
+    pub title: String,
+    pub paper: Paper,
+    /// Where the pictures begin, from the left and from the top.
+    pub margin: f32,
+    pub sheets: Vec<Sheet>,
+}
+
+/// What the page has answered.
+enum News {
+    Numbers(Vec<f64>),
+    Picture {
+        width: usize,
+        height: usize,
+        bytes: Vec<u8>,
+    },
+    Failed,
+}
+
+enum Step {
+    Begin,
+    /// The page scrolls to the next sheet, and says how large it is.
+    Look,
+    Draw,
+}
+
+pub enum State {
+    Working,
+    Done,
+    Failed(&'static str),
+}
+
+/// Takes pictures of one page. Until it ends, the page is as large as the paper.
+pub struct Job {
+    pub page: WebView,
+    /// The page has to answer until then.
+    pub end: Instant,
+    title: String,
+    paper: Paper,
+    margin: f32,
+    step: Step,
+    news: Rc<RefCell<Option<News>>>,
+    wake: Rc<dyn Fn()>,
+    /// How the page was before.
+    zoom: f32,
+    scrolled: (f64, f64),
+    /// Dots for each pixel of CSS.
+    scale: f64,
+    is_shrunk: bool,
+    /// Zero if it isn't a PDF.
+    pdf_sheets: usize,
+    /// Where the next sheet begins, in pixels of CSS.
+    top: f64,
+    /// Where the page really is, and its height, which may not grow without an end.
+    at: f64,
+    height: Option<f64>,
+    sheets: Vec<JoinHandle<Sheet>>,
+}
+
+impl Job {
+    pub fn begin(page: WebView, title: String, paper: Paper, wake: impl Fn() + 'static) -> Self {
+        let zoom = page.page_zoom();
+        let job = Self {
+            page,
+            end: Instant::now() + PATIENCE,
+            title,
+            paper,
+            margin: MARGIN,
+            step: Step::Begin,
+            news: Rc::default(),
+            wake: Rc::new(wake),
+            zoom,
+            scrolled: (0.0, 0.0),
+            scale: f64::from(DENSITY / PIXELS),
+            is_shrunk: false,
+            pdf_sheets: 0,
+            top: 0.0,
+            at: 0.0,
+            height: None,
+            sheets: Vec::new(),
+        };
+        job.ask(BEGIN);
+        job
+    }
+
+    pub fn number(&self) -> usize {
+        self.sheets.len() + 1
+    }
+
+    fn ask(&self, script: &str) {
+        let (news, wake) = (self.news.clone(), self.wake.clone());
+        self.page.evaluate_javascript(script, move |answer| {
+            news.replace(Some(answer.map_or(News::Failed, numbers)));
+            wake();
+        });
+    }
+
+    /// In dots.
+    fn size(&self) -> PhysicalSize<u32> {
+        let dots = |length: f32| ((length - 2.0 * self.margin) * DENSITY / POINTS).round() as u32;
+        PhysicalSize::new(dots(self.paper.width), dots(self.paper.height))
+    }
+
+    /// Goes on if the page has answered.
+    pub fn go_on(&mut self) -> State {
+        let Some(news) = self.news.take() else {
+            return if Instant::now() < self.end {
+                State::Working
+            } else {
+                State::Failed("The page didn't get ready for printing.")
+            };
+        };
+        match (&self.step, news) {
+            (Step::Begin, News::Numbers(numbers)) => {
+                let [left, top, pdf_sheets] = numbers[..] else {
+                    return State::Failed(NO_ANSWER);
+                };
+                self.scrolled = (left, top);
+                self.pdf_sheets = pdf_sheets.clamp(0.0, MOST_SHEETS as f64) as usize;
+                if self.pdf_sheets > 0 {
+                    // PDFs have margins of their own.
+                    self.margin = 0.0;
+                }
+                self.page.set_page_zoom(1.0);
+                self.page
+                    .set_hidpi_scale_factor(Scale::new(self.scale as f32));
+                self.page.resize(self.size());
+                self.look();
+                State::Working
+            }
+            (Step::Look, News::Numbers(numbers)) => {
+                let [room, at, width, height] = numbers[..] else {
+                    return State::Failed(NO_ANSWER);
+                };
+                self.see(room, at, width, height);
+                State::Working
+            }
+            (
+                Step::Draw,
+                News::Picture {
+                    width,
+                    height,
+                    bytes,
+                },
+            ) => self.take(width, height, bytes),
+            _ => State::Failed(NO_ANSWER),
+        }
+    }
+
+    /// Everything that a page answers here can be made up. It can only spoil its own sheets with it.
+    fn look(&mut self) {
+        self.step = Step::Look;
+        let go = if self.pdf_sheets > 0 {
+            format!("self.pdfForPrint.show({})", self.number())
+        } else {
+            format!(
+                "scrollTo({{ left: 0, top: {}, behavior: 'instant' }})",
+                self.top
+            )
+        };
+        let room = self.room();
+        self.ask(&format!(
+            "(() => {{
+                if (Math.abs(innerWidth - {room}) < 1.5) {go};
+                const page = document.scrollingElement ?? document.documentElement;
+                return [innerWidth, scrollY, page.scrollWidth, page.scrollHeight];
+            }})()"
+        ));
+    }
+
+    /// How wide the page is on paper, in pixels of CSS.
+    fn room(&self) -> f64 {
+        f64::from(self.size().width) / self.scale
+    }
+
+    fn see(&mut self, room: f64, at: f64, width: f64, height: f64) {
+        if (room - self.room()).abs() >= 1.5 {
+            // The page hasn't heard of its new size yet.
+            return self.look();
+        }
+        if self.pdf_sheets == 0 && !self.is_shrunk && width > room + 1.0 {
+            self.is_shrunk = true;
+            self.scale *= (room / width).max(SMALLEST);
+            self.page
+                .set_hidpi_scale_factor(Scale::new(self.scale as f32));
+            return self.look();
+        }
+        // Pictures that load late make a page longer, but some pages never end.
+        let first = *self.height.get_or_insert(height);
+        self.height = Some(height.clamp(first, first * 1.5));
+        self.at = at;
+        self.step = Step::Draw;
+        let (news, wake) = (self.news.clone(), self.wake.clone());
+        self.page.take_screenshot(None, move |picture| {
+            news.replace(Some(picture.map_or(News::Failed, |picture| {
+                let (width, height) = picture.dimensions();
+                News::Picture {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: picture.into_raw(),
+                }
+            })));
+            wake();
+        });
+    }
+
+    fn take(&mut self, width: usize, height: usize, mut bytes: Vec<u8>) -> State {
+        let size = self.size();
+        if (width, height) != (size.width as usize, size.height as usize) {
+            return State::Failed(NO_ANSWER);
+        }
+        let is_last = if self.pdf_sheets > 0 {
+            self.number() == self.pdf_sheets
+        } else {
+            // At the end of the page, there is some of the last sheet above.
+            let seen = ((self.top - self.at) * self.scale).round();
+            let seen = seen.clamp(0.0, (height - 1) as f64) as usize;
+            let left = (self.height.unwrap_or_default() - self.top) * self.scale;
+            let room = height - seen;
+            // Pages round where they are and how high they are, so two pixels can seem to be left.
+            let is_last = left <= room as f64 + 2.0 * self.scale;
+            let rows = width * 4;
+            bytes.drain(..seen * rows);
+            let end = if is_last {
+                left.round().max(1.0) as usize
+            } else {
+                cut(&bytes, rows, room)
+            };
+            bytes.truncate(end * rows);
+            self.top += end as f64 / self.scale;
+            is_last
+        };
+        self.sheets.push(thread::spawn(move || pack(width, &bytes)));
+        if is_last {
+            return State::Done;
+        }
+        if self.sheets.len() == MOST_SHEETS {
+            return State::Failed("This page is too long to be printed.");
+        }
+        self.end = Instant::now() + PATIENCE;
+        self.look();
+        State::Working
+    }
+
+    /// Shows the page as it was before. Its size comes back together with the window's.
+    pub fn end(self) -> Unpacked {
+        let (left, top) = self.scrolled;
+        let pdf = "self.pdfForPrint?.show(0)";
+        self.page.set_page_zoom(self.zoom);
+        self.page.evaluate_javascript(
+            format!("{pdf}; scrollTo({{ left: {left}, top: {top}, behavior: 'instant' }}); {DONE}"),
+            |_| {},
+        );
+        Unpacked {
+            title: self.title,
+            paper: self.paper,
+            margin: self.margin,
+            sheets: self.sheets,
+        }
+    }
+}
+
+const NO_ANSWER: &str = "This page can't be printed.";
+
+/// The sheets are still being packed.
+pub struct Unpacked {
+    title: String,
+    paper: Paper,
+    margin: f32,
+    sheets: Vec<JoinHandle<Sheet>>,
+}
+
+impl Unpacked {
+    /// Waits for the sheets, so not in the window's own thread. Nothing if one is missing.
+    pub fn finish(self) -> Option<Document> {
+        let sheets: Result<Vec<_>, _> = self.sheets.into_iter().map(JoinHandle::join).collect();
+        let mut sheets = sheets.ok()?;
+        // Pages often end with some empty room.
+        while sheets.len() > 1 && sheets.last().is_some_and(|sheet| sheet.is_empty) {
+            sheets.pop();
+        }
+        Some(Document {
+            title: self.title,
+            paper: self.paper,
+            margin: self.margin,
+            sheets,
+        })
+    }
+}
+
+fn numbers(answer: JSValue) -> News {
+    let JSValue::Array(values) = answer else {
+        return News::Failed;
+    };
+    let number = |value| match value {
+        JSValue::Number(number) if number.is_finite() => Some(number.clamp(0.0, 1e9)),
+        _ => None,
+    };
+    let numbers: Option<Vec<_>> = values.into_iter().map(number).collect();
+    numbers.map_or(News::Failed, News::Numbers)
+}
+
+/// Where a sheet ends, in rows: between two lines of text near its lower end, if there are any.
+fn cut(bytes: &[u8], row: usize, rows: usize) -> usize {
+    let row = |number: usize| &bytes[number * row..(number + 1) * row];
+    let mut alike = 0;
+    for number in (rows * 3 / 4..rows).rev() {
+        if number > 0 && row(number) == row(number - 1) {
+            alike += 1;
+            if alike == GAP {
+                return (number + GAP / 2).max(1);
+            }
+        } else {
+            alike = 0;
+        }
+    }
+    rows
+}
+
+/// Puts the picture on white paper, and packs it.
+fn pack(width: usize, bytes: &[u8]) -> Sheet {
+    let mut dots = Vec::with_capacity(bytes.len() / 4 * 3);
+    for dot in bytes.as_chunks::<4>().0 {
+        let [red, green, blue, alpha] = *dot;
+        // The colours are already as weak as what is behind them is strong.
+        dots.extend([red, green, blue].map(|part| part.saturating_add(255 - alpha)));
+    }
+    let mut packed = ZlibEncoder::new(Vec::new(), Compression::fast());
+    // Writing into memory can't fail.
+    let _ = packed.write_all(&dots);
+    Sheet {
+        width,
+        height: bytes.len() / 4 / width.max(1),
+        packed: packed.finish().unwrap_or_default(),
+        is_empty: dots.iter().all(|part| *part == 255),
+    }
+}
+
+impl Document {
+    /// A PDF with one picture on each page.
+    #[cfg(any(not(windows), test))]
+    pub fn pdf(&self) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut places = Vec::new();
+        let mut add = |head: String, data: Option<&[u8]>| {
+            places.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{head}\n", places.len()).bytes());
+            if let Some(data) = data {
+                pdf.extend(b"stream\n");
+                pdf.extend(data);
+                pdf.extend(b"\nendstream\n");
+            }
+            pdf.extend(b"endobj\n");
+        };
+        let count = self.sheets.len();
+        let title: String = (self.title.encode_utf16())
+            .map(|unit| format!("{unit:04X}"))
+            .collect();
+        add("<< /Type /Catalog /Pages 2 0 R >>".into(), None);
+        let pages: String = (0..count)
+            .map(|it| format!("{} 0 R ", 4 + 3 * it))
+            .collect();
+        add(
+            format!("<< /Type /Pages /Count {count} /Kids [ {pages}] >>"),
+            None,
+        );
+        add(format!("<< /Title <FEFF{title}> >>"), None);
+        let Paper { width, height } = self.paper;
+        for (number, sheet) in self.sheets.iter().enumerate() {
+            let (content, picture) = (5 + 3 * number, 6 + 3 * number);
+            add(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents \
+                     {content} 0 R /Resources << /XObject << /P {picture} 0 R >> >> >>"
+                ),
+                None,
+            );
+            let points = |dots: usize| dots as f32 * POINTS / DENSITY;
+            let (wide, high) = (points(sheet.width), points(sheet.height));
+            // A PDF counts from the bottom.
+            let bottom = height - self.margin - high;
+            let place = format!("q {wide} 0 0 {high} {} {bottom} cm /P Do Q", self.margin);
+            add(
+                format!("<< /Length {} >>", place.len()),
+                Some(place.as_bytes()),
+            );
+            add(
+                format!(
+                    "<< /Type /XObject /Subtype /Image /Width {} /Height {} /ColorSpace /DeviceRGB \
+                     /BitsPerComponent 8 /Filter /FlateDecode /Length {} >>",
+                    sheet.width,
+                    sheet.height,
+                    sheet.packed.len()
+                ),
+                Some(&sheet.packed),
+            );
+        }
+        let start = pdf.len();
+        let size = places.len() + 1;
+        pdf.extend(format!("xref\n0 {size}\n0000000000 65535 f \n").bytes());
+        for place in places {
+            pdf.extend(format!("{place:010} 00000 n \n").bytes());
+        }
+        let end = format!(
+            "trailer\n<< /Size {size} /Root 1 0 R /Info 3 0 R >>\nstartxref\n{start}\n%%EOF\n"
+        );
+        pdf.extend(end.bytes());
+        pdf
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WHITE: [u8; 4] = [255; 4];
+    const BLACK: [u8; 4] = [0, 0, 0, 255];
+
+    /// Pictures of two dots in a row. Each letter is one row.
+    fn picture(rows: &str) -> Vec<u8> {
+        let row = |(number, letter)| match letter {
+            // Text looks different in each row.
+            't' if number % 2 == 0 => [BLACK, WHITE],
+            't' => [WHITE, BLACK],
+            '|' => [WHITE, BLACK],
+            _ => [WHITE, WHITE],
+        };
+        rows.chars().enumerate().flat_map(row).flatten().collect()
+    }
+
+    fn cut_of(rows: &str) -> usize {
+        cut(&picture(rows), 8, rows.len())
+    }
+
+    #[test]
+    fn sheets_end_between_two_lines() {
+        assert_eq!(cut_of("tttttttttttttttttttttttt.....ttt"), 27);
+        // The last of these gaps.
+        assert_eq!(cut_of("tttttttttttttttttttttttt.....t......"), 34);
+        // The side of a table doesn't matter, and rows that are too close together do.
+        assert_eq!(cut_of("tttttttttttttttttttttttt||||||tt"), 28);
+        assert_eq!(cut_of("tttttttttttttttttttttttttttt...t"), 32);
+        // Nobody wants a sheet that is mostly empty.
+        assert_eq!(cut_of("ttt.......tttttttttttttttttttttt"), 32);
+    }
+
+    #[test]
+    fn pictures_are_on_white_paper() {
+        let empty = pack(2, &[[0, 0, 0, 0], WHITE].concat());
+        assert!(empty.is_empty);
+        let sheet = pack(1, &[BLACK, [10, 0, 0, 100]].concat());
+        assert_eq!((sheet.width, sheet.height), (1, 2));
+        assert!(!sheet.is_empty);
+        assert_eq!(sheet.dots(), [0, 0, 0, 165, 155, 155]);
+    }
+
+    #[test]
+    fn a_pdf_says_where_its_parts_are() {
+        let sheets = vec![pack(2, &picture("t.")), pack(2, &picture("t"))];
+        let title = "A (title) ü".into();
+        let document = Document {
+            title,
+            paper: Paper::A4,
+            margin: MARGIN,
+            sheets,
+        };
+        let pdf = document.pdf();
+        let find = |wanted: &[u8]| pdf.windows(wanted.len()).position(|it| it == wanted);
+        let table = find(b"xref\n0 10\n").unwrap();
+        let text = String::from_utf8_lossy(&pdf[table..]);
+        assert!(text.contains(&format!("startxref\n{table}\n")), "{text}");
+        for (number, line) in text.lines().skip(3).take(9).enumerate() {
+            let place: usize = line[..10].parse().unwrap();
+            assert!(pdf[place..].starts_with(format!("{} 0 obj\n", number + 1).as_bytes()));
+        }
+        assert!(find(b"<FEFF00410020002800740069").is_some());
+    }
+}

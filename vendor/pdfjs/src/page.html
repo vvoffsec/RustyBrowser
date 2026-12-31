@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<title>PDF</title>
+<style>
+/* Styles don't reach into drawings yet, so those have a colour that fits both kinds of screens. */
+:root {
+  --back: #e4e7eb; --bar: #f6f7f8; --text: #22262b; --line: #cfd4da; --hover: #e2e6ea; --focus: #1f3b82;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --back: #17191c; --bar: #24272b; --text: #e8eaed; --line: #3a3f45; --hover: #363b41; --focus: #8caef5;
+  }
+}
+html, body { height: 100%; margin: 0; overflow: hidden; }
+body { background: var(--back); color: var(--text); font: 14px system-ui, sans-serif; }
+#bar {
+  align-items: center; background: var(--bar); border-bottom: 1px solid var(--line);
+  box-sizing: border-box; display: flex; gap: 4px; height: 44px; justify-content: center; padding: 0 12px;
+}
+#bar button {
+  align-items: center; background: none; border: 0; border-radius: 6px; color: inherit; display: flex;
+  height: 32px; justify-content: center; padding: 0; width: 32px;
+}
+#bar button:hover { background: var(--hover); }
+#bar :focus-visible, #ask :focus-visible { outline: 2px solid var(--focus); }
+#bar svg { height: 18px; width: 18px; }
+#bar i { background: var(--line); height: 20px; margin: 0 8px; width: 1px; }
+input {
+  background: var(--back); border: 1px solid var(--line); border-radius: 6px; box-sizing: border-box;
+  color: inherit; font: inherit; height: 28px; padding: 0 6px;
+}
+#page { text-align: right; width: 48px; }
+#scale { text-align: center; width: 48px; }
+#view { bottom: 0; left: 0; overflow: auto; outline: none; position: absolute; right: 0; top: 44px; }
+#sheet { background: white; height: 100vh; left: 0; position: absolute; top: 0; width: 100vw; }
+#note { left: 0; padding: 0 24px; position: absolute; right: 0; text-align: center; top: 35%; }
+#ask { display: flex; gap: 8px; justify-content: center; }
+#ask button {
+  background: var(--focus); border: 0; border-radius: 6px; color: var(--bar); font: inherit; padding: 0 14px;
+}
+[hidden] { display: none !important; }
+</style>
+<div id="bar" hidden>
+  <input id="page" aria-label="Page" inputmode="numeric" value="1"><span id="count"></span><i></i>
+  <button id="out" title="Smaller"><svg viewBox="0 0 18 18" fill="none" stroke="#77808a" stroke-width="1.8"><path d="M4 9h10"/></svg></button>
+  <span id="scale"></span>
+  <button id="in" title="Larger"><svg viewBox="0 0 18 18" fill="none" stroke="#77808a" stroke-width="1.8"><path d="M4 9h10M9 4v10"/></svg></button><i></i>
+  <button id="turn" title="Turn"><svg viewBox="0 0 18 18" fill="none" stroke="#77808a" stroke-width="1.8"><path d="M14.5 9a5.5 5.5 0 1 1-2-4.2M13 1.8v3.4H9.6"/></svg></button>
+  <button id="save" title="Save"><svg viewBox="0 0 18 18" fill="none" stroke="#77808a" stroke-width="1.8"><path d="M9 3v8M5.6 8 9 11.4 12.4 8M3.5 14.5h11"/></svg></button>
+</div>
+<div id="view" tabindex="0"><div class="pdfViewer"></div></div>
+<canvas id="sheet" hidden></canvas>
+<div id="note">
+  <p id="text"><noscript>PDFs can't be shown here.</noscript></p>
+  <form id="ask" hidden><input id="password" type="password" aria-label="Password"><button>Open</button></form>
+</div>
+<script type="module" nonce="NONCE">
+const $ = (id) => document.getElementById(id);
+const say = (text) => { $("text").textContent = text; $("note").hidden = !text; };
+const file = (name) => {
+  const bytes = document.servoGetPdfFile(name);
+  if (!bytes) throw new Error(`No ${name}`);
+  return bytes;
+};
+const address = (name, type) => URL.createObjectURL(new Blob([file(name)], { type }));
+
+const show = async () => {
+  const style = document.createElement("link");
+  style.rel = "stylesheet";
+  style.href = address("pdf_viewer.css", "text/css");
+  document.head.append(style);
+
+  const pdfjs = await import(address("pdf.min.mjs", "text/javascript"));
+  const { EventBus, LinkTarget, PDFLinkService, PDFViewer } =
+    await import(address("pdf_viewer.mjs", "text/javascript"));
+  pdfjs.GlobalWorkerOptions.workerSrc = address("pdf.worker.min.mjs", "text/javascript");
+
+  const eventBus = new EventBus();
+  const linkService = new PDFLinkService({
+    eventBus,
+    externalLinkTarget: LinkTarget.BLANK,
+    externalLinkRel: "noopener noreferrer",
+  });
+  const viewer = new PDFViewer({
+    container: $("view"),
+    eventBus,
+    linkService,
+    annotationEditorMode: pdfjs.AnnotationEditorType.DISABLE,
+  });
+  linkService.setViewer(viewer);
+
+  const loading = pdfjs.getDocument({
+    // An empty name stands for the PDF itself.
+    data: file(""),
+    // The rules for this page forbid it to load anything.
+    BinaryDataFactory: class {
+      async fetch({ filename }) { return file(filename); }
+    },
+    cMapUrl: "/",
+    standardFontDataUrl: "/",
+    wasmUrl: "/",
+    useWorkerFetch: false,
+    // Servo's canvas doesn't use the fonts of a page, so the letters are drawn as shapes.
+    disableFontFace: true,
+    useSystemFonts: false,
+    isOffscreenCanvasSupported: false,
+    isImageDecoderSupported: false,
+  });
+  loading.onPassword = (answer, reason) => {
+    const isWrong = reason === pdfjs.PasswordResponses.INCORRECT_PASSWORD;
+    say(isWrong ? "That password isn't right." : "This PDF needs a password.");
+    $("ask").hidden = false;
+    $("password").value = "";
+    $("password").focus();
+    $("ask").onsubmit = (event) => {
+      event.preventDefault();
+      answer($("password").value);
+    };
+  };
+
+  const pdf = await loading.promise;
+  say("");
+  $("bar").hidden = false;
+  $("count").textContent = `/ ${pdf.numPages}`;
+  const name = pdfjs.getPdfFilenameFromUrl(document.URL);
+  document.title = name;
+  pdf.getMetadata().then(({ info }) => { document.title = info.Title?.trim() || name; }, () => {});
+
+  const show_scale = () => { $("scale").textContent = `${Math.round(viewer.currentScale * 100)}%`; };
+  eventBus.on("pagesinit", () => {
+    viewer.currentScaleValue = "auto";
+    linkService.setHash(location.hash.slice(1));
+    $("view").focus();
+  });
+  eventBus.on("scalechanging", show_scale);
+  eventBus.on("pagechanging", ({ pageNumber }) => { $("page").value = pageNumber; });
+  viewer.setDocument(pdf);
+  linkService.setDocument(pdf);
+
+  const save = async () => {
+    const is_filled_in = pdf.annotationStorage.size > 0;
+    const bytes = await (is_filled_in ? pdf.saveDocument() : pdf.getData());
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([bytes], { type: "application/pdf" }));
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 60_000);
+  };
+  $("save").onclick = save;
+  $("in").onclick = () => viewer.increaseScale();
+  $("out").onclick = () => viewer.decreaseScale();
+  $("turn").onclick = () => { viewer.pagesRotation = (viewer.pagesRotation + 90) % 360; };
+  $("page").onchange = () => {
+    viewer.currentPageLabel = $("page").value;
+    $("page").value = viewer.currentPageNumber;
+  };
+  $("page").onfocus = () => $("page").select();
+
+  // The browser prints with this. It takes a picture of each sheet once the class below is gone.
+  const sheet = $("sheet");
+  self.pdfForPrint = {
+    count: pdf.numPages,
+    show(number) {
+      $("bar").hidden = $("view").hidden = number > 0;
+      sheet.hidden = !number;
+      if (!number) return;
+      const root = document.documentElement;
+      root.classList.add("reftest-wait");
+      draw_sheet(number).catch(console.error).finally(() => root.classList.remove("reftest-wait"));
+    },
+  };
+  const draw_sheet = async (number) => {
+    const page = await pdf.getPage(number);
+    const size = page.getViewport({ scale: 1 });
+    // Wide pages lie on their side.
+    const is_wide = size.width > size.height;
+    const rotation = (page.rotate + (is_wide ? 90 : 0)) % 360;
+    const upright = page.getViewport({ scale: 1, rotation });
+    const width = Math.round(innerWidth * devicePixelRatio);
+    const height = Math.round(innerHeight * devicePixelRatio);
+    const scale = Math.min(width / upright.width, height / upright.height);
+    const viewport = page.getViewport({ scale, rotation });
+    sheet.width = width;
+    sheet.height = height;
+    await page.render({
+      canvas: sheet,
+      viewport,
+      transform: [1, 0, 0, 1, (width - viewport.width) / 2, (height - viewport.height) / 2],
+      intent: "print",
+      annotationMode: pdfjs.AnnotationMode.ENABLE_STORAGE,
+      printAnnotationStorage: pdf.annotationStorage.print,
+    }).promise;
+    // The picture has to be on the screen as well.
+    await new Promise(requestAnimationFrame);
+  };
+  let density = devicePixelRatio;
+  onresize = () => {
+    if (!sheet.hidden) return;
+    if (density !== devicePixelRatio) {
+      density = devicePixelRatio;
+      viewer.refresh();
+    }
+    // This also fits the pages into the new width, unless the person chose a size.
+    viewer.currentScaleValue = viewer.currentScaleValue;
+    viewer.update();
+  };
+  onhashchange = () => linkService.setHash(location.hash.slice(1));
+  onkeydown = (event) => {
+    if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key === "s") {
+      event.preventDefault();
+      save();
+    }
+  };
+};
+show().catch((error) => {
+  $("ask").hidden = true;
+  say("This PDF can't be shown.");
+  console.error(error);
+});
+</script>

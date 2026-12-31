@@ -1534,11 +1534,13 @@ where
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
                 load_data.has_transient_activation = true;
 
-                if !url_request.headers.is_empty() {
-                    load_data.headers.extend(url_request.headers);
+                let mut headers = url_request.headers;
+                if headers.remove(crate::SAVE).is_some() {
+                    load_data.download = Some(String::new());
+                } else {
+                    self.forget_choices_in(webview_id);
                 }
-
-                self.forget_choices_in(webview_id);
+                load_data.headers.extend(headers);
                 let ctx_id = BrowsingContextId::from(webview_id);
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {
                     Some(ctx) => ctx.pipeline_id,
@@ -1963,6 +1965,7 @@ where
             ScriptToConstellationMessage::CreateAuxiliaryWebView(request) => {
                 self.open_tab_for_page(request);
             },
+            ScriptToConstellationMessage::Print => self.print(source_pipeline_id),
             ScriptToConstellationMessage::DisownOpener => {
                 // Pages that come later, or again, mustn't find it either.
                 for page in self.pipelines.values_mut() {
@@ -5050,6 +5053,10 @@ where
                 .open_other_first_page(change, LoadData::new_for_new_unrelated_webview(blank));
         }
 
+        if change.browsing_context_id != webview_id {
+            // The page around the frame may wait for it.
+            self.handle_subframe_load_finished(new_pipeline_id, true, false);
+        }
         self.close_pipeline(new_pipeline_id, DiscardBrowsingContext::No);
         if change.browsing_context_id == webview_id {
             // They would wait forever for the step that ends here.

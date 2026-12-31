@@ -17,7 +17,7 @@ use crate::bar::motion;
 use crate::bar::picture::Picture;
 use crate::bar::raster::{Canvas, Textures};
 use crate::less_motion::wants_less_motion;
-pub use view::{Answer, Color, Field, Line, List, Question, Spot, What};
+pub use view::{Answer, Color, Deed, Field, Files, Line, List, Question, Row, Spot, What};
 
 #[cfg(test)]
 mod tests;
@@ -189,7 +189,7 @@ impl Over {
     pub fn update(&mut self, what: &mut What, room: Rect) -> (Option<Answer>, bool) {
         let time = match what {
             What::Question(_) => TIME_TO_READ,
-            What::List(_) | What::Color(_) => TIME_TO_SEE,
+            What::List(_) | What::Color(_) | What::Files(_) => TIME_TO_SEE,
         };
         self.has_fields = what.has_fields();
         let seen = self.seen.map_or(Duration::ZERO, |seen| seen.elapsed());
@@ -215,7 +215,7 @@ impl Over {
         let seen = *self.seen.get_or_insert_with(Instant::now);
         // A question is there at once, or somebody could click where its button is about to be.
         let open = match what {
-            What::List(_) if !self.is_still => progress(seen),
+            What::List(_) | What::Files(_) if !self.is_still => progress(seen),
             _ => 1.0,
         };
         self.sheet.draw(window, motion::ease(open), false);

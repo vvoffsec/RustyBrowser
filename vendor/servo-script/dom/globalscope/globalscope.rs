@@ -193,6 +193,11 @@ pub(crate) struct GlobalScope {
     #[no_trace]
     blob_urls: DomRefCell<HashSet<Uuid>>,
 
+    /// Those that the person saves as files. Pages often end the address right after the click, when
+    /// the browser hasn't read it yet, so it stays as long as the page.
+    #[no_trace]
+    saved_blob_urls: DomRefCell<HashSet<Uuid>>,
+
     /// <https://w3c.github.io/ServiceWorker/#environment-settings-object-service-worker-registration-object-map>
     registration_map: DomRefCell<
         HashMapTracedValues<
@@ -458,6 +463,7 @@ impl GlobalScope {
             constellation_interest_counts: Default::default(),
             blob_state: Default::default(),
             blob_urls: Default::default(),
+            saved_blob_urls: Default::default(),
             eventtarget: EventTarget::new_inherited(),
             registration_map: DomRefCell::new(HashMapTracedValues::new_fx()),
             indexeddb: Default::default(),
@@ -1840,6 +1846,9 @@ impl GlobalScope {
 
     /// Ends the address with this id.
     pub(crate) fn revoke_blob_url(&self, id: Uuid) {
+        if self.saved_blob_urls.borrow().contains(&id) {
+            return;
+        }
         self.blob_urls.borrow_mut().remove(&id);
         let origin = self.origin().immutable().clone();
         let (tx, rx) = profile_generic_channel::channel(self.time_profiler_chan().clone()).unwrap();
@@ -1848,6 +1857,10 @@ impl GlobalScope {
         if let Ok(Ok(())) = rx.recv() {
             forget_blob_policy(&id);
         }
+    }
+
+    pub(crate) fn keep_blob_url(&self, id: Uuid) {
+        self.saved_blob_urls.borrow_mut().insert(id);
     }
 
     fn send_to_file_manager(&self, msg: FileManagerThreadMsg) {

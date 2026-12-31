@@ -16,6 +16,7 @@ mod browsingcontext;
 mod canvases;
 mod claims;
 pub mod connections;
+pub mod downloads;
 pub mod questions;
 mod constellation;
 mod constellation_webview;
@@ -48,6 +49,10 @@ mod site;
 
 /// When the window runs this in a tab, the page that is on its way there stops too.
 pub const STOP: &str = "window.stop()";
+
+/// When the window loads an address with this header, it becomes a file, and the page stays. The header
+/// isn't sent.
+pub const SAVE: &str = "x-rustybrowser-save";
 
 pub use crate::constellation::{Constellation, InitialConstellationState};
 pub use crate::embedder::ConstellationToEmbedderMsg;

@@ -17,7 +17,7 @@ use keyboard_types::{Key, KeyState, Modifiers, NamedKey, ShortcutMatcher};
 use servo_base::id::{PipelineId, ScriptEventLoopId, WebViewId};
 use servo_config::pref;
 
-use crate::questions;
+use crate::questions::{self, Print};
 
 type Refused = &'static str;
 
@@ -177,6 +177,22 @@ impl PersonInput {
         is_first || questions::take_answer(tab) || self.may_ask.remove(&process)
     }
 
+    pub(crate) fn judge_print(
+        &mut self,
+        process: ScriptEventLoopId,
+        tab: WebViewId,
+        page: PipelineId,
+        now: Instant,
+    ) -> Print {
+        if self.take_press(process, now) {
+            Print::Now
+        } else if self.take_question(process, tab, page) {
+            Print::Ask
+        } else {
+            Print::No
+        }
+    }
+
     /// The person picked this in the menu that the browser shows for a page. It's as good as the
     /// keys for it.
     pub(crate) fn picked(
@@ -268,19 +284,29 @@ fn opens_menu(event: &InputEvent) -> bool {
 
 /// Whether the person may want to open something with this. Pages count all keys but Escape:
 /// <https://html.spec.whatwg.org/multipage/#activation-triggering-input-event>. But whoever writes a
-/// text doesn't choose anything with each letter or space.
+/// text doesn't choose anything with each letter or space. Control and S do, because an editor may
+/// save a file then.
 fn is_choice(event: &InputEvent) -> bool {
     match event {
         InputEvent::Keyboard(event) => {
-            event.event.state == KeyState::Down
-                && event.event.key == Key::Named(NamedKey::Enter)
-                && !event.event.repeat
+            let event = &event.event;
+            let is_key = event.key == Key::Named(NamedKey::Enter)
+                || event.modifiers == COMMAND
+                    && matches!(&event.key, Key::Character(key) if key.eq_ignore_ascii_case("s"));
+            event.state == KeyState::Down && is_key && !event.repeat
         }
         InputEvent::MouseButton(event) => matches!(event.action, MouseButtonAction::Down),
         InputEvent::Touch(event) => matches!(event.event_type, TouchEventType::Up),
         _ => false,
     }
 }
+
+/// The key that makes a shortcut out of a letter.
+const COMMAND: Modifiers = if cfg!(target_os = "macos") {
+    Modifiers::META
+} else {
+    Modifiers::CONTROL
+};
 
 /// These are the keys that Servo's pages use the clipboard for.
 fn clipboard_action(event: &InputEvent) -> Option<ClipboardAction> {
@@ -289,15 +315,10 @@ fn clipboard_action(event: &InputEvent) -> Option<ClipboardAction> {
         InputEvent::Keyboard(event) => &event.event,
         _ => return None,
     };
-    let command = if cfg!(target_os = "macos") {
-        Modifiers::META
-    } else {
-        Modifiers::CONTROL
-    };
     ShortcutMatcher::new(event.state, event.key.clone(), event.modifiers)
-        .shortcut(command, 'C', || Some(ClipboardAction::Copy))
-        .shortcut(command, 'X', || Some(ClipboardAction::Cut))
-        .shortcut(command, 'V', || Some(ClipboardAction::Paste))
+        .shortcut(COMMAND, 'C', || Some(ClipboardAction::Copy))
+        .shortcut(COMMAND, 'X', || Some(ClipboardAction::Cut))
+        .shortcut(COMMAND, 'V', || Some(ClipboardAction::Paste))
         .otherwise(|| None)
         .flatten()
 }
@@ -608,14 +629,6 @@ mod tests {
         event
     }
 
-    fn command() -> Modifiers {
-        if cfg!(target_os = "macos") {
-            Modifiers::META
-        } else {
-            Modifiers::CONTROL
-        }
-    }
-
     type Text = Result<String, String>;
 
     fn read_clipboard(tab: WebViewId) -> (EmbedderMsg, GenericReceiver<Text>) {
@@ -880,21 +893,17 @@ mod tests {
         assert!(!read(&mut input, process, TEST_WEBVIEW_ID, start));
 
         // Other keys don't count, and neither does letting go of the right ones.
-        let mut release = press("v", command());
+        let mut release = press("v", COMMAND);
         if let InputEvent::Keyboard(event) = &mut release.event {
             event.event.state = KeyState::Up;
         }
-        for event in [
-            press("v", Modifiers::empty()),
-            press("c", command()),
-            release,
-        ] {
+        for event in [press("v", Modifiers::empty()), press("c", COMMAND), release] {
             input.sent(process, TEST_WEBVIEW_ID, &event, start);
         }
         assert!(!read(&mut input, process, TEST_WEBVIEW_ID, start));
 
-        input.sent(process, TEST_WEBVIEW_ID, &press("v", command()), start);
-        input.sent(process, TEST_WEBVIEW_ID, &press("V", command()), start);
+        input.sent(process, TEST_WEBVIEW_ID, &press("v", COMMAND), start);
+        input.sent(process, TEST_WEBVIEW_ID, &press("V", COMMAND), start);
         assert!(!read(&mut input, other, TEST_WEBVIEW_ID, start));
         assert!(!read(&mut input, process, other_tab(), start));
         assert!(read(&mut input, process, TEST_WEBVIEW_ID, start));
@@ -902,7 +911,7 @@ mod tests {
         assert!(!read(&mut input, process, TEST_WEBVIEW_ID, start));
 
         // The page can't keep it for later.
-        input.sent(process, TEST_WEBVIEW_ID, &press("v", command()), start);
+        input.sent(process, TEST_WEBVIEW_ID, &press("v", COMMAND), start);
         let later = start + CLIPBOARD_TIME;
         assert!(!read(&mut input, process, TEST_WEBVIEW_ID, later));
     }
@@ -916,11 +925,11 @@ mod tests {
             let mut text = EmbedderMsg::SetClipboardText(TEST_WEBVIEW_ID, "text".to_owned());
             check(process, &mut text, &FRAME, input, now).is_ok()
         };
-        input.sent(process, TEST_WEBVIEW_ID, &press("v", command()), start);
+        input.sent(process, TEST_WEBVIEW_ID, &press("v", COMMAND), start);
         assert!(!write(&mut input, start));
         for key in ["c", "x"] {
             let mut input = PersonInput::default();
-            input.sent(process, TEST_WEBVIEW_ID, &press(key, command()), start);
+            input.sent(process, TEST_WEBVIEW_ID, &press(key, COMMAND), start);
             // A page can put several kinds of text there.
             assert!(write(&mut input, start) && write(&mut input, start));
             assert!(!write(&mut input, start + CLIPBOARD_TIME));
@@ -951,6 +960,8 @@ mod tests {
             InputEvent::Touch(kind).into()
         };
         assert!(chosen_by(named(NamedKey::Enter), start));
+        assert!(chosen_by(press("s", COMMAND), start));
+        assert!(!chosen_by(press("s", Modifiers::empty()), start));
         assert!(chosen_by(mouse(MouseButtonAction::Down), start));
         assert!(chosen_by(touch(TouchEventType::Up), start));
         assert!(!chosen_by(named(NamedKey::Escape), start));

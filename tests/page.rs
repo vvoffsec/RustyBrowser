@@ -923,8 +923,12 @@ const GOOD: &str = "fonts=true&script=true&time_zone=true&cookies=true&storage=t
      &ports=true&broadcast=true";
 
 /// On Linux, each browser has a screen of its own: a page that others cover slows down, and only one
-/// window gets the keys.
-struct Browser(Child, #[cfg(target_os = "linux")] Screen);
+/// window gets the keys. The last one is the folder that its files go to.
+struct Browser(
+    Child,
+    #[cfg(target_os = "linux")] Screen,
+    #[cfg(target_os = "linux")] PathBuf,
+);
 
 impl Browser {
     fn open(address: &str, temporary: &Path) -> Self {
@@ -932,6 +936,10 @@ impl Browser {
     }
 
     fn command(address: &str, temporary: &Path) -> Command {
+        // Files don't go to the folder of whoever runs this.
+        let downloads = temporary.join("downloads").display().to_string();
+        let folders = format!("XDG_DOWNLOAD_DIR=\"{downloads}\"");
+        std::fs::write(temporary.join("user-dirs.dirs"), folders).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_rustybrowser"));
         command
             .arg(address)
@@ -951,8 +959,13 @@ impl Browser {
     fn start(command: &mut Command) -> Self {
         let screen = Screen::new();
         command.env_remove("WAYLAND_DISPLAY");
+        // Nor does the desktop show its own windows, such as the one for printing.
+        command.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
         let browser = command.env("DISPLAY", &screen.name).spawn().unwrap();
-        Self(browser, screen)
+        let mut envs = command.get_envs();
+        let temporary = envs.find_map(|(name, value)| value.filter(|_| name == "TMPDIR"));
+        let downloads = Path::new(temporary.unwrap()).join("downloads");
+        Self(browser, screen, downloads)
     }
 
     /// Passes on what the browser prints, and sends the lines about crashes.
@@ -3427,6 +3440,8 @@ fn say_and_look<T>(
                 "401 Unauthorized"
             } else if path.is_some_and(|path| path.starts_with("/nothing")) {
                 "204 No Content"
+            } else if path.is_some_and(|path| path.starts_with("/missing")) {
+                "404 Not Found"
             } else {
                 "200 OK"
             };
@@ -6843,6 +6858,331 @@ fn a_page_opens_one_tab_for_each_click() {
     });
 }
 
+/// Without a click, the browser asks first, and a program needs a yes in any case.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn files_are_saved_after_a_click() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } a { display: block; height: 30vh }</style>
+            <a href="/one">1</a><a href="/program">2</a><a href="/two" target="_blank">3</a>
+            <script>SAY
+            onload = () => {
+                setTimeout(() => { location = "/unasked"; }, 500);
+                say("end");
+            };</script>"#,
+        ),
+        (
+            "/one",
+            "Content-Type: text/html\r\nContent-Disposition: attachment; filename=../one.html",
+            "one",
+        ),
+        ("/two", "Content-Type: application/zip", "two"),
+        (
+            "/program",
+            "Content-Type: application/octet-stream\r\n\
+             Content-Disposition: attachment; filename=code.exe",
+            "code",
+        ),
+        ("/unasked", "Content-Type: application/pdf", "unasked"),
+    ];
+    say_and_look("downloads", pages, |browser| {
+        let folder = browser.2.as_path();
+        let wait_for = |expected: &[&str]| wait_for_files(folder, expected);
+        let calm = || std::thread::sleep(Duration::from_secs(2));
+        calm();
+        wait_for(&[]);
+        type_keys(browser, &[9]);
+        calm();
+        click(browser, 300, 150);
+        wait_for(&["one.html"]);
+        assert_eq!(
+            std::fs::read_to_string(folder.join("one.html")).unwrap(),
+            "one"
+        );
+        click(browser, 300, 320);
+        wait_for(&["code.exe.part", "one.html"]);
+        calm();
+        type_keys(browser, &[9]);
+        wait_for(&["one.html"]);
+        click(browser, 300, 480);
+        wait_for(&["one.html", "two.zip"]);
+        // The tab for it is gone, so this is the first page again.
+        calm();
+        click(browser, 300, 150);
+        wait_for(&["one (1).html", "one.html", "two.zip"]);
+    });
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_files(folder: &Path, expected: &[&str]) {
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        let entries = std::fs::read_dir(folder).into_iter().flatten();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.collect();
+        names.sort();
+        if names == expected {
+            return;
+        }
+        assert!(Instant::now() < end, "{names:?} instead of {expected:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A page can also save what it has made itself. Files of other origins open like after any link.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn links_can_name_the_files_that_they_save() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } a, iframe { display: block; border: 0; height: 15vh }</style>
+            <a href="/text#there" download="named.txt">1</a>
+            <a id="made" href="data:text/csv,a">2</a>
+            <a href="/missing" download="missing.txt">3</a>
+            <iframe style="width: 100%" srcdoc="<style>a { display: block; height: 100vh }</style>
+                <a href='/text' download='frame.txt' onclick='setTimeout(() => {
+                    this.removeAttribute(`download`);
+                    this.href = `/file`;
+                })'>4</a>"></iframe>
+            <a href="NEAR/page" download="other.exe">5</a>
+            <iframe sandbox src="/file"></iframe>
+            <script>SAY
+            document.title = "ready";
+            made.onclick = event => {
+                if (made.download) return;
+                event.preventDefault();
+                const link = document.createElement("a");
+                link.href = URL.createObjectURL(new Blob(["blob"], { type: "text/plain" }));
+                link.download = "blob";
+                link.click();
+                URL.revokeObjectURL(link.href);
+                made.download = "data.csv";
+            };
+            onload = () => say("end");</script>"#,
+        ),
+        ("/text", "Content-Type: text/plain", "text"),
+        ("/file", "Content-Type: application/x-made-up", "file"),
+        (
+            "/page",
+            "Content-Type: text/html",
+            "<script>document.title = 'opened'</script>",
+        ),
+    ];
+    say_and_look("named", pages, |browser| {
+        let folder = browser.2.as_path();
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        let mut expected = vec![];
+        for (y, name) in [
+            (120, "named.txt"),
+            (200, "blob.txt"),
+            (200, "data.csv"),
+            (360, "frame.txt"),
+        ] {
+            click(browser, 300, y);
+            expected.push(name);
+            expected.sort_unstable();
+            wait_for_files(folder, &expected);
+            // The page is still there, also in the frame.
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let read = |name| std::fs::read_to_string(folder.join(name)).unwrap();
+        assert_eq!([read("blob.txt"), read("data.csv")], ["blob", "a"]);
+        for name in ["file", "file (1)"] {
+            click(browser, 300, 360);
+            expected.push(name);
+            expected.sort_unstable();
+            wait_for_files(folder, &expected);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        click(browser, 300, 440);
+        let seen = titles.wait_for(|seen| seen.contains("opened"));
+        assert!(seen.last().is_some_and(|seen| seen.contains("opened")));
+        wait_for_files(folder, &expected);
+    });
+}
+
+#[cfg(target_os = "linux")]
+const KEY_S: u8 = 39;
+
+#[cfg(target_os = "linux")]
+fn press_with_control(browser: &Browser, key: u8) {
+    let (display, root) = browser.1.connect();
+    for (event, key) in [
+        (KEY_PRESS_EVENT, 37),
+        (KEY_PRESS_EVENT, key),
+        (KEY_RELEASE_EVENT, key),
+        (KEY_RELEASE_EVENT, 37),
+    ] {
+        let input = display.xtest_fake_input(event, key, 0, root, 0, 0, 0);
+        input.unwrap().check().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The browser's own page shows it, which has nothing to do with the site. The keys save it without
+/// a question.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn pdfs_open_in_a_page_of_their_own() {
+    const PDF: &str = "%PDF-1.4
+        1 0 obj <</Type /Catalog /Pages 2 0 R>> endobj
+        2 0 obj <</Type /Pages /Kids [3 0 R] /Count 1>> endobj
+        3 0 obj <</Type /Page /Parent 2 0 R /MediaBox [0 0 99 99]>> endobj
+        4 0 obj <</Title (It opens)>> endobj
+        trailer <</Root 1 0 R /Info 4 0 R>>";
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 }</style><iframe src="/a.pdf"></iframe>
+            <script>SAY
+            onload = () => {
+                say(`frame-${!document.querySelector('iframe').contentDocument}`);
+                say(`file-${document.servoGetPdfFile("")}-${document.servoGetPdfFile("pdf.min.mjs")}`);
+                say("end");
+            };
+            onclick = () => { location = "/a.pdf"; };</script>"#,
+        ),
+        ("/a.pdf", "Content-Type: application/pdf", PDF),
+    ];
+    let (said, ()) = say_and_look("pdf", pages, |browser| {
+        let folder = browser.2.as_path();
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 600, 500);
+        titles.wait_for(|title| title.contains("It opens"));
+        type_keys(browser, &[]);
+        press_with_control(browser, KEY_S);
+        wait_for_files(folder, &["a.pdf"]);
+        assert_eq!(std::fs::read_to_string(folder.join("a.pdf")).unwrap(), PDF);
+    });
+    assert_eq!(said, ["frame-true", "file-null-null"]);
+}
+
+/// Without a window for printing, the sheets become a PDF. Escape ends a job that takes long.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn pages_are_printed_with_their_styles_for_paper() {
+    const KEY_P: u8 = 33;
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>
+            body { margin: 0; background: red }
+            div { height: 100vh }
+            @media print { body { background: blue } div { height: 150vh } }
+        </style><div></div><script>SAY
+        document.title = "sheets";
+        onload = () => say("end");
+        let seen = "";
+        onbeforeprint = () => { seen += "before "; };
+        onafterprint = () => { seen += `after-${matchMedia("print").matches} `; };
+        let clicks = 0;
+        onclick = () => {
+            clicks += 1;
+            if (clicks == 1) return print();
+            // Far more sheets than can be drawn before the key is pressed.
+            document.querySelector("div").style.height = "20000vh";
+            document.title = "long";
+        };
+        onkeydown = event => { if (event.key == "e") document.title = `seen: ${seen}`; };</script>"#,
+    )];
+    let (_, seen) = say_and_look("print", pages, |browser| {
+        let folder = browser.2.as_path();
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 200);
+        wait_for_files(folder, &["sheets.pdf"]);
+        let pdf = std::fs::read(folder.join("sheets.pdf")).unwrap();
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("/Count 2 "), "{}", &text[..300]);
+        let picture = pdf.windows(12).position(|it| it == b"/FlateDecode");
+        let start = pdf[picture.unwrap()..]
+            .windows(7)
+            .position(|it| it == b"stream\n");
+        let packed = &pdf[picture.unwrap() + start.unwrap() + 7..];
+        let mut dot = [0; 3];
+        flate2::read::ZlibDecoder::new(packed)
+            .read_exact(&mut dot)
+            .unwrap();
+        assert_eq!(dot, [0, 0, 255]);
+
+        click(browser, 300, 200);
+        titles.wait_for(|title| title.contains("long"));
+        type_keys(browser, &[]);
+        press_with_control(browser, KEY_P);
+        std::thread::sleep(Duration::from_secs(1));
+        // Escape, and E once the page gets keys again.
+        type_keys(browser, &[9]);
+        std::thread::sleep(Duration::from_secs(2));
+        type_keys(browser, &[26]);
+        let seen = titles.wait_for(|title| title.contains("seen: "));
+        wait_for_files(folder, &["sheets.pdf"]);
+        seen
+    });
+    let last = seen.last().unwrap();
+    assert!(
+        last.contains("seen: before after-false before after-false"),
+        "{seen:?}"
+    );
+}
+
+/// Editors save in their own way with the same keys.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_person_can_save_pages_and_pictures() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } img { display: block; width: 100vw; height: 50vh }</style>
+            <img src="/picture.svg">
+            <script>SAY
+            document.title = "ready";
+            let presses = 0;
+            onkeydown = event => {
+                if (event.key != "s") return;
+                presses += 1;
+                if (presses == 1) event.preventDefault();
+            };
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/picture.svg",
+            "Content-Type: image/svg+xml",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"></svg>"#,
+        ),
+    ];
+    say_and_look("save", pages, |browser| {
+        let folder = browser.2.as_path();
+        Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        click_with(browser, 3, 300, 200);
+        std::thread::sleep(Duration::from_secs(1));
+        // The second line of the menu.
+        click(browser, 340, 250);
+        wait_for_files(folder, &["picture.svg"]);
+        // It needs the focus.
+        type_keys(browser, &[]);
+        for expected in [&["picture.svg"][..], &["download.html", "picture.svg"]] {
+            press_with_control(browser, KEY_S);
+            std::thread::sleep(Duration::from_secs(1));
+            wait_for_files(folder, expected);
+        }
+    });
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
@@ -7767,13 +8107,14 @@ fn each_choice_of_the_person_is_good_for_one_page() {
             "/on" => format!("302 Found\r\nLocation: http://localhost:{port}/"),
             "/" | "/other" => "200 OK".into(),
             // The page stays open.
-            _ => "200 OK\r\nContent-Disposition: attachment".into(),
+            _ => "204 No Content".into(),
         };
+        let page = if next.starts_with("204") { "" } else { PAGE };
         let _ = write!(
             connection,
             "HTTP/1.1 {next}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n\
-             Content-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
-            PAGE.len()
+             Content-Length: {}\r\nConnection: close\r\n\r\n{page}",
+            page.len()
         );
     });
     let asked_for = |path: &str, time| {

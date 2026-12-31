@@ -3,7 +3,7 @@
 use egui::epaint::Shape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
-use super::view::{self, Answer, Color, Field, Line, List, Question, Spot, What};
+use super::view::{self, Answer, Color, Deed, Field, Files, Line, List, Question, Row, Spot, What};
 
 const ROOM: Rect = Rect::from_min_max(pos2(0.0, 90.0), pos2(1000.0, 700.0));
 
@@ -292,5 +292,56 @@ fn a_note_stays_inside_the_page() {
             output.drop_without_applying_deltas();
             assert!(ROOM.contains_rect(place), "{spot:?} {place:?}");
         }
+    }
+}
+
+#[test]
+fn saved_files_can_be_opened_but_programs_only_shown() {
+    let row = |number, name: &str| Row {
+        number,
+        name: name.into(),
+        about: "4 bytes".into(),
+        part: Some(0.5),
+        is_arriving: number == 3,
+        is_saved: number != 3,
+        is_program: number == 2,
+    };
+    let name = format!("{}.pdf", "long ".repeat(50));
+    let rows = vec![row(3, &name), row(2, "a.exe")];
+    let corner = pos2(990.0, 94.0);
+    let beside = Rect::from_min_max(corner, corner);
+    let mut stage = Stage::new(What::Files(Files { rows, beside }));
+    assert!(ROOM.contains_rect(stage.place));
+    let texts = stage.pass(vec![]).1;
+    let has = |wanted: &str| texts.iter().any(|(text, _)| text == wanted);
+    assert!(!has("Open") && has("Remove from list"));
+    let name = texts.iter().find(|(text, _)| text.contains('…')).unwrap();
+    assert!(name.0.ends_with(" long .pdf") && stage.place.contains_rect(name.1));
+    let answer = |number, deed| Some(Answer::File(number, deed));
+    assert_eq!(stage.click("Stop"), answer(3, Deed::Stop));
+    assert_eq!(stage.click("Show in folder"), answer(2, Deed::Show));
+    let What::Files(files) = &mut stage.what else {
+        unreachable!()
+    };
+    files.rows = vec![row(1, "a.pdf")];
+    assert_eq!(stage.click("Open"), answer(1, Deed::Open));
+    stage.ready = 0.5;
+    assert_eq!(stage.click("Open"), None);
+    stage.ready = 1.0;
+    assert_eq!(stage.key(Key::Escape), Some(Answer::No));
+}
+
+#[test]
+fn the_enter_key_alone_is_no_risky_yes() {
+    for (is_risky, answer) in [(false, Some(Answer::Yes)), (true, None)] {
+        let mut stage = Stage::new(What::Question(Question {
+            title: "Really?".into(),
+            yes: "Keep",
+            no: Some("Delete"),
+            is_risky,
+            ..Question::default()
+        }));
+        assert_eq!(stage.key(Key::Enter), answer);
+        assert_eq!(stage.click("Keep"), Some(Answer::Yes));
     }
 }

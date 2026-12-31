@@ -1,5 +1,6 @@
 //! What pages and servers want from the person, and how the answer gets back to them.
 
+use constellation::downloads::NewFile;
 use constellation::logins::Field as LoginField;
 use constellation::questions::Asker;
 use egui::{Color32, Pos2, Rect, pos2};
@@ -12,8 +13,10 @@ use servo::{
 use url::Url;
 
 use crate::bar::Order;
+use crate::downloads::{self, Download, Keep};
 use crate::logins;
-use crate::over::{Answer, Color, Field, Line, List, Question, What};
+use crate::over::{Answer, Color, Field, Files, Line, List, Question, Row, What};
+use crate::printing;
 use crate::shown_text::{self, Address};
 
 /// A page can put any number of letters into a question, and they'd take long to lay out.
@@ -24,7 +27,8 @@ const LONGEST_CHOICE: usize = 200;
 pub struct Ask {
     /// No other one ever has the same.
     pub number: u64,
-    pub page: WebView,
+    /// The page that has to be in front. Without one, it's a question about the browser itself.
+    pub page: Option<WebView>,
     /// What the page calls it. A server's question has none.
     pub id: Option<EmbedderControlId>,
     /// The page or frame that asks. For a server, the page that the tab shows meanwhile.
@@ -42,6 +46,12 @@ enum From {
     Folder(FilePicker),
     /// The field to fill in, and the logins in the order of their keys.
     Logins(LoginField, Vec<ItemId>),
+    /// Nothing of it is saved yet.
+    File(NewFile),
+    Program(Keep),
+    Files,
+    Print,
+    Close,
 }
 
 /// What is left for the browser to do after an answer.
@@ -50,8 +60,13 @@ pub enum Then {
     /// The page may ask once more.
     MayAskAgain,
     OpenTab(Url),
+    /// Get the file at this address.
+    Fetch(Url),
     Do(Order),
     FillLogin(LoginField, ItemId),
+    Save(NewFile),
+    Print,
+    Close,
 }
 
 impl Ask {
@@ -83,7 +98,7 @@ impl Ask {
         let what = What::List(List::new(lines, list.selected_options(), several, beside));
         Self {
             number,
-            page,
+            page: Some(page),
             id: Some(list.id()),
             asker: None,
             what,
@@ -97,7 +112,7 @@ impl Ask {
         let beside = Rect::from_min_max(pointer, pointer);
         Self {
             number,
-            page,
+            page: Some(page),
             id: Some(menu.id()),
             asker: None,
             what: What::List(List::new(lines, Vec::new(), false, beside)),
@@ -116,7 +131,7 @@ impl Ask {
         });
         Self {
             number,
-            page,
+            page: Some(page),
             id: Some(picker.id()),
             asker: None,
             what: What::Color(Color::new(color, place(picker.position()))),
@@ -156,7 +171,7 @@ impl Ask {
         };
         Self {
             number,
-            page,
+            page: Some(page),
             id: Some(id),
             asker: None,
             what: What::Question(question),
@@ -190,11 +205,11 @@ impl Ask {
             ],
             yes: "Sign in",
             no: Some("Cancel"),
-            is_last: None,
+            ..Question::default()
         };
         Self {
             number,
-            page,
+            page: Some(page),
             id: None,
             asker,
             what: What::Question(question),
@@ -215,12 +230,126 @@ impl Ask {
         };
         Self {
             number,
-            page,
+            page: Some(page),
             id: Some(picker.id()),
             asker: None,
             what: What::Question(question),
             from: From::Folder(picker),
         }
+    }
+
+    /// A page wants to save a file, and nobody has clicked on anything for that.
+    pub fn file(number: u64, page: WebView, file: NewFile) -> Self {
+        let name = downloads::name_of(&file);
+        let site = downloads::site_of(file.url.as_url());
+        let is_secure = file.url.scheme() != "http";
+        let is_risky = downloads::is_program(&name);
+        let question = Question {
+            title: format!("Save “{name}”?"),
+            text: format!("{site} wants to put this file into your Downloads folder."),
+            warning: is_risky.then(|| program_warning(&site, is_secure)),
+            is_risky,
+            yes: "Save",
+            no: Some("Cancel"),
+            ..Question::default()
+        };
+        Self {
+            number,
+            page: Some(page),
+            id: None,
+            asker: None,
+            what: What::Question(question),
+            from: From::File(file),
+        }
+    }
+
+    /// The person has chosen a file that can do harm. It already arrives, but under another name.
+    pub fn program(
+        number: u64,
+        page: Option<WebView>,
+        file: &Download,
+        is_secure: bool,
+        keep: Keep,
+    ) -> Self {
+        let question = Question {
+            title: format!("Keep “{}”?", file.name),
+            text: program_warning(&file.site, is_secure),
+            yes: "Keep",
+            no: Some("Delete"),
+            is_risky: true,
+            ..Question::default()
+        };
+        Self {
+            number,
+            page,
+            id: None,
+            asker: None,
+            what: What::Question(question),
+            from: From::Program(keep),
+        }
+    }
+
+    /// A page wants to be printed, and nobody has clicked on anything for that.
+    pub fn print(number: u64, page: WebView, site: &str) -> Self {
+        let question = Question {
+            title: "Print this page?".into(),
+            text: format!("{site} wants to print it."),
+            yes: "Print",
+            no: Some("Cancel"),
+            ..Question::default()
+        };
+        Self {
+            number,
+            page: Some(page),
+            id: None,
+            asker: None,
+            what: What::Question(question),
+            from: From::Print,
+        }
+    }
+
+    /// The list of saved files, below its button.
+    pub fn files(number: u64, page: Option<WebView>, rows: Vec<Row>, beside: Rect) -> Self {
+        Self {
+            number,
+            page,
+            id: None,
+            asker: None,
+            what: What::Files(Files { rows, beside }),
+            from: From::Files,
+        }
+    }
+
+    /// The person closes the browser while files arrive.
+    pub fn close(number: u64) -> Self {
+        let question = Question {
+            title: "Close RustyBrowser?".into(),
+            text: "Some files haven't arrived yet, and closing ends their download.".into(),
+            yes: "Close",
+            no: Some("Go back"),
+            ..Question::default()
+        };
+        Self {
+            number,
+            page: None,
+            id: None,
+            asker: None,
+            what: What::Question(question),
+            from: From::Close,
+        }
+    }
+
+    pub fn is_about_file(&self) -> bool {
+        matches!(self.from, From::File(_) | From::Program(_))
+    }
+
+    pub fn is_about_closing(&self) -> bool {
+        matches!(self.from, From::Close)
+    }
+
+    /// Whether it can be seen while this page is in front.
+    pub fn fits(&self, front: Option<&WebView>) -> bool {
+        self.page.is_none() || self.page.as_ref() == front
     }
 
     pub fn by(self, asker: Asker) -> Self {
@@ -244,7 +373,7 @@ impl Ask {
         let ids = offers.iter().map(|offer| offer.id).collect();
         Self {
             number,
-            page,
+            page: Some(page),
             id: None,
             asker: None,
             what: What::List(List::new(lines, Vec::new(), false, button)),
@@ -285,7 +414,9 @@ impl Ask {
                     Then::Nothing
                 } else {
                     // The page can ask again right after its answer.
-                    constellation::questions::answered(self.page.id());
+                    if let Some(page) = &self.page {
+                        constellation::questions::answered(page.id());
+                    }
                     Then::MayAskAgain
                 };
                 match dialog {
@@ -314,8 +445,17 @@ impl Ask {
                     None => Then::Do(Order::ShowVault),
                 };
             }
+            (From::File(file), _, Answer::Yes) => return Then::Save(file),
+            (From::Program(keep), _, Answer::Yes) => keep.yes(),
+            (From::Print, _, Answer::Yes) => return Then::Print,
+            (From::Print, ..) => {
+                if let Some(page) = &self.page {
+                    page.evaluate_javascript(printing::DONE, |_| {});
+                }
+            }
+            (From::Close, _, Answer::Yes) => return Then::Close,
             // Dropping these is a no.
-            (From::SignIn(_) | From::Dialog(_) | From::Folder(_) | From::Logins(..), ..) => {}
+            _ => {}
         }
         Then::Nothing
     }
@@ -332,55 +472,82 @@ impl Field {
 }
 
 /// All that can be in the menu, in the browser's own words. The key of a line is its place here.
-const MENU: [(ContextMenuAction, &str); 11] = [
+const MENU: [(Action, &str); 15] = [
     (
-        ContextMenuAction::OpenLinkInNewWebView,
+        Action::Page(ContextMenuAction::OpenLinkInNewWebView),
         "Open link in new tab",
     ),
-    (ContextMenuAction::CopyLink, "Copy link address"),
+    (Action::SaveLink, "Save link"),
     (
-        ContextMenuAction::OpenImageInNewView,
+        Action::Page(ContextMenuAction::CopyLink),
+        "Copy link address",
+    ),
+    (
+        Action::Page(ContextMenuAction::OpenImageInNewView),
         "Open image in new tab",
     ),
-    (ContextMenuAction::CopyImageLink, "Copy image address"),
-    (ContextMenuAction::Cut, "Cut"),
-    (ContextMenuAction::Copy, "Copy"),
-    (ContextMenuAction::Paste, "Paste"),
-    (ContextMenuAction::SelectAll, "Select all"),
-    (ContextMenuAction::GoBack, "Back"),
-    (ContextMenuAction::GoForward, "Forward"),
-    (ContextMenuAction::Reload, "Reload"),
+    (Action::SaveImage, "Save image"),
+    (
+        Action::Page(ContextMenuAction::CopyImageLink),
+        "Copy image address",
+    ),
+    (Action::Page(ContextMenuAction::Cut), "Cut"),
+    (Action::Page(ContextMenuAction::Copy), "Copy"),
+    (Action::Page(ContextMenuAction::Paste), "Paste"),
+    (Action::Page(ContextMenuAction::SelectAll), "Select all"),
+    (Action::Page(ContextMenuAction::GoBack), "Back"),
+    (Action::Page(ContextMenuAction::GoForward), "Forward"),
+    (Action::Page(ContextMenuAction::Reload), "Reload"),
+    (Action::SavePage, "Save page"),
+    (Action::Print, "Print"),
 ];
 
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    /// Servo has these too.
+    Page(ContextMenuAction),
+    SaveLink,
+    SaveImage,
+    SavePage,
+    Print,
+}
+
 fn menu_lines(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) -> Vec<Line> {
-    let offers = |wanted: ContextMenuAction| {
-        menu.items().iter().any(|item| {
+    let info = menu.element_info();
+    let is_there = |url: &Option<Url>| url.as_ref().is_some_and(downloads::can_fetch);
+    let offers = |wanted: Action| {
+        match wanted {
+        Action::Page(wanted) => menu.items().iter().any(|item| {
             matches!(item, ContextMenuItem::Item { action, enabled: true, .. } if *action == wanted)
-        })
+        }),
+        Action::SaveLink => is_there(&info.link_url),
+        Action::SaveImage => is_there(&info.image_url),
+        Action::SavePage | Action::Print => true,
+    }
     };
     lines_for(offers, can_go_back, can_go_forward)
 }
 
 fn lines_for(
-    offers: impl Fn(ContextMenuAction) -> bool,
+    offers: impl Fn(Action) -> bool,
     can_go_back: bool,
     can_go_forward: bool,
 ) -> Vec<Line> {
     let mut lines = Vec::new();
-    let groups = [0..2, 2..4, 4..8, 8..11];
-    let is_editable = offers(ContextMenuAction::Paste);
+    let groups = [0..3, 3..6, 6..10, 10..15];
+    let is_editable = offers(Action::Page(ContextMenuAction::Paste));
     for (number, group) in groups.into_iter().enumerate() {
         // Whoever points at something wants to do something with it.
-        if number == 3 && !lines.is_empty() && !matches!(lines[..], [Line::Choice { key: 7, .. }]) {
+        if number == 3 && !lines.is_empty() && !matches!(lines[..], [Line::Choice { key: 9, .. }]) {
             break;
         }
         let first = lines.len();
         for key in group {
             let (action, text) = MENU[key];
             let is_enabled = match action {
-                ContextMenuAction::GoBack => can_go_back,
-                ContextMenuAction::GoForward => can_go_forward,
-                ContextMenuAction::Reload => true,
+                Action::Page(ContextMenuAction::GoBack) => can_go_back,
+                Action::Page(ContextMenuAction::GoForward) => can_go_forward,
+                Action::Page(ContextMenuAction::Reload) => true,
                 _ => offers(action),
             };
             if is_enabled || number == 3 || (number == 2 && is_editable) {
@@ -399,23 +566,39 @@ fn lines_for(
     lines
 }
 
-fn pick(menu: ContextMenu, action: ContextMenuAction) -> Then {
+fn pick(menu: ContextMenu, action: Action) -> Then {
     let info = menu.element_info();
-    let open = |url: &Option<Url>| url.clone().map_or(Then::Nothing, Then::OpenTab);
+    let go = |url: &Option<Url>, then: fn(Url) -> Then| url.clone().map_or(Then::Nothing, then);
     let then = match action {
-        ContextMenuAction::OpenLinkInNewWebView => open(&info.link_url),
-        ContextMenuAction::OpenImageInNewView => open(&info.image_url),
-        ContextMenuAction::GoBack => Then::Do(Order::Back),
-        ContextMenuAction::GoForward => Then::Do(Order::Forward),
-        ContextMenuAction::Reload => Then::Do(Order::Reload),
+        Action::Page(ContextMenuAction::OpenLinkInNewWebView) => go(&info.link_url, Then::OpenTab),
+        Action::Page(ContextMenuAction::OpenImageInNewView) => go(&info.image_url, Then::OpenTab),
+        Action::Page(ContextMenuAction::GoBack) => Then::Do(Order::Back),
+        Action::Page(ContextMenuAction::GoForward) => Then::Do(Order::Forward),
+        Action::Page(ContextMenuAction::Reload) => Then::Do(Order::Reload),
+        Action::SaveLink => go(&info.link_url, Then::Fetch),
+        Action::SaveImage => go(&info.image_url, Then::Fetch),
+        Action::SavePage => Then::Do(Order::Save),
+        Action::Print => Then::Print,
         // The page does the others itself.
-        _ => {
+        Action::Page(action) => {
             menu.select(action);
             return Then::Nothing;
         }
     };
     menu.dismiss();
     then
+}
+
+fn program_warning(site: &str, is_secure: bool) -> String {
+    let way = if is_secure {
+        ""
+    } else {
+        " It didn't come encrypted, so others on the way could have changed it."
+    };
+    format!(
+        "Files of this kind can do anything on your computer once they are opened. Only keep it if \
+         you trust {site}.{way}"
+    )
 }
 
 /// The text of a question from a page. It keeps its lines.
@@ -447,7 +630,14 @@ mod tests {
     use super::*;
 
     fn texts(offered: &[ContextMenuAction], can_go_back: bool) -> Vec<String> {
-        let lines = lines_for(|action| offered.contains(&action), can_go_back, false);
+        use ContextMenuAction::*;
+        let offers = |action| match action {
+            Action::Page(action) => offered.contains(&action),
+            Action::SaveLink => offered.contains(&CopyLink),
+            Action::SaveImage => offered.contains(&CopyImageLink),
+            Action::SavePage | Action::Print => true,
+        };
+        let lines = lines_for(offers, can_go_back, false);
         let text = |line: &Line| match line {
             Line::Choice {
                 text, is_enabled, ..
@@ -461,15 +651,27 @@ mod tests {
     #[test]
     fn the_menu_fits_what_is_under_the_mouse() {
         use ContextMenuAction::*;
-        assert_eq!(texts(&[], true), ["Back", "no Forward", "Reload"]);
+        assert_eq!(
+            texts(&[], true),
+            ["Back", "no Forward", "Reload", "Save page", "Print"]
+        );
         assert_eq!(
             texts(&[SelectAll], false),
-            ["Select all", "-", "no Back", "no Forward", "Reload"]
+            [
+                "Select all",
+                "-",
+                "no Back",
+                "no Forward",
+                "Reload",
+                "Save page",
+                "Print"
+            ]
         );
         assert_eq!(
             texts(&[OpenLinkInNewWebView, CopyLink, Copy, SelectAll], true),
             [
                 "Open link in new tab",
+                "Save link",
                 "Copy link address",
                 "-",
                 "Copy",

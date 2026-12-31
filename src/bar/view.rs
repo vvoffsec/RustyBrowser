@@ -44,6 +44,9 @@ pub enum Order {
     Forward,
     Reload,
     Stop,
+    /// Saves the page as a file.
+    Save,
+    Print,
     ShowVault,
     /// Close the browser, and start its newest version.
     Update,
@@ -51,6 +54,7 @@ pub enum Order {
     SwitchBlocking,
     FindLogins,
     SaveLogin,
+    ShowFiles,
 }
 
 /// What there is to show.
@@ -75,6 +79,10 @@ pub struct Shown {
     pub can_fill: bool,
     /// The person has sent a login that they can save.
     pub can_save: bool,
+    /// Whether the person has saved files.
+    pub has_files: bool,
+    /// How much of those that arrive now is there, from 0 to 1.
+    pub arriving: Option<f32>,
 }
 
 pub struct Tab {
@@ -339,6 +347,10 @@ impl View {
         if vault.clicked() {
             orders.push(Order::ShowVault);
         }
+        let id = Id::unique("room for downloads");
+        let come = f32::from(u8::from(shown.has_files));
+        let come = motion::follow(ui, id, come, motion::CHANGE);
+        place.x -= (BUTTON + 2.0) * come;
         let mut right = place.x - BUTTON / 2.0 - 6.0;
         if shown.has_update {
             let update = update_button(ui, pos2(right, place.y), right - left > ROOM_FOR_TEXT);
@@ -353,6 +365,9 @@ impl View {
             pos2(left, all.top() + 5.0),
             pos2((end.x - 4.0).max(left), all.bottom() - 6.0),
         );
+        if shown.has_files && come == 1.0 && show_files_button(ui, place, shown.arriving) {
+            orders.push(Order::ShowFiles);
+        }
         if self.typed.is_none() {
             self.show_address(ui, field, shown);
         }
@@ -873,6 +888,30 @@ impl WordButton {
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, self.name));
         response
     }
+}
+
+/// The button for the list of downloads. A line in it shows how far they are. Returns whether it was
+/// clicked.
+fn show_files_button(ui: &Ui, place: Pos2, arriving: Option<f32>) -> bool {
+    let button = sign_button(ui, place, "Downloads", true, |painter, at, ink| {
+        let lines: [&[_]; 2] = [
+            &[(0.0, -6.5), (0.0, 2.0)],
+            &[(-3.8, -1.8), (0.0, 2.0), (3.8, -1.8)],
+        ];
+        draw_lines(painter, at, ink, &lines);
+    });
+    let line = Rect::from_center_size(place + vec2(0.0, 6.5), vec2(14.0, 2.5));
+    let look = Look::of(ui);
+    if let Some(part) = arriving {
+        let id = Id::unique("arriving files");
+        let part = motion::follow(ui, id, part, motion::CHANGE);
+        ui.painter().rect_filled(line, 1, look.iron);
+        let done = line.with_max_x(line.left() + line.width() * part);
+        ui.painter().rect_filled(done, 1, look.accent);
+    } else {
+        ui.painter().rect_filled(line, 1, look.muted);
+    }
+    button.clicked()
 }
 
 /// Draws a small picture around a place.

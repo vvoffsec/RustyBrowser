@@ -209,6 +209,7 @@ use crate::fetch::fetch;
 use crate::fetch::network_listener::{ResourceTimingListener, submit_timing};
 use crate::messaging::{MainThreadScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::navigation::inherits_policy;
+use crate::printing::{is_printing as is_printing_page, set_printing};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::UserMicrotask;
 use crate::runtime::script_runtime::Runtime;
@@ -532,6 +533,10 @@ pub(crate) struct Window {
 
     /// <https://html.spec.whatwg.org/multipage/#close-watcher-manager>
     close_watcher_manager: CloseWatcherManager,
+    /// The page has called `print()`, and the person hasn't decided yet.
+    is_waiting_for_print: Cell<bool>,
+    prints_when_loaded: Cell<bool>,
+    closes_after_print: Cell<bool>,
 }
 
 impl Window {
@@ -1612,6 +1617,23 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         Ok(())
     }
 
+    /// <https://html.spec.whatwg.org/multipage/#dom-print>
+    fn Print(&self) {
+        let document = self.Document();
+        if document.has_active_sandboxing_flag(SandboxingFlagSet::SANDBOXED_MODALS_FLAG) ||
+            self.is_waiting_for_print.get()
+        {
+            return;
+        }
+        // The window doesn't print frames by themselves, and never answers them.
+        self.is_waiting_for_print.set(self.is_top_level());
+        if document.completely_loaded() {
+            self.send_to_constellation(ScriptToConstellationMessage::Print);
+        } else {
+            self.prints_when_loaded.set(true);
+        }
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#dom-opener>
     fn SetOpener(&self, cx: &mut JSContext, value: HandleValue) -> ErrorResult {
         // Step 1.
@@ -1656,6 +1678,11 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
         };
         // Step 3. If thisTraversable's is closing is true, then return.
         if window_proxy.is_closing() {
+            return;
+        }
+        // Pages expect `print()` to return only once that is done.
+        if self.is_waiting_for_print.get() {
+            self.closes_after_print.set(true);
             return;
         }
         // Note: check the length of the "session history", as opposed to the joint session history?
@@ -3761,16 +3788,53 @@ impl Window {
         self.webview_state.theme.get()
     }
 
+    pub(crate) fn print_when_loaded(&self) {
+        if self.prints_when_loaded.take() {
+            self.send_to_constellation(ScriptToConstellationMessage::Print);
+        }
+    }
+
+    /// Shows the page like on paper, or as usual again.
+    /// <https://html.spec.whatwg.org/multipage/#printing-steps>
+    pub(crate) fn set_printing(&self, cx: &mut JSContext, is_printing: bool) {
+        if is_printing {
+            self.upcast::<EventTarget>()
+                .fire_event(cx, Atom::from("beforeprint"));
+        }
+        let page = self.pipeline_id();
+        let was_printing = is_printing_page(page);
+        set_printing(page, is_printing);
+        self.refresh_theme();
+        self.set_viewport_details(self.viewport_details());
+        self.pending_media_query_evaluation.set(true);
+        if is_printing {
+            return;
+        }
+        if was_printing {
+            self.upcast::<EventTarget>()
+                .fire_event(cx, Atom::from("afterprint"));
+        }
+        self.is_waiting_for_print.set(false);
+        if self.closes_after_print.take() {
+            self.Close(cx);
+        }
+    }
+
     pub(crate) fn refresh_theme(&self) {
         // The theme is chosen in this order of precedence:
         //  1. The devtools theme override
         //  2. The Document theme
         //  3. The theme set on the WebView
         let document = self.Document();
-        let new_theme = document
-            .theme_override()
-            .or(document.theme())
-            .unwrap_or(self.webview_theme());
+        // Paper is always light.
+        let new_theme = if is_printing_page(self.pipeline_id()) {
+            Theme::Light
+        } else {
+            document
+                .theme_override()
+                .or(document.theme())
+                .unwrap_or(self.webview_theme())
+        };
         if !self.layout_mut().set_theme(new_theme) {
             return;
         }
@@ -4433,6 +4497,9 @@ impl Window {
             visual_viewport: Default::default(),
             weak_script_thread,
             has_changed_visual_viewport_dimension: Default::default(),
+            is_waiting_for_print: Cell::new(false),
+            prints_when_loaded: Cell::new(false),
+            closes_after_print: Cell::new(false),
             pending_media_query_evaluation: Default::default(),
             last_activation_timestamp: Cell::new(UserActivationTimestamp::PositiveInfinity),
             devtools_wants_updates: Default::default(),

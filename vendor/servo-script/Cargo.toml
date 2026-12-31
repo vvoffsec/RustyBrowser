@@ -281,6 +281,9 @@ package = "servo-paint-api"
 version = "0.12"
 features = ["serde"]
 
+[dependencies.pdfjs]
+path = "../pdfjs"
+
 [dependencies.percent-encoding]
 version = "2.3"
 

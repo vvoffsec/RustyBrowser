@@ -9,6 +9,9 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Tabs, and pages with mouse, scrolling and keyboard input
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
 - Drop-down lists, messages from pages, colour choosers, file uploads and server sign-ins
+- Downloads, with a list of them behind a button next to the address bar
+- PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
+- Printing pages and PDFs, in the system's own window for it
 - A menu on the right mouse button, links that open in new tabs, full screen, and zoom for each tab
 - Ads and trackers are blocked on every site, with the lists of [EasyList](https://easylist.to/). Click the shield in the address bar to see how many, or to turn it off for a site if something is missing there.
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
@@ -23,14 +26,16 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+L or F6 | Type an address |
 | Ctrl+R or F5 | Reload |
 | Ctrl+Shift+R or Ctrl+F5 | Reload everything, without what's kept from before |
-| Escape | Stop loading, close a list or leave a page's full screen |
+| Escape | Stop loading, close a list, leave a page's full screen or stop printing |
 | Ctrl+Plus, Ctrl+Minus, Ctrl+0, or Ctrl and the mouse wheel | Zoom |
+| Ctrl+S | Save the page or the PDF |
+| Ctrl+P | Print the page or the PDF |
 | F11 | Full screen |
 | Ctrl+click or middle click on a link | Open it in a new tab |
 | Alt+Left, Alt+Right | Back and forward |
 | Ctrl+Shift+L | Show the vault's window |
 
-There are no downloads or settings yet.
+There are no settings yet.
 
 ## Security defaults
 
@@ -40,6 +45,8 @@ There are no downloads or settings yet.
 - Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
 - A page can only open a tab, a list or the window for files after you click or press a key in it, and one thing each time.
+- Files only go to your Downloads folder. A page can save one after you click in it, and has to ask for more. Programs and other files that can do harm always need a yes, and Windows and macOS are told that they're from the web.
+- PDFs open in a page of the browser's own, which can't reach the website that they are from.
 - A page can't upload a folder before you have said yes to the folder's name.
 - Messages, sign-ins and full screen always show which site they are from, and a page that keeps showing messages can be told to stop.
 - Connections use post-quantum encryption (ML-KEM together with an older method) with every website that supports it, so that nobody can record them now and read them with a quantum computer later. Websites still prove who they are with older signatures.

@@ -25,7 +25,7 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 
 use crate::connections::{Answered, from_answer};
 use crate::page_loads::{follow, form_may_go_to};
-use crate::private_answers::cannot_be_shown;
+use crate::private_answers::{cannot_be_shown, is_file, is_pdf};
 use crate::site::{Site, is_blank_or_srcdoc};
 
 /// The constellation adds the loads, and the checkpoint of the process uses them up.
@@ -57,6 +57,17 @@ enum Step {
     /// The network was asked for it.
     Asked,
     Redirected(ResponseInit),
+}
+
+/// A page load that turned out to be a file.
+pub(crate) struct ArrivedFile {
+    /// Whether the person has just chosen it.
+    pub(crate) was_chosen: bool,
+    /// Whether the sandbox of the page that asked for it lets it save files.
+    pub(crate) is_allowed: bool,
+    /// What the page calls it, if the page wants to have it saved. That can be empty.
+    pub(crate) name: Option<String>,
+    pub(crate) url: ServoUrl,
 }
 
 /// What happens to a load that a server sent somewhere else.
@@ -122,20 +133,22 @@ impl GivenLoads {
         Ok(())
     }
 
-    /// Remembers where the network says that the page is.
-    pub(crate) fn answered(&self, page: PipelineId, message: &FetchResponseMsg) {
+    /// Remembers where the network says that the page is. Returns the file if it is one instead of a
+    /// page, see `downloads.rs`.
+    pub(crate) fn answered(
+        &self,
+        page: PipelineId,
+        message: &FetchResponseMsg,
+    ) -> Option<ArrivedFile> {
         let FetchResponseMsg::ProcessResponse(_, answer) = message else {
-            return;
+            return None;
         };
+        let shown = answer.as_ref().map(|answer| answer.metadata());
         // The browser shows a page of its own instead.
-        let is_replaced = answer
-            .as_ref()
-            .is_ok_and(|answer| cannot_be_shown(answer.metadata()));
+        let is_replaced = shown.is_ok_and(|answer| cannot_be_shown(answer) && !is_file(answer));
         let is_sandboxed = is_replaced || answer.as_ref().is_ok_and(is_put_into_sandbox);
         let mut loads = self.loads();
-        let Some(load) = loads.running.get_mut(&page) else {
-            return;
-        };
+        let load = loads.running.get_mut(&page)?;
         let is_web = |url: &ServoUrl| matches!(url.scheme(), "http" | "https");
         // The same condition as in the code of the page, which then follows the redirect.
         let redirect = answer
@@ -144,17 +157,27 @@ impl GivenLoads {
             .map(|answer| answer.metadata())
             .filter(|answer| matches!(&answer.location_url, Some(Ok(url)) if is_web(url)));
         let Some(redirect) = redirect else {
-            loads.running.remove(&page);
+            let load_data = loads.running.remove(&page)?.load_data;
+            if load_data.download.is_some() || shown.is_ok_and(is_file) {
+                let flag = SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG;
+                return Some(ArrivedFile {
+                    was_chosen: load_data.has_transient_activation
+                        || matches!(load_data.load_origin, LoadOrigin::Constellation),
+                    is_allowed: !load_data.creation_sandboxing_flag_set.contains(flag),
+                    name: load_data.download,
+                    url: load_data.url,
+                });
+            }
             if is_sandboxed {
                 loads.sandboxed.insert(page);
             }
             if let Ok(answer) = answer
-                && !is_replaced
+                && (!is_replaced || is_pdf(answer.metadata()))
                 && let Some(answered) = from_answer(answer.metadata())
             {
                 loads.encrypted.insert(page, answered);
             }
-            return;
+            return None;
         };
         // The network can have changed it to https.
         load.load_data.url = redirect.final_url.clone();
@@ -171,6 +194,7 @@ impl GivenLoads {
             referrer: redirect.referrer.clone(),
             location_url: redirect.location_url.clone(),
         });
+        None
     }
 
     /// The page wants to follow a redirect. What it says about the answer isn't used.
@@ -315,6 +339,11 @@ impl GivenLoad {
         {
             self.is_tainted = true;
         }
+        // The page can only name files of its own.
+        let is_of_page = matches!(self.load_data.load_origin, LoadOrigin::Script(_));
+        if is_of_page && location.origin() != from {
+            self.load_data.download = None;
+        }
         follow(&mut self.load_data, answer, location.clone());
         self.addresses.push(location.clone());
     }
@@ -385,12 +414,15 @@ mod tests {
 
     #[test]
     fn a_page_of_the_browser_itself_has_its_own_origin() {
-        let has_own_origin = |headers: &[_]| {
+        let has_own_origin = |status: u16, headers: &[_]| {
             let loads = GivenLoads::default();
             let address = ServoUrl::parse("https://a.example").unwrap();
             let load_data = LoadData::new_for_new_unrelated_webview(address);
             loads.give(TEST_PIPELINE_ID, &load_data);
-            let answer = FetchResponseMsg::ProcessResponse(Default::default(), Ok(answer(headers)));
+            let mut answer = answer(headers).metadata().clone();
+            answer.status = http::StatusCode::from_u16(status).unwrap().into();
+            let answer = Ok(FetchMetadata::Unfiltered(answer));
+            let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
             loads.answered(TEST_PIPELINE_ID, &answer);
             loads.is_sandboxed(TEST_PIPELINE_ID)
         };
@@ -400,13 +432,63 @@ mod tests {
             "image/png",
             "application/gpx+xml",
         ] {
-            assert!(!has_own_origin(&[(CONTENT_TYPE, shown)]), "{shown}");
+            assert!(!has_own_origin(200, &[(CONTENT_TYPE, shown)]), "{shown}");
         }
-        assert!(!has_own_origin(&[]));
-        for unknown in ["application/pdf", "application/x-notes; a=b", "font/woff2"] {
-            assert!(has_own_origin(&[(CONTENT_TYPE, unknown)]), "{unknown}");
+        assert!(!has_own_origin(200, &[]));
+        assert!(has_own_origin(200, &[(RULES, "sandbox")]));
+        assert!(has_own_origin(
+            200,
+            &[(CONTENT_TYPE, "application/pdf; a=b")]
+        ));
+        // These are files, but with an error, the browser says that it can't show them.
+        for unknown in ["application/x-notes; a=b", "font/woff2"] {
+            let headers = [(CONTENT_TYPE, unknown)];
+            assert!(!has_own_origin(200, &headers), "{unknown}");
+            assert!(has_own_origin(404, &headers), "{unknown}");
         }
-        assert!(has_own_origin(&[(RULES, "sandbox")]));
+    }
+
+    #[test]
+    fn a_page_only_names_files_of_its_own() {
+        let page = ServoUrl::parse("https://a.example").unwrap();
+        let by_page = LoadOrigin::Script(MutableOrigin::new(page.origin()).snapshot());
+        let names = |by: &LoadOrigin, ways: &[&str], flags| {
+            let loads = GivenLoads::default();
+            let mut load_data = LoadData::new_for_new_unrelated_webview(page.clone());
+            load_data.load_origin = by.clone();
+            load_data.download = Some("name".into());
+            load_data.creation_sandboxing_flag_set = flags;
+            loads.give(TEST_PIPELINE_ID, &load_data);
+            for way in ways {
+                let way = ServoUrl::parse(way).unwrap();
+                let answer = ResponseInit {
+                    url: page.clone(),
+                    headers: Default::default(),
+                    status_code: 302,
+                    referrer: None,
+                    location_url: Some(Ok(way.clone())),
+                };
+                let mut loads = loads.loads();
+                let load = loads.running.get_mut(&TEST_PIPELINE_ID).unwrap();
+                load.follow(&answer, &way);
+            }
+            let answer = Ok(answer(&[(CONTENT_TYPE, "text/html")]));
+            let answer = FetchResponseMsg::ProcessResponse(Default::default(), answer);
+            let file = loads.answered(TEST_PIPELINE_ID, &answer);
+            file.map(|file| (file.name.unwrap(), file.is_allowed))
+        };
+        let none = SandboxingFlagSet::empty();
+        let saved = Some(("name".into(), true));
+        let (own, other) = ("https://a.example/2", "https://b.example/");
+        assert_eq!(names(&by_page, &[], none), saved);
+        assert_eq!(names(&by_page, &[own], none), saved);
+        assert_eq!(names(&by_page, &[other], none), None);
+        assert_eq!(names(&by_page, &[other, own], none), None);
+        // The person has asked for this one.
+        assert_eq!(names(&LoadOrigin::Constellation, &[other], none), saved);
+        let flag = SandboxingFlagSet::SANDBOXED_DOWNLOADS_BROWSING_CONTEXT_FLAG;
+        let refused = Some(("name".into(), false));
+        assert_eq!(names(&by_page, &[], flag), refused);
     }
 
     #[test]
@@ -487,12 +569,13 @@ mod tests {
         assert_eq!(connection(page(over("http://a.example/", best))), None);
         let error = Err(NetworkError::ConnectionFailure);
         assert_eq!(connection(vec![error]), None);
-        let mut unknown = over(address, best);
-        unknown.headers = answer(&[(CONTENT_TYPE, "application/pdf")])
-            .metadata()
-            .headers
-            .clone();
-        assert_eq!(connection(page(unknown)), None);
+        // What is in a PDF is from the server.
+        for (kind, is_shown) in [("application/zip", false), ("application/pdf", true)] {
+            let mut unknown = over(address, best);
+            let headers = answer(&[(CONTENT_TYPE, kind)]).metadata().headers.clone();
+            unknown.headers = headers;
+            assert_eq!(connection(page(unknown)).is_some(), is_shown, "{kind}");
+        }
 
         // Only the last server counts.
         let mut redirect = over(address, best);

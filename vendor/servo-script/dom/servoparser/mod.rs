@@ -55,6 +55,7 @@ use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
 use style::str::HTML_SPACE_CHARACTERS;
 use tendril::TendrilSink;
+use uuid::Uuid;
 
 use crate::dom::SuppressObserver;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::{
@@ -1104,6 +1105,8 @@ pub(crate) struct ParserContext {
     /// will be a non-aliased copy of the origin.
     source_origin: Option<MutableOrigin>,
     document: Option<Trusted<Document>>,
+    /// What has come of a PDF.
+    pdf: Option<Vec<u8>>,
 }
 
 impl ParserContext {
@@ -1138,6 +1141,7 @@ impl ParserContext {
             target_snapshot_params,
             source_origin,
             document: None,
+            pdf: None,
         }
     }
 
@@ -1456,6 +1460,26 @@ impl ParserContext {
         process_link_headers(&link_headers, doc, LinkProcessingPhase::Media);
     }
 
+    /// Shows a PDF in the browser's own page for that.
+    fn load_pdf(
+        &mut self,
+        cx: &mut JSContext,
+        parser: Option<&ServoParser>,
+        document: &Document,
+        pdf: Vec<u8>,
+    ) {
+        self.has_loaded_document = true;
+        let nonce = Uuid::new_v4().simple().to_string();
+        self.navigation_params.policy_container = Arc::new(PolicyContainer {
+            csp_list: Some(page_rules(&PDF_RULES.replace("NONCE", &nonce))),
+            ..Default::default()
+        });
+        document.show_pdf(pdf);
+        self.load_html_document(cx, document);
+        let Some(parser) = parser else { return };
+        parser.push_string_input_chunk(pdfjs::PAGE.replace("NONCE", &nonce));
+    }
+
     /// Load a JSON document with a pretty-printing, interactive viewer.
     fn load_json_document(&mut self, cx: &mut JSContext, parser: &ServoParser) {
         self.initialize_document_object(cx, &parser.document);
@@ -1475,7 +1499,7 @@ impl ParserContext {
     ) {
         self.is_synthesized_document = true;
         parser.document.mark_as_internal();
-        let rules = CspList::parse(rules, PolicySource::Header, PolicyDisposition::Enforce);
+        let rules = page_rules(rules);
         parser
             .document
             .set_policy_container(Arc::new(PolicyContainer {
@@ -1594,6 +1618,14 @@ impl ParserContext {
         let final_sandboxing_flag_set = get_sandboxing_flag_set(&policy_container.csp_list)
             .union(self.target_snapshot_params.sandboxing_flags);
 
+        // The page around a PDF is the browser's own, so it gets nothing of the site.
+        let is_pdf = content_type.as_ref().is_some_and(|content_type| {
+            error.is_none() && content_type.essence_str() == "application/pdf"
+        });
+        let final_sandboxing_flag_set = final_sandboxing_flag_set.union(get_sandboxing_flag_set(
+            &is_pdf.then(|| page_rules(PDF_RULES)),
+        ));
+
         // Step 21.11. Set responseOrigin to the result of determining the origin
         // given response's URL, finalSandboxFlags, and entry's document state's
         // initiator origin.
@@ -1692,6 +1724,9 @@ impl ParserContext {
             redirect_taint,
         };
         self.submit_resource_timing(cx);
+        if is_pdf && error.is_none() {
+            self.pdf = Some(vec![]);
+        }
 
         // Part of https://html.spec.whatwg.org/multipage/#loading-a-document
         //
@@ -1784,7 +1819,9 @@ impl ParserContext {
         if parser.aborted.get() {
             return;
         }
-        if !self.has_loaded_document {
+        if let Some(pdf) = &mut self.pdf {
+            pdf.extend_from_slice(&payload);
+        } else if !self.has_loaded_document {
             // https://mimesniff.spec.whatwg.org/#read-the-resource-header
             self.navigation_params
                 .resource_header
@@ -1826,7 +1863,9 @@ impl ParserContext {
         // https://mimesniff.spec.whatwg.org/#read-the-resource-header
         //
         // the end of the resource is reached.
-        if !self.has_loaded_document {
+        if let Some(pdf) = self.pdf.take() {
+            self.load_pdf(cx, parser.as_deref(), &document, pdf);
+        } else if !self.has_loaded_document {
             self.load_document(cx, parser.as_deref(), &document);
         }
 
@@ -1876,8 +1915,17 @@ impl ParserContext {
 
 /// The rules for the browser's own pages. None of them needs anything from the web.
 pub(crate) const WITHOUT_SCRIPTS: &str = "default-src 'none'; style-src 'unsafe-inline'";
+/// PDF.js has a worker, and its files and what people save have `blob:` addresses.
+const PDF_RULES: &str = "sandbox allow-downloads allow-forms allow-popups \
+     allow-popups-to-escape-sandbox allow-scripts; default-src 'none'; form-action 'none'; \
+     img-src blob: data:; script-src 'nonce-NONCE' 'wasm-unsafe-eval' blob:; \
+     style-src 'unsafe-inline' blob:; worker-src blob:";
 const WITH_OWN_SCRIPTS: &str = "default-src 'none'; script-src 'unsafe-inline'; \
      style-src 'unsafe-inline'; connect-src chrome:";
+
+fn page_rules(rules: &str) -> CspList {
+    CspList::parse(rules, PolicySource::Header, PolicyDisposition::Enforce)
+}
 
 /// Makes this show as text in one of the browser's own pages.
 fn escape(text: &str) -> String {

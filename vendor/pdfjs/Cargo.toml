@@ -1,0 +1,12 @@
+[package]
+name = "pdfjs"
+version = "6.5.438"
+description = "PDF.js and the page around it, which show PDFs"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0 AND BSD-3-Clause AND BSD-2-Clause AND MIT AND OFL-1.1"
+publish = false
+
+[lib]
+doctest = false
+test = false

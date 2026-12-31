@@ -47,10 +47,16 @@ impl ProtocolHandler for BlobProtocolHander {
                     NetworkError::ResourceLoadError("Invalid blob URL".into()),
                 )));
             };
-            // Nobody has checked yet whether this is a file of the page that asks.
+            // Nobody has checked yet whether this is a file of the page that asks. The address names
+            // the page that made it, unless that one is in a sandbox.
+            let maker = url_and_blob_claim.url().origin();
             let origin = match &request.origin {
-                Origin::Origin(origin) if request.mode != RequestMode::Navigate => origin.clone(),
-                _ => url_and_blob_claim.url().origin(),
+                Origin::Origin(origin)
+                    if request.mode != RequestMode::Navigate || !maker.is_tuple() =>
+                {
+                    origin.clone()
+                },
+                _ => maker,
             };
             (id, origin)
         };

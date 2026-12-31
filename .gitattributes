@@ -1,2 +1,3 @@
 * text=auto eol=lf
 src/updates/public-key binary
+vendor/pdfjs/files/* -text

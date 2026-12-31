@@ -7,6 +7,7 @@
 use html5ever::local_name;
 use js::context::JSContext;
 use malloc_size_of::malloc_size_of_is_0;
+use net_traits::blob_url_store::parse_blob_url;
 use net_traits::request::Referrer;
 use servo_constellation_traits::NavigationHistoryBehavior;
 use style::str::HTML_SPACE_CHARACTERS;
@@ -383,6 +384,48 @@ pub(crate) fn get_element_target(
     }
     // Step 3. Return target.
     target
+}
+
+/// <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>
+///
+/// Returns false if this has to be an ordinary link: as in other browsers, a page can't name the files
+/// of other origins.
+pub(crate) fn download_hyperlink(
+    cx: &mut JSContext,
+    subject: &Element,
+    relations: LinkRelations,
+    hyperlink_suffix: Option<&str>,
+) -> bool {
+    if subject.cannot_navigate() {
+        return true;
+    }
+    let document = subject.owner_document();
+    let mut href = subject
+        .get_attribute_string_value(&local_name!("href"))
+        .unwrap_or_default();
+    href.push_str(hyperlink_suffix.unwrap_or_default());
+    let Ok(mut url) = document.encoding_parse_a_url(&href) else {
+        return true;
+    };
+    let window = document.window();
+    if !matches!(url.scheme(), "blob" | "data") && url.origin() != *document.origin().immutable() {
+        return false;
+    }
+    // Otherwise this could lead to a place in the page.
+    url.set_fragment(None);
+    if let Ok(blob) = parse_blob_url(&url) {
+        window.as_global_scope().keep_blob_url(blob);
+    }
+    let mut load_data = window.load_data_for_document(url, window);
+    load_data.referrer = if relations.contains(LinkRelations::NO_REFERRER) {
+        Referrer::NoReferrer
+    } else {
+        window.as_global_scope().get_referrer()
+    };
+    load_data.referrer_policy = referrer_policy_for_element(subject);
+    load_data.download = subject.get_attribute_string_value(&local_name!("download"));
+    navigate(cx, window, NavigationHistoryBehavior::Push, false, load_data);
+    true
 }
 
 /// <https://html.spec.whatwg.org/multipage/#following-hyperlinks-2>

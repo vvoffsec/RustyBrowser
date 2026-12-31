@@ -3,12 +3,12 @@
 
 use egui::ecolor::Hsva;
 use egui::{
-    Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect, ScrollArea,
-    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::bar::look::{self, Icon, Kind, Look};
-use crate::bar::motion::{IsStill, Ready};
+use crate::bar::motion::{self, IsStill, Ready};
 
 /// How round the corners are, in points.
 pub const ROUND: f32 = 10.0;
@@ -28,6 +28,35 @@ pub enum What {
     List(List),
     Question(Question),
     Color(Color),
+    Files(Files),
+}
+
+/// The files that the person has saved.
+pub struct Files {
+    pub rows: Vec<Row>,
+    /// The button that it belongs to, in points of the window.
+    pub beside: Rect,
+}
+
+pub struct Row {
+    pub number: u64,
+    pub name: String,
+    pub about: String,
+    /// How much of it is there, from 0 to 1, if that's known.
+    pub part: Option<f32>,
+    pub is_arriving: bool,
+    pub is_saved: bool,
+    /// Another program would run it, so it can only be opened outside of the browser.
+    pub is_program: bool,
+}
+
+/// What the person wants with a file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Deed {
+    Open,
+    Show,
+    /// Ends it, or takes it out of the list.
+    Stop,
 }
 
 /// Lets the person choose a color.
@@ -80,6 +109,8 @@ pub struct Question {
     pub no: Option<&'static str>,
     /// Whether the person wants no more questions. Nothing if that isn't a choice yet.
     pub is_last: Option<bool>,
+    /// A yes can do harm, so the Enter key alone isn't one.
+    pub is_risky: bool,
 }
 
 pub struct Field {
@@ -94,6 +125,7 @@ pub enum Answer {
     Picked(Vec<usize>),
     Yes,
     No,
+    File(u64, Deed),
 }
 
 impl What {
@@ -375,7 +407,7 @@ impl Question {
             input.events.iter().any(is_enter)
         });
         let nothing_focused = ui.memory(|memory| memory.focused().is_none());
-        let mut is_yes = is_entered && self.fields.is_empty() && nothing_focused;
+        let mut is_yes = is_entered && self.fields.is_empty() && nothing_focused && !self.is_risky;
         let last = self.fields.len().saturating_sub(1);
         for (number, field) in self.fields.iter_mut().enumerate() {
             let hint = if field.name.is_empty() {
@@ -398,7 +430,12 @@ impl Question {
         ui.add_space(4.0);
         ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            is_yes |= look::button(ui, Kind::Main, self.yes).clicked();
+            let kind = if self.is_risky {
+                Kind::Danger
+            } else {
+                Kind::Main
+            };
+            is_yes |= look::button(ui, kind, self.yes).clicked();
             if let Some(no) = self.no
                 && look::first_stop(look::button(ui, Kind::Quiet, no)).clicked()
             {
@@ -413,6 +450,105 @@ impl Question {
         }
         answer.filter(|_| ready >= 1.0)
     }
+}
+
+impl Files {
+    fn show(&self, ui: &mut Ui, room: Rect, ready: f32) -> Option<Answer> {
+        look::title(ui, "Downloads");
+        ui.add_space(4.0);
+        if self.rows.is_empty() {
+            look::quiet(
+                ui,
+                "Files that you save are listed here until you close the browser.",
+            );
+        }
+        let mut answer = None;
+        let height = (room.height() - 90.0).clamp(80.0, 420.0);
+        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            for (place, row) in self.rows.iter().enumerate() {
+                if place > 0 {
+                    look::divide(ui);
+                }
+                if let Some(deed) = row.show(ui) {
+                    answer = Some(Answer::File(row.number, deed));
+                }
+            }
+        });
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            answer = Some(Answer::No);
+        }
+        answer.filter(|_| ready >= 1.0)
+    }
+}
+
+impl Row {
+    fn show(&self, ui: &mut Ui) -> Option<Deed> {
+        let look = Look::of(ui);
+        let name = look::readable(ui, &self.name).into_owned();
+        // The middle of a long name matters least, because its end says what kind of file it is.
+        let name = shorten(ui, name, ui.available_width());
+        ui.label(RichText::new(name).font(FONT).color(look.text));
+        look::small(ui, &self.about);
+        if let Some(part) = self.part.filter(|_| self.is_arriving) {
+            let id = Id::unique(("file", self.number));
+            let part = motion::follow(ui, id, part, motion::CHANGE);
+            let size = vec2(ui.available_width(), 4.0);
+            let (line, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(line, 2, look.quiet_hovered);
+            let done = Rect::from_min_size(line.min, vec2(size.x * part, size.y));
+            ui.painter().rect_filled(done, 2, look.accent);
+        }
+        let mut deed = None;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            let mut offer = |ui: &mut Ui, text, wanted| {
+                let id = (text, self.number);
+                if ui.push_id(id, |ui| look::link(ui, text)).inner.clicked() {
+                    deed = Some(wanted);
+                }
+            };
+            if self.is_saved {
+                if !self.is_program {
+                    offer(ui, "Open", Deed::Open);
+                }
+                offer(ui, "Show in folder", Deed::Show);
+            }
+            if self.is_arriving {
+                offer(ui, "Stop", Deed::Stop);
+            } else {
+                offer(ui, "Remove from list", Deed::Stop);
+            }
+        });
+        deed
+    }
+}
+
+/// Takes letters out of the middle until it fits.
+fn shorten(ui: &Ui, text: String, width: f32) -> String {
+    let fits = |text: &str| {
+        let galley = (ui.painter()).layout_no_wrap(text.to_owned(), FONT, Color32::BLACK);
+        galley.size().x <= width
+    };
+    if fits(&text) {
+        return text;
+    }
+    let letters: Vec<_> = text.chars().collect();
+    let cut = |kept: usize| {
+        let end = kept.min(12);
+        let start = letters[..kept - end].iter();
+        let end = letters[letters.len() - end..].iter();
+        start.chain(['…'].iter()).chain(end).collect::<String>()
+    };
+    let (mut fitting, mut too_long) = (0, letters.len());
+    while fitting + 1 < too_long {
+        let kept = fitting.midpoint(too_long);
+        if fits(&cut(kept)) {
+            fitting = kept;
+        } else {
+            too_long = kept;
+        }
+    }
+    cut(fitting)
 }
 
 impl Color {
@@ -611,6 +747,12 @@ pub fn show(
             What::Color(color) => {
                 let place = beside(color.beside, COLORS, room);
                 boxed(ui, place.min, place.width(), |ui| color.show(ui, ready))
+            }
+            What::Files(files) => {
+                let width = (room.width() - 16.0).clamp(200.0, 380.0);
+                let left = (files.beside.right() - width).max(room.left() + 8.0);
+                let top = pos2(left, files.beside.bottom());
+                boxed(ui, top, width, |ui| files.show(ui, room, ready))
             }
         };
         let shape =

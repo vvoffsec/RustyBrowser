@@ -376,7 +376,16 @@ impl Painter {
     pub(crate) fn has_pending_frames(&self) -> bool {
         self.pending_frames.get() != 0 ||
             self.frame_delayer.pending_frame ||
-            !self.waiting.reasons.is_empty()
+            !self.waiting.reasons.is_empty() ||
+            self.waiting.has_content()
+    }
+
+    /// Sends what has come since the last frame, so that it's in the screenshot. The page has
+    /// finished drawing, but may not have asked for the frame yet.
+    pub(crate) fn send_waiting_for_screenshot(&mut self) {
+        if self.waiting.has_content() && self.screenshot_taker.is_waiting_on_frame() {
+            self.request_frame(RenderReasons::SCENE);
+        }
     }
 
     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
@@ -1681,6 +1690,12 @@ struct Waiting {
     shows_other_page: bool,
     /// Why a frame is needed. Empty if none is.
     reasons: RenderReasons,
+}
+
+impl Waiting {
+    fn has_content(&self) -> bool {
+        !self.display_lists.is_empty() || !self.images.is_empty()
+    }
 }
 
 struct WaitingImage {

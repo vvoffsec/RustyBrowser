@@ -796,6 +796,9 @@ impl Paint {
                 painter.send_waiting();
             }
         }
+        for painter in &self.painters {
+            painter.borrow_mut().send_waiting_for_screenshot();
+        }
     }
 
     #[servo_tracing::instrument(skip_all)]

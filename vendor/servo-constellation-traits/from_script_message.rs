@@ -191,6 +191,8 @@ pub struct LoadData {
     pub is_initial_about_blank: bool,
     /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-activation>
     pub has_transient_activation: bool,
+    /// If this is to be saved as a file instead of shown, what the page calls it. That can be empty.
+    pub download: Option<String>,
 }
 
 impl LoadData {
@@ -236,6 +238,7 @@ impl LoadData {
             container_document_encoding: None,
             is_initial_about_blank: false,
             has_transient_activation: false,
+            download: None,
         }
     }
 
@@ -847,6 +850,8 @@ pub enum ScriptToConstellationMessage {
     JointSessionHistoryLength(GenericSender<u32>),
     /// The page in the tab wants nothing to do with the one that opened it.
     DisownOpener,
+    /// The page wants to be printed.
+    Print,
     /// Notification that this iframe should be removed.
     /// Returns a list of pipelines which were closed.
     RemoveIFrame(BrowsingContextId, GenericSender<Vec<PipelineId>>),
