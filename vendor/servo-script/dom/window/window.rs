@@ -299,6 +299,16 @@ struct PendingLayoutImageAncillaryData {
     destination: LayoutImageDestination,
 }
 
+/// Has an element laid out again for a new picture. Its markup is the same, so its version stays,
+/// which tells an `<svg>` that it doesn't need another one.
+pub(crate) fn redraw(no_gc: &NoGC, node: &Node) {
+    if node.is_connected() &&
+        let Some(element) = node.downcast::<Element>()
+    {
+        element.restyle(no_gc, NodeDamage::Other);
+    }
+}
+
 #[dom_struct]
 pub(crate) struct Window {
     globalscope: GlobalScope,
@@ -882,7 +892,7 @@ impl Window {
             for ancillary_data in nodes.get() {
                 match ancillary_data.destination {
                     LayoutImageDestination::BoxTreeConstruction => {
-                        ancillary_data.node.dirty(no_gc, NodeDamage::Other);
+                        redraw(no_gc, &ancillary_data.node);
                     },
                     LayoutImageDestination::DisplayListBuilding => {
                         self.layout().set_needs_new_display_list();
@@ -893,8 +903,25 @@ impl Window {
 
         match response.response {
             ImageResponse::MetadataLoaded(_) => {},
-            ImageResponse::Loaded(image, _) => {
-                nodes.remove();
+            ImageResponse::Loaded(image, url) => {
+                let nodes = nodes.remove();
+                // An `<svg>` that was removed in the meantime couldn't let go of it yet.
+                let is_unwanted = nodes.iter().all(|waiting| {
+                    matches!(
+                        waiting.destination,
+                        LayoutImageDestination::BoxTreeConstruction
+                    ) && waiting
+                        .node
+                        .downcast::<SVGSVGElement>()
+                        .is_some_and(|svg| !svg.has_source(&url))
+                });
+                if is_unwanted &&
+                    let Some(svg) = nodes
+                        .first()
+                        .and_then(|waiting| waiting.node.downcast::<SVGSVGElement>())
+                {
+                    svg.evict_source(&url);
+                }
                 self.arrived_images.borrow_mut().push(image);
             },
             ImageResponse::FailedToLoadOrDecode => {
@@ -915,7 +942,7 @@ impl Window {
             Entry::Vacant(_) => return,
         };
         for node in nodes.get() {
-            node.dirty(no_gc, NodeDamage::Other);
+            redraw(no_gc, node);
         }
         nodes.remove();
     }
@@ -3012,7 +3039,8 @@ impl Window {
 
         let reflow_result = self.layout.borrow_mut().reflow(reflow);
         if updates_the_rendering {
-            // Layout only asks for another display list right after it built one while the caret glides.
+            // Right after layout built a display list, it only asks for another one while the caret
+            // glides, or if there is room for masks again.
             let caret_glides = reflow_result.as_ref().is_some_and(|result| {
                 result
                     .reflow_phases_run
@@ -4182,6 +4210,39 @@ impl Window {
         }
     }
 
+    /// Whether the picture of an inline `<svg>` still loads or is still drawn.
+    pub(crate) fn is_waiting_for_picture_of(&self, node: &Node) -> bool {
+        let is_loading = self
+            .pending_layout_images
+            .borrow()
+            .values()
+            .flatten()
+            .any(|image| {
+                *image.node == *node &&
+                    matches!(
+                        image.destination,
+                        LayoutImageDestination::BoxTreeConstruction
+                    )
+            });
+        is_loading ||
+            self.pending_images_for_rasterization
+                .borrow()
+                .values()
+                .flatten()
+                .any(|waiting| **waiting == *node)
+    }
+
+    /// For a node whose picture may be dropped before it's drawn, which nobody would hear of.
+    pub(crate) fn forget_rasterization_for(&self, node: &Node) {
+        self.pending_images_for_rasterization
+            .borrow_mut()
+            .0
+            .retain(|_, nodes| {
+                nodes.retain(|waiting| **waiting != *node);
+                !nodes.is_empty()
+            });
+    }
+
     #[expect(unsafe_code)]
     fn handle_pending_images_post_reflow(
         &self,
@@ -4252,7 +4313,6 @@ impl Window {
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
             svg.serialize_and_cache_subtree(cx);
-            node.dirty(cx.no_gc(), NodeDamage::Other);
         }
     }
 

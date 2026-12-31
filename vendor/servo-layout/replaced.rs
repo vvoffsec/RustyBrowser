@@ -30,12 +30,13 @@ use style::values::computed::image::Image as ComputedImage;
 use style::values::generics::counters::{GenericContentItem, GenericContentItems};
 use style::values::specified::length::LengthPercentage;
 use url::Url;
+use uuid::Uuid;
 use web_atoms::local_name;
 use webrender_api::ImageKey;
 
 use crate::SharedStyle;
 use crate::containing_block::{ConstraintSpace, ContainingBlock};
-use crate::context::{LayoutContext, LayoutImageCacheResult};
+use crate::context::{LayoutContext, LayoutImageCacheResult, ResolveImageError};
 use crate::dom::NodeExt;
 use crate::fragment_tree::{
     BaseFragment, BaseFragmentInfo, CollapsedBlockMargins, Fragment, FragmentAndLogicalRect,
@@ -158,6 +159,8 @@ pub(crate) enum ReplacedContentKind {
     Video(VideoInfo),
     SVGElement {
         vector_image: Option<VectorImage>,
+        /// While there is no image yet, for what the element showed before.
+        svg_id: Option<Uuid>,
         has_viewbox: bool,
     },
     Audio,
@@ -291,7 +294,7 @@ impl ReplacedContents {
                 // and hand it over to script to peform the serialization.
                 context
                     .image_resolver
-                    .queue_svg_element_for_serialization(node);
+                    .queue_svg_element_for_serialization(node.opaque());
                 None
             },
             // If `svg_source_result` is `Err()`, it means that the previous attempt
@@ -299,19 +302,17 @@ impl ReplacedContents {
             Some(svg_source_result) => svg_source_result.ok(),
         };
 
-        let cached_image = svg_source.and_then(|svg_source| {
-            context
-                .image_resolver
-                .get_cached_image_for_url(
-                    node.opaque(),
-                    svg_source,
-                    LayoutImageDestination::BoxTreeConstruction,
-                    InternalRequest::Yes,
-                )
-                .ok()
+        let cached_image = svg_source.map(|svg_source| {
+            context.image_resolver.get_cached_image_for_url(
+                node.opaque(),
+                svg_source,
+                LayoutImageDestination::BoxTreeConstruction,
+                InternalRequest::Yes,
+            )
         });
+        let is_pending = matches!(cached_image, Some(Err(ResolveImageError::ImagePending)));
 
-        let vector_image = cached_image.map(|image| match image {
+        let vector_image = cached_image.and_then(Result::ok).map(|image| match image {
             Image::Vector(mut vector_image) => {
                 vector_image.svg_id = Some(svg_data.svg_id);
                 vector_image
@@ -322,6 +323,7 @@ impl ReplacedContents {
         (
             ReplacedContentKind::SVGElement {
                 vector_image,
+                svg_id: is_pending.then_some(svg_data.svg_id),
                 has_viewbox: svg_data.view_box_ratio.is_some(),
             },
             natural_size,
@@ -637,25 +639,34 @@ impl ReplacedContents {
             },
             ReplacedContentKind::SVGElement {
                 vector_image,
+                svg_id,
                 has_viewbox,
             } => {
-                let Some(vector_image) = vector_image else {
-                    return vec![];
-                };
-
+                let tag = self.base_fragment_info.tag.unwrap();
                 if !has_viewbox {
-                    rect = PhysicalSize::new(
-                        vector_image
-                            .metadata
-                            .width
-                            .try_into()
-                            .map_or(MAX_AU, Au::from_px),
-                        vector_image
-                            .metadata
-                            .height
-                            .try_into()
-                            .map_or(MAX_AU, Au::from_px),
-                    )
+                    // Its picture was made for one size, and script knows whether it's still this.
+                    layout_context
+                        .image_resolver
+                        .queue_svg_element_for_serialization(tag.node);
+                    rect = match vector_image {
+                        Some(vector_image) => PhysicalSize::new(
+                            vector_image
+                                .metadata
+                                .width
+                                .try_into()
+                                .map_or(MAX_AU, Au::from_px),
+                            vector_image
+                                .metadata
+                                .height
+                                .try_into()
+                                .map_or(MAX_AU, Au::from_px),
+                        ),
+                        // Pictures have whole pixels.
+                        None => PhysicalSize::new(
+                            Au::from_px(rect.width().to_nearest_px()),
+                            Au::from_px(rect.height().to_nearest_px()),
+                        ),
+                    }
                     .into();
                 };
 
@@ -665,15 +676,17 @@ impl ReplacedContents {
                     rect.height().scale_by(scale.0).to_px(),
                 );
 
-                let tag = self.base_fragment_info.tag.unwrap();
-                layout_context
-                    .image_resolver
-                    .rasterize_vector_image(
+                let image_resolver = &layout_context.image_resolver;
+                let raster_image = match vector_image {
+                    Some(vector_image) => image_resolver.rasterize_vector_image(
                         vector_image.id,
                         raster_size,
                         tag.node,
                         vector_image.svg_id,
-                    )
+                    ),
+                    None => image_resolver.former_picture(raster_size, *svg_id),
+                };
+                raster_image
                     .and_then(|image| Some((image.id?, image.bytes)))
                     .map(|(image_key, pixels)| {
                         FragmentAndLogicalRect::new(

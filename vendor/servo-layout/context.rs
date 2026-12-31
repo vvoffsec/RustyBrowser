@@ -10,8 +10,8 @@ use embedder_traits::UntrustedNodeAddress;
 use euclid::Size2D;
 use fonts::FontContext;
 use layout_api::{
-    AnimatingImages, IFrameSizes, LayoutImageDestination, LayoutNode, PendingImage,
-    PendingImageState, PendingRasterizationImage,
+    AnimatingImages, IFrameSizes, LayoutImageDestination, PendingImage, PendingImageState,
+    PendingRasterizationImage,
 };
 use net_traits::image_cache::{
     Image as CachedImage, ImageCache, ImageCacheResult, ImageOrMetadataAvailable, PendingImageId,
@@ -20,7 +20,6 @@ use net_traits::image_cache::{
 use net_traits::request::InternalRequest;
 use parking_lot::{Mutex, RwLock};
 use pixels::RasterImage;
-use script::layout_dom::ServoLayoutNode;
 use servo_base::id::PainterId;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use style::context::SharedStyleContext;
@@ -295,9 +294,25 @@ impl ImageResolver {
                         node: node.into(),
                         size,
                     });
-                None
+                self.former_picture(size, svg_id)
             },
             RasterizationResult::InvalidSvgParameters => None,
+        }
+    }
+
+    /// What an inline `<svg>` showed last at this size, for the time until its next picture is
+    /// there. No image has the id 0.
+    pub(crate) fn former_picture(
+        &self,
+        size: DeviceIntSize,
+        svg_id: Option<Uuid>,
+    ) -> Option<RasterImage> {
+        match self
+            .image_cache
+            .rasterize_vector_image(PendingImageId(0), size, Some(svg_id?))
+        {
+            RasterizationResult::Image(raster_image) => Some(raster_image),
+            _ => None,
         }
     }
 
@@ -335,10 +350,10 @@ impl ImageResolver {
         Some(key)
     }
 
-    pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {
+    pub(crate) fn queue_svg_element_for_serialization(&self, element: OpaqueNode) {
         self.pending_svg_elements_for_serialization
             .lock()
-            .push(element.opaque().into())
+            .push(element.into())
     }
 
     pub(crate) fn resolve_image<'a>(

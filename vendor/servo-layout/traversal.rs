@@ -82,6 +82,20 @@ where
     }
 }
 
+/// If this is an inline `<svg>` that was drawn already, asks script to look whether it has to be
+/// drawn again for its new styles. Script then makes it dirty, so damage inside it ends here:
+/// nothing in there has a box.
+fn end_damage_at_drawing(layout_context: &LayoutContext, node: ServoLayoutNode<'_>) -> bool {
+    let is_drawing = node.as_svg().is_some_and(|svg| svg.source.is_some());
+    if is_drawing {
+        layout_context
+            .image_resolver
+            .queue_svg_element_for_serialization(node.opaque());
+    }
+    is_drawing
+}
+
+#[expect(unsafe_code)]
 #[servo_tracing::instrument(skip_all)]
 pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
     box_tree: &mut Option<Arc<BoxTree>>,
@@ -93,12 +107,23 @@ pub(crate) fn compute_damage_and_rebuild_box_tree<'dom>(
 ) -> LayoutDamage {
     // First process damage below the dirty root, returning the damage that
     // should be propagated upward into the clean part of the tree.
-    let layout_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
+    let mut layout_damage = compute_damage_and_rebuild_box_tree_below_dirty_root(
         layout_context,
         dirty_root,
         damage_from_environment,
         layout_roots,
     );
+
+    if !layout_damage.is_empty() {
+        let mut parent = unsafe { dirty_root.dangerous_flat_tree_parent() };
+        while let Some(node) = parent {
+            if end_damage_at_drawing(layout_context, node) {
+                layout_damage = LayoutDamage::empty();
+                break;
+            }
+            parent = unsafe { node.dangerous_flat_tree_parent() };
+        }
+    }
 
     // If there was no box tree at all at this point, a full box tree / fragment
     // tree layout is necessary and there is no point processing any other damage.
@@ -224,6 +249,12 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
         damage_for_children,
         layout_roots,
     );
+
+    if !(damage_set.on_element | damage_set.from_children).is_empty() &&
+        end_damage_at_drawing(layout_context, node)
+    {
+        damage_set.from_children = LayoutDamage::empty();
+    }
 
     // Apply the calculated damage to this element (perhaps triggering box tree layout),
     // and propagate resulting damage to ancestors.

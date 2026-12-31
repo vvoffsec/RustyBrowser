@@ -152,8 +152,9 @@ impl Fit {
         let Some(fit) = fit else {
             return tiny_skia::Transform::from_scale(x, y);
         };
-        // shortcut: a drawing with a width and a height of other proportions than its view box
-        // gets free space for both, leave out its size here when a page needs it.
+        // shortcut: a file with a width and a height of other proportions than its view box gets
+        // free space for both, leave out its size here when a page needs it. Script does that for
+        // an inline `<svg>`.
         let scale = if fit.covers { x.max(y) } else { x.min(y) };
         tiny_skia::Transform::from_scale(scale, scale).post_translate(
             (width - from.width() * scale) * fit.x,
@@ -890,8 +891,9 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
 pub struct ImageCacheImpl {
     /// Per-[`ImageCache`] data.
     store: Arc<Mutex<ImageCacheStore>>,
-    /// Maps an SVGElement uuid to a pending image id in the store
-    svg_id_image_id_map: Arc<Mutex<FxHashMap<Uuid, PendingImageId>>>,
+    /// Maps an SVGElement uuid to its image id in the store, and to the one that it had before,
+    /// which it shows until the first is rasterized. Elements that look the same share images.
+    svg_id_image_id_map: Arc<Mutex<FxHashMap<Uuid, (PendingImageId, Option<PendingImageId>)>>>,
     /// The data to use for the broken image icon used when images cannot load.
     broken_image_icon_data: Arc<ResourceBytes>,
     /// Thread pool for image decoding. This is shared with other [`ImageCache`]s in the
@@ -903,6 +905,24 @@ pub struct ImageCacheImpl {
     ///
     /// This is only used inside `usvg::Options` but is here so we can measure it.
     usvg_font_resolver: Arc<dyn FontResolver>,
+}
+
+impl ImageCacheImpl {
+    /// Removes a vector image that no `<svg>` in the page has any more.
+    fn remove_if_unused(&self, store: &mut ImageCacheStore, image_id: PendingImageId) {
+        let is_used = self
+            .svg_id_image_id_map
+            .lock()
+            .values()
+            .any(|(current, former)| *current == image_id || *former == Some(image_id));
+        if !is_used {
+            store.remove_vector_image(image_id);
+            store.completed_loads.retain(|_, load| load.id != image_id);
+            store
+                .svg_rasterization_task_store
+                .remove_all_for_id(image_id);
+        }
+    }
 }
 
 impl ImageCache for ImageCacheImpl {
@@ -1030,13 +1050,8 @@ impl ImageCache for ImageCacheImpl {
         {
             let mut store = self.store.lock();
             let key = (image_id, requested_size);
-            if !store.vector_images.contains_key(&image_id) {
-                warn!("Unknown image requested for rasterization for key {key:?}");
-                return;
-            };
-
             // If `result` is `None`, the task is still pending. If there's no task, the image was
-            // finished and dropped already, and layout has to ask for it again.
+            // finished and dropped already, or can't be drawn, and layout has to ask for it again.
             if let Some(task) = store.rasterized_vector_images.get_mut(&key) &&
                 task.result.is_none()
             {
@@ -1061,10 +1076,41 @@ impl ImageCache for ImageCacheImpl {
         svg_id: Option<Uuid>,
     ) -> RasterizationResult {
         let mut store = self.store.lock();
+        // No image has this id. It asks for what the `<svg>` has at this size.
+        if image_id == PendingImageId(0) {
+            let ids = svg_id.and_then(|id| self.svg_id_image_id_map.lock().get(&id).copied());
+            return ids
+                .into_iter()
+                .flat_map(|(current, former)| [Some(current), former])
+                .flatten()
+                .find_map(|id| {
+                    let task = store.rasterized_vector_images.get(&(id, requested_size))?;
+                    task.result.clone()
+                })
+                .map_or(
+                    RasterizationResult::InvalidSvgParameters,
+                    RasterizationResult::Image,
+                );
+        }
+
         let Some(vector_image) = store.vector_images.get(&image_id).cloned() else {
             warn!("Unknown image id {image_id:?} requested for rasterization");
             return RasterizationResult::InvalidSvgParameters;
         };
+
+        if let Some(svg_id) = svg_id {
+            let mut dropped = None;
+            {
+                let mut map = self.svg_id_image_id_map.lock();
+                let (current, former) = map.entry(svg_id).or_insert((image_id, None));
+                if *current != image_id {
+                    dropped = former.replace(std::mem::replace(current, image_id));
+                }
+            }
+            if let Some(dropped) = dropped {
+                self.remove_if_unused(&mut store, dropped);
+            }
+        }
 
         // This early return relies on the fact that the result of image rasterization cannot
         // ever be `None`. If that were the case we would need to check whether the entry
@@ -1075,17 +1121,6 @@ impl ImageCache for ImageCacheImpl {
             .or_default();
         if let Some(result) = entry.result.as_ref() {
             return RasterizationResult::Image(result.clone());
-        }
-
-        if let Some(svg_id) = svg_id &&
-            let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
-            old_mapped_image_id != image_id
-        {
-            store.remove_vector_image(old_mapped_image_id);
-            store
-                .svg_rasterization_task_store
-                .remove_all_for_id(old_mapped_image_id);
         }
 
         let natural_size = vector_image.svg_tree.size().to_int_size();
@@ -1139,8 +1174,7 @@ impl ImageCache for ImageCacheImpl {
 
             // Some SVG documents, primarily ones created by fuzzers, can cause resvg to fail
             // assertions and panic. We catch any panics in `resvg::render` here so that we don't
-            // crash the whole engine for such cases. In case of a panic, the completion listeners
-            // added for this request will never get called.
+            // crash the whole engine for such cases.
             //
             // We also need to set `SUPPRESS_ABORT_IN_PANIC_HOOK` for the duration of the call
             // because servoshell registers a custom hook that intercepts the panic and crashes
@@ -1194,7 +1228,7 @@ impl ImageCache for ImageCacheImpl {
                     store
                         .svg_rasterization_task_store
                         .remove_being_rasterized(image_id, requested_size);
-                    store
+                    let task = store
                         .rasterized_vector_images
                         .remove(&(image_id, requested_size));
 
@@ -1204,6 +1238,17 @@ impl ImageCache for ImageCacheImpl {
                     // a different `requested_size` will also fail, but the panics in resvg so far
                     // seem indepenent of the size, so this should be good enough.
                     store.vector_images.remove(&image_id);
+
+                    // They wait for an answer. Layout then learns that there is no picture.
+                    for (pipeline_id, callback) in task.unwrap_or_default().listeners {
+                        callback(ImageCacheResponseMessage::VectorImageRasterizationComplete(
+                            RasterizationCompleteResponse {
+                                pipeline_id,
+                                image_id,
+                                requested_size,
+                            },
+                        ));
+                    }
                 },
             }
         });
@@ -1224,14 +1269,24 @@ impl ImageCache for ImageCacheImpl {
         cors_setting: &Option<CorsSettings>,
     ) {
         let mut store = self.store.lock();
+        if let Some(Ok((Image::Vector(image), _))) =
+            store.get_completed_image_if_available(url.clone(), origin.clone(), *cors_setting)
+        {
+            // Another `<svg>` that looks the same still finds it here, and the last one removes it.
+            return self.remove_if_unused(&mut store, image.id);
+        }
         store.remove_loaded_image(url, origin, cors_setting);
     }
 
     fn evict_rasterized_image(&self, svg_id: &Uuid) {
         let mut store = self.store.lock();
-        if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
-            store.pending_loads.remove(&mapped_image_id);
-            store.remove_vector_image(mapped_image_id);
+        let ids = self.svg_id_image_id_map.lock().remove(svg_id);
+        for id in ids
+            .into_iter()
+            .flat_map(|(current, former)| [Some(current), former])
+            .flatten()
+        {
+            self.remove_if_unused(&mut store, id);
         }
     }
 

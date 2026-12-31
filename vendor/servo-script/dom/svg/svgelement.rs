@@ -32,9 +32,10 @@ use crate::dom::document::focus::FocusableArea;
 use crate::dom::domstringmap::DOMStringMap;
 use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeTraits};
+use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::svg::svgcircleelement::SVGCircleElement;
 use crate::dom::svg::svgellipseelement::SVGEllipseElement;
 use crate::dom::svg::svgimageelement::SVGImageElement;
@@ -118,12 +119,26 @@ impl VirtualMethods for SVGElement {
                 },
             }
         }
+
+        // Most attributes have no style that would make layout look at the drawing again.
+        let node = self.upcast::<Node>();
+        let is_drawn = node
+            .inclusive_ancestors_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .any(|ancestor| {
+                ancestor
+                    .downcast::<SVGSVGElement>()
+                    .is_some_and(SVGSVGElement::is_drawn)
+            });
+        if is_drawn {
+            node.dirty(cx.no_gc(), NodeDamage::Other);
+        }
     }
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         matches!(
             attr.local_name(),
-            &local_name!("fill") |
+            &local_name!("color") |
+                &local_name!("fill") |
                 &local_name!("fill-opacity") |
                 &local_name!("fill-rule") |
                 &local_name!("stroke") |
@@ -307,6 +322,12 @@ impl<'dom> LayoutDom<'dom, SVGElement> {
             Default::default(),
         );
 
+        self.parse_svg_attribute(
+            &parser_context,
+            "color",
+            longhands::color::parse_declared,
+            push,
+        );
         self.parse_svg_attribute(
             &parser_context,
             "fill",

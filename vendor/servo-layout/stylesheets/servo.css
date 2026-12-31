@@ -437,12 +437,14 @@ details[open]::details-content {
 }
 
 /*
- * Until servo supports svg properly, make sure to at least prevent svg
- * children from being layed out and rendered like usual html.
- * https://github.com/servo/servo/issues/10646
+ * An svg is a replaced element, so nothing in it gets a box. Its picture is
+ * made with the styles in it though, so only what never shows by itself has none.
+ * https://www.w3.org/TR/SVG2/styling.html#UAStyleSheet
  */
-svg > * {
-  display: none;
+svg clipPath, svg defs, svg desc, svg filter, svg linearGradient, svg marker,
+svg mask, svg metadata, svg pattern, svg radialGradient, svg script, svg style,
+svg symbol, svg title {
+  display: none !important;
 }
 
 *|*::-servo-anonymous-box {

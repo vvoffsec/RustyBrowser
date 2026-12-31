@@ -2,24 +2,35 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::OnceLock;
 
+use app_units::Au;
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
 use cssparser::Parser;
 use dom_struct::dom_struct;
+use euclid::Size2D;
 use html5ever::{LocalName, Prefix, local_name, ns};
-use js::context::{JSContext, NoGC};
+use js::context::JSContext;
 use js::rust::HandleObject;
-use layout_api::SVGElementData;
+use layout_api::{BoxAreaType, SVGElementData};
+use percent_encoding::percent_decode_str;
+use servo_arc::Arc as ServoArc;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
 use style::parser::ParserContext;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
+use style::url::ComputedUrl;
+use style::values::computed::color::Color;
+use style::values::computed::svg::SVGPaint;
+use style::values::generics::svg::{SVGPaintFallback, SVGPaintKind};
 use style::values::specified::LengthPercentage;
-use style_traits::ParsingMode;
+use style_traits::{CSSPixel, ParsingMode, ToCss};
 use uuid::Uuid;
 use xml5ever::serialize::TraversalScope;
 
@@ -31,14 +42,50 @@ use crate::dom::bindings::root::{DomRoot, LayoutDom};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::console::Console;
 use crate::dom::document::Document;
+use crate::dom::element::Element;
 use crate::dom::element::attributes::storage::AttrRef;
-use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::window::redraw;
+
+/// What the look of a drawing depends on.
+struct DrawnWith {
+    /// Changes with its markup.
+    version: u64,
+    /// The styles of its elements, in the order of the tree. Some that are never shown have none.
+    styles: Vec<Option<ServoArc<ComputedValues>>>,
+    /// The size of its box, if there is no `viewBox` that fits it into any box.
+    size: Option<Size2D<Au, CSSPixel>>,
+}
+
+impl DrawnWith {
+    fn looks_like(&self, other: &Self) -> bool {
+        let mut styles = self.styles.iter().zip(&other.styles).enumerate();
+        self.version == other.version &&
+            self.size == other.size &&
+            self.styles.len() == other.styles.len() &&
+            styles.all(|(index, styles)| match styles {
+                (Some(one), Some(other)) => {
+                    ServoArc::ptr_eq(one, other) || Self::draws_like(one, other, index == 0)
+                },
+                (one, other) => one.is_none() && other.is_none(),
+            })
+    }
+
+    fn draws_like(one: &ComputedValues, other: &ComputedValues, is_root: bool) -> bool {
+        one.get_inherited_text().get_color() == other.get_inherited_text().get_color() &&
+            one.get_inherited_svg() == other.get_inherited_svg() &&
+            // Layout applies the others to the whole drawing.
+            (is_root ||
+                (one.get_box().display.is_none() == other.get_box().display.is_none() &&
+                    one.get_effects().opacity == other.get_effects().opacity &&
+                    one.get_inherited_box().visibility == other.get_inherited_box().visibility))
+    }
+}
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -48,9 +95,13 @@ pub(crate) struct SVGSVGElement {
     viewbox_ratio: Cell<Option<f32>>,
     // The XML source of subtree rooted at this SVG element, serialized into
     // a base64 encoded `data:` url. This is cached to avoid recomputation
-    // on each layout and must be invalidated when the subtree changes.
+    // on each layout and is replaced when the subtree or its styles change.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    /// What the cached source was made with.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Stylo"]
+    drawn_with: RefCell<Option<DrawnWith>>,
 }
 
 impl SVGSVGElement {
@@ -64,6 +115,7 @@ impl SVGSVGElement {
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
+            drawn_with: Default::default(),
         }
     }
 
@@ -83,7 +135,72 @@ impl SVGSVGElement {
         )
     }
 
+    /// Makes the source of the picture, if there is none yet or if it would look different now.
     pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+        let window = self.owner_window();
+        let node = self.upcast::<Node>();
+        let styles = node
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .filter_map(|node| Some(node.downcast::<Element>()?.style_without_reflow()))
+            .collect();
+        let size = if self.viewbox_ratio.get().is_none() {
+            window
+                .box_area_query_without_reflow(node, BoxAreaType::Content, true)
+                .map(|area| area.size)
+        } else {
+            None
+        };
+        let now = DrawnWith {
+            version: node.inclusive_descendants_version(),
+            styles,
+            size,
+        };
+
+        if self.cached_serialized_data_url.borrow().is_some() {
+            let looks_the_same = self
+                .drawn_with
+                .borrow()
+                .as_ref()
+                .is_some_and(|before| before.looks_like(&now));
+            if looks_the_same {
+                *self.drawn_with.borrow_mut() = Some(now);
+                return;
+            }
+            // One picture at a time, so that a color which always changes doesn't fill the memory
+            // or keep the drawing from being shown. Its arrival brings us back here.
+            if window.is_waiting_for_picture_of(node) {
+                return;
+            }
+        }
+
+        let source = self.serialize_subtree(cx, size);
+        *self.drawn_with.borrow_mut() = Some(now);
+        let former = self
+            .cached_serialized_data_url
+            .borrow_mut()
+            .replace(source.clone());
+        if former.as_ref() == Some(&source) {
+            return;
+        }
+        if let Some(Ok(former)) = former {
+            self.evict_source(&former);
+        }
+        redraw(cx.no_gc(), node);
+    }
+
+    pub(crate) fn is_drawn(&self) -> bool {
+        self.cached_serialized_data_url.borrow().is_some()
+    }
+
+    pub(crate) fn has_source(&self, url: &ServoUrl) -> bool {
+        matches!(&*self.cached_serialized_data_url.borrow(), Some(Ok(own)) if own == url)
+    }
+
+    fn serialize_subtree(
+        &self,
+        cx: &mut JSContext,
+        size: Option<Size2D<Au, CSSPixel>>,
+    ) -> Result<ServoUrl, ()> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -98,24 +215,190 @@ impl SVGSVGElement {
             .is_err()
         {
             error!("Unable to clone SVG tree");
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return Err(());
         }
 
+        self.write_styles(cx, &cloned_node);
+        if let Some(root) = cloned_node.downcast::<Element>() {
+            for (name, length) in [
+                (local_name!("width"), size.map(|size| size.width)),
+                (local_name!("height"), size.map(|size| size.height)),
+            ] {
+                if let Some(length) = length {
+                    let length = format!("{}px", length.to_f32_px());
+                    root.set_attribute(cx, &name, AttrValue::LengthPercentage(length, None));
+                } else if self.viewbox_ratio.get().is_some() {
+                    // The view box goes into the box from layout, whatever these say.
+                    root.remove_attribute(cx, &ns!(), &name);
+                }
+            }
+        }
         self.process_use_elements(cx, &cloned_node);
 
-        let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
-            *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
-        };
+        let xml_source = cloned_node
+            .xml_serialize(TraversalScope::IncludeNode)
+            .map_err(|_| ())?;
 
         let xml_source: String = xml_source.into();
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
-        match ServoUrl::parse(&data_url) {
-            Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
-            Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
+        ServoUrl::parse(&data_url)
+            .map_err(|error| error!("Unable to parse serialized SVG data url: {error}"))
+    }
+
+    /// Writes what the style sheets of the page say into a copy of this element, because whoever
+    /// draws it only knows the copy. These are the styles of unvisited links, never the others.
+    fn write_styles(&self, cx: &mut JSContext, copy: &Node) {
+        let document = self.owner_document();
+        let lock = document.style_shared_author_lock();
+        let initial = self
+            .owner_window()
+            .layout()
+            .device()
+            .default_computed_values_arc()
+            .clone();
+        let elements = |root: &Node| {
+            root.traverse_preorder(ShadowIncluding::No)
+                .filter_map(DomRoot::downcast::<Element>)
         };
+        for (index, (element, copy)) in elements(self.upcast()).zip(elements(copy)).enumerate() {
+            if element.namespace() != &ns!(svg) {
+                continue;
+            }
+            let Some(style) = element.style_without_reflow() else {
+                continue;
+            };
+            let is_root = index == 0;
+            let parent_style = if is_root {
+                None
+            } else {
+                element
+                    .upcast::<Node>()
+                    .GetParentElement()
+                    .and_then(|parent| parent.style_without_reflow())
+            };
+            let parent_style = parent_style.as_ref().unwrap_or(&initial);
+            let style_attribute = element.style_attribute().borrow().clone();
+            let is_in_style_attribute = |property| {
+                style_attribute.as_ref().is_some_and(|block| {
+                    block
+                        .read_with(&lock.read())
+                        .contains(PropertyDeclarationId::Longhand(property))
+                })
+            };
+            let mut declarations = String::new();
+            // Layout applies it to the whole drawing already.
+            if is_root && is_in_style_attribute(LonghandId::Transform) {
+                declarations.push_str("transform:none!important;");
+            }
+
+            for (name, property) in [
+                (local_name!("color"), LonghandId::Color),
+                (local_name!("fill"), LonghandId::Fill),
+                (local_name!("fill-opacity"), LonghandId::FillOpacity),
+                (local_name!("fill-rule"), LonghandId::FillRule),
+                (local_name!("stroke"), LonghandId::Stroke),
+                (local_name!("stroke-width"), LonghandId::StrokeWidth),
+                (local_name!("stroke-linecap"), LonghandId::StrokeLinecap),
+                (local_name!("stroke-linejoin"), LonghandId::StrokeLinejoin),
+                (
+                    local_name!("stroke-miterlimit"),
+                    LonghandId::StrokeMiterlimit,
+                ),
+                (local_name!("stroke-dasharray"), LonghandId::StrokeDasharray),
+                (
+                    local_name!("stroke-dashoffset"),
+                    LonghandId::StrokeDashoffset,
+                ),
+                (local_name!("stroke-opacity"), LonghandId::StrokeOpacity),
+                (local_name!("opacity"), LonghandId::Opacity),
+                // Layout applies the last two to the whole drawing.
+                (local_name!("visibility"), LonghandId::Visibility),
+                (local_name!("display"), LonghandId::Display),
+            ]
+            .into_iter()
+            .take(if is_root { 13 } else { 15 })
+            {
+                let value = if is_root && property == LonghandId::Opacity {
+                    // This too.
+                    "1".to_owned()
+                } else {
+                    self.value_for_drawing(&style, property)
+                };
+                if is_in_style_attribute(property) {
+                    declarations.push_str(&format!("{name}:{value}!important;"));
+                    continue;
+                }
+                let otherwise = if property.inherited() {
+                    parent_style
+                } else {
+                    &initial
+                };
+                // An attribute leaves the rules in a `<style>` of the drawing in charge, which only
+                // the one who draws it knows.
+                if copy.has_attribute(&name) || value != self.value_for_drawing(otherwise, property)
+                {
+                    copy.set_attribute(cx, &name, AttrValue::String(value));
+                }
+            }
+
+            if let Some(block) = style_attribute &&
+                !declarations.is_empty()
+            {
+                declarations.push_str(&copy.get_string_attribute(&local_name!("style")).str());
+                // As text, it would be held against the page's policy for inline styles again.
+                let value = AttrValue::Declaration {
+                    block,
+                    lock: lock.clone(),
+                    serialization: OnceLock::from(declarations),
+                };
+                copy.set_attribute(cx, &local_name!("style"), value);
+            }
+        }
+    }
+
+    /// The value in a form that `usvg` reads. It only knows older colors, and `currentColor` in
+    /// this spelling.
+    fn value_for_drawing(&self, style: &ComputedValues, property: LonghandId) -> String {
+        let color = |color: &Color| match color {
+            Color::CurrentColor => "currentColor".to_owned(),
+            color => style
+                .resolve_color(color)
+                .into_srgb_legacy()
+                .to_css_string(),
+        };
+        let paint = |paint: &SVGPaint| {
+            let fallback = match &paint.fallback {
+                SVGPaintFallback::Color(fallback) => color(fallback),
+                _ => "none".to_owned(),
+            };
+            match &paint.kind {
+                SVGPaintKind::Color(paint) => color(paint),
+                SVGPaintKind::PaintServer(url) => match self.id_in_this_document(url) {
+                    Some(id) => format!("url(#{id}) {fallback}"),
+                    None => fallback,
+                },
+                _ => "none".to_owned(),
+            }
+        };
+        match property {
+            LonghandId::Color => color(&Color::Absolute(*style.get_inherited_text().get_color())),
+            LonghandId::Fill => paint(style.get_inherited_svg().get_fill()),
+            LonghandId::Stroke => paint(style.get_inherited_svg().get_stroke()),
+            LonghandId::Display if !style.get_box().display.is_none() => "inline".to_owned(),
+            _ => style.computed_value_to_string(PropertyDeclarationId::Longhand(property)),
+        }
+    }
+
+    /// The part after `#`, so that no address of anything else gets into the drawing.
+    fn id_in_this_document<'a>(&self, url: &'a ComputedUrl) -> Option<Cow<'a, str>> {
+        let (address, id) = url.url()?.as_str().split_once('#')?;
+        let id = percent_decode_str(id).decode_utf8().ok()?;
+        let document = self.owner_document();
+        let is_here = [document.url(), document.base_url()]
+            .iter()
+            .any(|own| own.as_str().split('#').next() == Some(address));
+        (is_here && !id.contains(['(', ')', '"', '\'', '\\', ';'])).then_some(id)
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
@@ -171,22 +454,13 @@ impl SVGSVGElement {
         let _ = root_node.AppendChild(cx, &cloned_node);
     }
 
-    fn invalidate_cached_serialized_subtree_and_rasterization_result(&self, no_gc: &NoGC) {
-        let owner_window = self.owner_window();
-        owner_window
+    /// Lets go of a source. Its picture stays until the next one is there.
+    pub(crate) fn evict_source(&self, url: &ServoUrl) {
+        let window = self.owner_window();
+        window.layout_mut().remove_cached_image(url);
+        window
             .image_cache()
-            .evict_rasterized_image(&self.uuid);
-        if let Some(Ok(url)) = &*self.cached_serialized_data_url.borrow() {
-            owner_window.layout_mut().remove_cached_image(url);
-            owner_window.image_cache().evict_completed_image(
-                url,
-                owner_window.origin().immutable(),
-                &None,
-            );
-        }
-
-        *self.cached_serialized_data_url.borrow_mut() = None;
-        self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
+            .evict_completed_image(url, window.origin().immutable(), &None);
     }
 
     /// <https://www.w3.org/TR/SVG11/coords.html#ViewBoxAttribute>
@@ -250,19 +524,6 @@ impl VirtualMethods for SVGSVGElement {
         Some(self.upcast::<SVGGraphicsElement>() as &dyn VirtualMethods)
     }
 
-    fn attribute_mutated(
-        &self,
-        cx: &mut js::context::JSContext,
-        attr: AttrRef<'_>,
-        mutation: AttributeMutation,
-    ) {
-        self.super_type()
-            .unwrap()
-            .attribute_mutated(cx, attr, mutation);
-
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
-    }
-
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
             &local_name!("width") | &local_name!("height") => true,
@@ -318,7 +579,7 @@ impl VirtualMethods for SVGSVGElement {
             super_type.children_changed(cx, mutation);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
     }
 
     fn unbind_from_tree(&self, cx: &mut js::context::JSContext, context: &UnbindContext<'_>) {
@@ -326,6 +587,13 @@ impl VirtualMethods for SVGSVGElement {
             s.unbind_from_tree(cx, context);
         }
 
-        self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        let window = self.owner_window();
+        window.forget_rasterization_for(self.upcast());
+        window.image_cache().evict_rasterized_image(&self.uuid);
+        let source = self.cached_serialized_data_url.borrow_mut().take();
+        if let Some(Ok(url)) = source {
+            self.evict_source(&url);
+        }
+        *self.drawn_with.borrow_mut() = None;
     }
 }

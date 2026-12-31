@@ -6448,7 +6448,8 @@ fn pictures_go_when_nothing_shows_them() {
             #others { margin-top: 60px; height: 9px; overflow: hidden }
             </style><div id="row"></div><div id="others">
             <img id="image"><img id="vector"><div id="place" style="height: 9px"></div>
-            <svg id="inline" width="1400" height="1400"><rect width="9" height="9" /></svg>
+            <svg id="inline" width="1400" height="1400" fill="currentColor">
+                <rect width="9" height="9" /></svg>
             </div><script>SAY
             // 4000 by 500 dots of one bit each, all in the first of two colors.
             const header = [0x4d42, 250062, 0, 0, 0, 62, 0, 40, 0, 4000, 0, 500, 0, 1, 1];
@@ -6479,6 +6480,7 @@ fn pictures_go_when_nothing_shows_them() {
                 i => vector.width = 1400 + i,
                 i => place.style.background = `url(${drawing}) 0 0 / ${1400 + i}px 1400px`,
                 i => inline.setAttribute("width", 1400 + i),
+                i => inline.style.color = `rgb(${i}, 0, 0)`,
             ];
             (async () => {
                 await wait(1000);
@@ -6513,6 +6515,136 @@ fn pictures_go_when_nothing_shows_them() {
     assert_eq!(said, [""; 0]);
     assert_eq!(row, [[0, 0, 255]; 6]);
     assert!(megabytes < 1000, "{megabytes} MB");
+}
+
+/// Each drawing is green where the test looks. The last ones only have a size from the style sheet,
+/// and would be far too large without it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn inline_drawings_have_the_styles_of_the_page() {
+    let (_, colors) = say_and_look(
+        "drawings",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r##"<!DOCTYPE html><style>
+            body { margin: 0; background: white }
+            #row > * { position: absolute; top: 0 }
+            #row svg { display: block; width: 50px; height: 50px }
+            .green { color: lime }
+            .red { color: red }
+            .deep path { fill: lime }
+            .part { fill: red }
+            .part.changed { fill: lime }
+            .own { fill: red }
+            a:link { color: lime }
+            a:visited { color: red }
+            #row .large { width: 100px; height: 100px }
+            </style>
+            <svg style="position: absolute; width: 0; height: 0"><symbol id="part" viewBox="0 0 20 20">
+                <path fill="red" d="M0 0h20v20H0z" /><path fill="lime" d="M10 10h10v10H10z" />
+            </symbol></svg>
+            <div id="row">
+            <svg viewBox="0 0 9 9" class="green"><path fill="currentColor" d="M0 0h9v9H0z" /></svg>
+            <div class="green"><svg viewBox="0 0 9 9" fill="currentColor"><path d="M0 0h9v9H0z" /></svg></div>
+            <div class="green"><svg viewBox="0 0 9 9" style="fill: currentcolor"><path d="M0 0h9v9H0z" /></svg></div>
+            <svg viewBox="0 0 9 9" class="deep"><g><path d="M0 0h9v9H0z" /></g></svg>
+            <svg viewBox="0 0 9 9" class="own"><style>.in { fill: lime }</style><path class="in" d="M0 0h9v9H0z" /></svg>
+            <a href="/"><svg viewBox="0 0 9 9" fill="currentColor"><path d="M0 0h9v9H0z" /></svg></a>
+            <div class="red" id="around"><svg viewBox="0 0 9 9" fill="currentColor"><path d="M0 0h9v9H0z" /></svg></div>
+            <svg viewBox="0 0 9 9"><g><path class="part" d="M0 0h9v9H0z" /></g></svg>
+            <svg><use href="#part" /></svg>
+            <svg class="large"><use href="#part" /></svg>
+            </div><script>SAY
+            [...row.children].forEach((box, i) => box.style.left = i * 60 + "px");
+            (async () => {
+                await wait(1500);
+                around.className = "green";
+                await wait(1500);
+                document.querySelector(".part").classList.add("changed");
+                document.querySelector(".large").classList.remove("large");
+                await wait(1500);
+                say("end");
+            })();
+            </script>"##,
+        )],
+        |browser| {
+            let (display, root) = browser.1.connect();
+            let window = window_of(&display, root, browser.0.id()).unwrap();
+            let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, BAR + 38, 600, 1, !0);
+            let row = row.unwrap().reply().unwrap().data;
+            (0..10)
+                .map(|i| <[u8; 3]>::try_from(&row[(i * 60 + 38) * 4..][..3]).unwrap())
+                .collect::<Vec<_>>()
+        },
+    );
+    assert_eq!(colors, [[0, 255, 0]; 10]);
+}
+
+/// The first six are green where the test looks, and the last two are black at half opacity. The
+/// wide one is drawn 320 pixels wide in the middle of 500.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn inline_drawings_fit_their_boxes_and_follow_changes() {
+    let (_, [small, wide]) = say_and_look(
+        "drawings-fit",
+        &[(
+            "/",
+            "Content-Type: text/html; charset=utf-8",
+            r##"<!DOCTYPE html><style>
+            body { margin: 0; background: white }
+            #row > * { position: absolute; top: 0 }
+            #row svg { display: block; width: 50px; height: 50px }
+            #row .small svg { width: 20px; height: 20px }
+            #twin { position: absolute; top: 200px; width: 50px }
+            #wide { position: absolute; top: 100px; width: 500px }
+            </style>
+            <div id="row">
+            <svg viewBox="0 0 9 9"><path fill="red" d="M0 0h9v9H0z" /><g><path id="deep" fill="lime" d="M0 0h1v1H0z" /></g></svg>
+            <div class="small" id="grows"><svg viewBox="0 0 9 9"><path fill="lime" d="M0 0h9v9H0z" /></svg></div>
+            <svg viewBox="0 0 20 10" preserveAspectRatio="xMidYMid slice"><path fill="red" d="M0 0h20v10H0z" /><path fill="lime" d="M11 0h3v10h-3z" /></svg>
+            <svg viewBox="0 0 20 10" preserveAspectRatio="xMinYMid slice"><path fill="red" d="M0 0h20v10H0z" /><path fill="lime" d="M6 0h3v10H6z" /></svg>
+            <svg viewBox="0 0 8 8" style="transform: scale(-1)"><path fill="red" d="M0 0h8v8H0z" /><path fill="lime" d="M0 0h4v4H0z" /></svg>
+            <svg viewBox="0 0 9 9"><linearGradient id="größe"><stop stop-color="lime" /></linearGradient><path fill="url(#größe)" d="M0 0h9v9H0z" /></svg>
+            <svg viewBox="0 0 9 9" style="opacity: 0.5"><path d="M0 0h9v9H0z" /></svg>
+            <svg viewBox="0 0 9 9" opacity="0.5"><path d="M0 0h9v9H0z" /></svg>
+            </div>
+            <div id="twin"><svg viewBox="0 0 9 9"><path fill="lime" d="M0 0h9v9H0z" /></svg></div>
+            <div id="wide"><svg width="100%" height="32" viewBox="0 0 100 10"><path fill="lime" d="M0 0h100v10H0z" /></svg></div>
+            <script>SAY
+            [...row.children].forEach((box, i) => box.style.left = i * 60 + "px");
+            (async () => {
+                await wait(1500);
+                deep.setAttribute("d", "M0 0h9v9H0z");
+                twin.remove();
+                grows.className = "";
+                await wait(1500);
+                say("end");
+            })();
+            </script>"##,
+        )],
+        |browser| {
+            let (display, root) = browser.1.connect();
+            let window = window_of(&display, root, browser.0.id()).unwrap();
+            [38, 105].map(|y| {
+                let row = display.get_image(ImageFormat::Z_PIXMAP, window, 0, BAR + y, 600, 1, !0);
+                let row = row.unwrap().reply().unwrap().data;
+                move |x: usize| <[u8; 3]>::try_from(&row[x * 4..][..3]).unwrap()
+            })
+        },
+    );
+    const GREEN: [u8; 3] = [0, 255, 0];
+    let small: Vec<_> = (0..8).map(|i| small(i * 60 + 38)).collect();
+    assert_eq!(small[..6], [GREEN; 6]);
+    for half in small[6..].iter().flatten() {
+        assert!(half.abs_diff(128) < 4, "{small:?}");
+    }
+    assert_eq!(
+        [60, 120, 380, 440].map(wide),
+        [[255; 3], GREEN, GREEN, [255; 3]]
+    );
 }
 
 /// Each of these boxes needs large textures of its own, and all sites share the memory for them.
