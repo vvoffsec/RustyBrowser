@@ -793,7 +793,7 @@ impl Browser {
         match start {
             Start::Empty => {}
             Start::Text(text) => browser.open_text(text, Cause::Page),
-            Start::Page(url) => browser.load(url),
+            Start::Page(url) => browser.load(url, Cause::Person),
             Start::Tabs(tabs, _) => browser.restore(&tabs, true),
             Start::Moved(tab, is_muted) => {
                 browser.restore(&tab, true);
@@ -916,8 +916,7 @@ impl Browser {
         }
         match policy::destination(&text, search.unwrap_or_default()) {
             Some(url) => {
-                self.load(url);
-                self.tabs.borrow_mut().front_mut().cause = cause;
+                self.load(url, cause);
             }
             None => self.bar.borrow_mut().edit(&text),
         }
@@ -937,20 +936,28 @@ impl Browser {
     }
 
     /// Opens an address in the tab in front.
-    fn load(&self, url: Url) {
+    fn load(&self, url: Url, cause: Cause) {
         let front = self.tabs.borrow().front().number;
         self.search.borrow_mut().take_if(|(tab, ..)| *tab == front);
         self.all.vault.person_opens(url.host_str());
         let page = self.page();
         if let Some(page) = &page {
             self.drop_asks(page);
-            page.load(url.clone());
         }
         let is_new = page.is_none();
         let page = page.unwrap_or_else(|| {
-            let page = WebViewBuilder::new(&self.all.servo, self.page_context.clone());
-            self.build(page.url(url.clone()))
+            self.build(WebViewBuilder::new(
+                &self.all.servo,
+                self.page_context.clone(),
+            ))
         });
+        let mut request = UrlRequest::new(url.clone());
+        if cause == Cause::Address {
+            let mut headers = HeaderMap::new();
+            headers.insert(constellation::TYPED, HeaderValue::from_static("1"));
+            request = request.headers(headers);
+        }
+        page.load_request(request);
         let mut tabs = self.tabs.borrow_mut();
         let tab = tabs.front_mut();
         if tab.is_muted {
@@ -960,7 +967,7 @@ impl Browser {
         tab.opened = Some(url);
         tab.is_waiting = true;
         tab.files = Files::default();
-        tab.cause = Cause::Person;
+        tab.cause = cause;
         drop(tabs);
         if is_new {
             self.show_front();
@@ -1077,7 +1084,7 @@ impl Browser {
             front.opened.clone().filter(|_| front.page.is_none())
         };
         if let Some(address) = address {
-            return self.load(address);
+            return self.load(address, Cause::Person);
         }
         self.end_print();
         self.leave_full_screen();
@@ -1185,7 +1192,7 @@ impl Browser {
                         tabs.show(number);
                         tabs.open();
                     });
-                    self.load(address);
+                    self.load(address, Cause::Person);
                 }
             }
             (Order::MoveToWindow(number), _) => {
@@ -3117,7 +3124,7 @@ impl Browser {
             Some(url) => {
                 self.tabs.borrow_mut().open();
                 self.show_front();
-                self.load(url);
+                self.load(url, Cause::Person);
             }
             None => self.tell("This file can't be opened.".into(), LONG),
         }

@@ -35,6 +35,7 @@ use http::header::{
 use log::{error, warn};
 use net::blocker::{self, Style};
 use net::http_loader::is_name_too_long;
+use net::same_site::{APART, IN_OTHER_SITE};
 use net_traits::blob_url_store::{BlobTokenCommunicator, UrlWithBlobClaim};
 use net_traits::fetch::headers::is_forbidden_method;
 use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
@@ -677,7 +678,8 @@ impl Gate {
             return Err("it asks about too many names at once");
         }
         let top_site = (self.real.pages).top_site(self.event_loop_id, Some(page), Some(tab));
-        Ok(blocker::style(top_site.as_ref(), url.as_url(), names))
+        let top_site = top_site.as_ref().map(|(site, _)| site);
+        Ok(blocker::style(top_site, url.as_url(), names))
     }
 
     fn namespace(&mut self, request: PipelineNamespaceRequest) -> Result<(), Refused> {
@@ -738,14 +740,19 @@ impl Gate {
         Ok(())
     }
 
-    fn check_cookies_of(&self, url: &ServoUrl) -> Result<(), Refused> {
-        self.site
-            .may_use_cookies_of(url)
-            .then_some(())
-            .ok_or(OTHER_SITE)
+    /// It also tells the network code whether the page is in a tab of another website. Pages say who
+    /// they are in the fragment. A lie only helps one that shares its process with the right one.
+    fn check_cookies_of(&self, url: &mut ServoUrl) -> Result<(), Refused> {
+        if !self.site.may_use_cookies_of(url) {
+            return Err(OTHER_SITE);
+        }
+        let is_apart = !(self.real.pages).is_in_own_tab(self.event_loop_id, url.fragment());
+        url.as_mut_url()
+            .set_fragment(is_apart.then_some(IN_OTHER_SITE));
+        Ok(())
     }
 
-    fn check_cookie_store(&self, id: &CookieStoreId, url: &ServoUrl) -> Result<(), Refused> {
+    fn check_cookie_store(&self, id: &CookieStoreId, url: &mut ServoUrl) -> Result<(), Refused> {
         self.check_cookies_of(url)?;
         self.cookie_stores
             .contains(id)
@@ -1493,8 +1500,8 @@ impl Gate {
         match top_site {
             // Sites are the same for http and https here, and a page can be sent on from one to
             // the other. The origin that asks has a scheme, so what they load is still apart.
-            Some(host) => NetworkSite::Tuple {
-                scheme: String::new(),
+            Some((host, is_apart)) => NetworkSite::Tuple {
+                scheme: if is_apart { APART } else { "" }.to_owned(),
                 host,
             },
             None => self.own_partition.clone(),
@@ -2181,6 +2188,50 @@ mod tests {
         assert_eq!(ask(OWN, Some(MOST_NAMES + 1)), nothing);
         assert_eq!(ask(OTHER, None), nothing);
         assert_eq!(ask(OTHER, Some(1)), nothing);
+    }
+
+    #[test]
+    fn the_network_code_hears_whose_tab_asks_for_cookies() {
+        let between = between();
+        let asked = |page: &str| {
+            let (sender, _answer) = generic_channel::channel().unwrap();
+            let address = url(&format!("{OWN}#{page}"));
+            let source = CookieSource::NonHTTP;
+            let ask = CoreResourceMsg::GetCookieStringForUrl(address.clone(), sender, source);
+            let set = CoreResourceMsg::SetCookiesForUrl(address, vec![], source);
+            let fragment = |message| match between.network(message) {
+                Some(
+                    CoreResourceMsg::GetCookieStringForUrl(url, ..)
+                    | CoreResourceMsg::SetCookiesForUrl(url, ..),
+                ) => url.fragment().map(str::to_owned),
+                _ => panic!("expected the message"),
+            };
+            [ask, set].map(fragment)
+        };
+        assert_eq!(asked("unknown"), [None, None]);
+
+        // Now it also has a frame in a page of another site.
+        let other_process = ScriptEventLoopId::new();
+        let site = Site::for_origin(&origin(OTHER));
+        let _paint = between.pages.start(other_process, &site, |_| ()).unwrap();
+        let [main_page, frame] = [1, 2].map(|number| PipelineId {
+            namespace_id: PipelineNamespaceId(1),
+            index: Index::new(number).unwrap(),
+        });
+        let (pages, tab, process) = (&between.pages, TEST_WEBVIEW_ID, TEST_SCRIPT_EVENT_LOOP_ID);
+        pages.page_opened(main_page, other_process, tab, None);
+        pages.page_opened(frame, process, tab, Some(main_page));
+        let mark = || Some(IN_OTHER_SITE.to_owned());
+        assert_eq!(asked(&TEST_PIPELINE_ID.to_string()), [None, None]);
+        assert_eq!(asked(&frame.to_string()), [mark(), mark()]);
+        // This one isn't in the process.
+        assert_eq!(asked(&main_page.to_string()), [None, None]);
+        pages.page_closed(TEST_PIPELINE_ID, paint_api::PipelineExitSource::Script);
+        pages.page_closed(
+            TEST_PIPELINE_ID,
+            paint_api::PipelineExitSource::Constellation,
+        );
+        assert_eq!(asked("unknown"), [mark(), mark()]);
     }
 
     #[test]
@@ -3309,6 +3360,19 @@ mod tests {
         // Now the tab alone doesn't tell which page it is, and other pages can't be named.
         assert_eq!(ask(None, tab), nobody);
         assert_eq!(ask(Some(main_page), None), nobody);
+
+        // A frame of its own site, but in a frame of another one.
+        let (foreign, inner) = (page(3), page(4));
+        let main_page = Some(TEST_PIPELINE_ID);
+        (between.pages).page_opened(foreign, other_process, TEST_WEBVIEW_ID, main_page);
+        let process = TEST_SCRIPT_EVENT_LOOP_ID;
+        (between.pages).page_opened(inner, process, TEST_WEBVIEW_ID, Some(foreign));
+        let NetworkSite::Tuple { scheme, host } = ask(Some(inner), tab) else {
+            panic!("it's in a page that has a site");
+        };
+        assert_eq!(scheme, APART);
+        assert_eq!(Some(host), url(OWN).host().map(|host| host.to_owned()));
+        assert_eq!(ask(main_page, tab), own);
 
         // Icons are asked for without a client.
         let icon = request(OTHER, RequestMode::NoCors).pipeline_id(Some(TEST_PIPELINE_ID));

@@ -21,10 +21,12 @@ use ipc_channel::ipc::{self, IpcReceiver};
 use ipc_channel::router::ROUTER;
 use net::blocker::{self, Blocker, Load, Style};
 use net::cookie::ServoCookie;
+use net::cookie_storage::CookieStorage;
 use net::hsts::HstsEntry;
 use net::http_loader::serialize_origin;
 use net::protocols::ProtocolRegistry;
 use net::resource_thread::new_resource_threads;
+use net::same_site::{APART, Asker, PERSON};
 use net_traits::blob_url_store::{BlobBuf, UrlWithBlobClaim};
 use net_traits::filemanager_thread::{FileManagerThreadMsg, ReadFileProgress};
 use net_traits::policy_container::PolicyContainer;
@@ -613,7 +615,7 @@ fn a_socket_brings_only_the_cookies_of_its_server() {
         let cookies = "Set-Cookie: key=secret; Path=/own\r\nSet-Cookie: odd=\u{e9}; Path=/\r\n";
         connection.write_all(&answer_with(cookies, ""))
     });
-    let own = |path| host(get(port, path, SITE), "localhost");
+    let own = |path| host(get(port, path, "http://localhost"), "localhost");
     assert!(send(own("own")));
 
     // The network code has this redirect in its cache afterwards.
@@ -1185,6 +1187,165 @@ fn shared_domains_have_no_cookies_in_any_spelling() {
             let cookie = ServoCookie::from_cookie_string(&text, &url, source);
             assert_eq!(cookie.is_some(), is_kept, "{domain}");
         }
+    }
+}
+
+/// Four cookies, with every way to say which requests they go along with.
+fn each_kind(prefix: &str) -> String {
+    [
+        "none=1; SameSite=None; Secure",
+        "lax=1; SameSite=Lax",
+        "strict=1; SameSite=Strict",
+        "plain=1",
+    ]
+    .map(|cookie| format!("Set-Cookie: {prefix}-{cookie}\r\n"))
+    .concat()
+}
+
+#[test]
+fn cookies_go_along_as_the_website_wants() {
+    let (sender, received) = channel();
+    let sender = Mutex::new(sender);
+    let (port, _requests) = serve_with(move |head, connection| {
+        let find = |name| {
+            head.iter()
+                .find_map(|line| Some(line.strip_prefix(name)?.trim()))
+        };
+        let mut cookies: Vec<_> = find("cookie: ").unwrap_or_default().split("; ").collect();
+        cookies.retain(|cookie| cookie.starts_with("own-") || cookie.starts_with("set-"));
+        cookies.sort_unstable();
+        let site = find("sec-fetch-site: ").unwrap_or_default();
+        let _ = (sender.lock().unwrap()).send(format!("{} {site}", cookies.join(" ")));
+        let prefix = if head[0].contains("sign-in") {
+            "own"
+        } else {
+            "set"
+        };
+        let headers = if head[0].contains("asks") {
+            String::new()
+        } else {
+            each_kind(prefix)
+        };
+        connection.write_all(&answer_with(&headers, ""))
+    });
+    let own = &format!("http://127.0.0.1:{port}");
+    let in_tab_of = |mut request: RequestBuilder, scheme: &str, host: Host| {
+        let scheme = scheme.to_owned();
+        let client = request.client.as_mut().unwrap();
+        client.network_partition_key = Some(Site::Tuple { scheme, host });
+        request
+    };
+    let own_host = || Host::Ipv4([127, 0, 0, 1].into());
+    let part = |from: &str| in_tab_of(get(port, "cookies/asks", from), "", own_host());
+    let navigate = |request: RequestBuilder, destination| {
+        let request = request.mode(RequestMode::Navigate);
+        request
+            .redirect_mode(RedirectMode::Manual)
+            .destination(destination)
+    };
+    let page = |from| navigate(get(port, "cookies/asks", from), Destination::Document);
+    let form = |from| page(from).method(Method::POST);
+    let frame = |from| navigate(part(from), Destination::IFrame);
+    let by_person = || page(SITE).origin(PERSON.clone());
+    let sees = |request| {
+        assert!(send(request));
+        received.recv_timeout(LONG).unwrap()
+    };
+
+    sees(get(port, "cookies/sign-in", own));
+    let all = "own-lax=1 own-none=1 own-plain=1 own-strict=1";
+    let public = "own-none=1";
+    let other_tab = Host::parse("a.example").unwrap();
+    for (what, request, cookies, site) in [
+        ("part", part(own), all, "same-origin"),
+        ("frame", frame(own), all, "same-origin"),
+        ("part of another page", part(SITE), public, "cross-site"),
+        ("frame from another page", frame(SITE), public, "cross-site"),
+        (
+            "part in another tab",
+            in_tab_of(part(own), "", other_tab.clone()),
+            public,
+            "same-origin",
+        ),
+        (
+            "frame in another tab",
+            in_tab_of(frame(own), "", other_tab),
+            public,
+            "same-origin",
+        ),
+        (
+            "around it",
+            in_tab_of(part(own), APART, own_host()),
+            public,
+            "same-origin",
+        ),
+        ("page", page(own), all, "same-origin"),
+        ("form", form(own), all, "same-origin"),
+        ("typed", by_person(), all, "none"),
+        (
+            "link",
+            page(SITE),
+            "own-lax=1 own-none=1 own-plain=1",
+            "cross-site",
+        ),
+        // The plain one is new.
+        (
+            "form elsewhere",
+            form(SITE),
+            "own-none=1 own-plain=1",
+            "cross-site",
+        ),
+    ] {
+        assert_eq!(sees(request), format!("{cookies} {site}"), "{what}");
+    }
+
+    // Parts of other websites only set cookies that are for everyone.
+    let set = |request: RequestBuilder| {
+        let mut address = request.url.url();
+        address.as_mut_url().set_path("cookies/sets");
+        let mut request = request;
+        request.url = UrlWithBlobClaim::from_url_without_having_claimed_blob(address);
+        sees(request);
+        sees(part(own))
+    };
+    assert_eq!(set(part(SITE)), format!("{all} set-none=1 same-origin"));
+    let both = format!("{all} set-lax=1 set-none=1 set-plain=1 set-strict=1 same-origin");
+    assert_eq!(set(page(SITE)), both);
+}
+
+#[test]
+fn forms_of_other_websites_only_bring_new_cookies() {
+    let address = ServoUrl::parse("https://a.example/").unwrap();
+    let mut jar = CookieStorage::new(100);
+    let mut sees = |text: &str, age| {
+        let mut cookie =
+            ServoCookie::from_cookie_string(text, &address, CookieSource::HTTP).unwrap();
+        cookie.creation_time -= Duration::from_secs(age);
+        jar.push(cookie, &address, CookieSource::HTTP);
+        jar.cookies_for_url(&address, CookieSource::HTTP, Asker::Form)
+    };
+    assert_eq!(sees("a=1", 100).as_deref(), Some("a=1"));
+    // The same again isn't new.
+    assert_eq!(sees("b=1", 130).as_deref(), Some("a=1"));
+    assert_eq!(sees("b=1", 0).as_deref(), Some("a=1"));
+    assert_eq!(sees("b=2", 0).as_deref(), Some("a=1; b=2"));
+    assert_eq!(sees("b=2; SameSite=Lax", 0).as_deref(), Some("a=1"));
+}
+
+#[test]
+fn cookies_for_all_websites_need_encryption() {
+    let store = |text: &str, address: &str| {
+        let url = ServoUrl::parse(address).unwrap();
+        ServoCookie::from_cookie_string(text, &url, CookieSource::HTTP).is_some()
+    };
+    for (text, address, is_kept) in [
+        ("a=1; SameSite=None", "https://a.example/", false),
+        ("a=1; SameSite=None; Secure", "https://a.example/", true),
+        ("a=1; SameSite=None; Secure", "http://a.example/", false),
+        ("a=1; SameSite=None; Secure", "http://localhost/", true),
+        ("a=1; SameSite=Lax", "http://a.example/", true),
+    ] {
+        assert_eq!(store(text, address), is_kept, "{text} {address}");
     }
 }
 

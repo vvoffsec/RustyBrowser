@@ -3454,7 +3454,7 @@ fn answer_by_cookie(
     if name == "sign_in" {
         let _ = write!(
             connection,
-            "HTTP/1.1 200 OK\r\nSet-Cookie: by_cookie=a; SameSite=None\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nSet-Cookie: by_cookie=a; SameSite=None; Secure\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         );
         return;
     }
@@ -3612,6 +3612,11 @@ fn say_and_look<T>(
             let sent_by =
                 ["sec-fetch-site", "referer"].map(|name| header(name).unwrap_or("nobody"));
             let sent_by = sent_by.join(" ");
+            let mut cookies: Vec<_> = header("cookie")
+                .into_iter()
+                .flat_map(|all| all.split("; "))
+                .collect();
+            cookies.sort_unstable();
             if path.contains("early") {
                 let from = header("referer").map(|page| page.splitn(4, '/').nth(3).unwrap());
                 let from = from.unwrap_or("nowhere");
@@ -3649,6 +3654,7 @@ fn say_and_look<T>(
             let [headers, body] = [headers, body].map(|text| {
                 text.replace("SAY", say)
                     .replace("SENT-BY", &sent_by)
+                    .replace("COOKIES", &cookies.join(" "))
                     .replace("OWN", &format!("http://localhost:{own}"))
                     .replace("NEAR", &format!("http://localhost:{other}"))
                     .replace("FAR", &format!("http://127.0.0.1:{other}"))
@@ -10167,7 +10173,7 @@ fn write(browser: &Browser, held: &[u8], text: &str) {
 /// The same for the window that has the keyboard.
 #[cfg(target_os = "linux")]
 fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
-    const ROWS: [(u8, &str); 10] = [
+    const ROWS: [(u8, &str); 11] = [
         (9, "\x1b1234567890-"),
         (23, "\tqwertyuiop"),
         (36, "\n"),
@@ -10558,6 +10564,81 @@ fn reloading_a_page_says_who_sent_the_person() {
             assert_eq!(sent_by("load 2: "), first);
         });
     }
+}
+
+/// So other websites can't use what the person may do there, and a website that wants to know it
+/// hears whether another one has sent the person.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn websites_hear_who_sent_the_person_and_get_the_cookies_for_that() {
+    let start = r#"<body style="background: red"><script>SAY
+        document.title = `home ${location.origin} `;
+        onload = () => say("end");
+        onclick = () => { location = "FAR/away"; };</script>"#;
+    let cookies = "Content-Type: text/html\r\nSet-Cookie: strict=1; SameSite=Strict\r\n\
+         Set-Cookie: lax=1; SameSite=Lax\r\nSet-Cookie: none=1; SameSite=None; Secure";
+    let away = r#"<body style="background: blue"><iframe src="OWN/frame"></iframe>
+        <script>
+        onmessage = event => { document.title = event.data; };
+        onclick = () => { location = "OWN/shown"; };</script>"#;
+    let frame = r#"<script>
+        const own = "COOKIES";
+        document.cookie = "script=1";
+        document.cookie = "all=1; SameSite=None; Secure";
+        parent.postMessage(`frame ${own}, script ${document.cookie}.`, "*");</script>"#;
+    let shown = r#"<script>
+        sessionStorage.loads = 1 + ~~sessionStorage.loads;
+        const { length } = history;
+        document.title = `load ${sessionStorage.loads}, shown ${length}: COOKIES by SENT-BY.`;</script>"#;
+    let html = "Content-Type: text/html";
+    let pages = vec![
+        ("/", cookies, start),
+        ("/away", html, away),
+        ("/frame", html, frame),
+        ("/shown", html, shown),
+    ];
+    say_and_look("same-site", pages.leak(), |browser| {
+        let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
+        let seen = titles.wait_for(|title| title.contains("home "));
+        let home = seen.last().unwrap().split_once("home ").unwrap().1;
+        let home = home.split(' ').next().unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        let seen = titles.wait_for(|title| title.contains("script "));
+        let expected = "frame none=1, script none=1; all=1.";
+        assert!(seen.last().unwrap().contains(expected), "{seen:?}");
+        wait_for_color(browser, [255, 0, 0]);
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 400);
+        let shown = || {
+            let seen = titles.wait_for(|title| title.contains("shown "));
+            let last = seen.last().unwrap();
+            last.split_once("shown ")
+                .expect(last)
+                .1
+                .split_once('.')
+                .expect(last)
+                .0
+                .to_owned()
+        };
+        assert_eq!(shown(), "3: all=1 lax=1 none=1 by cross-site http://127");
+
+        write(browser, CONTROL, "l");
+        let typed = &format!("{home}/shown\n");
+        write(browser, &[], typed);
+        let all = "all=1 lax=1 none=1 strict=1 by none nobody";
+        assert_eq!(shown(), format!("4: {all}"));
+        // The same if it's loaded again.
+        type_keys(browser, &[71]);
+        assert_eq!(shown(), format!("4: {all}"));
+        // The first page of a tab has nothing before it.
+        write(browser, CONTROL, "t");
+        std::thread::sleep(Duration::from_secs(1));
+        write(browser, &[], typed);
+        assert_eq!(shown(), format!("1: {all}"));
+    });
 }
 
 /// The website may have changed what it shows since then. A page can also have something to save.

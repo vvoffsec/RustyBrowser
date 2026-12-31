@@ -9,7 +9,7 @@ use std::borrow::ToOwned;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
-use cookie::Cookie;
+use cookie::{Cookie, SameSite};
 use log::{Level, debug, log_enabled};
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::pub_domains::is_pub_domain;
@@ -23,6 +23,8 @@ use nom::{IResult, Parser};
 use serde::{Deserialize, Serialize};
 use servo_url::ServoUrl;
 use time::{Date, Duration, Month, OffsetDateTime, Time};
+
+use crate::same_site::Asker;
 
 /// A stored cookie that wraps the definition in cookie-rs. This is used to implement
 /// various behaviours defined in the spec that rely on an associated request URL,
@@ -216,7 +218,7 @@ impl ServoCookie {
 
         // Step 13. If the request-uri does not denote a "secure" connection (as defined by the user agent),
         // and the cookie's secure-only-flag is true, then abort these steps and ignore the cookie entirely.
-        if secure_only && !request.is_secure_scheme() {
+        if secure_only && !is_safe_way(request) {
             return None;
         }
 
@@ -232,7 +234,11 @@ impl ServoCookie {
 
         // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
 
-        // TODO: Steps 17-19, same-site-flag
+        // Steps 17 to 19 are in `same_site.rs`, except that a cookie for all websites has to be
+        // encrypted on its way.
+        if cookie.same_site() == Some(SameSite::None) && !secure_only {
+            return None;
+        }
 
         // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
         // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
@@ -357,7 +363,12 @@ impl ServoCookie {
     }
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.4> step 1
-    pub fn appropriate_for_url(&self, url: &ServoUrl, source: CookieSource) -> bool {
+    pub fn appropriate_for_url(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        asker: Asker,
+    ) -> bool {
         if log_enabled!(Level::Debug) {
             debug!(
                 " === SENT COOKIE : {} {} {:?} {:?}",
@@ -391,7 +402,7 @@ impl ServoCookie {
         }
 
         // If the cookie's secure-only-flag is true, then the retrieval's URI must denote a "secure" connection
-        if self.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if self.cookie.secure().unwrap_or(false) && !is_safe_way(url) {
             return false;
         }
 
@@ -399,10 +410,9 @@ impl ServoCookie {
         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
             return false;
         }
-        // TODO: Apply same site checks
         // TOOD: Apply Partitioning checks
 
-        true
+        asker.gets(self)
     }
 
     /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-dates>
@@ -653,4 +663,10 @@ impl ServoCookie {
             .iter()
             .any(|c| *c == 0x7f || (*c <= 0x1f && *c != 0x09))
     }
+}
+
+/// Whether cookies with `Secure` go there. What stays on this computer counts too, as in other
+/// browsers, so that websites can be tried while they're made.
+pub(crate) fn is_safe_way(address: &ServoUrl) -> bool {
+    address.is_secure_scheme() || address.is_potentially_trustworthy()
 }

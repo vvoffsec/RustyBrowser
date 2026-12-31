@@ -25,7 +25,8 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::id::CookieStoreId;
 use servo_url::ServoUrl;
 
-use crate::cookie::ServoCookie;
+use crate::cookie::{ServoCookie, is_safe_way};
+use crate::same_site::Asker;
 use crate::sign_ins::{Domain, is_same};
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
@@ -128,7 +129,7 @@ impl CookieStorage {
         let cookies = self.cookies_map.entry(domain).or_default();
 
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 2
-        if !url.is_secure_scheme() && cookies.iter().any(|c| is_hidden_by(c, cookie)) {
+        if !is_safe_way(url) && cookies.iter().any(|c| is_hidden_by(c, cookie)) {
             return Err(RemoveCookieError::Overlapping);
         }
 
@@ -212,7 +213,7 @@ impl CookieStorage {
     // http://tools.ietf.org/html/rfc6265#section-5.3
     pub fn push(&mut self, mut cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
-        if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
+        if cookie.cookie.secure().unwrap_or(false) && !is_safe_way(url) {
             return;
         }
 
@@ -226,7 +227,11 @@ impl CookieStorage {
         // Step 11
         if let Some(old_cookie) = &old_cookie {
             // Step 11.3
-            cookie.creation_time = old_cookie.creation_time;
+            // In Chrome, a cookie with another value counts as new, and websites rely on that when
+            // they start a sign-in at another website again.
+            if old_cookie.cookie.value() == cookie.cookie.value() {
+                cookie.creation_time = old_cookie.creation_time;
+            }
         }
 
         // An already-expired cookie is never stored. Setting one is how cookies are deleted, and the
@@ -349,9 +354,14 @@ impl CookieStorage {
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.4
-    pub fn cookies_for_url(&mut self, url: &ServoUrl, source: CookieSource) -> Option<String> {
+    pub fn cookies_for_url(
+        &mut self,
+        url: &ServoUrl,
+        source: CookieSource,
+        asker: Asker,
+    ) -> Option<String> {
         // Let cookie-list be the set of cookies from the cookie store
-        let cookie_list = self.cookies_data_for_url(url, source);
+        let cookie_list = self.cookies_data_for_url(url, source, asker);
 
         let reducer = |acc: String, cookie: Cookie<'static>| -> String {
             // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
@@ -381,7 +391,8 @@ impl CookieStorage {
     /// <https://cookiestore.spec.whatwg.org/#query-cookies>
     pub fn query_cookies(&mut self, url: &ServoUrl, name: Option<String>) -> Vec<Cookie<'static>> {
         // 1. Retrieve cookie-list given request-uri and "non-HTTP" source
-        let cookie_list = self.cookies_data_for_url(url, CookieSource::NonHTTP);
+        let asker = Asker::of_script(url);
+        let cookie_list = self.cookies_data_for_url(url, CookieSource::NonHTTP, asker);
 
         // 3. For each cookie in cookie-list, run these steps:
         // 3.2. If name is given, then run these steps:
@@ -403,13 +414,14 @@ impl CookieStorage {
         &'a mut self,
         url: &'a ServoUrl,
         source: CookieSource,
+        asker: Asker,
     ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
         let domain = reg_host(url.host_str().unwrap_or(""));
         let cookies = self.cookies_map.entry(domain).or_default();
 
         cookies
             .iter_mut()
-            .filter(move |c| c.appropriate_for_url(url, source))
+            .filter(move |c| c.appropriate_for_url(url, source, asker))
             .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
                 // The user agent SHOULD sort the cookie-list
                 CookieStorage::cookie_comparator(a, b)
@@ -440,7 +452,7 @@ fn observable_changes(url: &ServoUrl, changes: &[ServoCookieChange]) -> Vec<Cook
         .filter(|change| {
             change
                 .cookie
-                .appropriate_for_url(url, CookieSource::NonHTTP)
+                .appropriate_for_url(url, CookieSource::NonHTTP, Asker::of_script(url))
         })
         .map(|change| CookieChange {
             cookie: Serde(change.cookie.cookie.clone()),

@@ -48,6 +48,7 @@ use crate::hosts::replace_host;
 use crate::http_cache::{ArrivingBody, CachePartition, Owner};
 use crate::http_loader::{HttpState, LARGEST_PIECE, set_cookies_from_headers};
 use crate::passwords;
+use crate::same_site::Asker;
 
 /// What a message takes besides its data, roughly.
 const MESSAGE_SIZE: usize = 512;
@@ -114,12 +115,6 @@ pub fn create_handshake_request(
         headers.insert("Sec-WebSocket-Protocol", HeaderValue::from_str(&protocols)?);
     }
 
-    let mut cookie_jar = http_state.cookie_jar.write();
-    cookie_jar.remove_expired_cookies_for_url(&request.url);
-    if let Some(cookie_list) = cookie_jar.cookies_for_url(&request.url, CookieSource::HTTP) {
-        headers.insert("Cookie", HeaderValue::from_bytes(cookie_list.as_bytes())?);
-    }
-
     // A stored redirect could lead to another site, which would then get these cookies.
     let mut request = request
         .headers(headers)
@@ -127,6 +122,14 @@ pub fn create_handshake_request(
         .cache_mode(CacheMode::NoStore)
         .redirect_mode(RedirectMode::Error)
         .build();
+    let url = request.current_url();
+    let mut cookie_jar = http_state.cookie_jar.write();
+    cookie_jar.remove_expired_cookies_for_url(&url);
+    let asker = Asker::of(&request);
+    if let Some(cookie_list) = cookie_jar.cookies_for_url(&url, CookieSource::HTTP, asker) {
+        let cookies = HeaderValue::from_bytes(cookie_list.as_bytes())?;
+        request.headers.insert("Cookie", cookies);
+    }
     let partition = CachePartition::new(&request);
     let known = || http_state.passwords.read().newest(&partition, &origin);
     if let Some(answer) = passwords::from_address(&request.current_url()).or_else(known) {
@@ -145,6 +148,7 @@ fn process_ws_response(
     resource_url: &ServoUrl,
     protocols: &[String],
     is_early: bool,
+    asker: Asker,
 ) -> Result<Option<String>, Error> {
     trace!("processing websocket http response for {}", resource_url);
     let mut protocol_in_use = None;
@@ -163,6 +167,7 @@ fn process_ws_response(
         response.headers(),
         &http_state.cookie_jar,
         is_early,
+        asker,
     );
 
     http_state
@@ -446,7 +451,9 @@ pub(crate) async fn start_websocket(
         result = connection => result?,
     };
 
-    let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols, is_early)?;
+    let asker = Asker::of(client);
+    let protocol_in_use =
+        process_ws_response(&http_state, &response, &url, protocols, is_early, asker)?;
 
     if !initiated_close.load(Ordering::SeqCst) {
         if resource_event_sender

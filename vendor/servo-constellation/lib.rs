@@ -65,6 +65,10 @@ pub const SAVE: &str = "x-rustybrowser-save";
 /// header isn't sent.
 pub const SOURCE: &str = "x-rustybrowser-source";
 
+/// When the window loads an address with this header, the person has typed it, so no website has sent
+/// them there. The header isn't sent.
+pub const TYPED: &str = "x-rustybrowser-typed";
+
 /// The title of a tab starts with this if its page couldn't be loaded. Pages can't have it in theirs.
 pub const FAILED: char = '\0';
 

@@ -205,6 +205,9 @@ pub struct LoadData {
     /// ask for this.
     #[serde(skip)]
     pub shows_source: bool,
+    /// The person has typed the address. No page can say this.
+    #[serde(skip)]
+    pub is_typed: bool,
 }
 
 impl LoadData {
@@ -254,6 +257,7 @@ impl LoadData {
             download: None,
             is_foreign: None,
             shows_source: false,
+            is_typed: false,
         }
     }
 

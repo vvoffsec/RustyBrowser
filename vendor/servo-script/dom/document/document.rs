@@ -1328,6 +1328,15 @@ impl Document {
         *self.protocol_handler_automation_mode.borrow_mut() = mode;
     }
 
+    /// Names this page in the fragment, because the browser gives a frame fewer cookies if another
+    /// website is around it.
+    fn url_for_cookies(&self) -> ServoUrl {
+        let mut url = self.url();
+        let page = self.window.pipeline_id().to_string();
+        url.as_mut_url().set_fragment(Some(&page));
+        url
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-document-url>
     pub(crate) fn url(&self) -> ServoUrl {
         self.url.borrow().clone()
@@ -7118,14 +7127,17 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             return Err(Error::Security(Some("Document's origin is opaque".into())));
         }
 
-        let url = self.url();
         let (tx, rx) =
             profile_generic_channel::channel(self.global().time_profiler_chan().clone()).unwrap();
         let _ = self
             .window
             .as_global_scope()
             .resource_threads()
-            .send(GetCookieStringForUrl(url, tx, NonHTTP));
+            .send(GetCookieStringForUrl(
+                self.url_for_cookies(),
+                tx,
+                NonHTTP,
+            ));
         let cookies = rx.recv().unwrap();
         Ok(cookies.map_or(DOMString::new(), DOMString::from))
     }
@@ -7154,7 +7166,11 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
             .window
             .as_global_scope()
             .resource_threads()
-            .send(SetCookiesForUrl(self.url(), cookies, NonHTTP));
+            .send(SetCookiesForUrl(
+                self.url_for_cookies(),
+                cookies,
+                NonHTTP,
+            ));
         Ok(())
     }
 

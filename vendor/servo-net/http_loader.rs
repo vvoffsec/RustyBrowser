@@ -105,6 +105,7 @@ use crate::http_cache::{
     construct_response, refresh, size_of_headers,
 };
 use crate::passwords::{self, Passwords};
+use crate::same_site::{Asker, is_by_person};
 use crate::sign_ins::settle;
 use crate::websocket_loader::start_websocket;
 
@@ -366,10 +367,11 @@ fn set_request_cookies(
     url: &ServoUrl,
     headers: &mut HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
+    asker: Asker,
 ) -> bool {
     let mut cookie_jar = cookie_jar.write();
     cookie_jar.remove_expired_cookies_for_url(url);
-    if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP) &&
+    if let Some(cookie_list) = cookie_jar.cookies_for_url(url, CookieSource::HTTP, asker) &&
         let Ok(cookie_list_header_value) = HeaderValue::from_bytes(cookie_list.as_bytes())
     {
         headers.insert(header::COOKIE, cookie_list_header_value);
@@ -382,11 +384,13 @@ fn set_cookie_for_url(
     request: &ServoUrl,
     cookie_val: &str,
     was_early: bool,
+    asker: Asker,
 ) {
     let mut cookie_jar = cookie_jar.write();
     let source = CookieSource::HTTP;
 
     if let Some(cookie) = ServoCookie::from_cookie_string(cookie_val, request, source) &&
+        asker.may_set(&cookie.cookie) &&
         !(was_early && cookie_jar.came_back(&cookie))
     {
         cookie_jar.push(cookie, request, source);
@@ -399,6 +403,7 @@ pub(crate) fn set_cookies_from_headers(
     headers: &HeaderMap,
     cookie_jar: &RwLock<CookieStorage>,
     was_early: bool,
+    asker: Asker,
 ) {
     for cookie in headers.get_all(header::SET_COOKIE) {
         let cookie_bytes = cookie.as_bytes();
@@ -406,7 +411,7 @@ pub(crate) fn set_cookies_from_headers(
             continue;
         }
         if let Ok(cookie_str) = std::str::from_utf8(cookie_bytes) {
-            set_cookie_for_url(cookie_jar, url, cookie_str, was_early);
+            set_cookie_for_url(cookie_jar, url, cookie_str, was_early, asker);
         }
     }
 }
@@ -1605,10 +1610,12 @@ async fn http_network_or_cache_fetch(
                 return Response::network_error(NetworkError::LoadCancelled);
             }
         }
+        let asker = Asker::of(http_request);
         is_early = set_request_cookies(
             &current_url,
             &mut http_request.headers,
             &context.state.cookie_jar,
+            asker,
         );
         // Substep 2
         if !http_request.headers.contains_key(header::AUTHORIZATION) {
@@ -2646,6 +2653,7 @@ async fn http_network_fetch(
             &response.headers,
             &context.state.cookie_jar,
             is_early,
+            Asker::of(request),
         );
     }
     context
@@ -3134,8 +3142,11 @@ fn set_the_sec_fetch_site_header(r: &mut Request) {
     // Step 3. Set header’s value to same-origin.
     let mut header = SecFetchSite::SameOrigin;
 
-    // TODO: Step 3. If r is a navigation request that was explicitly caused by a
+    // Step 4. If r is a navigation request that was explicitly caused by a
     // user’s interaction with the user agent, then set header’s value to none.
+    if is_by_person(r) {
+        header = SecFetchSite::None;
+    }
 
     // Step 5. If header’s value is not none, then for each url in r’s url list:
     if header != SecFetchSite::None {

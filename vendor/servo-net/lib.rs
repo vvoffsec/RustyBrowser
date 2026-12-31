@@ -23,6 +23,7 @@ pub mod local_directory_listing;
 pub mod passwords;
 pub mod protocols;
 pub mod resource_thread;
+pub mod same_site;
 pub mod sign_ins;
 pub mod subresource_integrity;
 #[cfg(feature = "test-util")]

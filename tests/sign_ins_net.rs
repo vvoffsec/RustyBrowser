@@ -319,6 +319,15 @@ fn image(host: &str, path: &str) -> RequestBuilder {
     request(host, path, RequestMode::NoCors, Destination::Image)
 }
 
+/// The same request from a page of `host` in its own tab.
+fn by(host: &str, mut request: RequestBuilder) -> RequestBuilder {
+    let origin = url(host, "").origin();
+    let client = request.client.as_mut().unwrap();
+    client.origin = Origin::Origin(origin.clone());
+    client.network_partition_key = Some(Site::from_origin(&origin));
+    request.origin(origin)
+}
+
 /// The channel gets whether there was an answer.
 fn start_in(network: &Mutex<CoreResourceThread>, request: RequestBuilder) -> Receiver<bool> {
     let (sender, results) = channel();
@@ -427,7 +436,8 @@ fn only_a_page_brings_what_was_saved() {
     for (domain, request) in others {
         is_signed_in(domain);
         script_sets(url(domain, ""), "here=1;Max-Age=1000");
-        assert!(start(request(domain)).recv_timeout(LONG).unwrap());
+        let request = by(domain, request(domain));
+        assert!(start(request).recv_timeout(LONG).unwrap());
         assert_eq!(cookies_at(domain, ""), "here=1", "{domain}");
         assert_eq!(calls(domain), 0, "{domain}");
         // Nobody knows yet what is saved.
@@ -453,7 +463,7 @@ fn socket(
     LazyCallback<WebSocketDomAction>,
     Receiver<WebSocketNetworkEvent>,
 ) {
-    let mut request = image(host, path);
+    let mut request = by(host, image(host, path));
     let mut address = request.url.url();
     address.as_mut_url().set_scheme("ws").unwrap();
     request.url = UrlWithBlobClaim::from_url_without_having_claimed_blob(address.clone());
@@ -756,7 +766,7 @@ fn cookies_keep_their_flags() {
         twin,
         "a?whole=1;Domain=flags.invalid;HttpOnly;Max-Age=1000&own=1;Max-Age=1000",
     );
-    visit(twin, "b/c/set?path=1;SameSite=None;HttpOnly;Max-Age=1000");
+    visit(twin, "b/c/set?path=1;SameSite=Lax;HttpOnly;Max-Age=1000");
     script_sets(https(twin), "secure=1;Secure;SameSite=Strict;Max-Age=1000");
     script_reads(https(twin));
     let bytes = for_the_other(&last_change(twin).unwrap().unwrap());

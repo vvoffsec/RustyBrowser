@@ -14,6 +14,7 @@ use content_security_policy::sandboxing_directive::{
 use http::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_SECURITY_POLICY};
 use net::http_loader::extract_source;
 use net::passwords::remove_from_address;
+use net::same_site::PERSON;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::policy_container::RequestPolicyContainer;
 use net_traits::request::{InsecureRequestsPolicy, Origin, RequestBuilder};
@@ -349,6 +350,7 @@ impl GivenLoad {
         let policy_container = load_data.policy_container.clone().unwrap_or_default();
         client.origin = Origin::Origin(match &load_data.load_origin {
             LoadOrigin::Script(origin) => origin.immutable().clone(),
+            _ if load_data.is_typed => PERSON.clone(),
             _ => ImmutableOrigin::new_opaque(),
         });
         client.policy_container = policy_container.clone();

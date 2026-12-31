@@ -106,6 +106,8 @@ struct Page {
     /// The site of the tab's main page, unless that one has none. It stays the same as long as
     /// the page exists.
     top_site: Option<Host>,
+    /// Whether a page around this frame is from another site than the main page.
+    is_apart: bool,
     /// The constellation doesn't know this page yet.
     is_early: bool,
     /// Whether it's the main page that its tab shows now.
@@ -138,6 +140,7 @@ impl Page {
             tab,
             parent,
             top_site: None,
+            is_apart: false,
             is_early: false,
             is_shown: false,
             exited: PipelineExitSource::empty(),
@@ -1125,18 +1128,20 @@ impl PaintRules {
         let Some(details) = rules.processes.get(&process) else {
             return;
         };
-        let top_site = match parent {
-            Some(parent) => rules
-                .pages
-                .get(&parent)
-                .and_then(|page| page.top_site.clone()),
-            None => details.site.clone(),
+        let (top_site, is_apart) = match parent {
+            Some(parent) => rules.pages.get(&parent).map_or((None, true), |page| {
+                let site = rules.processes.get(&page.process).map(|it| &it.site);
+                let is_other = site != Some(&page.top_site);
+                (page.top_site.clone(), page.is_apart || is_other)
+            }),
+            None => (details.site.clone(), false),
         };
         match rules.pages.get_mut(&id) {
             // The process has drawn it already.
             Some(page) if page.process == process && page.tab == tab => {
                 page.parent = parent;
                 page.top_site = top_site;
+                page.is_apart = is_apart;
                 page.is_early = false;
             }
             known => {
@@ -1148,6 +1153,7 @@ impl PaintRules {
                 }
                 let mut page = Page::new(process, tab, parent);
                 page.top_site = top_site;
+                page.is_apart = is_apart;
                 rules.pages.insert(id, page);
             }
         }
@@ -1196,7 +1202,7 @@ impl PaintRules {
         })
     }
 
-    /// The site of the main page around `page`. A page that isn't known yet, or that a request
+    /// The site of the main page around `page`, and whether another site is in between. A page that isn't known yet, or that a request
     /// doesn't name, counts as one of the process's pages in `tab` if they all have the same.
     /// There's none for processes without a site of their own.
     pub(crate) fn top_site(
@@ -1204,24 +1210,40 @@ impl PaintRules {
         process: ScriptEventLoopId,
         page: Option<PipelineId>,
         tab: Option<WebViewId>,
-    ) -> Option<Host> {
+    ) -> Option<(Host, bool)> {
         let rules = self.lock();
         rules.processes.get(&process)?.site.as_ref()?;
         let is_own = |page: &&Page| page.process == process && !page.is_early;
         if let Some(page) = page.and_then(|id| rules.pages.get(&id)).filter(is_own) {
-            return page.top_site.clone();
+            return Some((page.top_site.clone()?, page.is_apart));
         }
-        let mut sites = rules
-            .pages
-            .values()
-            .filter(is_own)
-            .filter(|page| Some(page.tab) == tab)
-            .map(|page| &page.top_site);
-        let first = sites.next()?;
-        sites
-            .all(|site| site == first)
-            .then(|| first.clone())
-            .flatten()
+        let pages = || (rules.pages.values()).filter(|page| is_own(page) && Some(page.tab) == tab);
+        let first = &pages().next()?.top_site;
+        if pages().any(|page| page.top_site != *first) {
+            return None;
+        }
+        Some((first.clone()?, pages().any(|page| page.is_apart)))
+    }
+
+    /// Whether the process's page with this name is the main page of its tab, or has only pages of
+    /// its own site around it. Without a page like that, one of the others is enough.
+    pub(crate) fn is_in_own_tab(&self, process: ScriptEventLoopId, name: Option<&str>) -> bool {
+        let rules = self.lock();
+        let own_site = rules
+            .processes
+            .get(&process)
+            .and_then(|it| it.site.as_ref());
+        let Some(own_site) = own_site else {
+            return false;
+        };
+        let is_in_own = |page: &Page| !page.is_apart && page.top_site.as_ref() == Some(own_site);
+        let is_known = |page: &Page| page.process == process && !page.is_early;
+        let mut pages = rules.pages.iter().filter(|(_, page)| is_known(page));
+        let named = name.and_then(|name| pages.clone().find(|(id, _)| id.to_string() == name));
+        match named {
+            Some((_, page)) => is_in_own(page),
+            None => pages.any(|(_, page)| is_in_own(page)),
+        }
     }
 
     // For `font_messages`.

@@ -63,6 +63,7 @@ use crate::hsts::{self, HstsList};
 use crate::http_cache::{HttpCache, HttpCacheAssignment};
 use crate::http_loader::{HttpState, http_redirect_fetch};
 use crate::protocols::ProtocolRegistry;
+use crate::same_site::Asker;
 use crate::sign_ins;
 use crate::websocket_loader::create_handshake_request;
 
@@ -510,13 +511,14 @@ impl ResourceChannelManager {
             CoreResourceMsg::GetCookieStringForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
-                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source));
+                let asker = Asker::of_script(&url);
+                consumer.send_or_ignore(cookie_jar.cookies_for_url(&url, source, asker));
             },
             CoreResourceMsg::GetCookiesForUrl(url, consumer, source) => {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
                 let cookies = cookie_jar
-                    .cookies_data_for_url(&url, source)
+                    .cookies_data_for_url(&url, source, Asker::Own)
                     .map(Serde)
                     .collect();
                 consumer.send_or_ignore(cookies);
@@ -545,7 +547,7 @@ impl ResourceChannelManager {
                 let mut cookie_jar = http_state.cookie_jar.write();
                 cookie_jar.remove_expired_cookies_for_url(&url);
                 let cookies: Vec<Cookie<'static>> =
-                    cookie_jar.cookies_data_for_url(&url, source).collect();
+                    cookie_jar.cookies_data_for_url(&url, source, Asker::Own).collect();
                 http_state.embedder_proxy.send(
                     NetToEmbedderMsg::EmbedderCookieOperationResponseWithCookies(
                         operation_id,
@@ -742,7 +744,9 @@ impl CoreResourceManager {
         source: CookieSource,
         http_state: &Arc<HttpState>,
     ) {
-        if let Some(cookie) = ServoCookie::new_wrapped(cookie, request, source) {
+        if let Some(cookie) = ServoCookie::new_wrapped(cookie, request, source) &&
+            Asker::of_script(request).may_set(&cookie.cookie)
+        {
             let mut cookie_jar = http_state.cookie_jar.write();
             cookie_jar.push(cookie, request, source)
         }

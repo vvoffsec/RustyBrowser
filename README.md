@@ -68,6 +68,7 @@ The settings have the colors, the size of pages, the search engine, what comes b
 - Each site runs in its own process, separate from the one that owns the window and the network.
 - Those processes are sandboxed: they can't read your personal files, start programs, connect to other apps or open network connections themselves. What a page needs from the web, the browser's own process loads for it, after checking each request.
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
+- A request that another site starts brings only the cookies that your website meant for that (`SameSite`).
 - Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
 - A page can only open a tab, a list, a calendar or the window for files after you click or press a key in it, and one thing each time.

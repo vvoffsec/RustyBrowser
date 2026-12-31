@@ -42,6 +42,7 @@ use crate::disk_cache::DiskCache;
 use crate::fetch::cors_cache::network_partition_key_for_request;
 use crate::fetch::methods::{Data, DoneChannel};
 use crate::http_loader::request_includes_credentials;
+use crate::same_site::is_by_person;
 
 /// A duration in seconds.
 ///
@@ -157,7 +158,8 @@ impl Purpose {
         let address = request.current_url().origin();
         let is_same_site = |origin: &ImmutableOrigin| is_same_site(origin, &address);
         // The page that started the load, and the servers that have sent it on.
-        let is_own = matches!(&request.origin, Origin::Origin(origin) if is_same_site(origin));
+        let is_own = is_by_person(request) ||
+            matches!(&request.origin, Origin::Origin(origin) if is_same_site(origin));
         let from_other_site = !is_own ||
             !request.url_list.iter().all(|url| is_same_site(&url.origin()));
         match request.destination {
