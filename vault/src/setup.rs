@@ -712,9 +712,16 @@ pub fn open_sign_ins(places: &Places, key: &Key, device: &Key) -> Result<SignIns
     }
 }
 
-/// For sign-ins that no vault opens any more, after the person has said so, or has made another vault.
+/// For when the person wants them gone, or has made another vault.
 pub fn remove_sign_ins(places: &Places) -> Result<()> {
-    remove(&places.sign_ins())
+    let path = places.sign_ins();
+    remove(&path)?;
+    files::without_left_over(&path)?;
+    match files::sync_folder_of(&path) {
+        // Without the folder, there was nothing to remove.
+        Err(Error::NotFound) => Ok(()),
+        result => result,
+    }
 }
 
 /// What [`restore`] did.

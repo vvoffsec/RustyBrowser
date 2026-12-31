@@ -742,13 +742,13 @@ impl<S: Surroundings> Session<S> {
                 Ok(Answer::Done)
             }
             Request::RemoveSignIns => {
-                let open = self.sign_ins.take().map(|open| open.key);
-                let unfit = self.unfit_sign_ins.take();
                 let removed = setup::remove_sign_ins(&self.places);
-                // New ones can be saved right away, if they could be before.
-                if let Some(key) = open.or(unfit) {
-                    self.load_sign_ins(key)?;
-                    self.sign_ins_wait = false;
+                // Also after an error, or those in memory could come back. New ones can be saved right
+                // away, if they could be before. Those that don't fit the vault were a warning for the
+                // person, so that stays.
+                if let Some(open) = self.sign_ins.take() {
+                    // If this fails, the window says what is wrong.
+                    let _ = self.load_sign_ins(open.key);
                 }
                 removed?;
                 Ok(Answer::Done)

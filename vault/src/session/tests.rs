@@ -883,6 +883,7 @@ fn without_a_vault_nobody_is_asked() {
             Answer::Refused(Reason::Locked),
         ),
         (remove, Answer::Refused(Reason::Locked)),
+        (Request::RemoveSignIns, Answer::Done),
         (Request::ShowWindow, Answer::Done),
         (Request::SetTheme { is_dark: None }, Answer::Done),
         (Request::Raise, Answer::Refused(Reason::Invalid)),
@@ -890,6 +891,9 @@ fn without_a_vault_nobody_is_asked() {
         assert_eq!(setup.session.handle(request), expected);
     }
     assert_eq!(setup.questions(), 0);
+    std::fs::remove_dir_all(&setup.places.folder).unwrap();
+    let answer = setup.session.handle(Request::RemoveSignIns);
+    assert_eq!(answer, Answer::Done);
 }
 
 const MINUTE: Duration = Duration::from_secs(60);
@@ -2606,6 +2610,31 @@ fn the_person_can_start_without_sign_ins_that_do_not_fit() {
     ));
 }
 
+/// The browser can remove them. But whether the opened vault is the right one, only the person knows.
+#[test]
+fn removing_all_sign_ins_does_not_decide_about_another_vault() {
+    let mut setup = setup();
+    have_everything(&mut setup);
+    setup.restart();
+    exchange_vault(&setup);
+    setup.unlock();
+    setup.questions();
+    let removed = setup.session.handle(Request::RemoveSignIns);
+    assert_eq!(removed, Answer::Done);
+    assert!(!setup.places.sign_ins().exists());
+    assert!(setup.overview().sign_ins_do_not_fit);
+    let paused = Answer::Refused(Reason::Paused);
+    assert_eq!(setup.session.handle(load(SITE)), paused);
+    let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
+    assert_eq!(answer, Answer::Refused(Reason::Locked));
+    assert_eq!(setup.questions(), 0);
+
+    let decided = setup.session.obey(Command::ForgetSignIns);
+    assert!(matches!(decided, Reply::Done));
+    let answer = setup.session.handle(save_sign_in(SITE, b"newer"));
+    assert_eq!(answer, all_saved());
+}
+
 /// The person's password was right, so their vault is the one that was open.
 #[test]
 fn no_other_vault_opens_after_sign_ins_that_do_not_fit() {
@@ -2862,11 +2891,20 @@ fn all_sign_ins_can_be_removed_without_the_password() {
     remove(&mut setup);
     let answer = setup.session.handle(save_sign_in(SITE, b"cookie"));
     assert_eq!(answer, all_saved());
-    // While they are locked.
+    // While they are locked. A crash can have left the ones before.
     setup.restart();
     assert!(has_one(&mut setup));
+    let left_over = setup.places.sign_ins().with_extension("new");
+    std::fs::copy(setup.places.sign_ins(), &left_over).unwrap();
     remove(&mut setup);
+    assert!(!left_over.exists());
     remove(&mut setup);
     assert_eq!(setup.session.handle(load(SITE)), Answer::SignIn(None));
     save(&mut setup);
+    // Those in memory don't come back if only the end of it fails.
+    let broken = files::no_folder_sync();
+    let answer = setup.session.handle(Request::RemoveSignIns);
+    drop(broken);
+    assert_eq!(answer, Answer::Refused(Reason::Failed));
+    assert!(!has_one(&mut setup));
 }

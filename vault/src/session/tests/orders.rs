@@ -2719,6 +2719,9 @@ fn an_unlock_without_the_password_ends_the_wait_of_open_sign_ins() {
     let answer = setup.session.handle(load(SITE));
     assert_eq!(answer, Answer::Refused(Reason::Declined));
     setup.person.finger.set(Some(Finger::Right));
+    // Removing them all is nothing that the person answers.
+    let removed = setup.session.handle(Request::RemoveSignIns);
+    assert_eq!(removed, Answer::Done);
     let answer = setup.session.handle(load(SITE));
     assert_eq!(answer, Answer::Refused(Reason::Paused));
     setup.done(Command::Lock);
