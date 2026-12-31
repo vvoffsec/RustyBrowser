@@ -21,32 +21,39 @@ use embedder_traits::resources::{self, Resource};
 use encoding_rs::{Encoding, UTF_8};
 use html5ever::buffer_queue::BufferQueue;
 use html5ever::tendril::StrTendril;
+use html5ever::tokenizer::Tag;
 use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::{Attribute, ExpandedName, LocalName, QualName, local_name, ns};
 use hyper_serde::Serde;
 use js::context::JSContext;
 use markup5ever::TokenizerResult;
 use mime::{self, Mime};
+use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::headers::determine_nosniff;
 use net_traits::mime_classifier::{ApacheBugFlag, MediaType, MimeClassifier, NoSniffFlag};
 use net_traits::policy_container::PolicyContainer;
+use net_traits::request::{CorsSettings, CredentialsMode, Destination, ParserMetadata};
 use net_traits::response::RedirectTaint;
 use net_traits::{
-    FetchMetadata, LoadContext, Metadata, NetworkError, ReferrerPolicy, ResourceFetchTiming,
+    CoreResourceMsg, FetchChannels, FetchMetadata, LoadContext, Metadata, NetworkError,
+    ReferrerPolicy, ResourceFetchTiming,
 };
 use profile_traits::time::{
     ProfilerCategory, ProfilerChan, TimerMetadata, TimerMetadataFrameType, TimerMetadataReflowType,
 };
 use profile_traits::time_profile;
+use rustc_hash::FxHashSet;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use script_bindings::script_runtime::temp_cx;
 use script_traits::DocumentActivity;
+use servo_base::generic_channel::GenericSend;
 use servo_base::id::{PipelineId, WebViewId};
 use servo_config::pref;
 use servo_constellation_traits::TargetSnapshotParams;
 use servo_url::{ImmutableOrigin, MutableOrigin, ServoUrl};
 use style::context::QuirksMode as ServoQuirksMode;
+use style::str::HTML_SPACE_CHARACTERS;
 use tendril::TendrilSink;
 
 use crate::dom::SuppressObserver;
@@ -84,7 +91,9 @@ use crate::dom::html::document_metadata::processingoptions::{
 };
 use crate::dom::html::htmlformelement::{FormControlElementHelpers, HTMLFormElement};
 use crate::dom::html::htmlimageelement::HTMLImageElement;
-use crate::dom::html::htmlscriptelement::{HTMLScriptElement, ScriptResult};
+use crate::dom::html::htmlscriptelement::{
+    HTMLScriptElement, SCRIPT_JS_MIMES, ScriptResult, script_fetch_request,
+};
 use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::Node;
@@ -100,17 +109,24 @@ use crate::dom::text::Text;
 use crate::dom::types::{HTMLElement, HTMLMediaElement, HTMLOptionElement};
 use crate::event_loop::document_loader::{DocumentLoader, LoadType};
 use crate::event_loop::script_thread::ScriptThread;
+use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
 use crate::navigation::{determine_the_origin, inherits_policy};
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::IntroductionType;
+use crate::scripting::fetching_options::ScriptFetchOptions;
 
 mod async_html;
+mod early_loads;
 pub(crate) mod encoding;
 pub(crate) mod html;
 mod xml;
 
+use early_loads::{Scanner, attribute};
 use encoding::NetworkDecoderState;
 pub(crate) use html::serialize_html_fragment;
+
+/// Of one page. The others are only loaded when the parser comes to them.
+const MOST_EARLY_LOADS: usize = 100;
 
 #[dom_struct]
 /// The parser maintains two input streams: one for input from script through
@@ -153,6 +169,13 @@ pub(crate) struct ServoParser {
     stopped: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#script-created-parser>
     script_created_parser: bool,
+    /// Looks ahead while the parser waits for a script. It has seen all that has arrived so far.
+    #[ignore_malloc_size_of = "Defined in html5ever"]
+    #[no_trace]
+    scanner: RefCell<Option<Scanner>>,
+    /// What was loaded early. The scanner can come across it again.
+    #[no_trace]
+    early_loads: RefCell<FxHashSet<ServoUrl>>,
     // The whole input as a string, if needed for the devtools Sources panel.
     // TODO: use a faster type for concatenating strings?
     #[cfg(feature = "devtools")]
@@ -422,6 +445,8 @@ impl ServoParser {
     /// Steps 6-8 of <https://html.spec.whatwg.org/multipage/#document.write()>
     pub(crate) fn write(&self, cx: &mut JSContext, text: DOMString) {
         assert!(self.can_write());
+        // This comes before what the scanner has seen, and can change how that is read.
+        self.scanner.take();
 
         if self.document.has_pending_parsing_blocking_script() {
             // There is already a pending parsing blocking script so the
@@ -552,6 +577,8 @@ impl ServoParser {
             aborted: Default::default(),
             stopped: Default::default(),
             script_created_parser: kind == ParserKind::ScriptCreated,
+            scanner: Default::default(),
+            early_loads: Default::default(),
             #[cfg(feature = "devtools")]
             content_for_devtools,
         }
@@ -594,9 +621,128 @@ impl ServoParser {
             return;
         }
 
+        if self.suspended.get() {
+            let text = BufferQueue::default();
+            text.push_back(chunk.clone());
+            self.look_ahead(&text);
+        } else {
+            // The parser reads this itself, so the scanner no longer knows where it is.
+            self.scanner.take();
+        }
+
         // Push the chunk into the network input stream,
         // which is tokenized lazily.
         self.network_input.push_back(chunk);
+    }
+
+    /// Begins to look ahead, unless the scanner has already seen what is there.
+    fn start_to_look_ahead(&self) {
+        // Only a page can need this, and other kinds of text would be misread.
+        let is_page = matches!(self.tokenizer, Tokenizer::Html(_)) &&
+            !self.script_created_parser &&
+            self.document.has_browsing_context();
+        let is_ready = (self.scanner.borrow().as_ref()).is_some_and(|it| !it.has_stopped());
+        if is_page && !is_ready {
+            self.scanner.replace(Some(Scanner::new()));
+            self.look_ahead(&self.script_input.clone());
+            self.look_ahead(&self.network_input.clone());
+        }
+    }
+
+    fn look_ahead(&self, text: &BufferQueue) {
+        if self.aborted.get() || !self.document.is_fully_active() {
+            return;
+        }
+        let tags = match &*self.scanner.borrow() {
+            Some(scanner) if !scanner.has_stopped() => scanner.look_through(text),
+            _ => return,
+        };
+        for tag in tags {
+            self.load_early(&tag);
+        }
+    }
+
+    /// Asks for a script or a style sheet that the parser will come to later, in the same way as the
+    /// element itself will, with the rules that the page has now. The answer only goes to the cache.
+    fn load_early(&self, tag: &Tag) {
+        let value = |name| {
+            attribute(tag, name)
+                .map(|value| &**value)
+                .unwrap_or_default()
+        };
+        let has = |name| attribute(tag, name).is_some();
+        let is_script = tag.name == local_name!("script");
+        let kind = value(local_name!("type"));
+        let (address, is_needed) = if is_script {
+            let mime = kind.trim_matches(HTML_SPACE_CHARACTERS);
+            let is_classic =
+                kind.is_empty() || SCRIPT_JS_MIMES.iter().any(|it| mime.eq_ignore_ascii_case(it));
+            let is_left_out = has(local_name!("nomodule")) || has(local_name!("language"));
+            (local_name!("src"), is_classic && !is_left_out)
+        } else {
+            let is_style = kind.is_empty() || kind.eq_ignore_ascii_case("text/css");
+            let mut relations = value(local_name!("rel")).split_ascii_whitespace();
+            // An `alternate stylesheet` can wait.
+            let is_sheet = relations
+                .next()
+                .is_some_and(|it| it.eq_ignore_ascii_case("stylesheet"));
+            let is_wanted =
+                is_sheet && relations.next().is_none() && !has(local_name!("disabled"));
+            (local_name!("href"), is_style && is_wanted)
+        };
+        let address = value(address);
+        if !is_needed || address.is_empty() {
+            return;
+        }
+        let Ok(url) = self.document.encoding_parse_a_url(address) else {
+            return;
+        };
+        let mut early_loads = self.early_loads.borrow_mut();
+        if !matches!(url.scheme(), "http" | "https") ||
+            early_loads.len() >= MOST_EARLY_LOADS ||
+            !early_loads.insert(url.clone())
+        {
+            return;
+        }
+
+        let global = self.document.global();
+        let cors_setting = attribute(tag, local_name!("crossorigin"))
+            .map(|value| CorsSettings::from_enumerated_attribute(value));
+        let referrer_policy = attribute(tag, local_name!("referrerpolicy"))
+            .map(|policy| ReferrerPolicy::from(&**policy))
+            .unwrap_or(self.document.get_referrer_policy());
+        let integrity_metadata = value(local_name!("integrity")).to_owned();
+        let request = if is_script {
+            script_fetch_request(
+                self.document.webview_id(),
+                UrlWithBlobClaim::from_url_without_having_claimed_blob(url),
+                cors_setting,
+                ScriptFetchOptions {
+                    referrer_policy,
+                    integrity_metadata,
+                    cryptographic_nonce: value(local_name!("nonce")).to_owned(),
+                    fetch_priority: Default::default(),
+                    credentials_mode: CredentialsMode::CredentialsSameOrigin,
+                    parser_metadata: ParserMetadata::ParserInserted,
+                    render_blocking: false,
+                },
+                global.get_referrer(),
+            )
+        } else {
+            create_a_potential_cors_request(
+                Some(self.document.webview_id()),
+                url,
+                Destination::Style,
+                cors_setting,
+                None,
+                global.get_referrer(),
+            )
+            .referrer_policy(referrer_policy)
+            .integrity_metadata(integrity_metadata)
+        }
+        .with_global_scope(&global);
+        let _ = (self.document.loader().resource_threads())
+            .send(CoreResourceMsg::Fetch(request, FetchChannels::Prefetch));
     }
 
     fn push_bytes_input_chunk(&self, chunk: &[u8]) {
@@ -727,6 +873,10 @@ impl ServoParser {
 
             if self.document.has_pending_parsing_blocking_script() {
                 self.suspended.set(true);
+                // Otherwise a script is still running, and can write more in front of the rest.
+                if script_nesting_level == 0 {
+                    self.start_to_look_ahead();
+                }
                 return;
             }
             if self.aborted.get() {

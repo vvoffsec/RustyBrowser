@@ -3271,7 +3271,8 @@ fn answer_for_site(
 ///
 /// Each page has a path, headers and a body. `OWN` stands for the origin of the first one, `NEAR`
 /// for another origin of the same site, and `FAR` for another site. All of them have all pages.
-/// Pages with `slow` in their path take a second. What comes after `PAUSE` in a page arrives later.
+/// Pages with `slow` in their path take a second. Who asks for a path with `early` in it is said too.
+/// What comes after `PAUSE` in a page arrives later.
 fn visit(name: &str, pages: &'static [(&str, &str, &str)]) -> Vec<String> {
     let mut said = say_in_order(name, pages);
     said.sort();
@@ -3307,6 +3308,17 @@ fn say_and_look<T>(
                 heard.lock().unwrap().push_str(said);
                 let _ = sender.send(said.to_owned());
             }
+            let header = |name: &str| {
+                headers.iter().find_map(|line| {
+                    let (found, value) = line.split_once(": ")?;
+                    found.eq_ignore_ascii_case(name).then_some(value)
+                })
+            };
+            if path.contains("early") {
+                let from = header("referer").map(|page| page.splitn(4, '/').nth(3).unwrap());
+                let from = from.unwrap_or("nowhere");
+                let _ = sender.send(format!("{} from {from}", &path[1..]));
+            }
             if path.contains("slow") {
                 let seconds = if path.contains("slower") { 4 } else { 1 };
                 std::thread::sleep(Duration::from_secs(seconds));
@@ -3314,11 +3326,7 @@ fn say_and_look<T>(
             if path == "/only-once" && heard.lock().unwrap().contains("only-once") {
                 std::thread::sleep(Duration::from_secs(60));
             }
-            if let Some(key) = headers.iter().find_map(|line| {
-                let (name, value) = line.split_once(": ")?;
-                name.eq_ignore_ascii_case("sec-websocket-key")
-                    .then_some(value)
-            }) {
+            if let Some(key) = header("sec-websocket-key") {
                 return flood(connection, reader, key, path, &sender);
             }
             let path = path.split('?').next();
@@ -3345,10 +3353,15 @@ fn say_and_look<T>(
             } else {
                 "200 OK"
             };
+            let store = if headers.contains("Cache-Control:") {
+                ""
+            } else {
+                "Cache-Control: no-store\r\n"
+            };
             let (body, rest) = body.split_once("PAUSE").unwrap_or((&body, ""));
             let _ = write!(
                 connection,
-                "HTTP/1.1 {status}\r\n{headers}\r\nCache-Control: no-store\r\n\
+                "HTTP/1.1 {status}\r\n{headers}\r\n{store}\
                          Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len() + rest.len()
             );
@@ -5447,6 +5460,266 @@ fn drawings_in_a_page_become_valid_xml() {
         )],
     );
     let expected = ["own-7", "xlink-7", "nested-7", "both-7", "languages-7"];
+    assert_eq!(said, expected);
+}
+
+/// What comes after a script loads while the page waits for it, and still runs in order.
+#[test]
+#[ignore = "opens a browser window"]
+fn scripts_load_at_the_same_time_and_run_in_order() {
+    const SCRIPT: &str = "Content-Type: text/javascript\r\nCache-Control: max-age=60";
+    let said = say_in_order(
+        "early-loads",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY</script>
+                <script src="/early-slow-1"></script>
+                <script src="/early-slow-2"></script>
+                <script src="/early-slow-3"></script>
+                <link rel="stylesheet" href="/early-style">
+                <script>say("end")</script>"#,
+            ),
+            ("/early-slow-1", SCRIPT, "say('ran-1')"),
+            ("/early-slow-2", SCRIPT, "say('ran-2')"),
+            ("/early-slow-3", SCRIPT, "say('ran-3')"),
+            (
+                "/early-style",
+                "Content-Type: text/css\r\nCache-Control: max-age=60",
+                "p { color: red }",
+            ),
+        ],
+    );
+    let (asked, ran) = said.split_at(said.len().min(4));
+    let mut asked = asked.to_vec();
+    asked.sort();
+    let expected = [
+        "early-slow-1 from ",
+        "early-slow-2 from ",
+        "early-slow-3 from ",
+        "early-style from ",
+    ];
+    assert_eq!(asked, expected, "{said:?}");
+    // What was asked for early isn't asked for again.
+    assert_eq!(ran, ["ran-1", "ran-2", "ran-3"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+fn only_html_pages_load_scripts_early() {
+    const TEXT: &str = r#"<html xmlns="http://www.w3.org/1999/xhtml">
+        <script src="/early-slower"></script><script src="/early"></script></html>"#;
+    let said = visit(
+        "early-kinds",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                for (const kind of ["html", "json", "text", "xml", "xhtml"])
+                    for (const end of ["", "-nosniff"])
+                        document.write(`<iframe src="/${kind}${end}"></iframe>`);
+                wait(3000).then(() => say("end"));
+                </script>"#,
+            ),
+            ("/html", "Content-Type: text/html", TEXT),
+            (
+                "/html-nosniff",
+                "Content-Type: text/html\r\nX-Content-Type-Options: nosniff",
+                TEXT,
+            ),
+            ("/json", "Content-Type: application/json", TEXT),
+            (
+                "/json-nosniff",
+                "Content-Type: application/json\r\nX-Content-Type-Options: nosniff",
+                TEXT,
+            ),
+            ("/text", "Content-Type: text/plain", TEXT),
+            (
+                "/text-nosniff",
+                "Content-Type: text/plain\r\nX-Content-Type-Options: nosniff",
+                TEXT,
+            ),
+            ("/xml", "Content-Type: text/xml", TEXT),
+            (
+                "/xml-nosniff",
+                "Content-Type: text/xml\r\nX-Content-Type-Options: nosniff",
+                TEXT,
+            ),
+            ("/xhtml", "Content-Type: application/xhtml+xml", TEXT),
+            (
+                "/xhtml-nosniff",
+                "Content-Type: application/xhtml+xml\r\nX-Content-Type-Options: nosniff",
+                TEXT,
+            ),
+        ],
+    );
+    // Pages of the other kinds that run scripts wait for each of them.
+    let expected = [
+        "early from html",
+        "early from html-nosniff",
+        "early-slower from html",
+        "early-slower from html-nosniff",
+        "early-slower from xhtml",
+        "early-slower from xhtml-nosniff",
+        "early-slower from xml",
+        "early-slower from xml-nosniff",
+    ];
+    assert_eq!(said, expected);
+}
+
+/// Every page waits for its first script here, so all that is asked for after it is asked for early.
+#[test]
+#[ignore = "opens a browser window"]
+fn early_loads_follow_the_rules_of_the_page() {
+    const POLICY: &str = "Content-Type: text/html\r\nContent-Security-Policy: \
+         script-src OWN/early-slower 'nonce-good'; style-src 'none'";
+    let said = visit(
+        "early-rules",
+        &[
+            (
+                "/",
+                "Content-Type: text/html",
+                r#"<script>SAY
+                const pages = ["policy", "inherits", "policy-first", "policy-later", "base-first",
+                    "base-later", "referrer-first", "referrer-later", "skips", "drawing",
+                    "writes-policy", "writes-comment"];
+                for (const page of pages) document.write(`<iframe src="/${page}"></iframe>`);
+                wait(3000).then(() => say("end"));
+                </script>"#,
+            ),
+            (
+                "/policy",
+                POLICY,
+                r#"<script src="/early-slower"></script>
+                <script src="/early-wrong"></script>
+                <script src="/early-right" nonce="good"></script>
+                <link rel="stylesheet" href="/early-wrong-style">"#,
+            ),
+            (
+                "/inherits",
+                POLICY,
+                r#"<iframe srcdoc="<script src='/early-slower'></script>
+                <script src='/early-wrong'></script>
+                <link rel='stylesheet' href='/early-wrong-style'>"></iframe>"#,
+            ),
+            (
+                "/policy-first",
+                "Content-Type: text/html",
+                r#"<meta http-equiv="Content-Security-Policy" content="script-src OWN/early-slower">
+                <script src="/early-slower"></script>
+                <script src="/early-wrong"></script>
+                <link rel="stylesheet" href="/early-right-style">"#,
+            ),
+            (
+                "/policy-later",
+                "Content-Type: text/html",
+                r#"<script src="/early-slower"></script>
+                <script src="/early-right"></script>
+                <meta http-equiv="content-security-policy" content="script-src 'none'">
+                <script src="/early-wrong"></script>"#,
+            ),
+            (
+                "/base-first",
+                "Content-Type: text/html",
+                r#"<base href="NEAR/deep/"><script src="OWN/early-slower"></script>
+                <script src="early-right"></script>"#,
+            ),
+            (
+                "/base-later",
+                "Content-Type: text/html",
+                r#"<script src="/early-slower"></script><script src="early-right"></script>
+                <base href="NEAR/deep/"><script src="early-wrong"></script>"#,
+            ),
+            (
+                "/referrer-first",
+                "Content-Type: text/html",
+                r#"<meta name="referrer" content="no-referrer">
+                <script src="/early-slower?referrer-first"></script>
+                <script src="/early-silent"></script>
+                <script src="/early-open" referrerpolicy="unsafe-url"></script>
+                <link rel="stylesheet" href="/early-silent-style">"#,
+            ),
+            (
+                "/referrer-later",
+                "Content-Type: text/html",
+                r#"<script src="/early-slower"></script>
+                <script src="/early-right"></script>
+                <script src="/early-hidden" referrerpolicy="no-referrer"></script>
+                <meta name="referrer" content="no-referrer">
+                <script src="/early-wrong"></script>"#,
+            ),
+            (
+                "/skips",
+                "Content-Type: text/html",
+                r#"<script src="/early-slower"></script>
+                <template><script src="/early-wrong-1"></script><template></template>
+                <link rel="stylesheet" href="/early-wrong-2"></template>
+                <textarea><script src="/early-wrong-3"></script></textarea>
+                <noscript><link rel="stylesheet" href="/early-wrong-4"></noscript>
+                <!-- <script src="/early-wrong-5"></script> -->
+                <title><script src="/early-wrong-6"></script></title>
+                <style><script src="/early-wrong-7"></script></style>
+                <script>"<script src='/early-wrong-8'>"</script>
+                <script type="module" src="/early-wrong-9"></script>
+                <script type="text/template" src="/early-wrong-10"></script>
+                <script nomodule src="/early-wrong-11"></script>
+                <script src="data:text/javascript,1"></script>
+                <img src="/early-wrong-12"><link rel="icon" href="/early-wrong-13">
+                <link rel="alternate stylesheet" title="other" href="/early-wrong-14">
+                <script src="/early-right"></script>"#,
+            ),
+            (
+                "/drawing",
+                "Content-Type: text/html",
+                r#"<script src="/early-slower"></script><script src="/early-right"></script>
+                <svg><script src="/early-wrong-1"></script><style><a title="</style></svg>
+                <script src='/early-wrong-2'></script>"></a></style></svg>"#,
+            ),
+            (
+                "/writes-policy",
+                "Content-Type: text/html",
+                r#"<script>document.write(`<script src="/early-slower"><\/script>
+                <meta http-equiv="Content-Security-Policy" content="script-src 'none'">`)</script>
+                <script src="/early-wrong"></script>"#,
+            ),
+            (
+                "/writes-comment",
+                "Content-Type: text/html",
+                r#"<script>document.write(`<script src="/early-slower"><\/script>
+                <script src="/early-right"><\/script><!--`)</script>
+                <script src="/early-wrong"></script>-->"#,
+            ),
+        ],
+    );
+    let expected = [
+        "deep/early-right from ",
+        "early-hidden from nowhere",
+        "early-open from referrer-first",
+        "early-right from base-later",
+        "early-right from drawing",
+        "early-right from policy",
+        "early-right from policy-later",
+        "early-right from referrer-later",
+        "early-right from skips",
+        "early-right from writes-comment",
+        "early-right-style from policy-first",
+        "early-silent from nowhere",
+        "early-silent-style from nowhere",
+        "early-slower from base-first",
+        "early-slower from base-later",
+        "early-slower from drawing",
+        "early-slower from inherits",
+        "early-slower from policy",
+        "early-slower from policy-first",
+        "early-slower from policy-later",
+        "early-slower from referrer-later",
+        "early-slower from skips",
+        "early-slower from writes-comment",
+        "early-slower from writes-policy",
+        "early-slower?referrer-first from nowhere",
+    ];
     assert_eq!(said, expected);
 }
 

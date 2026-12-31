@@ -176,7 +176,7 @@ Known limits:
 - When someone goes back to a frame that has to load again, the referrer rules of its `iframe` element aren't applied again. The normal rules are.
 - A request from a style sheet of another site doesn't say where it comes from (`Referer`).
 - What a page preloads is loaded a second time when the page uses it.
-- Scripts that a page waits for load one after another, because nothing is loaded before the page has read it. Pages with many of them take longer than in other browsers.
+- While a page waits for a script, the scripts and style sheets after it already load, but not what comes after a drawing or after a rule in the page itself, such as a `meta` element with a policy. Each page can have 100 of these early loads. Servers that don't allow storing an answer are asked twice.
 - A site keeps at most 1000 states for the back and forward buttons. After that the oldest ones are lost. There's no limit for all sites together.
 - When a page changes its own address to one of more than 64 KB, the history doesn't get that change. Loading a page from a longer address works.
 - A page that is loaded again when someone goes back to it doesn't get the state that it had saved for that address.
