@@ -1169,8 +1169,9 @@ impl Browser {
         }
         self.tooltip.replace(None);
         let mut asks = self.asks.borrow_mut();
-        if ask.is_about_closing() {
-            // Otherwise nobody would see that closing did something.
+        // Otherwise nobody would see that closing did something. And after a request for a passkey, a
+        // page has to wait for its other questions as long as if the vault had asked.
+        if ask.is_about_closing() || ask.is_about_passkey() {
             asks.insert(0, ask);
         } else {
             asks.push(ask);
@@ -1184,15 +1185,40 @@ impl Browser {
     fn shown_question(&self) -> bool {
         let front = self.page();
         let asks = self.asks.borrow();
-        (asks.iter()).any(|ask| ask.is_question() && ask.fits(front.as_ref()))
+        self.waits_for_vault()
+            || (asks.iter()).any(|ask| ask.is_question() && ask.fits(front.as_ref()))
+    }
+
+    /// Whether the vault works on a passkey for the page in front.
+    fn waits_for_vault(&self) -> bool {
+        self.page().is_some_and(|page| {
+            let is_front = |tab, asker: &Asker| tab == page.id() && questions::is_shown(tab, asker);
+            self.passkeys.borrow().is_waiting(is_front)
+        })
+    }
+
+    /// The page in front has asked for a passkey, and has no answer yet. Until then it gets nothing
+    /// from the person, and shows them nothing new. Otherwise it could tell what they see now: the
+    /// window of the vault, or that there is no passkey.
+    fn is_page_held(&self) -> bool {
+        let front = self.page();
+        let asks = self.asks.borrow();
+        self.waits_for_vault()
+            || (asks.iter()).any(|ask| ask.is_about_passkey() && ask.fits(front.as_ref()))
+    }
+
+    /// Which one is over the page now.
+    fn place_of_ask(&self) -> Option<usize> {
+        let front = self.page();
+        let waits = self.waits_for_vault();
+        let asks = self.asks.borrow();
+        (asks.iter()).position(|ask| ask.fits(front.as_ref()) && !(waits && ask.is_from_page()))
     }
 
     /// Looks at what is over the page now, if there is something.
     fn look_at_ask<T>(&self, look: impl FnOnce(&Ask) -> T) -> Option<T> {
-        let front = self.page();
-        let asks = self.asks.borrow();
-        let ask = asks.iter().find(|ask| ask.fits(front.as_ref()));
-        ask.map(look)
+        let place = self.place_of_ask()?;
+        self.asks.borrow().get(place).map(look)
     }
 
     fn is_asked(&self) -> bool {
@@ -1765,7 +1791,18 @@ impl Browser {
         let is_seen = |tab, asker: &Asker| {
             front.as_ref().is_some_and(|page| page.id() == tab) && questions::is_shown(tab, asker)
         };
-        let refusal = self.passkeys.borrow_mut().look(is_seen);
+        let is_busy = self.shown_question() || self.asks.borrow().iter().any(Ask::is_about_passkey);
+        let was_waiting = self.waits_for_vault();
+        let refusal = self.passkeys.borrow_mut().look(is_busy, is_seen);
+        let waits = self.waits_for_vault();
+        if waits && !was_waiting {
+            // As for the vault's window and for a refusal, which only one of them would do in time.
+            self.close_lists();
+            self.leave_full_screen();
+        }
+        if waits != was_waiting {
+            self.is_changed.set(true);
+        }
         // Dropping it is a no.
         if let Some(refusal) = refusal.filter(|it| is_seen(it.tab, &it.asker))
             && let Some(page) = &front
@@ -1820,6 +1857,7 @@ impl Browser {
         }
         let part = self.part_under_pointer();
         let is_free = !self.is_asked()
+            && !self.is_page_held()
             && !self.is_calm()
             && !self.vault.is_asking()
             && self.printing.borrow().is_none();
@@ -1979,8 +2017,8 @@ impl Browser {
     /// Works out what is over the page again, and does what comes of an answer.
     fn update_over(self: &Rc<Self>) {
         let front = self.page();
+        let place = self.place_of_ask();
         let mut asks = self.asks.borrow_mut();
-        let place = asks.iter().position(|ask| ask.fits(front.as_ref()));
         let number = place.map(|place| asks[place].number);
         let mut over = self.over.borrow_mut();
         if self.shown_ask.replace(number) != number {
@@ -2124,7 +2162,8 @@ impl Browser {
 
     fn page_input(&self, event: InputEvent) -> Option<InputEventId> {
         // While a page is as large as paper, nobody can see what is where.
-        let page = self.page().filter(|_| self.printing.borrow().is_none())?;
+        let page =
+            (self.page()).filter(|_| self.printing.borrow().is_none() && !self.is_page_held())?;
         Some(page.notify_input_event(event))
     }
 
@@ -2299,14 +2338,15 @@ impl Browser {
             let has_bar = bar.has_keyboard();
             drop(bar);
             let is_asked = !has_bar && !is_shortcut && self.is_asked();
+            let is_held = !has_bar && !is_shortcut && self.is_page_held();
             // It went down for the page.
-            if is_asked && marked.repeat && !self.keys.borrow().contains(&key) {
+            if (is_asked || is_held) && marked.repeat && !self.keys.borrow().contains(&key) {
                 return;
             }
             if !marked.repeat {
                 self.keys.borrow_mut().remove(&key);
             }
-            if is_shortcut || has_bar || is_asked || self.is_calm() {
+            if is_shortcut || has_bar || is_asked || is_held || self.is_calm() {
                 self.keys.borrow_mut().insert(key);
             }
             if is_shortcut {
@@ -2483,7 +2523,10 @@ impl Browser {
                     self.last_button.set(Some(button));
                 }
                 let front = self.page().map(|page| page.id());
-                if self.is_asked() || (is_down && self.is_calm()) || (!is_down && was_for != front)
+                if self.is_asked()
+                    || self.is_page_held()
+                    || (is_down && self.is_calm())
+                    || (!is_down && was_for != front)
                 {
                     return;
                 }

@@ -437,6 +437,25 @@ impl Ask {
         matches!(self.from, From::Close { .. })
     }
 
+    pub fn is_about_passkey(&self) -> bool {
+        matches!(self.from, From::Passkey { .. })
+    }
+
+    /// Whether a page hears the answer, or that there is none.
+    pub fn is_from_page(&self) -> bool {
+        matches!(
+            self.from,
+            From::List(_)
+                | From::Menu(_)
+                | From::Color(_)
+                | From::Date(_)
+                | From::Dialog(_)
+                | From::SignIn(_)
+                | From::Folder(_)
+                | From::Print
+        )
+    }
+
     /// Whether it can be seen while this page is in front.
     pub fn fits(&self, front: Option<&WebView>) -> bool {
         self.page.is_none() || self.page.as_ref() == front

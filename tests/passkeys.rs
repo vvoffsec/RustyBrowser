@@ -22,7 +22,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use serde_json::Value;
 
-use programs::{Browser, Computer, LONG, Person, repeat_until};
+use programs::{Browser, Computer, LONG, PASSWORD, Person, repeat_until};
 
 /// Each button does one thing with passkeys and sends what came of it, after the name of the button.
 const PAGE: &str = r#"<!DOCTYPE html><style>* { margin: 0 } button {
@@ -45,7 +45,25 @@ const buttons = {
     carried: () => make(4, { pubKeyCredParams: es256,
         authenticatorSelection: { authenticatorAttachment: "cross-platform" } }),
     later: () => new Promise(done => setTimeout(done, 1000)).then(() => use()),
+    empty: () => Promise.reject({ name: "" }),
+    // Fails with all that the page has noticed: first there is a passkey, then none.
+    noticed: () => {
+        const noticed = new Set;
+        let closed = 0;
+        for (const type of ["mousemove", "mouseout", "mousedown", "mouseup", "wheel", "scroll", "keydown",
+            "keyup", "blur", "focus", "visibilitychange", "resize"])
+            setTimeout(() => addEventListener(type, () => noticed.add(type), true), 500);
+        setTimeout(() => { alert(); closed = performance.now() }, 4000);
+        const allowCredentials = [{ type: "public-key", id: Uint8Array.of(1) }];
+        const asked = use(uses++ ? { allowCredentials } : {});
+        return asked.catch(() => {}).then(() => {
+            if (!closed) noticed.add("no question");
+            if (performance.now() - closed > 500) noticed.add("late");
+            throw { name: [...noticed].join() };
+        });
+    },
 };
+let uses = 0;
 Object.entries(buttons).forEach(([name, act], place) => {
     const button = document.createElement("button");
     button.style.top = place * 60 + "px";
@@ -285,6 +303,47 @@ fn a_page_makes_passkeys_and_signs_in_with_them() {
             assert_eq!((&*path, said), (name, "NotAllowedError".into()));
             Some(())
         });
+    }
+
+    // The page notices nothing of what the person does until it has its answer, and its own question
+    // has to wait as well. So it can't tell whether the vault asks now.
+    for has_passkey in [true, false] {
+        if has_passkey {
+            computer.person_is_away();
+        }
+        press(8);
+        thread::sleep(Duration::from_secs(1));
+        for (event, detail, place) in [
+            // The mouse, over the page and where the browser says that there's no passkey.
+            (6, 0, (600, 500)),
+            (6, 0, (400, 300)),
+            (6, 0, (600, 480)),
+            (4, 1, (600, 480)),
+            (5, 1, (600, 480)),
+            // The wheel
+            (4, 5, (600, 480)),
+            (5, 5, (600, 480)),
+            // The key A
+            (2, 38, (0, 0)),
+            (3, 38, (0, 0)),
+            // Out of the page, and back.
+            (6, 0, (600, 20)),
+            (6, 0, (600, 480)),
+        ] {
+            person.does(event, detail, place);
+        }
+        thread::sleep(Duration::from_secs(5));
+        let enter = || [2, 3].map(|event| person.does(event, 36, (0, 0)));
+        if has_passkey {
+            enter();
+            assert!(seen.recv_timeout(Duration::from_secs(1)).is_err());
+            computer.person_knows(PASSWORD);
+        }
+        let noticed = repeat_until(|pause| {
+            enter();
+            seen.recv_timeout(pause).ok()
+        });
+        assert_eq!(noticed, ("noticed".into(), "".into()), "{has_passkey}");
     }
 
     // Only a page that the person sees can ask.

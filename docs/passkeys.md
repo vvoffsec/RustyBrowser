@@ -14,6 +14,7 @@ A passkey signs you in to a website without a password. [The vault](../vault/doc
 - A page can only use passkeys of its own domain, and only over an encrypted connection or on `localhost`. The page's side, the vault and the website itself each check that.
 - A frame gets no passkey if any page around it is from another server, because you can't see where a frame is from.
 - A website doesn't get to know why there was no passkey. The answer is the same if you say no, if there is none, if the vault is locked or if you have no vault. The one exception is a website that names a passkey that you have and wants a new one: once you have agreed to that, it hears that there is one already.
+- Until a page has its answer, it gets nothing from your mouse and keyboard, and its other questions wait. So it can't tell whether the vault is asking you or the browser is saying that there is no passkey.
 - Every page is told that passkeys work here, whether you have a vault or not.
 - New passkeys are post-quantum (ML-DSA) if the website accepts that, and ES256 otherwise.
 

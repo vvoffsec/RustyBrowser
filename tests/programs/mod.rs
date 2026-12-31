@@ -82,6 +82,11 @@ impl Computer {
         fs::write(self.vault_folder.join("test-password"), password).unwrap();
     }
 
+    /// From now on, the vault's questions stay open until the person knows the password again.
+    pub fn person_is_away(&self) {
+        fs::remove_file(self.vault_folder.join("test-password")).unwrap();
+    }
+
     /// Everything that has this secret in it, except the programs.
     pub fn files_with(&self, secret: &str) -> Vec<PathBuf> {
         let mut found = Vec::new();

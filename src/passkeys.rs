@@ -65,9 +65,21 @@ impl Passkeys {
         }
     }
 
-    /// Asks the vault for what a page wants, if the person sees that page, and passes on the answer.
-    pub fn look(&mut self, is_seen: impl Fn(WebViewId, &Asker) -> bool) -> Option<Refusal> {
+    /// Whether the vault works on something for one of these pages.
+    pub fn is_waiting(&self, for_page: impl Fn(WebViewId, &Asker) -> bool) -> bool {
+        let is_for = |(waiting, _): &(Waiting, _)| for_page(waiting.from.tab, &waiting.from.asker);
+        self.waiting.as_ref().is_some_and(is_for)
+    }
+
+    /// Asks the vault for what a page wants, if the person sees that page and isn't busy, and passes
+    /// on the answer.
+    pub fn look(
+        &mut self,
+        is_busy: bool,
+        is_seen: impl Fn(WebViewId, &Asker) -> bool,
+    ) -> Option<Refusal> {
         if let Some(asked) = passkeys::ASKED.take()
+            && !is_busy
             && self.waiting.is_none()
             && is_seen(asked.tab, &asked.asker)
         {
