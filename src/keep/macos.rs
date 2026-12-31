@@ -37,6 +37,9 @@ pub fn key(_: &Path) -> Result<Key, String> {
     if output.status.code() != Some(NOT_FOUND) {
         return Err(reason(&output));
     }
+    if !has_keychain() {
+        return Err("there is no keychain".into());
+    }
     let key = new_key()?;
     // Not as an argument, because every program can see those.
     let hex: Zeroizing<String> = Zeroizing::new(key.iter().map(|it| format!("{it:02x}")).collect());
@@ -64,6 +67,19 @@ pub fn key(_: &Path) -> Result<Key, String> {
     } else {
         Err(reason(&output))
     }
+}
+
+/// Without one, writing the key would bring up a question of the system and wait for the answer.
+fn has_keychain() -> bool {
+    let output = Command::new(PROGRAM)
+        .arg("default-keychain")
+        .stdin(Stdio::null())
+        .output();
+    // It names one even if its file is gone, in quotes.
+    output.is_ok_and(|output| {
+        let text = String::from_utf8_lossy(&output.stdout);
+        output.status.success() && Path::new(text.trim().trim_matches('"')).exists()
+    })
 }
 
 fn reason(output: &Output) -> String {

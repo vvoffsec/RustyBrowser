@@ -526,5 +526,12 @@ mod tests {
         let key = system::key(folder.path()).unwrap();
         assert_ne!(*key, [0; KEY_LENGTH]);
         assert_eq!(system::key(folder.path()).unwrap(), key);
+        // Without a keychain, it says so and asks nothing.
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: this test runs alone.
+            unsafe { std::env::set_var("HOME", folder.path()) };
+            assert!(system::key(folder.path()).is_err());
+        }
     }
 }

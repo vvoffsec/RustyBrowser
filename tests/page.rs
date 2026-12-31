@@ -1050,6 +1050,13 @@ impl Browser {
     }
 }
 
+/// How many crashes a browser that has ended told of. On macOS, a program that another test started at
+/// the same moment can keep its output open.
+fn count(crashes: &Receiver<String>) -> usize {
+    let next = || crashes.recv_timeout(Duration::from_secs(5)).ok();
+    std::iter::from_fn(next).count()
+}
+
 impl Drop for Browser {
     fn drop(&mut self) {
         // Content processes notice that the browser is gone, and end too.
@@ -1367,7 +1374,7 @@ fn a_crashed_frame_leaves_the_page_around_it_alone() {
     let expected = [("localhost", "still%20works"), ("127.0.0.1", "opened")]
         .map(|(site, report)| (site.to_owned(), report.to_owned()));
     assert_eq!(results, BTreeMap::from(expected));
-    assert_eq!(crashes.iter().count(), 1);
+    assert_eq!(count(&crashes), 1);
 }
 
 #[test]
@@ -1388,7 +1395,7 @@ fn a_crashed_page_does_not_load_again_by_itself() {
     assert!(opened.is_ok(), "the page didn't open");
     assert!(crashed.is_ok(), "the browser didn't notice the crash");
     assert!(opened_again.is_err(), "the page opened again");
-    assert_eq!(crashes.iter().count(), 0, "it crashed again");
+    assert_eq!(count(&crashes), 0, "it crashed again");
     assert_eq!(ended, None, "the browser ended together with the page");
 }
 
@@ -1432,7 +1439,7 @@ fn a_page_that_stops_reading_is_replaced() {
         replaced,
         Ok(("localhost".to_owned(), "replaced".to_owned()))
     );
-    assert_eq!(crashes.iter().count(), 1);
+    assert_eq!(count(&crashes), 1);
     assert!(!still_there.success(), "the process was still there");
 }
 
@@ -1472,7 +1479,7 @@ fn a_busy_process_ends_after_its_last_page() {
     assert!(was_there, "the process ended at once");
     assert_eq!(opened_again, opened);
     assert!(!is_there, "the process was still there");
-    assert_eq!(crashes.iter().count(), 0);
+    assert_eq!(count(&crashes), 0);
 }
 
 #[test]
