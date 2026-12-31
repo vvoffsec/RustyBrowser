@@ -6382,6 +6382,31 @@ const show = address => new Promise(done => {
 /// page was restyled, which a change inside of a sheet still does.
 #[test]
 #[ignore = "opens a browser window"]
+fn ended_animations_leave_no_values() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style>@keyframes go { from, to { color: #010101 } }
+p { color: #020202 } .paused { animation: go 9s paused } .done { animation: go 1ms forwards }</style>
+<p class="paused">1<p class="done">2<script>SAY
+const colors = () => [...document.querySelectorAll("p")].map(p => getComputedStyle(p).color);
+onload = async () => {
+    await new Promise(done => setTimeout(done, 300));
+    const before = colors();
+    document.querySelectorAll("p").forEach(p => p.className = "");
+    say([...before, ...colors()].join("_").replace(/[^\w]/g, ""));
+    say("end");
+};
+</script>"#,
+    )];
+    assert_eq!(
+        say_in_order("ended-animations", pages),
+        ["rgb111_rgb111_rgb222_rgb222"]
+    );
+}
+
+#[test]
+#[ignore = "opens a browser window"]
 fn new_style_sheets_restyle_all_that_they_apply_to() {
     let pages = &[(
         "/",
