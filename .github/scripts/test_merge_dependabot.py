@@ -6,6 +6,7 @@ import os
 import sys
 import unittest
 import unittest.mock
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import merge_dependabot as rules
@@ -13,6 +14,7 @@ import merge_dependabot as rules
 REPO = "owner/browser"
 BUILD = ".github/workflows/build.yml"
 VAULT = ".github/workflows/vault.yml"
+TESTS_OF_MAIN = ("/actions/workflows/build.yml/dispatches", "/actions/workflows/audit.yml/dispatches")
 FIXED = {"ghsa_id": "GHSA-old", "severity": "high", "withdrawn_at": None}
 OTHER = {"ghsa_id": "GHSA-new", "severity": "low", "withdrawn_at": None}
 
@@ -21,10 +23,15 @@ def lock(version, source=rules.CRATES_IO, checksum="abc"):
     return f'[[package]]\nname = "time"\nversion = "{version}"\nsource = "{source}"\nchecksum = "{checksum}"\n'
 
 
+def ago(**time):
+    return (datetime.now(timezone.utc) - timedelta(**time)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def test_run(**changes):
     return {
         "id": 7, "path": BUILD, "run_number": 5, "run_attempt": 1, "status": "completed", "conclusion": "success",
-        "html_url": "link", "head_branch": "dependabot/cargo/time-2", "head_repository": {"full_name": REPO},
+        "head_branch": "dependabot/cargo/time-2", "head_repository": {"full_name": REPO},
+        "created_at": ago(days=2), "updated_at": ago(days=1),
     } | changes
 
 
@@ -85,7 +92,7 @@ class Rules(unittest.TestCase):
 
     def check(self, expected, *paths):
         """Runs the rules; `paths` are the only changes they may make."""
-        report, _ = rules.run(self.gh)
+        report = rules.run(self.gh)
         self.assertIn(expected, "\n".join(report))
         self.assertEqual([path for _, path, _ in self.gh.done], list(paths))
 
@@ -93,7 +100,7 @@ class Rules(unittest.TestCase):
         self.check(f"#3 needs a person: {expected}", "/issues/3/comments")
 
     def test_merges_a_security_fix_and_tests_main(self):
-        self.check("#3 merged, fixing GHSA-old", "/pulls/3/merge", "/actions/workflows/build.yml/dispatches")
+        self.check("#3 merged, fixing GHSA-old", "/pulls/3/merge", *TESTS_OF_MAIN)
         self.assertEqual(self.gh.done[0][2]["sha"], "head")
 
     def test_trial_run_changes_nothing(self):
@@ -161,7 +168,13 @@ class Rules(unittest.TestCase):
 
     def test_refuses_to_replace_our_own_copy(self):
         self.gh.locks["main"] = '[[package]]\nname = "time"\nversion = "1"\n'
-        self.refused("it replaces `time` 1, which is our own copy")
+        self.refused("it replaces our own copy of `time`")
+
+    def test_refuses_a_second_version_next_to_our_own_copy(self):
+        ours = '[[package]]\nname = "surfman"\nversion = "1"\n'
+        self.gh.locks["main"] += ours
+        self.gh.locks["merged"] += ours + lock("2").replace("time", "surfman")
+        self.refused("it replaces our own copy of `surfman` or adds another one")
 
     def test_waits_for_tests(self):
         self.gh.pr_runs = [test_run(status="in_progress", conclusion=None)]
@@ -176,6 +189,18 @@ class Rules(unittest.TestCase):
         self.gh.done.clear()
         self.gh.pr_runs = [test_run(conclusion="failure", run_attempt=3)]
         self.refused("the tests in")
+
+    def test_waits_an_hour_before_running_failed_tests_again(self):
+        self.gh.pr_runs = [test_run(conclusion="failure", updated_at=ago(minutes=50))]
+        self.check("tests failed and will run again")
+
+    def test_refuses_failed_tests_that_are_too_old_to_run_again(self):
+        self.gh.pr_runs = [test_run(conclusion="failure", created_at=ago(days=31))]
+        self.refused("the tests in")
+
+    def test_does_not_need_audit(self):
+        self.gh.pr_runs.append(test_run(path=".github/workflows/audit.yml", conclusion="failure", run_attempt=3))
+        self.check("#3 merged", "/pulls/3/merge", *TESTS_OF_MAIN)
 
     def test_every_workflow_has_to_pass(self):
         self.gh.pr_runs.append(test_run(path="other.yml", conclusion="failure", run_attempt=3))
@@ -199,13 +224,12 @@ class Rules(unittest.TestCase):
 
     def test_stops_when_main_fails(self):
         self.gh.main_runs["build.yml"].append(test_run(run_number=6, conclusion="failure", run_attempt=3))
-        self.check("Nothing merged: main's own tests fail")
-        self.assertFalse(rules.run(self.gh)[1])
+        self.check("Nothing merged: main's own tests fail", "/issues/3/comments")
 
     def test_every_workflow_has_to_pass_on_main(self):
         self.gh.main_files.append({"path": VAULT})
         self.gh.main_runs["vault.yml"] = [test_run(conclusion="failure", run_attempt=3)]
-        self.check("Nothing merged: main's own tests fail")
+        self.check("Nothing merged: main's own tests fail", "/issues/3/comments")
 
     def test_waits_while_main_is_tested(self):
         self.gh.main_runs["build.yml"].append(test_run(run_number=6, status="queued", conclusion=None))
@@ -229,7 +253,7 @@ class Rules(unittest.TestCase):
         self.gh.files = [{"filename": "vault/Cargo.lock", "status": "modified"}]
         self.check("its tests haven't started")
         self.gh.pr_runs = [test_run(path=VAULT)]
-        self.check("#3 merged", "/pulls/3/merge", "/actions/workflows/build.yml/dispatches")
+        self.check("#3 merged", "/pulls/3/merge", *TESTS_OF_MAIN)
 
     def test_explains_once(self):
         self.gh.files = [{"filename": "build.rs", "status": "modified"}]

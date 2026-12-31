@@ -2,8 +2,14 @@
 name: Merge security fixes
 
 on:
+  # As soon as the tests of a pull request, or of main, are finished. Every workflow that has to pass.
+  workflow_run:
+    workflows: [Build, Vault, CodeQL]
+    types: [completed]
+  # And regularly, for anything that was missed. GitHub skips many scheduled runs, so this is
+  # more often than needed.
   schedule:
-    - cron: '23 */6 * * *'
+    - cron: '41 */2 * * *'
   workflow_dispatch:
   # A trial run that changes nothing, when the rules themselves change.
   push:
@@ -11,11 +17,15 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-
 jobs:
   merge:
+    if: >-
+      github.event_name != 'workflow_run'
+      || github.event.workflow_run.head_branch == 'main'
+      || startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    # In the job, so that a run that the line above skips doesn't replace one that waits.
+    concurrency:
+      group: ${{ github.workflow }}-${{ github.ref }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

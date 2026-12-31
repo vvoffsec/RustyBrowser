@@ -5,7 +5,7 @@ A pull request is merged only if all of this is true:
 - It only changes Cargo.toml and Cargo.lock files, outside vendor/.
 - Every package it brings in or replaces comes from crates.io, so our copies in vendor/ stay in use.
 - It removes a vulnerability listed in GitHub's advisory database, and adds none.
-- The test workflows (Build and Vault) that ran for its newest commit passed.
+- All workflows that ran for its newest commit passed, except Audit.
 
 Everything else is left open for a person. After a merge, main is tested again, and nothing
 more is merged until those tests pass.
@@ -19,6 +19,7 @@ import time
 import tomllib
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
 
 DEPENDABOT_ID = 49699333
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
@@ -27,6 +28,9 @@ TESTS = {
     "Cargo.lock": ".github/workflows/build.yml",
     "vault/Cargo.lock": ".github/workflows/vault.yml",
 }
+# Audit checks every Cargo.lock at once, so a flaw in two of them would block the fix for each.
+# This script looks for known flaws itself.
+NOT_NEEDED = ".github/workflows/audit.yml"
 MAX_ATTEMPTS = 3
 
 
@@ -145,9 +149,10 @@ def check_packages(gh, pr, locks):
         old, new = packages(gh, lock, base), packages(gh, lock, head)
         before |= old - new
         after |= new - old
-    for name, version, source, _ in before:
-        if source != CRATES_IO:
-            raise Refuse(f"it replaces `{name}` {version}, which is our own copy")
+        ours = {name for name, _, source, _ in old if source != CRATES_IO}
+        for name, _, _, _ in old ^ new:
+            if name in ours:
+                raise Refuse(f"it replaces our own copy of `{name}` or adds another one")
     for name, version, source, checksum in after:
         if source != CRATES_IO or not checksum:
             raise Refuse(f"`{name}` {version} doesn't come from crates.io")
@@ -164,17 +169,20 @@ def check_packages(gh, pr, locks):
 
 def finished(gh, run):
     """True if a test run passed, False if it failed for good. Failed jobs get another try first,
-    because GitHub's Mac machines aren't always available."""
+    an hour later, because GitHub's Mac machines aren't always available."""
     if run["status"] != "completed":
         raise Skip("tests are still running")
     if run["conclusion"] == "success":
         return True
     if run["conclusion"] == "action_required":
         raise Refuse("its tests wait for someone to allow them")
-    if run["run_attempt"] < MAX_ATTEMPTS:
+    now = datetime.now(timezone.utc)
+    # GitHub doesn't restart runs that are older than 30 days.
+    if run["run_attempt"] >= MAX_ATTEMPTS or now - datetime.fromisoformat(run["created_at"]) > timedelta(days=30):
+        return False
+    if now - datetime.fromisoformat(run["updated_at"]) > timedelta(hours=1):
         gh.change("run the failed tests again", "POST", f"{{repo}}/actions/runs/{run['id']}/rerun-failed-jobs")
-        raise Skip("tests failed and will run again")
-    return False
+    raise Skip("tests failed and will run again")
 
 
 def check_tests(gh, pr, locks):
@@ -183,6 +191,8 @@ def check_tests(gh, pr, locks):
     for run in complete(runs["workflow_runs"]):
         if run["head_branch"] != pr["head"]["ref"] or run["head_repository"]["full_name"] != gh.repo:
             continue
+        if run["path"] == NOT_NEEDED:
+            continue
         if run["path"] not in latest or run["run_number"] > latest[run["path"]]["run_number"]:
             latest[run["path"]] = run
     needed = {TESTS[lock] for lock in locks}
@@ -190,7 +200,7 @@ def check_tests(gh, pr, locks):
         raise Skip("its tests haven't started")
     for path, run in sorted(latest.items()):
         if not finished(gh, run):
-            raise Refuse(f"the tests in `{path}` failed {MAX_ATTEMPTS} times")
+            raise Refuse(f"the tests in `{path}` failed")
 
 
 def handle(gh, listed):
@@ -227,6 +237,7 @@ def handle(gh, listed):
     # A merge by a workflow doesn't start other workflows, so test main here.
     for workflow in main_workflows(gh):
         test_main(gh, workflow)
+    test_main(gh, NOT_NEEDED.split("/")[-1])  # shows a license problem, which this script doesn't look for
     return fixed
 
 
@@ -243,7 +254,7 @@ def test_main(gh, workflow):
 
 
 def explain(gh, pr, reason):
-    """Comments once for each reason, so the owner gets one message and not one every 6 hours."""
+    """Comments once for each reason, so the owner gets one message and not one for every run."""
     text = f"Not merged automatically: {reason}."
     comments = gh.get(f"{{repo}}/issues/{pr['number']}/comments", per_page=100)
     if not any(c["user"]["login"] == "github-actions[bot]" and c["body"].strip() == text for c in comments):
@@ -274,16 +285,17 @@ def main_is_healthy(gh):
 
 
 def run(gh):
-    """Returns the lines of the report, and whether main is healthy."""
+    """Returns the lines of the report."""
     pulls = gh.get("{repo}/pulls", state="open", base="main", sort="created", direction="asc", per_page=100)
     pulls = [pr for pr in pulls if from_dependabot(gh, pr)]
     if not pulls:
-        return ["No open pull requests from Dependabot."], True
+        return ["No open pull requests from Dependabot."]
     try:
         if not main_is_healthy(gh):
-            return ["Nothing merged: main's own tests fail."], False
+            explain(gh, pulls[0], "main's own tests fail")
+            return ["Nothing merged: main's own tests fail."]
     except Skip as skip:
-        return [f"Nothing merged: on main, {skip}."], True
+        return [f"Nothing merged: on main, {skip}."]
 
     report = []
     for pr in pulls:
@@ -299,7 +311,7 @@ def run(gh):
             done = "would be merged" if gh.dry_run else "merged"
             report.append(f"{name} {done}, fixing {', '.join(a['ghsa_id'] for a in fixed)}.")
             break  # the others wait until main is tested
-    return report, True
+    return report
 
 
 def main():
@@ -313,12 +325,10 @@ def main():
         known = advisories(gh, {("time", "0.1.42", None, None)})
         if not known or advisories(gh, {("time", "0.3.55", None, None)}).keys() & known.keys():
             sys.exit("The advisory database didn't give the expected answer.")
-    report, healthy = run(gh)
+    report = run(gh)
     print("\n".join(report))
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
         summary.write("\n".join(f"- {line}" for line in report) + "\n")
-    if not healthy:
-        sys.exit(1)
 
 
 if __name__ == "__main__":
