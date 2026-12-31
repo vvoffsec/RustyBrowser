@@ -14,7 +14,7 @@
 
 use std::error::Error;
 use std::ffi::{OsString, c_void};
-use std::io;
+use std::io::{self, Write};
 use std::mem::{size_of, size_of_val};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
@@ -124,7 +124,8 @@ fn share_runtime() {
             && let Err(error) = let_sandboxes_read(&file)
         {
             let file = file.display();
-            crate::app::log(&format!("Pages may not be able to use {file}: {error}"));
+            // The test of the decoders has no `crate::app::log`, and `eprintln!` could end the browser.
+            let _ = writeln!(io::stderr(), "Pages may not be able to use {file}: {error}");
         }
     }
 }
