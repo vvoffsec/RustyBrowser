@@ -121,6 +121,10 @@ pub(crate) fn clean_load(
     load_data.creator_pipeline_id = load_data.creator_pipeline_id.filter(|id| still_exists(*id));
     let says_so = load_data.has_transient_activation || load_data.reload_navigation;
     load_data.has_transient_activation = says_so && is_chosen();
+    // The new page gets this origin, so another site can't know its rules.
+    if !site.may_act_as(&load_data.url.origin()) {
+        load_data.blob_policy = None;
+    }
     if let Referrer::Client(url) | Referrer::ReferrerUrl(url) = &load_data.referrer {
         let is_own = registered_domain_name(url).is_some()
             && (site.may_show(url) || site.may_use_data_of(url));
@@ -695,6 +699,21 @@ mod tests {
             // Asking uses it up.
             assert_eq!(is_asked, says_so || reloads);
             assert_eq!(load_data.has_transient_activation, is_asked && is_true);
+        }
+    }
+
+    #[test]
+    fn a_page_cannot_make_up_the_rules_of_another_site() {
+        for (from, address, is_kept) in [
+            ("https://a.example", "blob:https://a.example/1", true),
+            ("https://a.example", "blob:https://b.example/1", false),
+            ("https://a.example", "blob:null/1", true),
+        ] {
+            let mut load_data = load(from, address);
+            load_data.blob_policy = Some(Default::default());
+            let site = Site::for_origin(&url(from).origin());
+            clean_load(&mut load_data, &site, || false, |_| true);
+            assert_eq!(load_data.blob_policy.is_some(), is_kept, "{address}");
         }
     }
 

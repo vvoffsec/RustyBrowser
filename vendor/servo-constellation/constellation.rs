@@ -1532,9 +1532,6 @@ where
             EmbedderToConstellationMessage::LoadUrl(webview_id, url_request) => {
                 let mut load_data = LoadData::new_for_new_unrelated_webview(url_request.url);
                 load_data.has_transient_activation = true;
-                if let Some(webview) = self.webviews.get_mut(&webview_id) {
-                    webview.sandbox = Default::default();
-                }
 
                 if !url_request.headers.is_empty() {
                     load_data.headers.extend(url_request.headers);

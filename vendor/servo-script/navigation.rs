@@ -314,17 +314,29 @@ pub(crate) fn inherits_policy(url: &ServoUrl) -> bool {
     url.matches_about_blank() || matches!(url.scheme(), "blob" | "data")
 }
 
+/// The rules of the page that made this `blob:` address, if that was in this process.
+fn known_blob_policy(url: &ServoUrl) -> Option<Arc<PolicyContainer>> {
+    let id = parse_blob_url(url).ok()?;
+    let policies = BLOB_POLICIES.lock();
+    let (_, policy) = policies.iter().find(|(other, _)| *other == id)?;
+    Some(policy.clone())
+}
+
+/// The new page can get a process of its own, where nobody knows about the page that made its
+/// `blob:` address. So this has to happen before the load leaves this one.
+pub(crate) fn add_blob_policy(load_data: &mut LoadData) {
+    if load_data.url.scheme() == "blob" {
+        load_data.blob_policy = known_blob_policy(&load_data.url);
+    }
+}
+
 /// The rules for a page that has no server to send them. `None` for all others.
 pub(crate) fn inherited_policy_container(load_data: &LoadData) -> Option<Arc<PolicyContainer>> {
     let url = &load_data.url;
     match url.scheme() {
         "data" => load_data.policy_container.clone(),
         "blob" => {
-            let known = parse_blob_url(url).ok().and_then(|id| {
-                let policies = BLOB_POLICIES.lock();
-                let (_, policy) = policies.iter().find(|(other, _)| *other == id)?;
-                Some(policy.clone())
-            });
+            let known = known_blob_policy(url).or_else(|| load_data.blob_policy.clone());
             let is_sandboxed = load_data
                 .creation_sandboxing_flag_set
                 .contains(SandboxingFlagSet::SANDBOXED_ORIGIN_BROWSING_CONTEXT_FLAG);
@@ -707,6 +719,7 @@ pub(crate) fn navigate(
     // given navigable, "navigate", sourceSnapshotParams, targetSnapshotParams,
     // userInvolvement, navigationId, navigationParams, cspNavigationType,
     // with allowPOST set to true and completionSteps set to the following step:
+    add_blob_policy(&mut load_data);
     window.send_to_constellation(ScriptToConstellationMessage::LoadUrl(
         load_data,
         history_handling,

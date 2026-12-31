@@ -53,7 +53,8 @@ use crate::event_loop::script_thread::{ScriptThread, with_script_thread};
 use crate::event_loop::script_window_proxies::ScriptWindowProxies;
 use crate::fetch::network_listener::ResourceTimingListener;
 use crate::navigation::{
-    determine_creation_sandboxing_flags, determine_iframe_element_referrer_policy,
+    add_blob_policy, determine_creation_sandboxing_flags,
+    determine_iframe_element_referrer_policy,
 };
 
 #[derive(PartialEq)]
@@ -294,7 +295,7 @@ impl HTMLIFrameElement {
     fn continue_navigation(
         &self,
         cx: &mut JSContext,
-        load_data: LoadData,
+        mut load_data: LoadData,
         pipeline_type: PipelineType,
         history_handling: NavigationHistoryBehavior,
         target_snapshot_params: TargetSnapshotParams,
@@ -368,6 +369,7 @@ impl HTMLIFrameElement {
                 });
             },
             PipelineType::Navigation => {
+                add_blob_policy(&mut load_data);
                 let load_info = IFrameLoadInfoWithData {
                     info: load_info,
                     load_data,

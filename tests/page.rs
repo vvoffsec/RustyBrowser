@@ -6931,6 +6931,96 @@ fn a_new_tab_only_gets_what_its_link_allows() {
     );
 }
 
+/// Pages can't find a tab that knows nothing of them, not even by its name.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn links_can_open_one_tab_after_another() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>body { margin: 0 } a { display: block; height: 45vh }</style>
+            <a href="/child" target="help" rel="noopener">1</a><a id="blob" target="_blank">2</a>
+            <script>SAY
+            const page = `<script>fetch("OWN/say?blob" + location.hash.length, { mode: "no-cors" })
+                .then(() => { if (!location.hash) { location.hash = 1; location.reload(); } })</`
+                + "script>";
+            blob.href = URL.createObjectURL(new Blob([page], { type: "text/html" }));
+            onload = () => say("end");
+            setInterval(async () => {
+                const heard = await (await fetch("/heard")).text();
+                document.title = `heard: ${heard}.`;
+            }, 200);</script>"#,
+        ),
+        (
+            "/child",
+            "Content-Type: text/html",
+            "<script>SAY say('child');</script>",
+        ),
+    ];
+    say_and_look("tabs-by-name", pages, |browser| {
+        let titles = Titles::new(browser);
+        for (y, expected) in [
+            (200, "heard: endchild."),
+            (200, "heard: endchildchild."),
+            (500, "heard: endchildchildblob0blob2."),
+        ] {
+            std::thread::sleep(Duration::from_secs(1));
+            click(browser, 300, y);
+            std::thread::sleep(Duration::from_secs(1));
+            // Back to the first tab.
+            write(browser, CONTROL, "1");
+            let seen = titles.wait_for(|title| title.contains(expected));
+            assert!(seen.last().unwrap().contains(expected), "{seen:?}");
+        }
+    });
+}
+
+/// The page is back in the history, and its links still lead to pages without an origin.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_tab_is_in_its_sandbox_again_after_a_step_back() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html\r\nContent-Security-Policy: sandbox allow-scripts allow-popups",
+            "<title>NEAR first got ()</title>
+            <a href='/inside' target='_blank' style='position: fixed; inset: 0'>1</a>
+            <script>SAY onload = () => say('end');</script>",
+        ),
+        (
+            "/inside",
+            "Content-Type: text/html",
+            "<a href='/last' style='position: fixed; inset: 0'>1</a>
+            <script>document.title = `inside: ${origin}`</script>",
+        ),
+        (
+            "/last",
+            "Content-Type: text/html",
+            "<script>document.title = `last: ${origin}`</script>",
+        ),
+    ];
+    say_and_look("tab-back", pages, |browser| {
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        let other = other_address(&titles);
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("inside: null"));
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{other}/last\n"));
+        titles.wait_for(|title| title.contains("last: http"));
+        // Alt and the left arrow.
+        write(browser, &[64], "←");
+        titles.wait_for(|title| title.contains("inside: null"));
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        let seen = titles.wait_for(|title| title.contains("last: "));
+        assert!(seen.last().unwrap().contains("last: null"), "{seen:?}");
+    });
+}
+
 /// The person sees the name of one server, so another one can't get the password.
 #[test]
 #[ignore = "opens a browser window"]

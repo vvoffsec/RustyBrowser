@@ -526,13 +526,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// for the thread of the window here, so this happens at most once for each press.
     pub(super) fn open_tab_for_page(&mut self, request: AuxiliaryWebViewCreationRequest) {
         let AuxiliaryWebViewCreationRequest {
-            load_data,
+            mut load_data,
             opener_webview_id,
             opener_pipeline_id,
             noopener,
             response_sender,
         } = request;
-        let sandbox = load_data.creation_sandboxing_flag_set;
+        load_data.sandbox_of_tab = load_data.creation_sandboxing_flag_set;
         let refuse = |reason| {
             warn!("No new tab for a page: {reason}");
             let _ = response_sender.send(None);
@@ -600,7 +600,6 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             browsing_context_id,
             user_content_manager_id,
         );
-        webview.sandbox = sandbox;
         // The page has taken it over too.
         let theme = self.webviews.get(&opener_webview_id);
         webview.set_theme(theme.map_or(Theme::Light, |opener| opener.theme()));
@@ -669,14 +668,19 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             // The source is the page that is replaced.
             ScriptToConstellationMessage::LoadUrl(load_data, _, params) => {
                 params.sandboxing_flags |= self.flags_for_next_page(source);
-                let is_frame = (self.pipelines.get(&source))
-                    .is_some_and(|page| page.browsing_context_id != page.webview_id);
+                let page = self.pipelines.get(&source);
+                let is_frame =
+                    page.is_some_and(|page| page.browsing_context_id != page.webview_id);
+                load_data.sandbox_of_tab = page
+                    .map(|page| page.load_data.sandbox_of_tab)
+                    .unwrap_or_default();
                 // The page has added its own rules to these since, and will do that again.
                 if load_data.reload_navigation
                     && matches!(load_data.url.scheme(), "blob" | "data")
-                    && let Some(page) = self.pipelines.get(&source)
+                    && let Some(page) = page
                 {
                     load_data.policy_container = page.load_data.policy_container.clone();
+                    load_data.blob_policy = page.load_data.blob_policy.clone();
                 }
                 (load_data, params.sandboxing_flags, is_frame)
             },
@@ -728,11 +732,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 self.sandboxing_flags(parent.id)
             },
             Some(parent) => self.sandboxing_flags(parent.id) | self.sandboxing_flags(page),
-            // A tab doesn't keep the flags of its last page, only those that it was opened with.
-            None if pipeline.browsing_context_id == pipeline.webview_id => self
-                .webviews
-                .get(&pipeline.webview_id)
-                .map_or(SandboxingFlagSet::empty(), |webview| webview.sandbox),
+            // A tab doesn't keep the flags of its last page, only those that it was opened with. An
+            // address that the person enters has none, but the pages before it still do.
+            None if pipeline.browsing_context_id == pipeline.webview_id => {
+                pipeline.load_data.sandbox_of_tab
+            },
             None => self.sandboxing_flags(page),
         }
     }

@@ -160,6 +160,8 @@ pub struct LoadData {
     pub referrer_policy: ReferrerPolicy,
     /// The policy container.
     pub policy_container: Option<Arc<PolicyContainer>>,
+    /// The rules of the page that made the `blob:` address, which the new page gets.
+    pub blob_policy: Option<Arc<PolicyContainer>>,
 
     /// The source to use instead of a network response for a srcdoc document.
     pub srcdoc: String,
@@ -178,6 +180,9 @@ pub struct LoadData {
     /// The "creation sandboxing flag set" that this Pipeline should use when it is created.
     /// See <https://html.spec.whatwg.org/multipage/#determining-the-creation-sandboxing-flags>.
     pub creation_sandboxing_flag_set: SandboxingFlagSet,
+    /// Those that a page has opened this tab with, which later pages in it get as well. Only the
+    /// constellation sets this.
+    pub sandbox_of_tab: SandboxingFlagSet,
     /// If this is a load operation for an `<iframe>` whose origin is same-origin with its
     /// container documents origin then this is the encoding of the container document.
     pub container_document_encoding: Option<&'static Encoding>,
@@ -217,6 +222,7 @@ impl LoadData {
             referrer,
             referrer_policy,
             policy_container: None,
+            blob_policy: None,
             srcdoc: String::new(),
             inherited_secure_context,
             crash: None,
@@ -225,6 +231,7 @@ impl LoadData {
             has_trustworthy_ancestor_origin,
             destination: Destination::Document,
             creation_sandboxing_flag_set,
+            sandbox_of_tab: SandboxingFlagSet::empty(),
             container_document_encoding: None,
             is_initial_about_blank: false,
             has_transient_activation: false,

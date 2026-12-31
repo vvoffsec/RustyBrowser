@@ -402,7 +402,8 @@ impl WindowProxy {
 
         let new_window_proxy = ScriptThread::find_document(response.new_pipeline_id)
             .and_then(|doc| doc.browsing_context())?;
-        if !name.eq_ignore_ascii_case("_blank") {
+        // With `noopener`, pages here can't find the new one by its name. Each link opens another.
+        if !noopener && !name.eq_ignore_ascii_case("_blank") {
             new_window_proxy.set_name(&name);
         }
         // Step 2. If opener is null, then set document to the second return value

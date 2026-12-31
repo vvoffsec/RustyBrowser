@@ -6,7 +6,6 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{InputEvent, MouseLeftViewportEvent, Theme, ViewportDetails};
 use euclid::Size2D;
@@ -48,10 +47,6 @@ pub(crate) struct ConstellationWebView {
 
     /// The newest load of the whole tab, if a page asked for it.
     pub load_by_page: Option<PipelineId>,
-
-    /// The sandbox of the page that opened this tab, which later pages stay in too. It ends when the
-    /// person enters an address.
-    pub sandbox: SandboxingFlagSet,
 
     /// The [`BrowsingContextGroup`] associated with this [`ConstellationWebView`]. Every
     /// `WebView` has a single [`BrowsingContextGroup`], but that group may be shared amongst
@@ -134,7 +129,6 @@ impl ConstellationWebView {
             active_top_level_pipeline_epoch: Epoch::default(),
             pending_changes: Default::default(),
             load_by_page: None,
-            sandbox: SandboxingFlagSet::empty(),
             browsing_context_group,
             focused_browsing_context_id,
             hovered_browsing_context_id: None,
