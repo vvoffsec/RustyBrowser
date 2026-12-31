@@ -64,6 +64,7 @@ enum From {
     Close {
         updates: bool,
     },
+    LostSettings,
 }
 
 /// What is left for the browser to do after an answer.
@@ -81,6 +82,7 @@ pub enum Then {
     Close {
         updates: bool,
     },
+    KeepHistory(bool),
 }
 
 impl Ask {
@@ -412,6 +414,21 @@ impl Ask {
         )
     }
 
+    /// Whether there is a history belongs to the settings, and those can't be opened.
+    pub fn lost_settings(number: u64) -> Self {
+        let question = Question {
+            title: "Your settings couldn't be opened".into(),
+            text:
+                "All of them are as they were at first. Should RustyBrowser keep a history of the \
+                   pages you visit?"
+                    .into(),
+            yes: "Keep a history",
+            no: Some("Keep none"),
+            ..Question::default()
+        };
+        Self::own(number, None, What::Question(question), From::LostSettings)
+    }
+
     pub fn is_about_file(&self) -> bool {
         matches!(self.from, From::File(_))
     }
@@ -542,6 +559,7 @@ impl Ask {
                 }
             }
             (From::Close { updates }, _, Answer::Yes) => return Then::Close { updates },
+            (From::LostSettings, _, answer) => return Then::KeepHistory(answer == Answer::Yes),
             // Dropping these is a no.
             _ => {}
         }
@@ -741,6 +759,14 @@ mod tests {
             assert!(Ask::close(1, updates).is_about_closing());
             assert!(matches!(ask(Answer::Yes), Then::Close { updates: it } if it == updates));
             assert!(matches!(ask(Answer::No), Then::Nothing));
+        }
+    }
+
+    #[test]
+    fn only_a_yes_brings_the_history_back() {
+        for (answer, expected) in [(Answer::Yes, true), (Answer::No, false)] {
+            let then = Ask::lost_settings(1).answer(answer);
+            assert!(matches!(then, Then::KeepHistory(it) if it == expected));
         }
     }
 

@@ -150,8 +150,4 @@ impl XMLDocumentMethods<crate::DomTypeHolder> for XMLDocument {
     fn ServoSetPrinting(&self, cx: &mut JSContext, is_printing: bool) -> bool {
         self.upcast::<Document>().ServoSetPrinting(cx, is_printing)
     }
-
-    fn ServoFind(&self, cx: &mut JSContext, text: DOMString, step: i32) -> DOMString {
-        self.upcast::<Document>().ServoFind(cx, text, step)
-    }
 }

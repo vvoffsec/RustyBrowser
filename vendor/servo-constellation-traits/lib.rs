@@ -43,6 +43,10 @@ use strum::IntoStaticStr;
 use webrender_api::units::LayoutVector2D;
 use webrender_api::{ExternalScrollId, ImageKey};
 
+/// What the window sends in place of a script to look for words in the page, followed by the step, a
+/// colon and the words. The answer is a text such as "1/4".
+pub const FIND: &str = "find:";
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]

@@ -41,8 +41,4 @@ impl HTMLDocumentMethods<crate::DomTypeHolder> for HTMLDocument {
     fn ServoSetPrinting(&self, cx: &mut JSContext, is_printing: bool) -> bool {
         self.document.ServoSetPrinting(cx, is_printing)
     }
-
-    fn ServoFind(&self, cx: &mut JSContext, text: DOMString, step: i32) -> DOMString {
-        self.document.ServoFind(cx, text, step)
-    }
 }

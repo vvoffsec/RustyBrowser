@@ -30,6 +30,7 @@ use servo::{
     ServoBuilder, Theme, UrlRequest, WebView, WebViewBuilder, WebViewDelegate, WebViewId,
     WheelEvent, WindowRenderingContext,
 };
+use servo_constellation_traits::FIND;
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -151,7 +152,7 @@ impl EventLoopWaker for Waker {
 }
 
 pub struct App {
-    start_url: Option<Url>,
+    start: Option<String>,
     waker: Waker,
     vault: &'static Vault,
     updates: Option<&'static Updates>,
@@ -182,6 +183,7 @@ const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
+const SEARCH_WAITS: &str = "The search starts once your system has opened the settings.";
 /// How long the mouse has to be over something before its tooltip comes.
 const HOVER: Duration = Duration::from_millis(600);
 
@@ -274,6 +276,8 @@ struct Browser {
     printed: (Sender<Printed>, Receiver<Printed>),
     downloads: RefCell<Downloads>,
     memory: RefCell<Memory>,
+    /// What to search for once it's known where, and the tab for it.
+    search: RefCell<Option<(u64, String, Cause)>>,
     /// A page has another address or title, or there are other tabs.
     has_moved: Cell<bool>,
     /// The browser only ends to start again.
@@ -343,15 +347,15 @@ struct Browser {
 }
 
 impl App {
-    /// Without `start_url`, the window opens with an empty tab.
+    /// `start` is an address or something to search for. Without it, the window opens with an empty tab.
     pub fn new(
         event_loop: &EventLoop<Wake>,
-        start_url: Option<Url>,
+        start: Option<String>,
         vault: &'static Vault,
         updates: Option<&'static Updates>,
     ) -> Self {
         Self {
-            start_url,
+            start,
             waker: Waker::new(event_loop.create_proxy()),
             vault,
             updates,
@@ -364,7 +368,7 @@ impl Browser {
     fn open(
         event_loop: &ActiveEventLoop,
         waker: Waker,
-        start_url: Option<Url>,
+        start: Option<String>,
         vault: &'static Vault,
         updates: Option<&'static Updates>,
     ) -> Rc<Self> {
@@ -481,6 +485,7 @@ impl Browser {
             printed: channel(),
             downloads: RefCell::new(downloads),
             memory: RefCell::new(memory),
+            search: RefCell::default(),
             has_moved: Cell::new(true),
             starts_again: Cell::new(false),
             suggested: RefCell::default(),
@@ -514,9 +519,11 @@ impl Browser {
             has_new_address: Cell::new(false),
             is_over: Cell::new(false),
         });
-        match start_url {
-            Some(url) => browser.load(url),
-            None => browser.show_front(),
+        if let Some(text) = start {
+            browser.open_text(text, Cause::Page);
+        }
+        if browser.page().is_none() {
+            browser.show_front();
         }
         browser
     }
@@ -577,10 +584,7 @@ impl Browser {
 
     /// Does what the person has chosen in the settings.
     fn set(&self, settings: Settings) {
-        let mut memory = self.memory.borrow_mut();
-        memory.has_changed();
-        let before = std::mem::replace(&mut memory.settings, settings.clone());
-        drop(memory);
+        let before = self.memory.borrow_mut().choose(settings);
         self.follow_settings(&before);
     }
 
@@ -606,8 +610,41 @@ impl Browser {
         self.draw_soon();
     }
 
+    /// Opens what the person has typed in the tab in front. A search waits until it's known where the
+    /// person wants to search.
+    fn open_text(&self, text: String, cause: Cause) {
+        let search = self.memory.borrow().search();
+        if search.is_none() && policy::is_search(&text) {
+            let tab = self.tabs.borrow().front().number;
+            self.search.replace(Some((tab, text, cause)));
+            return self.tell(SEARCH_WAITS.into(), LONG);
+        }
+        match policy::destination(&text, search.unwrap_or_default()) {
+            Some(url) => {
+                self.load(url);
+                self.tabs.borrow_mut().front_mut().cause = cause;
+            }
+            None => self.bar.borrow_mut().edit(&text),
+        }
+    }
+
+    /// Starts the search that has waited, if its tab is in front.
+    fn start_search(&self) {
+        if self.memory.borrow().search().is_none() {
+            return;
+        }
+        let front = self.tabs.borrow().front().number;
+        let search = self.search.borrow_mut().take_if(|(tab, ..)| *tab == front);
+        if let Some((_, text, cause)) = search {
+            (self.notice.borrow_mut()).take_if(|(notice, _)| notice == SEARCH_WAITS);
+            self.open_text(text, cause);
+        }
+    }
+
     /// Opens an address in the tab in front.
     fn load(&self, url: Url) {
+        let front = self.tabs.borrow().front().number;
+        self.search.borrow_mut().take_if(|(tab, ..)| *tab == front);
         self.vault.person_opens(url.host_str());
         let page = self.page();
         if let Some(page) = &page {
@@ -718,16 +755,7 @@ impl Browser {
     fn carry_out(self: &Rc<Self>, order: Order) {
         let page = self.page();
         match (order, page) {
-            (Order::Open(text), _) => {
-                let search = self.memory.borrow().settings.search;
-                match policy::destination(&text, search) {
-                    Some(url) => {
-                        self.load(url);
-                        self.tabs.borrow_mut().front_mut().cause = Cause::Address;
-                    }
-                    None => self.bar.borrow_mut().edit(&text),
-                }
-            }
+            (Order::Open(text), _) => self.open_text(text, Cause::Address),
             (Order::NewTab, _) => {
                 self.tabs.borrow_mut().open();
                 self.show_front();
@@ -832,7 +860,7 @@ impl Browser {
     fn find(&self, page: Option<WebView>, words: &str, step: i32) {
         let last = self.searched.take();
         if let Some(last) = last.filter(|last| words.is_empty() || Some(last) != page.as_ref()) {
-            last.evaluate_javascript("document.servoFind('', 0)", |_| {});
+            last.evaluate_javascript(format!("{FIND}0:"), |_| {});
         }
         // Paper shows no marks.
         let is_free = !words.is_empty() && self.printing.borrow().is_none();
@@ -840,7 +868,7 @@ impl Browser {
             self.found.set(None);
             return;
         };
-        let script = format!("document.servoFind('{}', {step})", words.escape_unicode());
+        let script = format!("{FIND}{step}:{words}");
         let this = self.this.clone();
         let asked = page.id();
         self.searched.replace(Some(page.clone()));
@@ -1464,7 +1492,8 @@ impl Browser {
 
     /// Marks the page, or takes the mark away.
     fn mark(&self, page: &WebView) {
-        let Some(url) = page.url() else { return };
+        let url = page.url().filter(|url| places::whole(url).is_some());
+        let Some(url) = url else { return };
         let mut memory = self.memory.borrow_mut();
         if memory.bookmarks.has(&url) {
             memory.bookmarks.remove_url(&url);
@@ -1479,7 +1508,7 @@ impl Browser {
     fn restore(&self, last: &Session, is_wanted: bool) {
         let addresses = last.addresses.iter().filter_map(|it| Url::parse(it).ok());
         // The person can already have begun something else.
-        let is_free = is_wanted || self.page().is_none();
+        let is_free = is_wanted || self.page().is_none() && self.search.borrow().is_none();
         let front = is_free.then_some(last.front);
         self.tabs.borrow_mut().restore(addresses, front);
         self.has_moved.set(true);
@@ -2018,6 +2047,7 @@ impl Browser {
                 }
                 Then::Print => self.print(),
                 Then::Close { updates } => self.end(updates),
+                Then::KeepHistory(is_wanted) => self.memory.borrow_mut().go_on_with(is_wanted),
             }
             self.update_over();
         }
@@ -2372,7 +2402,7 @@ impl Browser {
             found: self.found.get(),
             is_marked: page.and_then(WebView::url).and_then(|url| {
                 let is_marked = self.memory.borrow().bookmarks.has(&url);
-                places::to_keep(&url).map(|_| is_marked)
+                places::whole(&url).map(|_| is_marked)
             }),
             suggested: self.suggested.borrow().clone(),
         }
@@ -2611,7 +2641,11 @@ impl Browser {
             if let Some(last) = last {
                 self.restore(&last, false);
             }
+            if self.memory.borrow().has_lost_settings() {
+                self.ask(Ask::lost_settings(self.next_ask()));
+            }
         }
+        self.start_search();
         self.go_on_printing();
         if self.pace.is_due() {
             if self.moves.take() {
@@ -2981,7 +3015,7 @@ impl ApplicationHandler<Wake> for App {
             self.browser = Some(Browser::open(
                 event_loop,
                 self.waker.clone(),
-                self.start_url.clone(),
+                self.start.clone(),
                 self.vault,
                 self.updates,
             ));

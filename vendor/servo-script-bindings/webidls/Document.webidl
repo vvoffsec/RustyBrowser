@@ -253,13 +253,6 @@ partial interface Document {
   boolean servoDragFiles(double x, double y, boolean isDropped);
 };
 
-// The window calls this for the words that the person looks for. A page can't put something else in
-// its place, which would tell it what these are. If it calls this itself, it only marks its own text.
-// The answer is text, such as "1/4", because a page can change what happens to lists on their way.
-partial interface Document {
-  [LegacyUnforgeable] DOMString servoFind(DOMString text, long step);
-};
-
 // https://html.spec.whatwg.org/multipage/#dom-document-nameditem-filter
 typedef (WindowProxy or Element or HTMLCollection) NamedPropertyValue;
 

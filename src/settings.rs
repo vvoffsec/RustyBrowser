@@ -103,19 +103,18 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// If they can't be read, all of them are as they were at first.
-    pub fn read(bytes: &[u8]) -> Self {
-        serde_json::from_slice(bytes).unwrap_or_default()
+    pub fn read(bytes: &[u8]) -> Option<Self> {
+        serde_json::from_slice(bytes).ok()
     }
 
-    /// Takes in those from the disk. What the person has changed already stays.
-    pub fn come_after(&mut self, kept: &Self) {
-        fn choose<T: Clone + PartialEq>(now: &mut T, first: T, kept: &T) {
-            if *now == first {
-                *now = kept.clone();
+    /// Makes the same change here that leads from `before` to `after`.
+    pub fn change(&mut self, before: &Self, after: &Self) {
+        fn follow<T: Clone + PartialEq>(now: &mut T, before: &T, after: &T) {
+            if before != after {
+                now.clone_from(after);
             }
         }
-        // Names all of them, so that none can be missing here.
+        // Without a rest, so that none can be left out.
         let Self {
             colors,
             search,
@@ -125,15 +124,18 @@ impl Settings {
             openh264,
             with_ads,
         } = self;
-        let first = Self::default();
-        choose(colors, first.colors, &kept.colors);
-        choose(search, first.search, &kept.search);
-        choose(zoom, first.zoom, &kept.zoom);
-        let tabs_back = first.brings_tabs_back;
-        choose(brings_tabs_back, tabs_back, &kept.brings_tabs_back);
-        choose(keeps_history, first.keeps_history, &kept.keeps_history);
-        choose(openh264, first.openh264, &kept.openh264);
-        with_ads.extend(kept.with_ads.iter().cloned());
+        follow(colors, &before.colors, &after.colors);
+        follow(search, &before.search, &after.search);
+        follow(zoom, &before.zoom, &after.zoom);
+        follow(
+            brings_tabs_back,
+            &before.brings_tabs_back,
+            &after.brings_tabs_back,
+        );
+        follow(keeps_history, &before.keeps_history, &after.keeps_history);
+        follow(openh264, &before.openh264, &after.openh264);
+        with_ads.retain(|site| !before.with_ads.contains(site) || after.with_ads.contains(site));
+        with_ads.extend(after.with_ads.difference(&before.with_ads).cloned());
     }
 
     pub fn write(&self) -> Vec<u8> {
@@ -156,33 +158,24 @@ mod tests {
             with_ads: ["a.example".into()].into(),
             ..Settings::default()
         };
-        assert_eq!(Settings::read(&chosen.write()), chosen);
-        let read = Settings::read(br#"{"zoom": 9, "newer": 1}"#);
+        assert_eq!(Settings::read(&chosen.write()), Some(chosen));
+        let read = Settings::read(br#"{"zoom": 9, "newer": 1}"#).unwrap();
         assert_eq!((read.zoom(), read.openh264), (0.5, true));
-        assert_eq!(Settings::read(b"?"), Settings::default());
+        assert_eq!(Settings::read(br#"{"search": "Newer"}"#), None);
     }
 
     #[test]
-    fn what_was_kept_comes_before_early_changes() {
-        let kept = Settings {
-            colors: Colors::Dark,
-            search: Search::Brave,
-            keeps_history: false,
-            openh264: false,
-            with_ads: ["a.example".into()].into(),
+    fn a_change_leaves_everything_else() {
+        let of = |colors, keeps_history, with_ads: &[&str]| Settings {
+            colors,
+            keeps_history,
+            with_ads: with_ads.iter().map(|site| site.to_string()).collect(),
             ..Settings::default()
         };
-        let mut settings = Settings {
-            colors: Colors::Light,
-            with_ads: ["b.example".into()].into(),
-            ..Settings::default()
-        };
-        settings.come_after(&kept);
-        let both = Settings {
-            colors: Colors::Light,
-            with_ads: ["a.example".into(), "b.example".into()].into(),
-            ..kept
-        };
-        assert_eq!(settings, both);
+        let mut now = of(Colors::Dark, false, &["a.example", "b.example"]);
+        let before = of(Colors::System, true, &["a.example"]);
+        now.change(&before, &of(Colors::Light, true, &["c.example"]));
+        let expected = of(Colors::Light, false, &["b.example", "c.example"]);
+        assert_eq!(now, expected);
     }
 }

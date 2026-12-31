@@ -7729,11 +7729,6 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         self.drag_files(cx, euclid::Point2D::new(*x as f32, *y as f32), is_dropped)
     }
 
-    fn ServoFind(&self, cx: &mut JSContext, text: DOMString, step: i32) -> DOMString {
-        let [number, count] = self.find_text(cx, &text.str(), step);
-        format!("{number}/{count}").into()
-    }
-
     /// <https://w3c.github.io/selection-api/#dom-document-getselection>
     fn GetSelection(&self, cx: &mut JSContext) -> Option<DomRoot<Selection>> {
         if self.has_browsing_context {

@@ -127,6 +127,13 @@ impl Places {
         }
     }
 
+    /// Forgets what is new since the start, because it shouldn't have been kept.
+    pub fn drop_new(&mut self) {
+        self.all.clear();
+        self.changed.clear();
+        self.version += 1;
+    }
+
     /// Takes in what was in the file. The person can already have been on some pages by then.
     pub fn load(&mut self, pieces: &[Vec<u8>], now: u64) {
         let mut old = HashMap::new();
@@ -212,12 +219,6 @@ impl Places {
         if let Some(address) = to_keep(address) {
             self.remove(&address);
         }
-    }
-
-    /// Forgets the pages of this run. What was forgotten before the file is read stays forgotten.
-    pub fn forget_unwritten(&mut self) {
-        self.all.clear();
-        self.changed.clear();
     }
 
     /// Forgets all pages where the person was at or after this time. What they did before that on the
@@ -365,13 +366,25 @@ fn encode<'a>(places: impl Iterator<Item = &'a Place>) -> Vec<u8> {
 }
 
 /// The address as it's kept, if it's one to go back to. Others, such as `data:`, are the page itself.
+/// A page mustn't stay out of the history by having a long address, so only its start counts then.
 pub fn to_keep(address: &Url) -> Option<String> {
+    whole(address)
+        .or_else(|| up_to(address, Position::AfterPath))
+        .or_else(|| up_to(&address.join("/").ok()?, Position::AfterPath))
+}
+
+/// The address as it's kept, but nothing if that's only its start. A bookmark would lead elsewhere.
+pub fn whole(address: &Url) -> Option<String> {
+    up_to(address, Position::AfterFragment)
+}
+
+fn up_to(address: &Url, end: Position) -> Option<String> {
     if !matches!(address.scheme(), "http" | "https" | "file") {
         return None;
     }
     // Names and passwords don't belong in here.
     let before = &address[..Position::BeforeUsername];
-    let kept = format!("{before}{}", &address[Position::BeforeHost..]);
+    let kept = format!("{before}{}", &address[Position::BeforeHost..end]);
     (kept.len() <= LONGEST_ADDRESS).then_some(kept)
 }
 
@@ -427,6 +440,27 @@ mod tests {
         );
         assert_eq!(addresses(history.list("TEST red")).len(), 1);
         assert!(history.list("red news").is_empty());
+    }
+
+    #[test]
+    fn a_long_address_is_kept_without_its_end() {
+        let long = "a".repeat(LONGEST_ADDRESS);
+        for (address, kept) in [
+            (
+                format!("https://me@one.test/b?{long}#c"),
+                "https://one.test/b",
+            ),
+            (format!("https://one.test/b#{long}"), "https://one.test/b"),
+            (
+                format!("https://one.test:81/{long}?b"),
+                "https://one.test:81/",
+            ),
+            (format!("file:///b?{long}"), "file:///b"),
+            (format!("file:///{long}"), "file:///"),
+        ] {
+            assert_eq!(to_keep(&url(&address)).as_deref(), Some(kept));
+            assert_eq!(whole(&url(&address)), None);
+        }
     }
 
     #[test]
@@ -541,7 +575,7 @@ mod tests {
         let mut places = history(&[("https://two.test/", "", 0)]);
         places.remove("https://two.test/");
         places.visit(&url("https://three.test/"), "", NOW, Cause::Person);
-        places.forget_unwritten();
+        places.drop_new();
         places.load(&[encode(old.all.values())], NOW);
         assert_eq!(addresses(places.list("")), ["https://one.test/"]);
         assert!(places.changed.is_empty());

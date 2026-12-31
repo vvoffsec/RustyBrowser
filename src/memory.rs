@@ -9,7 +9,7 @@ use url::Url;
 
 use crate::keep::{Found, Keeper, Name};
 use crate::places::{self, Places, now};
-use crate::settings::Settings;
+use crate::settings::{Search, Settings};
 
 /// The longest time that something new isn't on the disk yet.
 const PAUSE: Duration = Duration::from_secs(5);
@@ -38,7 +38,12 @@ pub struct Memory {
     pub history: Places,
     pub bookmarks: Places,
     pub settings: Settings,
-    kept_settings: Settings,
+    /// Those on the disk. None if they're lost, and then these wait for the person to say whether
+    /// there is a history, because they may have turned it off.
+    kept_settings: Option<Settings>,
+    /// What the person has changed before the disk was read, each time from the first to the second.
+    changes: Vec<[Settings; 2]>,
+    has_lost_settings: bool,
     keeper: Keeper,
     disk: Disk,
     /// What was on the disk, once it's read.
@@ -57,17 +62,26 @@ pub struct Memory {
 impl Memory {
     /// Calls `wake` when there is something for `load`.
     pub fn new(wake: impl FnOnce() + Send + 'static) -> Self {
+        Self::with(Keeper::start, wake)
+    }
+
+    fn with(
+        start: impl FnOnce(Box<dyn FnOnce(Result<Found, String>) + Send>) -> Keeper,
+        wake: impl FnOnce() + Send + 'static,
+    ) -> Self {
         let found = Arc::<Mutex<_>>::default();
         let place = found.clone();
-        let keeper = Keeper::start(move |found| {
+        let keeper = start(Box::new(move |found| {
             *place.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
             wake();
-        });
+        }));
         Self {
             history: Places::new(Name::History),
             bookmarks: Places::new(Name::Bookmarks),
             settings: Settings::default(),
-            kept_settings: Settings::default(),
+            kept_settings: Some(Settings::default()),
+            changes: Vec::new(),
+            has_lost_settings: false,
             keeper,
             disk: Disk::Waits,
             found,
@@ -88,7 +102,7 @@ impl Memory {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take()?;
-        let [history, bookmarks, tabs, settings] = match found {
+        let found = match found {
             Ok(found) => found,
             Err(reason) => {
                 self.disk = Disk::Fails(reason);
@@ -96,13 +110,21 @@ impl Memory {
             }
         };
         self.disk = Disk::Works;
-        if let Some(settings) = settings.last() {
-            self.kept_settings = Settings::read(settings);
+        let [history, bookmarks, tabs, settings] = found.pieces;
+        self.kept_settings = match settings.last() {
+            Some(settings) => Settings::read(settings),
+            None => (!found.has_lost_settings).then(Settings::default),
+        };
+        self.has_lost_settings = self.kept_settings.is_none();
+        self.settings = self.kept_settings.clone().unwrap_or(Settings {
+            keeps_history: false,
+            ..Settings::default()
+        });
+        for [before, after] in std::mem::take(&mut self.changes) {
+            self.settings.change(&before, &after);
         }
-        self.settings.come_after(&self.kept_settings);
         if !self.settings.keeps_history {
-            // Only now it's known that these pages shouldn't be kept.
-            self.history.forget_unwritten();
+            self.history.drop_new();
         }
         self.history.load(&history, now());
         self.bookmarks.load(&bookmarks, now());
@@ -120,6 +142,35 @@ impl Memory {
         // Whatever was closed since the start comes back first.
         self.closed.splice(0..0, last);
         Some(None)
+    }
+
+    /// Returns those from before.
+    pub fn choose(&mut self, settings: Settings) -> Settings {
+        self.has_news = true;
+        let before = std::mem::replace(&mut self.settings, settings);
+        if matches!(self.disk, Disk::Waits) {
+            self.changes.push([before.clone(), self.settings.clone()]);
+        }
+        before
+    }
+
+    /// Where to search, once it's known what the person wants.
+    pub fn search(&self) -> Option<Search> {
+        let has_chosen = |[before, after]: &[Settings; 2]| before.search != after.search;
+        let waits = matches!(self.disk, Disk::Waits) && !self.changes.iter().any(has_chosen);
+        (!waits).then_some(self.settings.search)
+    }
+
+    /// Whether the person has to say again if there is a history.
+    pub fn has_lost_settings(&self) -> bool {
+        self.has_lost_settings
+    }
+
+    /// The person has said it, so the settings can be written again.
+    pub fn go_on_with(&mut self, keeps_history: bool) {
+        self.has_lost_settings = false;
+        self.settings.keeps_history = keeps_history;
+        self.has_news = true;
     }
 
     /// Why nothing is kept, if that's so.
@@ -200,8 +251,9 @@ impl Memory {
     fn write(&mut self) {
         self.history.write(&self.keeper, now());
         self.bookmarks.write(&self.keeper, now());
-        if self.settings != self.kept_settings {
-            self.kept_settings = self.settings.clone();
+        let is_new = self.kept_settings.as_ref() != Some(&self.settings);
+        if is_new && !self.has_lost_settings {
+            self.kept_settings = Some(self.settings.clone());
             self.keeper.replace(Name::Settings, self.settings.write());
         }
         // Without any page there is nothing to come back to, and the last ones still can.
@@ -226,6 +278,128 @@ impl Memory {
         }
         if self.works() || self.has_forgotten {
             self.keeper.finish();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::sync::mpsc::channel;
+
+    use super::*;
+    use crate::places::Cause;
+
+    /// What the browser remembers in this folder. The disk is only read once `now` is called.
+    fn start(folder: &Path) -> (Memory, impl FnOnce(&mut Memory) + use<>) {
+        let (open, may_open) = channel();
+        let (wake, woken) = channel();
+        let folder = folder.to_owned();
+        let ask = move |_: &Path| {
+            let _ = may_open.recv();
+            Ok([1; 32].into())
+        };
+        let memory = Memory::with(
+            |tell| Keeper::start_in(Some(folder), ask, tell),
+            move || wake.send(()).unwrap(),
+        );
+        let read = move |memory: &mut Memory| {
+            open.send(()).unwrap();
+            woken.recv().unwrap();
+            assert!(memory.load().is_some());
+        };
+        (memory, read)
+    }
+
+    fn visit(memory: &mut Memory, address: &str) {
+        let url = Url::parse(address).unwrap();
+        memory.history.visit(&url, "", now(), Cause::Person);
+        memory.has_changed();
+    }
+
+    /// Changes the settings as the person does.
+    fn change(memory: &mut Memory, change: impl FnOnce(&mut Settings)) {
+        let mut settings = memory.settings.clone();
+        change(&mut settings);
+        memory.choose(settings);
+    }
+
+    #[test]
+    fn early_changes_leave_what_was_chosen_before() {
+        let folder = tempfile::tempdir().unwrap();
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        visit(&mut memory, "https://before.test/");
+        change(&mut memory, |settings| {
+            settings.keeps_history = false;
+            settings.search = Search::Startpage;
+        });
+        memory.finish(false);
+
+        let (mut memory, read) = start(folder.path());
+        assert_eq!(memory.search(), None);
+        visit(&mut memory, "https://early.test/");
+        change(&mut memory, |settings| {
+            settings.with_ads.insert("a.example".into());
+        });
+        read(&mut memory);
+        assert_eq!(memory.search(), Some(Search::Startpage));
+        // The person had turned the history off, which this page came too early for.
+        assert_eq!(memory.history.list("").len(), 1);
+        assert_eq!(memory.history.list("before").len(), 1);
+        memory.finish(false);
+
+        let (mut memory, read) = start(folder.path());
+        change(&mut memory, |settings| settings.search = Search::Brave);
+        assert_eq!(memory.search(), Some(Search::Brave));
+        read(&mut memory);
+        let expected = Settings {
+            keeps_history: false,
+            search: Search::Brave,
+            with_ads: ["a.example".into()].into(),
+            ..Settings::default()
+        };
+        assert_eq!(memory.settings, expected);
+        assert_eq!(memory.history.list("").len(), 1);
+    }
+
+    #[test]
+    fn lost_settings_keep_no_history_until_the_person_says_so() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings");
+        let again = || {
+            let (mut memory, read) = start(folder.path());
+            visit(&mut memory, "https://early.test/");
+            read(&mut memory);
+            memory
+        };
+        // Nothing was there, so nothing is lost.
+        let mut memory = again();
+        assert!(!memory.has_lost_settings() && memory.settings.keeps_history);
+        memory.history.remove("https://early.test/");
+        change(&mut memory, |settings| settings.zoom = 90);
+        memory.finish(false);
+
+        let whole = fs::read(&file).unwrap();
+        for left in [whole.len() - 1, 0] {
+            fs::write(&file, &whole[..left]).unwrap();
+            // It asks again at the next start if the person has closed the browser instead.
+            for _ in 0..2 {
+                let mut memory = again();
+                assert!(memory.has_lost_settings() && !memory.settings.keeps_history);
+                assert!(memory.history.list("").is_empty());
+                memory.finish(false);
+            }
+        }
+        for keeps_history in [true, false] {
+            let _ = fs::write(&file, "?");
+            let mut memory = again();
+            memory.go_on_with(keeps_history);
+            memory.finish(false);
+            let memory = again();
+            assert!(!memory.has_lost_settings());
+            assert_eq!(memory.settings.keeps_history, keeps_history);
         }
     }
 }

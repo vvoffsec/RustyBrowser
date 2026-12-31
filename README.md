@@ -8,7 +8,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 
 - Tabs, and pages with mouse, scrolling and keyboard input
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
-- Drop-down lists, messages from pages, colour choosers, file uploads and server sign-ins
+- Drop-down lists, calendars for date fields, messages from pages, colour choosers, file uploads and server sign-ins
 - Files that you drag into a page. What the page has no use for opens in a new tab
 - History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list.
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
@@ -55,7 +55,7 @@ The settings have the colors, the size of pages, the search engine, what comes b
 - The browser refuses when a site's process asks for the cookies, storage or pages of another site.
 - Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
 - Requests for the camera, microphone, location, notifications and similar are refused.
-- A page can only open a tab, a list or the window for files after you click or press a key in it, and one thing each time.
+- A page can only open a tab, a list, a calendar or the window for files after you click or press a key in it, and one thing each time.
 - Files only go to your Downloads folder. A page can save one after you click in it, and has to ask for more. Programs and other files that can do harm always need a yes, and Windows and macOS are told that they're from the web.
 - PDFs open in a page of the browser's own, which can't reach the website that they are from.
 - A page can't upload a folder before you have said yes to the folder's name.
@@ -63,7 +63,7 @@ The settings have the colors, the size of pages, the search engine, what comes b
 - Connections use post-quantum encryption (ML-KEM together with an older method) with every website that supports it, so that nobody can record them now and read them with a quantum computer later. Websites still prove who they are with older signatures.
 - Only the browser itself draws the tabs and the address, and what you type there never reaches a page.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk. Only the vault keeps sign-ins longer, encrypted.
-- The history, the bookmarks, the settings and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept.
+- The history, the bookmarks, the settings and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept. If the settings are damaged, RustyBrowser asks whether to keep a history, and keeps none until you answer.
 - Page processes end with the browser, even if it crashes.
 
 ## Build and run

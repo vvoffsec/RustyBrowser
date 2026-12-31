@@ -47,8 +47,14 @@ pub enum Name {
     Settings,
 }
 
-/// What was in the files, each piece as it was added.
-pub type Found = [Vec<Vec<u8>>; NAMES.len()];
+/// What was in the files.
+#[derive(Debug, Default, PartialEq)]
+pub struct Found {
+    /// For each file, as they were added.
+    pub pieces: [Vec<Vec<u8>>; NAMES.len()],
+    /// There were settings, but they don't open.
+    pub has_lost_settings: bool,
+}
 
 enum Order {
     /// The system has answered.
@@ -73,7 +79,7 @@ impl Keeper {
         Self::start_in(folder, system::key, tell)
     }
 
-    fn start_in(
+    pub(crate) fn start_in(
         folder: Option<PathBuf>,
         ask: impl FnOnce(&Path) -> Result<Key, String> + Send + 'static,
         tell: impl FnOnce(Result<Found, String>) + Send + 'static,
@@ -164,10 +170,11 @@ fn carry_out(folder: &Path, orders: Receiver<Order>, tell: impl FnOnce(Result<Fo
 fn open(folder: &Path, key: &Key) -> Result<([Kept; NAMES.len()], Found), String> {
     let mut found = Found::default();
     let mut files = NAMES.map(|name| Kept::new(folder, name, key));
-    for (file, found) in files.iter_mut().zip(&mut found) {
+    for (file, pieces) in files.iter_mut().zip(&mut found.pieces) {
         // Without the old contents, the next ones would take their place.
-        *found = file.read().map_err(|error| error.to_string())?;
+        *pieces = file.read().map_err(|error| error.to_string())?;
     }
+    found.has_lost_settings = files[Name::Settings as usize].is_lost;
     Ok((files, found))
 }
 
@@ -242,6 +249,8 @@ struct Kept {
     count: u64,
     /// How long the file is up to there. What comes after that isn't whole, and goes with the next piece.
     length: u64,
+    /// Something was there, but nothing of it opens. That stays so until something new is written.
+    is_lost: bool,
 }
 
 impl Kept {
@@ -251,6 +260,7 @@ impl Kept {
             key: RandomizedNonceKey::new(&AES_256_GCM, &**key).expect("the key has this length"),
             count: 0,
             length: 0,
+            is_lost: false,
         }
     }
 
@@ -265,6 +275,7 @@ impl Kept {
     /// in to another desktop. The file then makes room for a new one, and comes back with its key.
     fn read(&mut self) -> io::Result<Vec<Vec<u8>>> {
         let bytes = read_all(&self.path)?;
+        let was_there = self.path.exists() || old(&self.path).any(|path| path.exists());
         let (mut pieces, mut length) = self.open(&bytes);
         if pieces.is_empty() {
             let mut own = None;
@@ -291,6 +302,7 @@ impl Kept {
         }
         self.count = pieces.len() as u64;
         self.length = length as u64;
+        self.is_lost = was_there && pieces.is_empty();
         Ok(pieces)
     }
 
@@ -477,7 +489,7 @@ mod tests {
         let keeper = Keeper::start_in(Some(folder.into()), ask, move |found| {
             let _ = tell.send(found);
         });
-        assert_eq!(told.recv().unwrap().unwrap()[0], [b"one"]);
+        assert_eq!(told.recv().unwrap().unwrap().pieces[0], [b"one"]);
         keeper.forget();
         keeper.add(Name::History, b"two".into());
         keeper.finish();

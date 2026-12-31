@@ -10,6 +10,20 @@ use crate::settings::Search;
 /// clearly one, is searched for. Nowhere if it's a file that can't be opened, because its name is
 /// nothing for the search engine.
 pub fn destination(input: &str, search: Search) -> Option<Url> {
+    address(input).unwrap_or_else(|| {
+        let words = url::form_urlencoded::byte_serialize(input.trim().as_bytes());
+        let url = format!("{}{}", search.address(), words.collect::<String>());
+        Some(Url::parse(&url).expect("the words are encoded"))
+    })
+}
+
+/// Whether the search engine gets this.
+pub fn is_search(input: &str) -> bool {
+    address(input).is_none()
+}
+
+/// Nothing if it isn't an address. The inner one is missing if it's a file that can't be opened.
+fn address(input: &str) -> Option<Option<Url>> {
     let input = input.trim();
     if names_file(input) {
         let url = if Path::new(input).is_absolute() {
@@ -18,17 +32,10 @@ pub fn destination(input: &str, search: Search) -> Option<Url> {
             Url::parse(input).ok()
         };
         // As in `parse_address`.
-        return url.filter(|url| url.scheme() == "file" && !url.has_host());
+        return Some(url.filter(|url| url.scheme() == "file" && !url.has_host()));
     }
-    match parse_address(input) {
-        Ok(url) if is_address(input, &url) => Some(url),
-        _ => {
-            let words: String = url::form_urlencoded::byte_serialize(input.as_bytes()).collect();
-            Some(
-                Url::parse(&format!("{}{words}", search.address())).expect("the words are encoded"),
-            )
-        }
-    }
+    let url = parse_address(input).ok();
+    url.filter(|url| is_address(input, url)).map(Some)
 }
 
 fn names_file(input: &str) -> bool {

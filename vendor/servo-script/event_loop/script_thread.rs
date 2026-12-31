@@ -45,7 +45,7 @@ use devtools_traits::{
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
     EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
-    InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
+    InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
     ViewportDetails, WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
@@ -104,7 +104,7 @@ use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
+    FIND, LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
     WindowSizeType,
@@ -4746,6 +4746,22 @@ impl ScriptThread {
         let global_scope = window.as_global_scope();
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();
+
+        // This isn't a script, because the scripts of the page could see what one does.
+        if let Some((step, words)) = script
+            .strip_prefix(FIND)
+            .and_then(|rest| rest.split_once(':'))
+        {
+            let step = step.parse().unwrap_or(0);
+            let [number, count] = window.Document().find_text(cx, words, step);
+            let answer = Ok(JSValue::String(format!("{number}/{count}")));
+            let _ = self.senders.pipeline_to_constellation_sender.send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, answer),
+            ));
+            return;
+        }
 
         rooted!(&in(cx) let mut return_value = UndefinedValue());
         if let Err(err) = global_scope.evaluate_js_on_global(

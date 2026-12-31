@@ -95,8 +95,6 @@ fn main() -> Result<(), Box<dyn Error>> {
     start_log();
     // A page that doesn't read its messages can't stop the browser this way.
     ipc_channel::ipc::never_wait_for_other_processes();
-    let start_url =
-        (first.as_deref()).and_then(|text| policy::destination(text, settings::Search::default()));
 
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
@@ -113,7 +111,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     net::blocker::block_with(&blocking::BLOCKING);
 
     let event_loop = EventLoop::with_user_event().build()?;
-    let mut app = app::App::new(&event_loop, start_url, vault, updates);
+    let mut app = app::App::new(&event_loop, first, vault, updates);
     event_loop.run_app(&mut app)?;
     Ok(())
 }

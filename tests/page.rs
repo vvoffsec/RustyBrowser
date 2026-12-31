@@ -9746,7 +9746,7 @@ fn write(browser: &Browser, held: &[u8], text: &str) {
         (9, "\x1b1234567890-"),
         (23, "\tqwertyuiop"),
         (36, "\n"),
-        (38, "asdfghjkl;"),
+        (38, "asdfghjkl;'"),
         (52, "zxcvbnm,./"),
         (65, " "),
         (113, "←"),
@@ -9779,6 +9779,8 @@ fn write(browser: &Browser, held: &[u8], text: &str) {
 
 #[cfg(target_os = "linux")]
 const CONTROL: &[u8] = &[37];
+#[cfg(target_os = "linux")]
+const SHIFT: &[u8] = &[50];
 
 /// Presses the left button in this place of the screen, and lets go of it.
 #[cfg(target_os = "linux")]
@@ -11494,26 +11496,16 @@ fn drag_files(browser: &Browser, files: &[&Path], places: &[(i16, i16)], drops: 
 fn words_can_be_found_in_a_page() {
     const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
         <style>body { margin: 0 } .far { height: 3000px } #box { height: 100px; overflow: auto }</style>
-        <p>One <b>wo</b>rd,   and the wo<p>rd that isn't.</p><p style="text-transform: uppercase">word</p>
+        <p>One <b>wo</b>rd,   and the wo<p>rd that isn't in it.</p><p style="text-transform: uppercase">word</p>
         <p style="display: none">word</p><p style="visibility: hidden">word</p>
         <div id="box"><div class="far"></div>word</div>
-        <div class="far"></div><p id="last">It’s the last WORD</p><div class="far"></div>
+        <div class="far"></div><p id="last">It’s the last WORD, an end</p><div class="far"></div>
         <script>SAY
         let number = 0;
         const show = text => { document.title = `${++number}: ${text}`; };
-        const find = document.servoFind;
-        try { document.servoFind = () => show("caught"); } catch {}
-        try { Document.prototype.servoFind = () => show("caught"); } catch {}
-        try { Object.defineProperty(document, "servoFind", { value: 1 }); } catch {}
         Array.prototype.toJSON = String.prototype.toJSON = () => show("caught");
-        const count = (text, step = 0) => document.servoFind(text, step);
-        const answers = [
-            find == document.servoFind, count("word"), count("word", 1), count("word", 1),
-            count("word", 1), count("word", 1), count("word", -1), count("last word"),
-            count("one word, and"), count("it's"), count("nothing"), count("", 0),
-        ];
-        scrollTo(0, 0);
-        box.scrollTop = 0;
+        const calls = [];
+        for (const name in document) if (/find/i.test(name)) calls.push(name);
         const listen = () => {
             onscroll = () => show(`moved ${last.getBoundingClientRect().top < innerHeight}`);
             box.onscroll = () => show("box");
@@ -11523,7 +11515,7 @@ fn words_can_be_found_in_a_page() {
             if (event.key == "f" && event.ctrlKey) show("asked");
             if (event.key.length == 1 && !event.ctrlKey) show(`heard ${event.key}`);
         };
-        onload = () => setTimeout(() => { listen(); say(answers.join("_")); say("end"); }, 500);
+        onload = () => setTimeout(() => { listen(); say(`calls_${calls}`); say("end"); }, 500);
         </script>"#;
     let pages = &[("/", "Content-Type: text/html", PAGE)];
     let (said, ()) = say_and_look("found-words", pages, |browser| {
@@ -11540,12 +11532,31 @@ fn words_can_be_found_in_a_page() {
         next("box");
         write(browser, &[], "\n");
         next("moved true");
+        // Around to the first one, and back.
+        write(browser, &[], "\n");
+        next("moved false");
+        write(browser, SHIFT, "\n");
+        next("moved true");
+        write(browser, &[], "\x1b");
+        next("size");
+        // Only the first place goes on like this, across two elements and several spaces.
+        write(browser, CONTROL, "f");
+        next("size");
+        write(browser, &[], "word, and");
+        next("moved false");
+        write(browser, &[], "\x1b");
+        next("size");
+        // Only the last place has this, with another apostrophe.
+        write(browser, CONTROL, "f");
+        next("size");
+        write(browser, &[], "it's");
+        next("moved true");
         write(browser, &[], "\x1b");
         next("size");
         write(browser, &[], "x");
         next("heard x");
     });
-    assert_eq!(said, ["true_1/4_2/4_3/4_4/4_1/4_4/4_1/1_1/1_1/1_0/0_0/0"]);
+    assert_eq!(said, ["calls_"]);
 }
 
 /// The person finds a page again in the history, among the bookmarks and below the address, and can
@@ -11571,7 +11582,6 @@ fn pages_can_be_found_again() {
         ("/named", "Content-Type: text/html", PAGE),
     ];
     say_and_look("found-pages", pages, |browser| {
-        const SHIFT: u8 = 50;
         let titles = Titles::new(browser);
         let next = |number: u8| {
             let name = format!("apple {number}");
@@ -11594,10 +11604,10 @@ fn pages_can_be_found_again() {
         hold(&[], "\n");
         next(2);
         hold(CONTROL, "w");
-        hold(&[CONTROL[0], SHIFT], "t");
+        hold(&[CONTROL[0], SHIFT[0]], "t");
         next(3);
         hold(CONTROL, "t");
-        hold(&[CONTROL[0], SHIFT], "o");
+        hold(&[CONTROL[0], SHIFT[0]], "o");
         hold(&[], "apple");
         hold(&[], "\n");
         next(4);

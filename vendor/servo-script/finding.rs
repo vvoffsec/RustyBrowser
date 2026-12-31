@@ -143,7 +143,14 @@ fn is_above(node: &Node, part: &Part) -> bool {
         let window = element.owner_window();
         let area = BoxAreaType::Content;
         let around = window.box_area_query_without_reflow(element.upcast(), area, false);
-        around.unwrap_or_default().origin.y + place.max_y() <= Au(0)
+        let around = around.unwrap_or_default();
+        let mut end = around.origin.y + place.max_y();
+        // An element that scrolls doesn't show anything below its own end.
+        let style = element.style_without_reflow();
+        if style.is_some_and(|style| style.get_box().get_overflow_y().is_scrollable()) {
+            end = end.min(around.max_y());
+        }
+        end <= Au(0)
     })
 }
 
