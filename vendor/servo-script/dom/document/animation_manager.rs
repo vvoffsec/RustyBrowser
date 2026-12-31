@@ -44,11 +44,21 @@ use crate::dom::bindings::num::Finite;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
 use crate::dom::bindings::trace::NoTrace;
+use crate::dom::element::Element;
 use crate::dom::event::Event;
 use crate::dom::node::{Node, NodeDamage, NodeTraits, from_untrusted_node_address};
+use crate::dom::svg::svgelement::SVGElement;
 use crate::dom::transitionevent::TransitionEvent;
 use crate::dom::window::Window;
 use crate::event_loop::script_thread::with_script_thread;
+
+/// The parts of an inline `<svg>` have styles, but no boxes of their own.
+fn is_drawn_without_box(node: &Node) -> bool {
+    node.is::<SVGElement>() &&
+        node
+            .downcast::<Element>()
+            .is_some_and(|element| !element.is_display_none())
+}
 
 /// The set of animations for a document.
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -219,7 +229,8 @@ impl AnimationManager {
             let rooted_nodes = self.rooted_animation_nodes.borrow();
             for (key, set) in sets.iter_mut() {
                 if rooted_nodes.get(&NoTrace(key.node)).is_some_and(|node| {
-                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element)
+                    !node.is_being_rendered_or_delegates_rendering(key.pseudo_element) &&
+                        !(key.pseudo_element.is_none() && is_drawn_without_box(node))
                 }) {
                     set.cancel_all_animations();
                 }

@@ -5812,6 +5812,40 @@ fn all_animations_of_an_element_go_on() {
     assert_eq!(said, ["0-1"]);
 }
 
+/// The parts of a drawing have no boxes, which used to end their animations after the first frame.
+#[test]
+#[ignore = "opens a browser window"]
+fn parts_of_a_drawing_are_animated() {
+    let said = say_in_order(
+        "drawing-animations",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+            @keyframes appear { from { opacity: 0 } to { opacity: 1 } }
+            g { animation: appear 0.3s forwards }
+            path { fill: rgb(1, 0, 0); transition: fill 0.3s }
+            .other path { fill: rgb(0, 2, 0) }
+            </style><svg viewBox="0 0 9 9"><g><path d="M0 0h9v9H0z" /></g></svg>
+            <script>SAY
+            onload = async () => {
+                const [svg, group, path] = ["svg", "g", "path"].map(name => document.querySelector(name));
+                let cancelled = 0;
+                document.addEventListener("animationcancel", () => cancelled++);
+                document.addEventListener("transitioncancel", () => cancelled++);
+                await wait(800);
+                svg.classList.add("other");
+                await wait(800);
+                const fill = getComputedStyle(path).fill.replace(/[^0-9]+/g, "-");
+                await say(`${getComputedStyle(group).opacity}${fill}${cancelled}`);
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["1-0-2-0-0"]);
+}
+
 /// Style sheets can't use it yet, so they mustn't be told that they can.
 #[test]
 #[ignore = "opens a browser window"]
