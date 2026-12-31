@@ -1156,14 +1156,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// The page only says that it has a field. Whose it is comes from here.
     pub(super) fn handle_login_field(&mut self, page: PipelineId, fill: GenericCallback<Login>) {
         if let Some((tab, origins)) = self.origins_for_login(page) {
-            logins::show(
-                tab,
-                Field {
-                    page,
-                    origins,
-                    fill,
-                },
-            );
+            logins::show(tab, Field { page, origins }, fill);
         }
     }
 

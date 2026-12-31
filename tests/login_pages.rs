@@ -29,15 +29,19 @@ use winit::dpi::PhysicalSize;
 const LONG: Duration = Duration::from_secs(120);
 
 /// Every page starts with this. It writes down what reaches the window, so what bubbles, and tells
-/// the main page what the mouse points at.
+/// the main page what the mouse points at and where keys go.
 const START: &str = r#"<!DOCTYPE html><script>
 const log = [];
 for (const name of ["input", "change"])
     addEventListener(name, ({ target, isTrusted }) => log.push([name, target.name, target.value, isTrusted].join(" ")));
 const field = name => document.getElementsByName(name)[0];
-let pointed;
+let pointed, typed;
 addEventListener("mousemove", ({ target }) => top.postMessage({ pointed: target.name }, "*"));
-addEventListener("message", ({ data }) => pointed = data.pointed ?? pointed);
+addEventListener("keydown", ({ target }) => top.postMessage({ typed: `${location.hostname} ${target.name}` }, "*"));
+addEventListener("message", ({ data }) => {
+    pointed = data.pointed ?? pointed;
+    typed = data.typed ?? typed;
+});
 </script>"#;
 
 const LOGIN: &str = r#"<form action=/sent>
@@ -269,11 +273,24 @@ impl Tab<'_> {
         }
     }
 
-    fn press_enter(&self) {
+    fn press(&self, key: NamedKey) {
         for state in [KeyState::Down, KeyState::Up] {
-            let event = KeyboardEvent::from_state_and_key(state, Key::Named(NamedKey::Enter));
+            let event = KeyboardEvent::from_state_and_key(state, Key::Named(key));
             self.page.notify_input_event(InputEvent::Keyboard(event));
         }
+    }
+
+    /// Keys may still go to another page for a moment after a click.
+    fn wait_for_keys(&self, target: &str) {
+        let start = Instant::now();
+        while self.run("typed") != target {
+            assert!(start.elapsed() < LONG, "{target} gets no keys");
+            self.press(NamedKey::Shift);
+        }
+    }
+
+    fn press_enter(&self) {
+        self.press(NamedKey::Enter);
     }
 
     /// The next thing that this tab says.
@@ -448,7 +465,8 @@ fn a_page_that_was_left_gets_nothing(browser: &Browser) {
     tab.page.load(browser.address("127.0.0.1", LOGIN));
     tab.assert_gone();
     assert!(!tab.fill(&field, "me", "secret"));
-    tab.wait_until_loaded();
+    // The old page may count as loaded for another moment.
+    tab.expect("typeof field + document.readyState", "functioncomplete");
     tab.click("pass");
     let new_field = tab.field();
     assert!(!tab.fill(&field, "me", "secret"));
@@ -568,12 +586,12 @@ fn a_frame_of_another_website_says_nothing(browser: &Browser) {
     ));
     tab.run("field('pass').value = 'secret'");
     tab.click_through("frame", "pass");
-    // Keys go to the frame from then on.
-    tab.expect("document.activeElement.name", "frame");
+    tab.wait_for_keys("localhost pass");
     tab.press_enter();
     tab.expect("log", "sent");
     tab.click("pass");
     assert_eq!(tab.field().origins, [browser.origin("127.0.0.1")]);
+    tab.wait_for_keys("127.0.0.1 pass");
     tab.press_enter();
     tab.assert_sent("", "secret");
 }

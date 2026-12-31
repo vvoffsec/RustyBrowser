@@ -24,10 +24,10 @@ use x11rb::connection::Connection;
 use x11rb::protocol::Event;
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xproto::{
-    AtomEnum, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ClientMessageEvent, ConfigureWindowAux,
-    ConnectionExt, CreateWindowAux, EventMask, GetPropertyReply, ImageFormat, InputFocus,
-    KEY_PRESS_EVENT, KEY_RELEASE_EVENT, MOTION_NOTIFY_EVENT, PropMode, SELECTION_NOTIFY_EVENT,
-    SelectionNotifyEvent, WindowClass,
+    AtomEnum, AutoRepeatMode, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeKeyboardControlAux,
+    ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
+    GetPropertyReply, ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    MOTION_NOTIFY_EVENT, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, WindowClass,
 };
 #[cfg(target_os = "linux")]
 use x11rb::protocol::xtest::ConnectionExt as _;
@@ -8082,6 +8082,16 @@ fn type_keys(browser: &Browser, keys: &[u8]) {
     }
 }
 
+/// From now on, this key only goes down once while it is held.
+#[cfg(target_os = "linux")]
+fn does_not_repeat(display: &impl Connection, key: u8) {
+    let once = ChangeKeyboardControlAux::new()
+        .key(u32::from(key))
+        .auto_repeat_mode(AutoRepeatMode::OFF);
+    let once = display.change_keyboard_control(&once);
+    once.unwrap().check().unwrap();
+}
+
 /// A small window of another program.
 #[cfg(target_os = "linux")]
 fn other_window(browser: &Browser) -> (impl Connection + use<>, u32) {
@@ -8522,6 +8532,124 @@ fn a_held_key_counts_once() {
         titles.wait_for(|title| title.contains("ab)"))
     });
     assert!(titles.last().unwrap().contains("baab)"), "{titles:?}");
+}
+
+/// It could be the last letter of a password for the vault, or tell that a click has closed a list of
+/// the browser.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_only_hears_what_goes_down_in_it_come_up() {
+    // The letters z and x.
+    const Z: u8 = 52;
+    const X: u8 = 53;
+    let page = r#"<body style="margin: 0; height: 100vh">
+        <select style="width: 100vw; height: 40vh"><option>a</select><script>SAY
+        let seen = "";
+        for (const name of ["keydown", "keyup", "mousedown", "mouseup"])
+            addEventListener(name, ({ key, target }) => {
+                seen += `${name.replace(/key|mouse/, "")} ${key ?? target.localName}, `;
+            });
+        const list = document.querySelector("select");
+        setInterval(() => { document.title = `${list.matches(":open")} (${seen})`; }, 20);
+        onload = () => say("end");</script>"#;
+    let page = [("/", "Content-Type: text/html", page)];
+    let (_, titles) = say_and_look("going-up", page.to_vec().leak(), |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("false ()"));
+        // Opens the list, closes it, and is an ordinary click.
+        click(browser, 300, 150);
+        titles.wait_for(|title| title.contains("true ("));
+        click(browser, 300, 500);
+        click(browser, 300, 500);
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        // Otherwise it could go down again in the page.
+        does_not_repeat(&display, Z);
+        for (focus, event) in [(root, KEY_PRESS_EVENT), (window, KEY_RELEASE_EVENT)] {
+            let focus = display.set_input_focus(InputFocus::PARENT, focus, x11rb::CURRENT_TIME);
+            focus.unwrap().check().unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let input = display.xtest_fake_input(event, Z, 0, root, 0, 0, 0);
+            input.unwrap().check().unwrap();
+        }
+        type_keys(browser, &[X]);
+        titles.wait_for(|title| title.contains("up x"))
+    });
+    let seen = titles.last().unwrap();
+    let rest = seen.replace("down body, up body, ", "");
+    assert!(rest.contains("down x, up x, )"), "{seen}");
+    assert!(
+        !rest.contains("up body") && !rest.contains("up z"),
+        "{seen}"
+    );
+}
+
+/// Also if something else is in front by then, or was there in between.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn what_goes_down_in_a_page_comes_up_there_or_nowhere() {
+    // The letters z and x.
+    const Z: u8 = 52;
+    const X: u8 = 53;
+    let page = r#"<body style="margin: 0; height: 100vh">
+        <select style="width: 100vw; height: 40vh"><option>a</select><script>SAY
+        let seen = "";
+        for (const name of ["keydown", "keyup", "mousedown", "mouseup"])
+            addEventListener(name, ({ key, target, repeat }) => {
+                if (!repeat) seen += `${name.replace(/key|mouse/, "")} ${key ?? target.localName}, `;
+            });
+        const isFirst = location.pathname === "/";
+        addEventListener("mousedown", ({ target }) => {
+            if (isFirst && target.localName === "body") open("/second");
+        });
+        const list = document.querySelector("select");
+        setInterval(() => {
+            document.title = `${isFirst ? "first" : "second"} ${list.matches(":open")} (${seen})`;
+        }, 20);
+        onload = () => isFirst && say("end");</script>"#;
+    let page = ["/", "/second"].map(|path| (path, "Content-Type: text/html", page));
+    let (_, seen) = say_and_look("coming-up", page.to_vec().leak(), |browser| {
+        let titles = Titles::new(browser);
+        let wait_for = |state: &str| {
+            let seen = titles.wait_for(|title| title.contains(state));
+            seen.last().cloned().unwrap_or_default()
+        };
+        wait_for("first false ()");
+        let (display, root) = browser.1.connect();
+        let input = |event, detail, y| {
+            let input = display.xtest_fake_input(event, detail, 0, root, 300, y, 0);
+            input.unwrap().check().unwrap();
+        };
+        // Gives the window the keyboard.
+        type_keys(browser, &[X]);
+        input(KEY_PRESS_EVENT, Z, 0);
+        wait_for("down z");
+        click(browser, 300, 150);
+        wait_for("first true");
+        // The key repeats while the list is open.
+        std::thread::sleep(Duration::from_millis(1500));
+        input(KEY_RELEASE_EVENT, Z, 0);
+        let first = wait_for("up z");
+        click(browser, 300, 500);
+        wait_for("first false");
+
+        does_not_repeat(&display, Z);
+        input(KEY_PRESS_EVENT, Z, 0);
+        input(MOTION_NOTIFY_EVENT, 0, 500);
+        input(BUTTON_PRESS_EVENT, 1, 500);
+        wait_for("second false ()");
+        input(BUTTON_RELEASE_EVENT, 1, 500);
+        input(KEY_RELEASE_EVENT, Z, 0);
+        std::thread::sleep(Duration::from_millis(500));
+        type_keys(browser, &[X]);
+        [first, wait_for("up x")]
+    });
+    assert!(
+        seen[0].contains("up z, ") && seen[1].contains("(down x, up x, )"),
+        "{seen:?}"
+    );
 }
 
 /// The window only hears that it has the keyboard when the keys are down already.

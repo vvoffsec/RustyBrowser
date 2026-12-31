@@ -1,7 +1,7 @@
 //! The browser window: its tabs, the page in front, and what the person does with them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -295,6 +295,11 @@ struct Browser {
     /// The keys that went down for the bar or for a shortcut. A page doesn't get to see how they
     /// repeat or come up again, even if it has the keyboard by then.
     keys: RefCell<HashSet<PhysicalKey>>,
+    /// The keys and buttons that went down for a page. No page hears that any other comes up: the
+    /// letters of a password that was typed in another window, or the click that closed a list, are
+    /// none of its business. It also doesn't hear of a key whose press only an input method got.
+    keys_in_page: RefCell<HashMap<PhysicalKey, WebViewId>>,
+    buttons_in_page: RefCell<HashMap<MouseButton, WebViewId>>,
     /// The keys that were already down when the window got the keyboard. On X11, their next repeat
     /// looks as if they went down again, and Enter would count as a choice.
     held: RefCell<HashSet<PhysicalKey>>,
@@ -455,6 +460,8 @@ impl Browser {
             is_hidden: Cell::new(false),
             has_hidden_frame: Cell::new(false),
             keys: RefCell::default(),
+            keys_in_page: RefCell::default(),
+            buttons_in_page: RefCell::default(),
             held: RefCell::default(),
             is_changed: Cell::new(true),
             moves: Cell::new(false),
@@ -1281,14 +1288,16 @@ impl Browser {
             origins: field.origins.clone(),
         });
         let then = logins.answered(asks.as_ref());
+        if logins.is_waiting() {
+            return;
+        }
         drop(logins);
+        // The person has to see what comes now, and a page shouldn't be able to tell whether anything
+        // does.
+        self.leave_full_screen();
         match (then, front) {
-            (Some(logins::Then::Tell(text)), _) => {
-                self.leave_full_screen();
-                self.tell(text.into(), LONG);
-            }
+            (Some(logins::Then::Tell(text)), _) => self.tell(text.into(), LONG),
             (Some(logins::Then::Show(offers, more)), Some((field, page))) => {
-                self.leave_full_screen();
                 let button = self.bar.borrow().login_button();
                 let number = self.next_ask();
                 self.ask(Ask::logins(number, page, field, &offers, more, button));
@@ -1729,12 +1738,17 @@ impl Browser {
         let was_held = self.held.borrow_mut().remove(&key);
         let mut marked = event.clone();
         marked.repeat |= was_held && event.state == ElementState::Pressed;
+        let front = self.page().map(|page| page.id());
         if event.state == ElementState::Released {
+            let was_for = self.keys_in_page.borrow_mut().remove(&key);
             if self.keys.borrow_mut().remove(&key) {
                 if self.is_asked() {
                     self.hear_over(whole);
                 }
                 return self.hear_bar(whole);
+            }
+            if was_for != front {
+                return;
             }
         } else {
             let is_shortcut = self.handle_shortcut(event);
@@ -1767,6 +1781,9 @@ impl Browser {
             // It went down for the bar, and has been held down since then.
             if self.keys.borrow().contains(&key) {
                 return;
+            }
+            if let Some(page) = front {
+                self.keys_in_page.borrow_mut().insert(key, page);
             }
         }
         let is_choice = matches!(
@@ -1888,6 +1905,7 @@ impl Browser {
         button: MouseButton,
     ) {
         let is_down = action == MouseButtonAction::Down;
+        let was_for = self.buttons_in_page.borrow_mut().remove(&button);
         let mut part = self.part.get();
         if is_down {
             self.closed_files
@@ -1914,10 +1932,15 @@ impl Browser {
                     self.update_bar();
                     self.last_button.set(Some(button));
                 }
-                if self.is_asked() || (is_down && self.is_calm()) {
+                let front = self.page().map(|page| page.id());
+                if self.is_asked() || (is_down && self.is_calm()) || (!is_down && was_for != front)
+                {
                     return;
                 }
                 if is_down {
+                    if let Some(page) = front {
+                        self.buttons_in_page.borrow_mut().insert(button, page);
+                    }
                     self.begin_deed();
                 }
                 let at = self.point_in_page().into();
@@ -2561,6 +2584,11 @@ impl ApplicationHandler<Wake> for App {
                 browser.hear_bar(&event);
             }
             WindowEvent::CursorLeft { .. } | WindowEvent::Focused(_) => {
+                if matches!(event, WindowEvent::Focused(_)) {
+                    // Not when the window loses the keyboard, because Windows only says after that
+                    // which keys come up.
+                    browser.keys_in_page.borrow_mut().clear();
+                }
                 if matches!(event, WindowEvent::CursorLeft { .. })
                     && browser.part.get() == Part::Page
                     && browser.buttons_down.get() == 0

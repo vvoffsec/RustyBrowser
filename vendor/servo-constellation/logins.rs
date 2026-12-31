@@ -7,7 +7,8 @@
 //!
 //! A page only says that it has a field, and gives a channel that leads back to that field. Which
 //! website it is comes from the constellation. So a login can't end up in a page that has taken the
-//! place of the one that the person saw.
+//! place of the one that the person saw. The channel stays in here, because its other end can notice
+//! when the last copy goes, and so how long somebody has kept one.
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -27,7 +28,6 @@ pub struct Field {
     /// Such as `https://login.example.com`: the main page of the tab, all frames on the way down, and
     /// the page with the field. They are all of one website.
     pub origins: Vec<String>,
-    pub(crate) fill: GenericCallback<Login>,
 }
 
 /// A login that the person has sent to a website.
@@ -39,7 +39,7 @@ pub struct Sent {
 
 #[derive(Default)]
 struct Tab {
-    field: Option<Field>,
+    field: Option<(Field, GenericCallback<Login>)>,
     sent: Option<Sent>,
 }
 
@@ -67,7 +67,9 @@ fn tell(tab: WebViewId) {
 
 /// The field to fill in, if the page with it is still there.
 pub fn field_in(tab: WebViewId) -> Option<Field> {
-    tabs().get(&tab)?.field.clone()
+    let tabs = tabs();
+    let (field, _) = tabs.get(&tab)?.field.as_ref()?;
+    Some(field.clone())
 }
 
 /// The last login that was sent in this tab, if nobody has taken it yet.
@@ -75,21 +77,27 @@ pub fn take_sent(tab: WebViewId) -> Option<Sent> {
     tabs().get_mut(&tab)?.sent.take()
 }
 
-/// Gives a login to the page with this field, and to no other. False if that page is gone.
+/// Gives a login to the page with this field, and to no other. It goes to the field that had the focus
+/// last there. False if that page is gone.
 pub fn fill(tab: WebViewId, field: &Field, login: Login) -> bool {
-    let is_there = field_in(tab).is_some_and(|there| there.page == field.page);
-    is_there
-        && (field.fill.send(login))
-            .inspect_err(|error| warn!("A login didn't reach its page: {error:?}"))
-            .is_ok()
+    let tabs = tabs();
+    let there = tabs.get(&tab).and_then(|tab| tab.field.as_ref());
+    let Some((_, fill)) = there.filter(|(there, _)| there.page == field.page) else {
+        return false;
+    };
+    let fill = fill.clone();
+    drop(tabs);
+    fill.send(login)
+        .inspect_err(|error| warn!("A login didn't reach its page: {error:?}"))
+        .is_ok()
 }
 
 pub(crate) fn can_be_saved(login: &Login) -> bool {
     !login.password.is_empty() && login.password.len() <= LONGEST && login.username.len() <= LONGEST
 }
 
-pub(crate) fn show(tab: WebViewId, field: Field) {
-    tabs().entry(tab).or_default().field = Some(field);
+pub(crate) fn show(tab: WebViewId, field: Field, fill: GenericCallback<Login>) {
+    tabs().entry(tab).or_default().field = Some((field, fill));
     tell(tab);
 }
 
@@ -102,7 +110,7 @@ pub(crate) fn sent(tab: WebViewId, sent: Sent) {
 pub(crate) fn forget_page(page: PipelineId) {
     let mut left = vec![];
     for (id, tab) in tabs().iter_mut() {
-        if tab.field.take_if(|field| field.page == page).is_some() {
+        if tab.field.take_if(|(field, _)| field.page == page).is_some() {
             left.push(*id);
         }
     }
