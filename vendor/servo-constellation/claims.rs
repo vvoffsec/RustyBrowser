@@ -8,8 +8,9 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId};
+use servo_base::id::{HistoryStateId, PipelineNamespaceId, ScriptEventLoopId, WebViewId};
 
 use servo_url::ImmutableOrigin;
 use uuid::Uuid;
@@ -20,6 +21,10 @@ use crate::site::Site;
 /// that the oldest ones are given up.
 const MOST_STATES: usize = 1000;
 const MOST_STATE_BYTES: usize = 64 * 1024 * 1024;
+
+/// An honest page asks for the copy of the session right after it has opened a tab. Later, somebody
+/// may already use the new one.
+const COPY_TIME: Duration = Duration::from_secs(5);
 
 /// For how many origins without a name the browser remembers which process they belong to.
 const MOST_ORIGINS: usize = 100_000;
@@ -59,6 +64,8 @@ struct Lists {
     origins: HashMap<ScriptEventLoopId, HashSet<ImmutableOrigin>>,
     /// The files, the processes that made them, and whether they are of these origins.
     files: HashMap<Uuid, (ScriptEventLoopId, bool)>,
+    /// The tab that each process has opened last, after the one that it was opened from.
+    opened: HashMap<ScriptEventLoopId, (WebViewId, WebViewId, Instant)>,
 }
 
 impl Claims {
@@ -136,12 +143,32 @@ impl Claims {
         self.lists().files.remove(&id);
     }
 
+    /// Notes that a page of `process` in the tab `from` has just opened the tab `new`.
+    pub(crate) fn tab_opened(&self, process: ScriptEventLoopId, from: WebViewId, new: WebViewId) {
+        let opened = (from, new, Instant::now());
+        self.lists().opened.insert(process, opened);
+    }
+
+    /// Whether `process` may copy the session of `from` to `to`, which it can do once.
+    pub(crate) fn may_copy_session(
+        &self,
+        process: ScriptEventLoopId,
+        from: WebViewId,
+        to: WebViewId,
+    ) -> bool {
+        let opened = self.lists().opened.remove(&process);
+        opened.is_some_and(|(last_from, new, at)| {
+            (last_from, new) == (from, to) && at.elapsed() < COPY_TIME
+        })
+    }
+
     /// Forgets the processes that have ended.
     pub(crate) fn keep_only(&self, running: &HashSet<ScriptEventLoopId>) {
         let mut lists = self.lists();
         lists
             .namespaces
             .retain(|_, process| running.contains(process));
+        lists.opened.retain(|process, _| running.contains(process));
     }
 
     /// Notes that `owner` keeps a state under this id. Returns the states that have to go to

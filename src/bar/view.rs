@@ -274,6 +274,11 @@ impl View {
     fn show_row(&mut self, ui: &mut Ui, all: Rect, shown: &Shown, orders: &mut Vec<Order>) {
         let mut place = pos2(all.left() + 8.0 + BUTTON / 2.0, all.center().y);
         let has_page = shown.address.is_some();
+        let again: (_, _, _, Sign) = if is_loading(shown) {
+            ("Stop", true, Order::Stop, stop)
+        } else {
+            ("Reload", has_page, Order::Reload, reload)
+        };
         let buttons: [(_, _, _, Sign); 3] = [
             (
                 "Back",
@@ -284,7 +289,7 @@ impl View {
                 },
             ),
             ("Forward", shown.can_go_forward, Order::Forward, forward),
-            ("Reload", has_page, Order::Reload, reload),
+            again,
         ];
         for (name, is_enabled, order, sign) in buttons {
             if sign_button(ui, place, name, is_enabled, sign).clicked() {
@@ -532,7 +537,7 @@ impl View {
 
     /// The line at the bottom goes most of the way while a page loads, and the rest once it's there.
     fn show_line(&mut self, ui: &Ui, all: Rect, shown: &Shown) {
-        let is_loading = (shown.tabs.iter()).any(|tab| tab.number == shown.front && tab.is_loading);
+        let is_loading = is_loading(shown);
         let ink = f32::from(u8::from(is_loading));
         if self.front != shown.front {
             self.line = Tween::resting(if is_loading { 0.0 } else { 1.0 });
@@ -676,6 +681,11 @@ fn fade_out(painter: &Painter, text: Rect, ground: Color32) {
 /// Draws a small picture around a place.
 type Sign = fn(&Painter, Pos2, Color32);
 
+/// Whether the page in front loads.
+fn is_loading(shown: &Shown) -> bool {
+    (shown.tabs.iter()).any(|tab| tab.number == shown.front && tab.is_loading)
+}
+
 fn sign_button(ui: &Ui, center: Pos2, name: &str, is_enabled: bool, sign: Sign) -> Response {
     small_sign_button(ui, Id::unique(name), center, BUTTON, name, is_enabled, sign)
 }
@@ -770,6 +780,11 @@ fn forward(painter: &Painter, center: Pos2, ink: Color32) {
 }
 
 /// Most of a circle, with a corner where it begins.
+fn stop(painter: &Painter, center: Pos2, ink: Color32) {
+    let lines: [&[_]; 2] = [&[(-5.0, -5.0), (5.0, 5.0)], &[(-5.0, 5.0), (5.0, -5.0)]];
+    draw_lines(painter, center, ink, &lines);
+}
+
 fn reload(painter: &Painter, center: Pos2, ink: Color32) {
     let round: Vec<_> = (0..=20_u8)
         .map(|step| {

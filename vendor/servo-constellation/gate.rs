@@ -1628,7 +1628,13 @@ impl Gate {
                 self.check_storage(Some(*tab), origin)?;
                 stand_between(page)
             }
-            WebStorageThreadMsg::Clone { .. } => Err("pages can't open tabs in this browser"),
+            WebStorageThreadMsg::Clone { sender, src, dest } => {
+                let claims = &self.real.claims;
+                if !claims.may_copy_session(self.event_loop_id, *src, *dest) {
+                    return Err("it hasn't just opened this tab");
+                }
+                stand_between(sender)
+            }
             WebStorageThreadMsg::ListOrigins(..)
             | WebStorageThreadMsg::ClearDataForSites(..)
             | WebStorageThreadMsg::CollectMemoryReport(_)
@@ -1751,8 +1757,9 @@ mod tests {
     use servo_base::Epoch;
     use servo_base::generic_channel::GenericReceiver;
     use servo_base::id::{
-        BroadcastChannelRouterId, Index, PainterId, PipelineNamespace, PipelineNamespaceId,
-        TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID, TEST_WEBVIEW_ID,
+        BroadcastChannelRouterId, BrowsingContextId, Index, PainterId, PipelineNamespace,
+        PipelineNamespaceId, TEST_BROWSING_CONTEXT_ID, TEST_PIPELINE_ID, TEST_SCRIPT_EVENT_LOOP_ID,
+        TEST_WEBVIEW_ID,
     };
     use servo_config::prefs::{self, Preferences};
     use servo_constellation_traits::LoadOrigin;
@@ -3314,20 +3321,35 @@ mod tests {
     }
 
     #[test]
-    fn a_process_cant_overwrite_the_session_of_a_tab() {
+    fn a_process_copies_the_session_only_to_a_tab_that_it_opened() {
         let between = between();
-        let copy = || {
+        PipelineNamespace::install(OWN_NAMESPACE);
+        let new = WebViewId::mock_for_testing(BrowsingContextId::new());
+        let copy = |dest| {
             let (sender, answer) = generic_channel::channel().unwrap();
             let message = WebStorageThreadMsg::Clone {
                 sender,
                 src: TEST_WEBVIEW_ID,
-                dest: TEST_WEBVIEW_ID,
+                dest,
             };
             GenericSend::send(&between.page.storage, message).unwrap();
             answer
         };
-        assert!(copy().recv().is_err());
-        assert!(between.web_storage.try_recv().is_err());
+        let is_refused =
+            |dest| copy(dest).recv().is_err() && between.web_storage.try_recv().is_err();
+        assert!(is_refused(new));
+        let opened = |by| between.claims.tab_opened(by, TEST_WEBVIEW_ID, new);
+        opened(TEST_SCRIPT_EVENT_LOOP_ID);
+        // Not the tab that it opened, and then the time for it is over.
+        assert!(is_refused(TEST_WEBVIEW_ID) && is_refused(new));
+        opened(TEST_SCRIPT_EVENT_LOOP_ID);
+        let answer = copy(new);
+        let Ok(WebStorageThreadMsg::Clone { sender, .. }) = between.web_storage.recv() else {
+            unreachable!()
+        };
+        sender.send(()).unwrap();
+        assert!(answer.recv().is_ok());
+        assert!(is_refused(new));
     }
 
     #[test]
@@ -3809,9 +3831,17 @@ mod tests {
             .unwrap();
         assert_eq!(answer(), Some(1));
         // The page can let go of it, as of a file that it made itself.
-        assert!(!between.claims.is_foreign_file(TEST_SCRIPT_EVENT_LOOP_ID, id));
+        assert!(
+            !between
+                .claims
+                .is_foreign_file(TEST_SCRIPT_EVENT_LOOP_ID, id)
+        );
         let (sender, _) = generic_channel::channel().unwrap();
         let drop = FileManagerThreadMsg::DecRef(id, origin(OWN), sender);
-        assert!(between.network(CoreResourceMsg::ToFileManager(drop)).is_some());
+        assert!(
+            between
+                .network(CoreResourceMsg::ToFileManager(drop))
+                .is_some()
+        );
     }
 }

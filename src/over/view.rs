@@ -1,10 +1,10 @@
 //! What appears over a page: lists, questions and short notes. This part knows nothing of the window
 //! and of pages.
 
-use egui::color_picker::{Alpha, color_picker_color32};
+use egui::ecolor::Hsva;
 use egui::{
-    Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align2, Color32, Event, FontId, FullOutput, Id, Key, Layout, Pos2, RawInput, Rect, ScrollArea,
+    Sense, Shape, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
 use crate::bar::look::{self, Icon, Kind, Look};
@@ -19,16 +19,25 @@ const LINE: f32 = 30.0;
 const GAP: f32 = 9.0;
 const EDGE: f32 = 6.0;
 const FONT: FontId = FontId::proportional(14.5);
-/// About how large the box with the colors is.
-const COLORS: Vec2 = vec2(292.0, 380.0);
+/// How large the box with the colors is.
+const COLORS: Vec2 = vec2(292.0, 320.0);
 /// Letters that come one after the other this quickly, in seconds, are the start of one word.
 const ONE_WORD: f64 = 1.0;
 
 pub enum What {
     List(List),
     Question(Question),
-    /// The second is what it belongs to, in points of the window.
-    Color(Color32, Rect),
+    Color(Color),
+}
+
+/// Lets the person choose a color.
+pub struct Color {
+    /// This keeps the hue of a gray, which could come from any.
+    color: Hsva,
+    /// As the person writes it.
+    text: String,
+    /// What it belongs to, in points of the window.
+    beside: Rect,
 }
 
 /// A list of choices: of a page, or the menu for what is under the mouse.
@@ -155,9 +164,9 @@ impl List {
             _ => false,
         };
         // The same letter again leads to the next one.
-        let start = self.at.map_or(0, |at| {
-            at + usize::from(self.typed.chars().count() == 1)
-        });
+        let start = self
+            .at
+            .map_or(0, |at| at + usize::from(self.typed.chars().count() == 1));
         let count = self.lines.len();
         let found = (0..count)
             .map(|step| (start + step) % count)
@@ -243,36 +252,40 @@ impl List {
         });
         let inside = all.shrink2(vec2(1.0, EDGE));
         let mut inner = ui.new_child(UiBuilder::new().max_rect(inside));
-        let far = std::mem::take(&mut self.is_far).then_some(self.at).flatten();
-        ScrollArea::vertical().auto_shrink(false).show_viewport(&mut inner, |ui, _| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let width = ui.available_width();
-            let height = self.height() - 2.0 * EDGE;
-            let (whole, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-            let seen = ui.clip_rect();
-            let mut top = whole.top();
-            for line in 0..self.lines.len() {
-                let height = self.lines[line].height();
-                let rect = Rect::from_min_size(pos2(whole.left(), top), vec2(width, height));
-                top += height;
-                if far == Some(line) {
-                    ui.scroll_to_rect(rect, None);
+        let far = std::mem::take(&mut self.is_far)
+            .then_some(self.at)
+            .flatten();
+        ScrollArea::vertical()
+            .auto_shrink(false)
+            .show_viewport(&mut inner, |ui, _| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let width = ui.available_width();
+                let height = self.height() - 2.0 * EDGE;
+                let (whole, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                let seen = ui.clip_rect();
+                let mut top = whole.top();
+                for line in 0..self.lines.len() {
+                    let height = self.lines[line].height();
+                    let rect = Rect::from_min_size(pos2(whole.left(), top), vec2(width, height));
+                    top += height;
+                    if far == Some(line) {
+                        ui.scroll_to_rect(rect, None);
+                    }
+                    if !seen.intersects(rect) {
+                        continue;
+                    }
+                    if pointer.is_some_and(|at| rect.contains(at)) && self.can_choose(line) {
+                        self.at = Some(line);
+                    }
+                    let id = Id::unique(("line", line));
+                    let is_clicked = ui.interact(rect, id, Sense::click()).clicked();
+                    self.lines[line].show(ui, rect, self.at == Some(line), &self.chosen);
+                    if is_clicked && ready >= 1.0 {
+                        self.at = Some(line);
+                        answer = self.pick(line).or(answer.take());
+                    }
                 }
-                if !seen.intersects(rect) {
-                    continue;
-                }
-                if pointer.is_some_and(|at| rect.contains(at)) && self.can_choose(line) {
-                    self.at = Some(line);
-                }
-                let id = Id::unique(("line", line));
-                let is_clicked = ui.interact(rect, id, Sense::click()).clicked();
-                self.lines[line].show(ui, rect, self.at == Some(line), &self.chosen);
-                if is_clicked && ready >= 1.0 {
-                    self.at = Some(line);
-                    answer = self.pick(line).or(answer.take());
-                }
-            }
-        });
+            });
         answer
     }
 }
@@ -332,9 +345,12 @@ impl Question {
         let mut answer = None;
         if !self.text.is_empty() {
             let height = (room.height() - 260.0).max(60.0);
-            ScrollArea::vertical()
-                .max_height(height)
-                .show(ui, |ui| look::body(ui, &self.text));
+            ScrollArea::vertical().max_height(height).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for line in self.text.lines() {
+                    look::body(ui, if line.is_empty() { " " } else { line });
+                }
+            });
         }
         if let Some(warning) = &self.warning {
             look::note(ui, look::Tone::Warning, warning);
@@ -394,28 +410,134 @@ impl Question {
     }
 }
 
-fn show_color(ui: &mut Ui, color: &mut Color32) -> Option<Answer> {
-    ui.spacing_mut().slider_width = 240.0;
-    color_picker_color32(ui, color, Alpha::Opaque);
-    ui.add_space(4.0);
-    let mut answer = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        if look::button(ui, Kind::Main, "Use color").clicked() {
-            answer = Some(Answer::Yes);
+impl Color {
+    pub fn new(color: Color32, beside: Rect) -> Self {
+        Self {
+            color: color.into(),
+            text: hex(color),
+            beside,
         }
-        if look::button(ui, Kind::Quiet, "Cancel").clicked() {
-            answer = Some(Answer::No);
+    }
+
+    pub fn chosen(&self) -> Color32 {
+        self.color.into()
+    }
+
+    /// A field with all shades of one hue, a strip with all hues, and the color in writing.
+    fn show(&mut self, ui: &mut Ui, ready: f32) -> Option<Answer> {
+        let id = Id::unique("shades");
+        let width = ui.available_width();
+        let (field, shades) = ui.allocate_exact_size(vec2(width, 150.0), Sense::hover());
+        ui.add_space(4.0);
+        let (strip, hues) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+        let grab = |response: egui::Response, id: Id| {
+            let response = ui.interact(response.rect, id, Sense::click_and_drag());
+            let at = response.interact_pointer_pos()?;
+            let part = (at - response.rect.min) / response.rect.size();
+            Some(part.clamp(Vec2::ZERO, Vec2::splat(1.0)))
+        };
+        let last = self.color;
+        if let Some(at) = grab(shades, id) {
+            (self.color.s, self.color.v) = (at.x, 1.0 - at.y);
         }
-    });
-    ui.input(|input| {
-        if input.key_pressed(Key::Escape) {
-            answer = Some(Answer::No);
-        } else if input.key_pressed(Key::Enter) {
-            answer = Some(Answer::Yes);
+        if let Some(at) = grab(hues, id.with("hues")) {
+            // The end of the strip is the same red as its start.
+            self.color.h = at.x.min(0.999);
         }
-    });
-    answer
+        if self.color != last {
+            self.text = hex(self.chosen());
+        }
+
+        let painter = ui.painter();
+        let hue = self.color.h;
+        paint_colors(painter, field, [32, 18], |x, y| {
+            Hsva::new(hue, x, 1.0 - y, 1.0)
+        });
+        paint_colors(painter, strip, [64, 1], |x, _| Hsva::new(x, 1.0, 1.0, 1.0));
+        let part = vec2(self.color.s, 1.0 - self.color.v);
+        let knob = field.min + part * field.size();
+        let ring = |at, color, radius| {
+            painter.circle_stroke(at, radius, Stroke::new(2.0, color));
+        };
+        for at in [
+            knob,
+            pos2(strip.left() + hue * strip.width(), strip.center().y),
+        ] {
+            ring(at, Color32::BLACK, 8.0);
+            ring(at, Color32::WHITE, 6.0);
+        }
+
+        ui.add_space(6.0);
+        let edit = TextEdit::singleline(&mut self.text);
+        let written = look::edit_field(ui, "Color in writing, such as #ff8800", edit, 14);
+        if written.changed()
+            && let Some(color) = from_hex(&self.text)
+        {
+            self.color = color.into();
+        }
+        ui.add_space(4.0);
+        let mut answer = None;
+        ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            if look::button(ui, Kind::Main, "Use color").clicked() {
+                answer = Some(Answer::Yes);
+            }
+            if look::button(ui, Kind::Quiet, "Cancel").clicked() {
+                answer = Some(Answer::No);
+            }
+            // As large as the button beside it, in the color that is chosen.
+            let (swatch, _) = ui.allocate_exact_size(vec2(44.0, 36.0), Sense::hover());
+            ui.painter().rect_filled(swatch, 7, self.chosen());
+        });
+        ui.input(|input| {
+            if input.key_pressed(Key::Escape) {
+                answer = Some(Answer::No);
+            } else if input.key_pressed(Key::Enter) && answer.is_none() {
+                answer = Some(Answer::Yes);
+            }
+        });
+        answer.filter(|_| ready >= 1.0)
+    }
+}
+
+fn hex(color: Color32) -> String {
+    let [red, green, blue, _] = color.to_array();
+    format!("#{red:02x}{green:02x}{blue:02x}")
+}
+
+fn from_hex(text: &str) -> Option<Color32> {
+    let digits = text.trim().trim_start_matches('#');
+    let is_hex = digits.len() == 6 && digits.bytes().all(|digit| digit.is_ascii_hexdigit());
+    let number = u32::from_str_radix(digits, 16).ok().filter(|_| is_hex)?;
+    let [_, red, green, blue] = number.to_be_bytes();
+    Some(Color32::from_rgb(red, green, blue))
+}
+
+/// Fills `rect` with so many steps of what `color` says for each place in it, from 0 to 1.
+fn paint_colors(
+    painter: &egui::Painter,
+    rect: Rect,
+    steps: [u16; 2],
+    color: impl Fn(f32, f32) -> Hsva,
+) {
+    let [columns, rows] = steps.map(f32::from);
+    let mut mesh = egui::Mesh::default();
+    for row in 0..=steps[1] {
+        for column in 0..=steps[0] {
+            let (x, y) = (f32::from(column) / columns, f32::from(row) / rows);
+            let at = rect.min + vec2(x, y) * rect.size();
+            mesh.colored_vertex(at, color(x, y).into());
+        }
+    }
+    let wide = u32::from(steps[0]) + 1;
+    for row in 0..u32::from(steps[1]) {
+        for column in 0..u32::from(steps[0]) {
+            let at = row * wide + column;
+            mesh.add_triangle(at, at + 1, at + wide);
+            mesh.add_triangle(at + 1, at + wide, at + wide + 1);
+        }
+    }
+    painter.add(mesh);
 }
 
 pub fn new_context(is_dark: bool) -> egui::Context {
@@ -481,30 +603,20 @@ pub fn show(
                 let top = pos2(left, room.top() - OVER_BAR);
                 boxed(ui, top, width, |ui| question.show(ui, room, ready))
             }
-            What::Color(color, field) => {
-                let place = beside(*field, COLORS, room);
-                boxed(ui, place.min, place.width(), |ui| show_color(ui, color))
+            What::Color(color) => {
+                let place = beside(color.beside, COLORS, room);
+                boxed(ui, place.min, place.width(), |ui| color.show(ui, ready))
             }
         };
-        let shape = egui::epaint::RectShape::new(
-            place,
-            ROUND as u8,
-            look.card,
-            edge,
-            StrokeKind::Inside,
-        );
+        let shape =
+            egui::epaint::RectShape::new(place, ROUND as u8, look.card, edge, StrokeKind::Inside);
         ui.painter().set(ground, shape);
     });
     (output, place, answer)
 }
 
 /// Something in a box as wide as this, with room around it. Returns where the box is.
-fn boxed<R>(
-    ui: &mut Ui,
-    top: Pos2,
-    width: f32,
-    contents: impl FnOnce(&mut Ui) -> R,
-) -> (Rect, R) {
+fn boxed<R>(ui: &mut Ui, top: Pos2, width: f32, contents: impl FnOnce(&mut Ui) -> R) -> (Rect, R) {
     let around = vec2(20.0, 16.0);
     let inside = vec2(width - 2.0 * around.x, f32::INFINITY);
     let inside = Rect::from_min_size(top + around, inside);
@@ -516,7 +628,11 @@ fn boxed<R>(
 
 fn list_width(ui: &Ui, list: &List) -> f32 {
     // Measuring all would take long, and the longest text nearly always is the widest.
-    let longest = list.lines.iter().map(Line::text).max_by_key(|text| text.len());
+    let longest = list
+        .lines
+        .iter()
+        .map(Line::text)
+        .max_by_key(|text| text.len());
     let text = look::readable(ui, longest.unwrap_or_default()).into_owned();
     let galley = ui.painter().layout_no_wrap(text, FONT, Color32::BLACK);
     galley.size().x + 64.0

@@ -3,32 +3,35 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::io::Write;
+use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use constellation::connections::{self, Connection};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use servo::{
-    AuthenticationRequest, CreateNewWebViewRequest, Cursor, DevicePoint, EmbedderControl,
-    EmbedderControlId, EventLoopWaker, InputEvent, LoadStatus, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
-    OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
-    ServoBuilder, Theme, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WheelEvent,
-    WindowRenderingContext,
+    AuthenticationRequest, CompositionEvent, CompositionState, CreateNewWebViewRequest, Cursor,
+    DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
+    ImeEvent, InputEvent, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, OffscreenRenderingContext, Opts,
+    PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder, Theme, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
 };
 use url::Url;
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::event::{ElementState, Ime, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Asker, Then};
 use crate::bar::{self, Bar, Order, Shown};
-use crate::over::{Note, Over, Spot};
+use crate::over::{Note, Over, Spot, What};
 use crate::pace::{Pace, Timer};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Tab, Tabs};
@@ -104,6 +107,12 @@ impl Waker {
     }
 }
 
+impl std::task::Wake for Waker {
+    fn wake(self: Arc<Self>) {
+        EventLoopWaker::wake(&*self);
+    }
+}
+
 impl EventLoopWaker for Waker {
     fn clone_box(&self) -> Box<dyn EventLoopWaker> {
         Box::new(self.clone())
@@ -147,6 +156,25 @@ const ZOOMS: [f32; 17] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
+type Picked = Pin<Box<dyn Future<Output = Option<Vec<PathBuf>>>>>;
+
+/// The system's window for choosing files is open.
+struct Picking {
+    page: WebView,
+    /// Nothing once the page that asked is gone.
+    picker: Option<FilePicker>,
+    picked: Picked,
+}
+
+/// Who gets what the person writes with an input method, and where the letters appear.
+#[derive(Clone, Copy, PartialEq)]
+enum Writes {
+    Nobody,
+    /// The bar or a question. Each tells the system itself where it is.
+    Browser,
+    Page(DeviceIntRect),
+}
+
 struct Tooltip {
     id: EmbedderControlId,
     page: WebView,
@@ -178,6 +206,12 @@ struct Browser {
     /// What the browser says for a while.
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
+    picking: RefCell<Option<Picking>>,
+    /// The field in a page that the person writes in.
+    field: RefCell<Option<(WebView, EmbedderControlId, DeviceIntRect)>>,
+    writes: Cell<Writes>,
+    /// An input method has begun a word in the page.
+    is_composing: Cell<bool>,
     /// The page whose question the person answered, without doing anything in a page since.
     answered: Cell<Option<WebViewId>>,
     /// A page has the whole screen.
@@ -309,6 +343,10 @@ impl Browser {
             note: RefCell::new(note),
             notice: RefCell::default(),
             tooltip: RefCell::default(),
+            picking: RefCell::default(),
+            field: RefCell::default(),
+            writes: Cell::new(Writes::Nobody),
+            is_composing: Cell::new(false),
             answered: Cell::new(None),
             is_page_full: Cell::new(false),
             is_window_full: Cell::new(false),
@@ -455,6 +493,7 @@ impl Browser {
         if let Some(page) = self.page() {
             page.set_focused(!self.bar.borrow().has_keyboard());
         }
+        self.follow_field();
     }
 
     fn carry_out(self: &Rc<Self>, order: Order) {
@@ -535,11 +574,18 @@ impl Browser {
 
     /// Says something for a while.
     fn tell(&self, text: String, time: Duration) {
-        let end = Instant::now() + time;
-        self.notice.replace(Some((text, end)));
-        let waker = self.waker.clone();
-        self.waker.timer.add(end, Box::new(move || waker.wake()));
+        self.notice.replace(Some((text, Instant::now() + time)));
         self.draw_soon();
+    }
+
+    /// Takes the notice away when its time is over. Returns when that is.
+    fn end_notice(&self) -> Option<Instant> {
+        let mut notice = self.notice.borrow_mut();
+        let now = Instant::now();
+        if notice.take_if(|(_, end)| now >= *end).is_some() {
+            self.draw_soon();
+        }
+        notice.as_ref().map(|(_, end)| *end)
     }
 
     /// A page has the whole screen, or gives it back.
@@ -553,11 +599,15 @@ impl Browser {
         }
         if is_full {
             let address = address(self.tabs.borrow().front());
-            let site = address.map(|url| Address::of(&url).site).unwrap_or_default();
+            let site = address
+                .map(|url| Address::of(&url).site)
+                .unwrap_or_default();
             self.tell(
                 format!("{site} fills the whole screen. Press Esc to go back."),
                 LONG,
             );
+        } else {
+            self.notice.replace(None);
         }
         // The page gets the room of the bar, or gives it back.
         self.resize();
@@ -637,6 +687,167 @@ impl Browser {
 
     fn drop_asks(&self, page: &WebView) {
         self.take_asks(|ask| ask.page == *page);
+        if let Some(picking) = &mut *self.picking.borrow_mut()
+            && picking.page == *page
+        {
+            picking.picker = None;
+        }
+    }
+
+    /// The site that the address bar shows for a page.
+    fn site(&self, page: &WebView) -> Option<Address> {
+        let mut tabs = self.tabs.borrow_mut();
+        let url = address(tabs.of(page)?)?;
+        Some(Address::of(&url))
+    }
+
+    /// Opens the system's window for choosing files.
+    fn pick_files(&self, page: WebView, picker: FilePicker) {
+        // One at a time, and only for what the person looks at.
+        if self.picking.borrow().is_some() || self.page().as_ref() != Some(&page) {
+            return;
+        }
+        self.leave_full_screen();
+        let site = self
+            .site(&page)
+            .map_or(String::new(), |address| address.site);
+        let is_folder = picker.select_directory();
+        let what = if is_folder {
+            "Upload a folder"
+        } else {
+            "Upload files"
+        };
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_parent(&*self.window)
+            .set_title(format!("{what} to {site}"));
+        let kinds = picker.filter_patterns().iter().map(|kind| kind.0.as_str());
+        let kinds = kinds.filter(|kind| is_file_kind(kind)).take(100);
+        let kinds: Vec<_> = kinds.collect();
+        if !kinds.is_empty() && !is_folder {
+            dialog = dialog.add_filter("What the page asks for", &kinds);
+            // macOS has only one list, where this isn't possible.
+            if cfg!(not(target_os = "macos")) {
+                dialog = dialog.add_filter("All files", &["*"]);
+            }
+        }
+        let picked: Picked = if is_folder {
+            let folder = dialog.pick_folder();
+            Box::pin(async { Some(vec![folder.await?.path().into()]) })
+        } else if picker.allow_select_multiple() {
+            let files = dialog.pick_files();
+            Box::pin(async {
+                let files = files.await?;
+                Some(files.iter().map(|file| file.path().into()).collect())
+            })
+        } else {
+            let file = dialog.pick_file();
+            Box::pin(async { Some(vec![file.await?.path().into()]) })
+        };
+        self.picking.replace(Some(Picking {
+            page,
+            picker: Some(picker),
+            picked,
+        }));
+        self.look_for_files();
+    }
+
+    /// Hands over the files if the person has chosen them by now.
+    fn look_for_files(&self) {
+        let waker = Arc::new(self.waker.clone()).into();
+        let mut context = std::task::Context::from_waker(&waker);
+        let mut picking = self.picking.borrow_mut();
+        let Some(open) = &mut *picking else { return };
+        let Poll::Ready(paths) = open.picked.as_mut().poll(&mut context) else {
+            return;
+        };
+        let done = picking.take();
+        drop(picking);
+        let Some((page, mut picker)) = done.and_then(|done| Some((done.page, done.picker?))) else {
+            return;
+        };
+        let Some(paths) = paths else { return };
+        picker.select(&paths);
+        if !picker.select_directory() {
+            return picker.submit();
+        }
+        let site = self.site(&page);
+        let site = site.map_or("This page".into(), |address| address.site);
+        let name = paths.first().and_then(|path| path.file_name());
+        let name = name.unwrap_or_default().to_string_lossy();
+        self.ask(Ask::folder(self.next_ask(), page, picker, &name, &site));
+    }
+
+    /// Says to the system whether an input method can be used now, and where its list belongs.
+    fn follow_field(&self) {
+        let page = self.page();
+        let writes = if self.bar.borrow().has_keyboard() {
+            Writes::Browser
+        } else if self.is_asked() {
+            if self.has_fields() {
+                Writes::Browser
+            } else {
+                Writes::Nobody
+            }
+        } else {
+            match &*self.field.borrow() {
+                Some((owner, _, place)) if Some(owner) == page.as_ref() => Writes::Page(*place),
+                _ => Writes::Nobody,
+            }
+        };
+        if self.writes.replace(writes) == writes {
+            return;
+        }
+        self.window.set_ime_allowed(writes != Writes::Nobody);
+        if let Writes::Page(place) = writes {
+            let top = place.min.y.saturating_add(self.bar_height() as i32);
+            // The page may say anything here.
+            let size = |from: i32, to: i32| to.saturating_sub(from).max(1) as u32;
+            let size = PhysicalSize::new(
+                size(place.min.x, place.max.x),
+                size(place.min.y, place.max.y),
+            );
+            self.window
+                .set_ime_cursor_area(PhysicalPosition::new(place.min.x, top), size);
+        }
+    }
+
+    fn has_fields(&self) -> bool {
+        let front = self.page();
+        let asks = self.asks.borrow();
+        let ask = asks.iter().find(|ask| Some(&ask.page) == front.as_ref());
+        ask.is_some_and(
+            |ask| matches!(&ask.what, What::Question(question) if !question.fields.is_empty()),
+        )
+    }
+
+    fn hear_input_method(self: &Rc<Self>, whole: &WindowEvent, event: &Ime) {
+        if !matches!(self.writes.get(), Writes::Page(_)) {
+            return if self.is_asked() && !self.bar.borrow().has_keyboard() {
+                self.hear_over(whole)
+            } else {
+                self.hear_bar(whole)
+            };
+        }
+        let send = |state, text: &str| {
+            let data = text.into();
+            let event = CompositionEvent { state, data };
+            self.page_input(InputEvent::Ime(ImeEvent::Composition(event)));
+        };
+        match event {
+            Ime::Preedit(text, _) if text.is_empty() && !self.is_composing.get() => {}
+            Ime::Preedit(text, _) => {
+                if !self.is_composing.replace(true) {
+                    send(CompositionState::Start, "");
+                }
+                send(CompositionState::Update, text);
+            }
+            Ime::Commit(text) if self.is_composing.take() => send(CompositionState::End, text),
+            Ime::Commit(text) => {
+                self.page_input(InputEvent::Ime(ImeEvent::Commit(text.clone())));
+            }
+            Ime::Disabled if self.is_composing.take() => send(CompositionState::End, ""),
+            Ime::Enabled | Ime::Disabled => {}
+        }
     }
 
     /// Closes a list or a menu, as after a click somewhere else.
@@ -904,6 +1115,7 @@ impl Browser {
     fn hear_over(self: &Rc<Self>, event: &WindowEvent) {
         self.over.borrow_mut().hear(event);
         self.update_over();
+        self.follow_field();
     }
 
     /// Passes an event on to the bar, and does at once what comes of it, so that the next key already
@@ -1040,9 +1252,7 @@ impl Browser {
 
     fn part_under_pointer(&self) -> Part {
         let pointer = self.pointer.get();
-        if self.is_asked()
-            && (self.over.borrow()).contains(egui::pos2(pointer.x, pointer.y))
-        {
+        if self.is_asked() && (self.over.borrow()).contains(egui::pos2(pointer.x, pointer.y)) {
             Part::Over
         } else if !self.is_page_full.get() && pointer.y < self.bar.borrow().end() as f32 {
             Part::Bar
@@ -1084,27 +1294,30 @@ impl Browser {
         if self.is_changed.get() {
             self.update_bar();
             self.update_over();
+            self.follow_field();
         }
         if let Some(page) = self.any_page() {
             page.paint();
         }
-        self.note.borrow_mut().show(self.current_note(), self.room());
+        self.note
+            .borrow_mut()
+            .show(self.current_note(), self.room());
         let copy = (self.page()).and_then(|_| self.page_context.render_to_parent_callback());
         let window = &self.window_context;
         let _ = window.make_current();
         window.prepare_for_rendering();
         let size = window.size();
-        let mut bar = self.bar.borrow_mut();
+        let bar_height = self.bar_height();
         let is_empty = copy.is_none();
         if let Some(copy) = copy {
             // OpenGL counts rows from the bottom.
-            let height = size.height.saturating_sub(self.bar_height());
+            let height = size.height.saturating_sub(bar_height);
             let below = Size2D::new(size.width, height).to_i32();
             copy(&window.glow_gl_api(), Rect::new(Point2D::zero(), below));
         }
         // After the page, because a part of it can be over the page.
         if !self.is_page_full.get() {
-            bar.draw(size, is_empty);
+            self.bar.borrow_mut().draw(size, is_empty);
         }
         let mut moves = self.note.borrow_mut().draw(size);
         let front = self.page();
@@ -1132,10 +1345,7 @@ impl Browser {
             #[cfg(feature = "test-updates")]
             self.update();
         }
-        let now = Instant::now();
-        if self.notice.borrow_mut().take_if(|(_, end)| now >= *end).is_some() {
-            self.draw_soon();
-        }
+        self.look_for_files();
         if self.pace.is_due() {
             if self.moves.take() {
                 self.is_changed.set(true);
@@ -1163,6 +1373,11 @@ impl Browser {
             self.draw_soon();
         }
     }
+}
+
+/// Pages choose these, and they end up in what each system's window for files understands.
+fn is_file_kind(kind: &str) -> bool {
+    (1..=20).contains(&kind.len()) && kind.bytes().all(|byte| byte.is_ascii_alphanumeric())
 }
 
 fn next_zoom(zoom: f32, is_larger: bool) -> f32 {
@@ -1329,8 +1544,7 @@ impl WebViewDelegate for Browser {
                 self.ask(Ask::color(number, page, picker, place));
             }
             EmbedderControl::SimpleDialog(dialog) => {
-                let address = self.tabs.borrow_mut().of(&page).and_then(|tab| address(tab));
-                let address = address.map(|url| Address::of(&url));
+                let address = self.site(&page);
                 let asker = Asker {
                     is_secure: address.as_ref().is_some_and(|address| address.is_secure),
                     site: address.map_or("This page".into(), |address| address.site),
@@ -1347,7 +1561,11 @@ impl WebViewDelegate for Browser {
                     self.draw_soon();
                 }
             }
-            EmbedderControl::FilePicker(_) | EmbedderControl::InputMethod(_) => {}
+            EmbedderControl::FilePicker(picker) => self.pick_files(page, picker),
+            EmbedderControl::InputMethod(field) => {
+                self.field.replace(Some((page, id, field.position())));
+                self.follow_field();
+            }
         }
     }
 
@@ -1356,6 +1574,10 @@ impl WebViewDelegate for Browser {
         let is_it = |tooltip: &mut Tooltip| tooltip.page == page && tooltip.id == id;
         if self.tooltip.borrow_mut().take_if(is_it).is_some() {
             self.draw_soon();
+        }
+        let is_it = |field: &mut (WebView, _, _)| field.0 == page && field.1 == id;
+        if self.field.borrow_mut().take_if(is_it).is_some() {
+            self.follow_field();
         }
     }
 
@@ -1471,6 +1693,14 @@ impl ApplicationHandler<Wake> for App {
         finish();
     }
 
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let end = self
+            .browser
+            .as_ref()
+            .and_then(|browser| browser.end_notice());
+        event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
     fn user_event(&mut self, _: &ActiveEventLoop, _: Wake) {
         if let Some(browser) = &self.browser {
             self.waker.run(|| browser.spin_event_loop());
@@ -1568,7 +1798,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.note.borrow_mut().hear(&event);
                 browser.hear_bar(&event);
             }
-            WindowEvent::Ime(_) => browser.hear_bar(&event),
+            WindowEvent::Ime(ime) => browser.hear_input_method(&event, ime),
             _ => {}
         }
         if browser.is_over.get() {

@@ -3,7 +3,7 @@
 use egui::epaint::Shape;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
 
-use super::view::{self, Answer, Field, Line, List, Question, Spot, What};
+use super::view::{self, Answer, Color, Field, Line, List, Question, Spot, What};
 
 const ROOM: Rect = Rect::from_min_max(pos2(0.0, 90.0), pos2(1000.0, 700.0));
 
@@ -74,10 +74,32 @@ impl Stage {
         self.pass(vec![Event::Text(text.into())]).0
     }
 
-    fn click(&mut self, wanted: &str) -> Option<Answer> {
+    fn select_all(&mut self) {
+        let event = Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        self.pass(vec![event]);
+    }
+
+    /// The center of the first text that starts like this.
+    fn find(&mut self, wanted: &str) -> Pos2 {
         let found = self.pass(vec![]).1;
-        let text = found.iter().find(|(text, _)| text == wanted);
-        let at = text.unwrap_or_else(|| panic!("no {wanted} in {found:?}")).1.center();
+        let text = found.iter().find(|(text, _)| text.starts_with(wanted));
+        text.unwrap_or_else(|| panic!("no {wanted} in {found:?}"))
+            .1
+            .center()
+    }
+
+    fn click(&mut self, wanted: &str) -> Option<Answer> {
+        let at = self.find(wanted);
+        self.click_at(at)
+    }
+
+    fn click_at(&mut self, at: Pos2) -> Option<Answer> {
         let button = |pressed| Event::PointerButton {
             pos: at,
             button: PointerButton::Primary,
@@ -175,6 +197,33 @@ fn a_box_stays_inside_the_page() {
         // The chosen one is in sight, though it's far down.
         assert_eq!(stage.key(Key::Enter), Some(Answer::Picked(vec![450])));
     }
+}
+
+#[test]
+fn a_color_can_be_chosen_or_written() {
+    let red = egui::Color32::from_rgb(200, 0, 0);
+    let beside = Rect::from_min_size(pos2(100.0, 200.0), vec2(60.0, 20.0));
+    let mut stage = Stage::new(What::Color(Color::new(red, beside)));
+    assert!(ROOM.contains_rect(stage.place), "{:?}", stage.place);
+    let chosen = |stage: &Stage| match &stage.what {
+        What::Color(color) => color.chosen(),
+        _ => unreachable!(),
+    };
+    assert_eq!(chosen(&stage), red);
+    // The lower right corner of the shades is black, and the red comes back above it.
+    let shades = Rect::from_min_size(stage.place.min + vec2(20.0, 16.0), vec2(252.0, 150.0));
+    stage.click_at(shades.right_bottom() - vec2(2.0, 1.0));
+    assert!(chosen(&stage).r() < 50);
+    stage.click_at(shades.right_top() + vec2(-1.0, 1.0));
+    assert!(chosen(&stage).r() > 250 && chosen(&stage).g() < 50);
+    let field = stage.find("#");
+    stage.click_at(field);
+    stage.select_all();
+    stage.write("#12ab");
+    assert!(chosen(&stage).r() > 250);
+    stage.write("F0");
+    assert_eq!(chosen(&stage), egui::Color32::from_rgb(0x12, 0xab, 0xf0));
+    assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
 }
 
 #[test]

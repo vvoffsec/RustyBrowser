@@ -3,13 +3,13 @@
 use egui::{Color32, Pos2, Rect, pos2};
 use servo::{
     AuthenticationRequest, ColorPicker, ContextMenu, ContextMenuAction, ContextMenuItem,
-    DeviceIntRect, EmbedderControlId, RgbColor, SelectElement, SelectElementOptionOrOptgroup,
-    SimpleDialog, WebView,
+    DeviceIntRect, EmbedderControlId, FilePicker, RgbColor, SelectElement,
+    SelectElementOptionOrOptgroup, SimpleDialog, WebView,
 };
 use url::Url;
 
 use crate::bar::Order;
-use crate::over::{Answer, Field, Line, List, Question, What};
+use crate::over::{Answer, Color, Field, Line, List, Question, What};
 use crate::shown_text;
 
 /// A page can put any number of letters into a question, and they'd take long to lay out.
@@ -33,6 +33,7 @@ enum From {
     Color(ColorPicker),
     Dialog(SimpleDialog),
     SignIn(AuthenticationRequest),
+    Folder(FilePicker),
 }
 
 /// What is left for the browser to do after an answer.
@@ -115,7 +116,7 @@ impl Ask {
             number,
             page,
             id: Some(picker.id()),
-            what: What::Color(color, place(picker.position())),
+            what: What::Color(Color::new(color, place(picker.position()))),
             from: From::Color(picker),
         }
     }
@@ -184,6 +185,26 @@ impl Ask {
         }
     }
 
+    /// The person has picked a folder, but may not know that the page gets all that is in it. `picker`
+    /// has it already.
+    pub fn folder(number: u64, page: WebView, picker: FilePicker, name: &str, site: &str) -> Self {
+        let name = shown_text::clean(name, LONGEST_CHOICE);
+        let question = Question {
+            title: format!("Upload everything in “{name}”?"),
+            text: format!("{site} gets all files in this folder and in the folders inside it."),
+            yes: "Upload",
+            no: Some("Cancel"),
+            ..Question::default()
+        };
+        Self {
+            number,
+            page,
+            id: Some(picker.id()),
+            what: What::Question(question),
+            from: From::Folder(picker),
+        }
+    }
+
     /// Whether the page waits for the answer, so that nothing else can be done in it.
     pub fn is_question(&self) -> bool {
         matches!(self.what, What::Question(_))
@@ -205,8 +226,8 @@ impl Ask {
                 }
             }
             (From::Menu(menu), ..) => menu.dismiss(),
-            (From::Color(mut picker), What::Color(color, _), Answer::Yes) => {
-                let [red, green, blue, _] = color.to_array();
+            (From::Color(mut picker), What::Color(color), Answer::Yes) => {
+                let [red, green, blue, _] = color.chosen().to_array();
                 picker.select(Some(RgbColor { red, green, blue }));
                 picker.submit();
             }
@@ -238,8 +259,9 @@ impl Ask {
                 let name = texts.next().unwrap_or_default();
                 request.authenticate(name, texts.next().unwrap_or_default());
             }
+            (From::Folder(picker), _, Answer::Yes) => picker.submit(),
             // Dropping these is a no.
-            (From::SignIn(_) | From::Dialog(_), ..) => {}
+            (From::SignIn(_) | From::Dialog(_) | From::Folder(_), ..) => {}
         }
         Then::Nothing
     }
@@ -392,7 +414,13 @@ mod tests {
         );
         assert_eq!(
             texts(&[OpenLinkInNewWebView, CopyLink, Copy, SelectAll], true),
-            ["Open link in new tab", "Copy link address", "-", "Copy", "Select all"]
+            [
+                "Open link in new tab",
+                "Copy link address",
+                "-",
+                "Copy",
+                "Select all"
+            ]
         );
         assert_eq!(
             texts(&[Paste, SelectAll], true),
@@ -402,7 +430,10 @@ mod tests {
 
     #[test]
     fn a_question_keeps_its_lines_but_nothing_that_misleads() {
-        assert_eq!(page_text("One\n\n  two \u{202e}three\r\n"), "One\n\ntwo three");
+        assert_eq!(
+            page_text("One\n\n  two \u{202e}three\r\n"),
+            "One\n\ntwo three"
+        );
         let long = page_text(&"word ".repeat(10_000));
         assert!(long.chars().count() <= LONGEST_TEXT + 1);
         assert_eq!(page_text(&"a\n".repeat(1000)).lines().count(), MOST_LINES);

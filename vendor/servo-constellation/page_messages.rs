@@ -485,6 +485,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         };
 
         // From here on as in Servo.
+        let event_loop_id = event_loop.id();
         let browsing_context_id = BrowsingContextId::from(webview_id);
         let pipeline_id = PipelineId::new();
         self.paint_rules
@@ -499,11 +500,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             false,
             load_data,
         );
-        let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
-            new_webview_id: webview_id,
-            new_pipeline_id: pipeline_id,
-            user_content_manager_id,
-        }));
+        self.claims
+            .tab_opened(event_loop_id, opener_webview_id, webview_id);
         self.pipelines.insert(pipeline_id, pipeline);
         let mut webview = ConstellationWebView::new(
             webview_id,
@@ -526,6 +524,11 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             upgrades,
         );
         self.set_frame_tree_for_webview(webview_id);
+        let _ = response_sender.send(Some(AuxiliaryWebViewCreationResponse {
+            new_webview_id: webview_id,
+            new_pipeline_id: pipeline_id,
+            user_content_manager_id,
+        }));
     }
 
     fn check_ports(

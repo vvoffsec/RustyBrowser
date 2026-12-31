@@ -17,7 +17,7 @@ use crate::bar::motion;
 use crate::bar::picture::Picture;
 use crate::bar::raster::{Canvas, Textures};
 use crate::less_motion::wants_less_motion;
-pub use view::{Answer, Field, Line, List, Question, Spot, What};
+pub use view::{Answer, Color, Field, Line, List, Question, Spot, What};
 
 #[cfg(test)]
 mod tests;
@@ -86,6 +86,9 @@ impl Sheet {
             width: size.width as usize,
             rows: 0..size.height as usize,
         };
+        // The corners are cut off along this line, which mustn't shine through black.
+        let is_dark = context.global_style().visuals.dark_mode;
+        canvas.fill(Look::when(is_dark).line);
         canvas.draw(&context.tessellate(shapes, scale), scale, &self.textures);
         self.picture.set(&pixels, 0..size.height);
     }
@@ -110,6 +113,8 @@ pub struct Over {
     is_still: bool,
     /// Since when the person can see it.
     seen: Option<Instant>,
+    /// The person can write in it.
+    has_fields: bool,
     /// Where it is, in points of the window. Nothing while there is nothing.
     place: Option<Rect>,
 }
@@ -119,20 +124,15 @@ impl Over {
         let theme = window.theme();
         let egui = view::new_context(theme == Some(Theme::Dark));
         let scale = Some(window.scale_factor() as f32);
-        let input = egui_winit::State::new(
-            egui.clone(),
-            ViewportId::ROOT,
-            &window,
-            scale,
-            theme,
-            None,
-        );
+        let input =
+            egui_winit::State::new(egui.clone(), ViewportId::ROOT, &window, scale, theme, None);
         Ok(Self {
             sheet: Sheet::new(window, context)?,
             context: egui,
             input,
             is_still: wants_less_motion(),
             seen: None,
+            has_fields: false,
             place: None,
         })
     }
@@ -143,6 +143,8 @@ impl Over {
         self.seen = None;
         // How far the last list was scrolled, and which field had the keyboard.
         self.context.data_mut(|data| data.clear());
+        // The key that answered the last one may have come up when there was nothing here.
+        self.context.input_mut(|input| input.keys_down.clear());
         self.context.memory_mut(|memory| {
             if let Some(focused) = memory.focused() {
                 memory.surrender_focus(focused);
@@ -176,7 +178,8 @@ impl Over {
     }
 
     fn wait_again(&mut self) {
-        if self.seen.is_some_and(|seen| seen.elapsed() < TIME_TO_READ) {
+        // Nobody should have to wait after filling in a field quickly.
+        if !self.has_fields && self.seen.is_some_and(|seen| seen.elapsed() < TIME_TO_READ) {
             self.seen = Some(Instant::now());
         }
     }
@@ -186,8 +189,9 @@ impl Over {
     pub fn update(&mut self, what: &mut What, room: Rect) -> (Option<Answer>, bool) {
         let time = match what {
             What::Question(_) => TIME_TO_READ,
-            What::List(_) | What::Color(..) => TIME_TO_SEE,
+            What::List(_) | What::Color(_) => TIME_TO_SEE,
         };
+        self.has_fields = matches!(what, What::Question(question) if !question.fields.is_empty());
         let seen = self.seen.map_or(Duration::ZERO, |seen| seen.elapsed());
         let ready = (seen.as_secs_f32() / time.as_secs_f32()).min(1.0);
         let input = self.input.take_egui_input(&self.sheet.window);
@@ -267,8 +271,9 @@ impl Note {
             }
             return;
         };
-        let is_other_place = (self.shown.as_ref())
-            .is_none_or(|(_, spot)| std::mem::discriminant(spot) != std::mem::discriminant(&note.1));
+        let is_other_place = (self.shown.as_ref()).is_none_or(|(_, spot)| {
+            std::mem::discriminant(spot) != std::mem::discriminant(&note.1)
+        });
         if std::mem::take(&mut self.goes) || is_other_place {
             self.since = Instant::now();
         }
@@ -302,7 +307,11 @@ impl Note {
         let Some((_, spot)) = &self.shown else {
             return false;
         };
-        let part = if self.is_still { 1.0 } else { progress(self.since) };
+        let part = if self.is_still {
+            1.0
+        } else {
+            progress(self.since)
+        };
         let open = motion::ease(if self.goes { 1.0 - part } else { part });
         self.sheet.draw(window, open, *spot == Spot::Corner);
         if self.goes && part == 1.0 {

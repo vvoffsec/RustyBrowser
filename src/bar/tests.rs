@@ -444,6 +444,10 @@ fn buttons_only_work_when_there_is_something_to_do() {
         all(&mut stage),
         [Order::Back, Order::Forward, Order::Reload, Order::ShowVault]
     );
+    stage.shown.tabs[0].is_loading = true;
+    stage.pass(vec![]);
+    let again = stage.click(pos2(92.0, 60.0), PointerButton::Primary);
+    assert_eq!(again, [Order::Stop]);
     stage.shown = Shown {
         tabs: vec![tab(1, "New tab")],
         front: 1,

@@ -3270,8 +3270,12 @@ impl DocumentEventHandler {
 
     /// Open the URL in a new WebView, if possible.
     ///
-    /// TODO: This should be sending a referrer and not setting `noopener`.
+    /// TODO: This should not be setting `noopener`.
     pub(crate) fn open_url_in_new_webview(&self, cx: &mut JSContext, url: ServoUrl) {
+        // This is only for links, and the script of one belongs to this page.
+        if url.scheme() == "javascript" {
+            return;
+        }
         let Some(browsing_context) = self.window.document_unrooted(cx.no_gc()).browsing_context()
         else {
             return;
@@ -3291,7 +3295,8 @@ impl DocumentEventHandler {
 
         let target_window = target_document.window();
         let target = Trusted::new(target_window);
-        let load_data = LoadData::new_for_new_unrelated_webview(url);
+        let mut load_data = self.window.load_data_for_document(url, target_window);
+        load_data.referrer = self.window.as_global_scope().get_referrer();
         let task = task!(open_link_in_new_webview: move |cx| {
             navigate(cx, &target.root(), NavigationHistoryBehavior::Replace, false, load_data);
         });

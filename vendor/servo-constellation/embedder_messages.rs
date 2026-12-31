@@ -153,7 +153,12 @@ impl PersonInput {
 
     /// A page can show one dialog by itself, one more after the person did something in it, however
     /// long ago, and one more after each answer. The window decides whether an answer counts.
-    fn take_question(&mut self, process: ScriptEventLoopId, tab: WebViewId, page: PipelineId) -> bool {
+    fn take_question(
+        &mut self,
+        process: ScriptEventLoopId,
+        tab: WebViewId,
+        page: PipelineId,
+    ) -> bool {
         let is_first = self.asked.insert(page, process).is_none();
         is_first || questions::take_answer(tab) || self.may_ask.remove(&process)
     }
@@ -615,8 +620,12 @@ mod tests {
 
     fn mouse_down(button: MouseButton) -> InputEventAndId {
         let point = WebViewPoint::Page(Default::default());
-        InputEvent::MouseButton(MouseButtonEvent::new(MouseButtonAction::Down, button, point))
-            .into()
+        InputEvent::MouseButton(MouseButtonEvent::new(
+            MouseButtonAction::Down,
+            button,
+            point,
+        ))
+        .into()
     }
 
     #[test]
@@ -672,7 +681,12 @@ mod tests {
             may_pick_files(process, &control(TEST_WEBVIEW_ID, page), &FRAME, input, now).is_ok()
         };
         assert!(!may_pick(&mut input, TEST_PIPELINE_ID));
-        input.sent(process, TEST_WEBVIEW_ID, &mouse_down(MouseButton::Primary), now);
+        input.sent(
+            process,
+            TEST_WEBVIEW_ID,
+            &mouse_down(MouseButton::Primary),
+            now,
+        );
         assert!(!may_pick(&mut input, other_page()));
         assert!(may_pick(&mut input, TEST_PIPELINE_ID));
         assert!(!may_pick(&mut input, TEST_PIPELINE_ID));
@@ -693,9 +707,8 @@ mod tests {
         let process = ScriptEventLoopId::new();
         let start = Instant::now();
         let mut input = PersonInput::default();
-        let may_ask = |input: &mut PersonInput, now| {
-            check(process, &mut ask(), &MAIN, input, now).is_ok()
-        };
+        let may_ask =
+            |input: &mut PersonInput, now| check(process, &mut ask(), &MAIN, input, now).is_ok();
         assert!(may_ask(&mut input, start));
         assert!(!may_ask(&mut input, start));
         questions::answered(tab);

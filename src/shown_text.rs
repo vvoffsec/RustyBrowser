@@ -72,7 +72,10 @@ pub fn link(url: &Url) -> String {
         return address.site;
     }
     let scheme = if address.is_secure { "" } else { "http://" };
-    let whole = format!("{scheme}{}{}{}", address.before, address.site, address.after);
+    let whole = format!(
+        "{scheme}{}{}{}",
+        address.before, address.site, address.after
+    );
     clean(&whole, 300)
 }
 
