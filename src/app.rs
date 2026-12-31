@@ -52,12 +52,13 @@ use crate::door::{Door, Visit};
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
 use crate::folders::Sorted;
+use crate::frame::{self, Frame};
 use crate::import;
 use crate::logins::{self, Logins};
 use crate::memory::{Closed, Grouped, Memory, Session};
 use crate::over::{
-    self, Answer, Bookmark, Choices, Collection, Deed, GroupForm, Note, Over, Places, Row, Spot,
-    What, Wish,
+    self, Answer, Bookmark, Choices, Collection, Deed, NameForm, Named, Note, Over, Places, Row,
+    Spot, What, Wish,
 };
 use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
@@ -189,7 +190,7 @@ enum Listed {
     Menu,
     Places(Collection),
     Bookmark,
-    Group,
+    Name,
     Settings,
     /// A menu of the bookmark bar that begins so far from the left.
     Marks(i32),
@@ -345,6 +346,8 @@ struct Browser {
     this: Weak<Self>,
     all: Rc<Common>,
     window: Rc<Window>,
+    /// The last one while the window didn't fill the screen.
+    size: Cell<LogicalSize<f64>>,
     window_context: Rc<WindowRenderingContext>,
     /// All pages draw here, but only the one in front does. The window shows it below the bar.
     page_context: Rc<OffscreenRenderingContext>,
@@ -695,12 +698,11 @@ impl Browser {
         // A small one has no size on Windows.
         let has_size = |window: &&Rc<Browser>| window.window.inner_size().width > 0;
         if let Some(last) = all.windows().last().filter(has_size) {
-            let is_large = last.window.is_maximized() || last.window.fullscreen().is_some();
-            attributes = if is_large {
-                attributes.with_maximized(true)
-            } else {
-                attributes.with_inner_size(last.window.inner_size())
-            };
+            attributes = attributes
+                .with_inner_size(last.size.get())
+                .with_maximized(frame::is_large(&last.window));
+        } else if let Some(frame) = Frame::read() {
+            attributes = frame.apply(attributes, event_loop);
         }
         let window = event_loop
             .create_window(attributes)
@@ -729,6 +731,7 @@ impl Browser {
         let browser = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             all,
+            size: Cell::new(window.inner_size().to_logical(window.scale_factor())),
             window,
             window_context,
             page_context,
@@ -1283,6 +1286,45 @@ impl Browser {
                 self.show_menu_of_marks(page, left, lines);
             }
             (Order::ShowFolder(name, left), page) => self.show_folder(page, &name, left),
+            (Order::ShowFolderMenu(name, left), page) => {
+                let lines = vec![
+                    Some(("Rename folder", Order::EditFolder(name.clone(), left), true)),
+                    None,
+                    Some((
+                        "Remove folder, keep bookmarks",
+                        Order::RenameFolder(name.clone(), String::new()),
+                        true,
+                    )),
+                    Some((
+                        "Remove folder and bookmarks",
+                        Order::RemoveFolder(name, left),
+                        true,
+                    )),
+                ];
+                self.show_menu_of_marks(page, left, lines);
+            }
+            (Order::EditFolder(name, left), _) => self.edit_name(NameForm {
+                of: Named::Folder(name.clone()),
+                name,
+                beside: self.below_bar(left),
+            }),
+            (Order::RenameFolder(name, new), _) => self.rename_folder(&name, &new),
+            (Order::RemoveFolder(name, left), page) => {
+                let count = self.in_folder(&name).len();
+                let bookmarks = if count == 1 { "bookmark" } else { "bookmarks" };
+                let text = format!("Really remove {count} {bookmarks}");
+                let lines = vec![Some((&*text, Order::RemoveFolderNow(name), true))];
+                self.show_menu_of_marks(page, left, lines);
+            }
+            (Order::RemoveFolderNow(name), _) => {
+                let marks = self.in_folder(&name);
+                let mut memory = self.all.memory.borrow_mut();
+                for address in marks.iter().filter_map(|mark| mark.address.as_ref()) {
+                    memory.bookmarks.remove(address);
+                }
+                memory.has_changed();
+                self.is_changed.set(true);
+            }
             (Order::ShowOtherMarks(first, left), page) => {
                 if let Some(marks) = self.marks() {
                     self.show_marks(page, marks.get(first..).unwrap_or_default(), left);
@@ -1320,6 +1362,7 @@ impl Browser {
             }
             (Order::Print, _) => self.print(),
             (Order::Read, Some(page)) => self.read(&page),
+            (Order::ShowSource, Some(page)) => self.show_source(&page),
             (Order::Search, Some(_)) => {
                 self.leave_full_screen();
                 self.close_lists();
@@ -1381,6 +1424,29 @@ impl Browser {
             this.found.set(answer.ok().and_then(found));
             this.is_changed.set(true);
             this.all.waker.wake();
+        });
+    }
+
+    /// Opens the text that a page is written in, in a tab beside it. The server is asked for it again.
+    fn show_source(&self, page: &WebView) {
+        let Some(url) = page.url().filter(downloads::can_fetch) else {
+            return;
+        };
+        self.close_lists();
+        self.all.vault.person_opens(url.host_str());
+        let source = WebViewBuilder::new(&self.all.servo, self.page_context.clone());
+        let source = self.build(source);
+        let mut headers = HeaderMap::new();
+        headers.insert(constellation::SOURCE, HeaderValue::from_static("1"));
+        source.load_request(UrlRequest::new(url.clone()).headers(headers));
+        self.go_to(|tabs| {
+            let front = tabs.front().number;
+            let new = tabs.open_for(front, source.clone());
+            if let Some(tab) = tabs.of(&source) {
+                tab.opened = Some(url);
+                tab.is_waiting = true;
+            }
+            tabs.show(new);
         });
     }
 
@@ -1869,7 +1935,7 @@ impl Browser {
             What::Places(places) => Some(Listed::Places(places.kind)),
             What::Settings(_) => Some(Listed::Settings),
             What::Bookmark(_) => Some(Listed::Bookmark),
-            What::Group(_) => Some(Listed::Group),
+            What::Name(_) => Some(Listed::Name),
             _ if ask.is_browser_menu() => Some(Listed::Menu),
             _ => ask.menu_left().map(Listed::Marks),
         });
@@ -2013,18 +2079,24 @@ impl Browser {
             let Some(group) = tabs.group_mut(number) else {
                 return;
             };
-            GroupForm {
-                number,
+            NameForm {
+                of: Named::Group {
+                    number,
+                    color: group.color,
+                },
                 name: group.name.clone(),
-                color: group.color,
                 beside: self.below_bar(left),
             }
         };
-        if self.may_list(Listed::Group) {
+        self.edit_name(form);
+    }
+
+    fn edit_name(&self, form: NameForm) {
+        if self.may_list(Listed::Name) {
             // It has a field of its own to type in.
             self.bar.borrow_mut().leave();
             self.leave_full_screen();
-            self.ask(Ask::group(self.next_ask(), form));
+            self.ask(Ask::name(self.next_ask(), form));
         }
     }
 
@@ -2107,15 +2179,23 @@ impl Browser {
     }
 
     fn show_folder(&self, page: Option<WebView>, name: &str, left: i32) {
-        let marks: Vec<_> = {
-            let memory = self.all.memory.borrow();
-            let sorted = memory.folders.sort(&memory.bookmarks);
-            let mut folders = sorted.folders.iter();
-            let folder = folders.find(|(folder, _)| *folder == name);
-            let places = folder.map(|(_, places)| &**places).unwrap_or_default();
-            places.iter().map(|place| mark(place)).collect()
-        };
-        self.show_marks(page, &marks, left);
+        self.show_marks(page, &self.in_folder(name), left);
+    }
+
+    fn in_folder(&self, name: &str) -> Vec<Mark> {
+        let memory = self.all.memory.borrow();
+        let sorted = memory.folders.sort(&memory.bookmarks);
+        let mut folders = sorted.folders.iter();
+        let folder = folders.find(|(folder, _)| *folder == name);
+        let places = folder.map(|(_, places)| &**places).unwrap_or_default();
+        places.iter().map(|place| mark(place)).collect()
+    }
+
+    fn rename_folder(&self, name: &str, new: &str) {
+        let mut memory = self.all.memory.borrow_mut();
+        memory.folders.rename(name, new);
+        memory.has_changed();
+        self.is_changed.set(true);
     }
 
     /// Lets the person change a bookmark.
@@ -3126,6 +3206,7 @@ impl Browser {
                 Then::Do(Order::KeepGroup(group, name, color)) => {
                     self.keep_group(group, &name, color);
                 }
+                Then::Do(Order::RenameFolder(name, new)) => self.rename_folder(&name, &new),
                 _ => {}
             }
         }
@@ -3447,6 +3528,7 @@ impl Browser {
         let history = if cfg!(target_os = "macos") { "y" } else { "h" };
         match (letter, self.modifiers.get().shift_key()) {
             ("s", _) => Some(Order::Save),
+            ("u", false) => Some(Order::ShowSource),
             ("p", _) => Some(Order::Print),
             ("f", _) => Some(Order::Search),
             ("d", false) => Some(Order::Mark),
@@ -3934,6 +4016,10 @@ impl Browser {
     fn resize(&self) {
         self.laid_out.set(self.bar_height());
         let size = self.window.inner_size();
+        if size.width > 0 && !frame::is_large(&self.window) {
+            let scale = self.window.scale_factor();
+            self.size.set(size.to_logical(scale));
+        }
         let (width, height) = (size.width.max(1), size.height.max(1));
         self.window_context.resize(PhysicalSize::new(width, height));
         self.is_changed.set(true);
@@ -4489,6 +4575,11 @@ impl ApplicationHandler<Wake> for App {
             window.remember();
         }
         if let Some(all) = &self.all {
+            if let Some(last) = all.windows().last()
+                && all.memory.borrow().works()
+            {
+                Frame::of(&last.window, last.size.get()).write();
+            }
             all.downloads.borrow_mut().end();
             all.memory.borrow_mut().finish(all.starts_again.get());
         }

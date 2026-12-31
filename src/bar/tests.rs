@@ -1145,11 +1145,14 @@ fn bookmarks_stand_below_the_address() {
     let at = |name| find(&texts, name).rect.center();
     let left = |orders: Vec<Order>| match &orders[..] {
         [Order::ShowFolder(name, left)] if name == "Work" => *left,
+        [Order::ShowFolderMenu(name, left)] if name == "Work" => *left,
         [Order::ShowMarkMenu(address, left)] if address == "https://news.test/" => *left,
         _ => panic!("{orders:?}"),
     };
     let first = left(stage.click(at("Work"), PointerButton::Primary));
     assert_eq!(first, 8);
+    let menu = left(stage.click(at("Work"), PointerButton::Secondary));
+    assert_eq!(menu, first);
     assert!(left(stage.click(at("News"), PointerButton::Secondary)) > first);
     let news = || "https://news.test/".to_owned();
     let open = [Order::Open(news())];

@@ -128,6 +128,12 @@ impl Queue {
 impl Answer {
     /// This runs on a thread that all channels share, so it may never wait for the page.
     fn next(&mut self, message: FetchResponseMsg) {
+        if let (Some((given_loads, page)), FetchResponseMsg::ProcessResponse(..)) =
+            (&self.page_load, &message)
+            && given_loads.shows_source(*page)
+        {
+            self.filter.show_source();
+        }
         // This has to see what the network says itself, because redirects depend on it.
         if let Some((given_loads, page)) = &self.page_load
             && let Some(file) = given_loads.answered(*page, &message)

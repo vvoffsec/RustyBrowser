@@ -10,9 +10,9 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - An address bar that always shows which site you are on, and warns if the connection isn't secure. A green lock stands for normal encryption, and a blue one for post-quantum encryption. Click it to read what that means. Words that aren't an address are searched for with DuckDuckGo.
 - Drop-down lists, calendars for date fields, messages from pages, colour choosers, file uploads and server sign-ins
 - Files that you drag into a page. What the page has no use for opens in a new tab
-- History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list. Bookmarks from another browser can be imported: export them there as an HTML file, then open the list of bookmarks. All that came from files can be removed together there. Bookmarks can be in folders, and have a bar below the address if you want: press Ctrl+Shift+B, or switch it on in the settings.
+- History and bookmarks, which also show up below the address while you type. The browser remembers a page for 90 days, or until you remove it from the list. Bookmarks from another browser can be imported: export them there as an HTML file, then open the list of bookmarks. All that came from files can be removed together there. Bookmarks can be in folders, and have a bar below the address if you want: press Ctrl+Shift+B, or switch it on in the settings. The right mouse button on a folder there renames or removes it.
 - New tabs show the websites that you open most, and your bookmarks. The browser draws this itself, and no website hears of it. The cross on a website removes it from there, and the settings switch that part off. The arrow down leads from the empty address to the first one.
-- Several windows. The menu of a link can open it in a new one, and the menu of a tab can move the tab there, where its page loads again. After a restart, all windows come back.
+- Several windows. The menu of a link can open it in a new one, and the menu of a tab can move the tab there, where its page loads again. After a restart, all windows come back. The first one is as large as the last one was, and on Windows and macOS it's in the same place.
 - Private windows, which forget the pages, cookies and sign-ins once they close. They start without those of your other windows, and have no saved passwords, passkeys or bookmarks. Downloaded files stay, and what you copy stays in the clipboard. Websites and your network can still see what you do.
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
 - Downloads, with a list of them behind a button next to the address bar
@@ -54,6 +54,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Comma | Settings |
 | Ctrl+S | Save the page or the PDF |
 | Ctrl+P | Print the page or the PDF |
+| Ctrl+U | Show the source of the page, as the server sends it when it's asked again |
 | F9 | Show only the article of the page, without all that is around it, or the whole page again |
 | F11 | Full screen |
 | Ctrl+click or middle click on a link | Open it in a new tab |

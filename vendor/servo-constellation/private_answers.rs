@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use http::header::{
     CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HeaderMap,
-    HeaderName, HeaderValue, REFERRER_POLICY, SET_COOKIE, TRANSFER_ENCODING,
+    HeaderName, HeaderValue, LINK, REFERRER_POLICY, REFRESH, SET_COOKIE, TRANSFER_ENCODING,
     X_CONTENT_TYPE_OPTIONS,
 };
 use mime::Mime;
@@ -116,6 +116,8 @@ pub(crate) struct AnswerFilter {
     was_cut_off: bool,
     /// The page only wants to have it saved.
     is_download: bool,
+    /// The person wants to read the markup.
+    shows_source: bool,
     state: State,
 }
 
@@ -135,6 +137,7 @@ impl AnswerFilter {
             known_media,
             was_cut_off: false,
             is_download: false,
+            shows_source: false,
             state: State::Waiting,
         }
     }
@@ -148,6 +151,11 @@ impl AnswerFilter {
     /// even an error takes its place.
     pub(crate) fn keep_file(&mut self, is_wanted: bool) {
         self.is_download = is_wanted;
+    }
+
+    /// The page load becomes a text, in which nothing runs.
+    pub(crate) fn show_source(&mut self) {
+        self.shows_source = true;
     }
 
     pub(crate) fn is_blocked(&self) -> bool {
@@ -212,6 +220,9 @@ impl AnswerFilter {
                 return vec![FetchResponseMsg::ProcessResponse(id, Ok(metadata))];
             }
             clean_type(answer);
+            if self.shows_source {
+                make_text(answer);
+            }
         }
         if !from_other_site || self.mode != RequestMode::NoCors {
             self.state = State::Open;
@@ -440,6 +451,30 @@ fn clean_type(answer: &mut Metadata) {
     });
     if nosniff && is_unknown {
         answer.set_content_type("text/plain".parse().ok().as_ref());
+    }
+}
+
+/// Turns a page into the text that it's written in. Pictures and other files stay what they are.
+fn make_text(answer: &mut Metadata) {
+    let kind = answer.content_type.clone().map(|kind| Mime::from(kind.0));
+    let is_text = kind.as_ref().is_none_or(|kind| {
+        kind.type_() == mime::TEXT
+            || [Some(mime::XML), Some(mime::JSON)].contains(&kind.suffix())
+            || [mime::XML, mime::JSON, mime::JAVASCRIPT].contains(&kind.subtype())
+    });
+    if !is_text {
+        return;
+    }
+    // Most pages that don't say this here say so in their markup, which nobody reads now.
+    let charset = kind.as_ref().and_then(|kind| kind.get_param(mime::CHARSET));
+    let charset = charset.map_or("utf-8", |charset| charset.as_str());
+    let text = format!("text/plain; charset={charset}").parse();
+    answer.set_content_type(Some(&text.unwrap_or(mime::TEXT_PLAIN_UTF_8)));
+    if let Some(headers) = &mut answer.headers {
+        headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+        // These would load something else.
+        headers.remove(LINK);
+        headers.remove(REFRESH);
     }
 }
 
@@ -1303,6 +1338,38 @@ mod tests {
                 ("content-disposition", value),
             ];
             assert_eq!(load(200, &headers).body, b"<p>", "{value}");
+        }
+    }
+
+    #[test]
+    fn the_source_of_a_page_is_a_text() {
+        for (kind, expected) in [
+            ("text/html", "text/plain; charset=utf-8"),
+            ("text/html; charset=latin1", "text/plain; charset=latin1"),
+            ("application/xhtml+xml", "text/plain; charset=utf-8"),
+            ("image/svg+xml", "text/plain; charset=utf-8"),
+            ("application/json", "text/plain; charset=utf-8"),
+            ("image/png", "image/png"),
+        ] {
+            let mut filter = filter(
+                Destination::Document,
+                RequestMode::Navigate,
+                KnownMedia::default(),
+            );
+            filter.show_source();
+            let mut answer = Metadata::default(url("http://192.0.2.2/answer"));
+            answer.set_content_type(kind.parse().ok().as_ref());
+            let headers = &mut answer.headers.as_mut().unwrap().0;
+            headers.insert(REFRESH, HeaderValue::from_static("0; url=/other"));
+            let answer = Ok(FetchMetadata::Unfiltered(answer));
+            let id = RequestId::default();
+            let mut messages = filter.next(FetchResponseMsg::ProcessResponse(id, answer));
+            let Some(FetchResponseMsg::ProcessResponse(_, Ok(answer))) = messages.pop() else {
+                panic!("the page gets no answer");
+            };
+            let headers = &answer.metadata().headers.as_ref().unwrap().0;
+            assert_eq!(headers[CONTENT_TYPE], expected);
+            assert_eq!(headers.contains_key(REFRESH), kind == expected);
         }
     }
 

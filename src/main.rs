@@ -12,6 +12,7 @@ mod door;
 mod downloads;
 mod drag;
 mod folders;
+mod frame;
 mod import;
 mod input;
 mod keep;

@@ -72,6 +72,19 @@ impl Folders {
         self.version += 1;
     }
 
+    /// Gives a folder another name, which can be that of another one. Without a name, its bookmarks are
+    /// in none from now on. All keep their order.
+    pub fn rename(&mut self, folder: &str, new: &str) {
+        let new = name(new);
+        for spot in self.spots.values_mut() {
+            if spot.folder == folder {
+                spot.folder.clone_from(&new);
+            }
+        }
+        self.has_changed = true;
+        self.version += 1;
+    }
+
     /// The folder of a bookmark. It has no name if there is none.
     pub fn of(&self, address: &str) -> &str {
         self.spots.get(address).map_or("", |spot| &spot.folder)
@@ -167,6 +180,28 @@ mod tests {
         folders.put("d", "News");
         assert_ne!(folders.version, version);
         let expected = all(&[("News", &["b", "c", "d"]), ("", &["a", "old", "older"])]);
+        assert_eq!(sorted(&folders, &bookmarks), expected);
+    }
+
+    #[test]
+    fn folders_get_other_names() {
+        let bookmarks = bookmarks(&["a", "b", "c", "d"]);
+        let mut folders = Folders::default();
+        for (address, folder) in [("a", "News"), ("b", "Work"), ("c", "News"), ("d", "")] {
+            folders.put(address, folder);
+        }
+        folders.write(&bookmarks);
+        let version = folders.version;
+        folders.rename("News", " Read\u{202e} ");
+        assert_ne!(folders.version, version);
+        assert!(folders.write(&bookmarks).is_some());
+        let expected = all(&[("Read", &["a", "c"]), ("Work", &["b"]), ("", &["d"])]);
+        assert_eq!(sorted(&folders, &bookmarks), expected);
+        folders.rename("Work", "Read");
+        let expected = all(&[("Read", &["a", "b", "c"]), ("", &["d"])]);
+        assert_eq!(sorted(&folders, &bookmarks), expected);
+        folders.rename("Read", "");
+        let expected = all(&[("", &["a", "b", "c", "d"])]);
         assert_eq!(sorted(&folders, &bookmarks), expected);
     }
 

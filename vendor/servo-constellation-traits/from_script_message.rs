@@ -201,6 +201,10 @@ pub struct LoadData {
     /// the constellation knows, and it decides once, because a redirect can hide who started it.
     #[serde(skip)]
     pub is_foreign: Option<bool>,
+    /// The person wants to read what the server sends, instead of the page that it makes. No page can
+    /// ask for this.
+    #[serde(skip)]
+    pub shows_source: bool,
 }
 
 impl LoadData {
@@ -249,6 +253,7 @@ impl LoadData {
             has_transient_activation: false,
             download: None,
             is_foreign: None,
+            shows_source: false,
         }
     }
 

@@ -107,6 +107,8 @@ pub enum Order {
     /// Saves the page as a file.
     Save,
     Print,
+    /// Opens the text that the page is written in.
+    ShowSource,
     /// Shows only the article of the page, or all of it again.
     Read,
     /// Lets the person type words to look for in the page.
@@ -136,6 +138,14 @@ pub enum Order {
     ShowMarkMenu(String, i32),
     /// Shows the bookmarks in this folder, so far from the left.
     ShowFolder(String, i32),
+    /// The menu of a folder itself.
+    ShowFolderMenu(String, i32),
+    EditFolder(String, i32),
+    /// Without a new name, its bookmarks are in none from now on.
+    RenameFolder(String, String),
+    /// With all bookmarks in it. The person is asked first.
+    RemoveFolder(String, i32),
+    RemoveFolderNow(String),
     /// Shows what doesn't fit on the bookmark bar, from this one on.
     ShowOtherMarks(usize, i32),
     /// Shows the bookmark bar, or hides it.
@@ -1344,6 +1354,9 @@ impl View {
             let is_clicked = response.clicked();
             match &mark.address {
                 None if is_clicked => orders.push(Order::ShowFolder(mark.name.clone(), at)),
+                None if response.secondary_clicked() => {
+                    orders.push(Order::ShowFolderMenu(mark.name.clone(), at));
+                }
                 Some(address) if response.secondary_clicked() => {
                     orders.push(Order::ShowMarkMenu(address.clone(), at));
                 }

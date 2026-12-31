@@ -1644,6 +1644,7 @@ where
                     self.forget_opener(webview_id);
                     self.leave_group(webview_id);
                 }
+                load_data.shows_source = headers.remove(crate::SOURCE).is_some();
                 load_data.headers.extend(headers);
                 let ctx_id = BrowsingContextId::from(webview_id);
                 let pipeline_id = match self.browsing_contexts.get(&ctx_id) {

@@ -116,6 +116,12 @@ impl GivenLoads {
         loads.origins.remove(&page);
     }
 
+    /// Whether the person wants to read what the server sends.
+    pub(crate) fn shows_source(&self, page: PipelineId) -> bool {
+        let loads = self.loads();
+        (loads.running.get(&page)).is_some_and(|load| load.load_data.shows_source)
+    }
+
     pub(crate) fn fail(&self, page: PipelineId) {
         self.loads().failed.insert(page);
     }

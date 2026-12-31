@@ -5,8 +5,8 @@ use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec
 
 use super::calendar::Calendar;
 use super::view::{
-    self, Answer, Bookmark, Choices, Collection, Color, Deed, Field, Files, GroupForm, Line, List,
-    Page, Places, Question, Row, Spot, Start, What, Wish,
+    self, Answer, Bookmark, Choices, Collection, Color, Deed, Field, Files, Line, List, NameForm,
+    Named, Page, Places, Question, Row, Spot, Start, What, Wish,
 };
 
 use jiff::civil::date;
@@ -746,10 +746,12 @@ fn settings_are_changed_one_at_a_time() {
 #[test]
 fn a_group_gets_a_name_and_a_color() {
     let corner = pos2(990.0, 94.0);
-    let mut stage = Stage::new(What::Group(GroupForm {
-        number: 9,
+    let mut stage = Stage::new(What::Name(NameForm {
+        of: Named::Group {
+            number: 9,
+            color: 0,
+        },
         name: "Old".into(),
-        color: 0,
         beside: Rect::from_min_max(corner, corner),
     }));
     assert!(ROOM.contains_rect(stage.place));
@@ -758,10 +760,11 @@ fn a_group_gets_a_name_and_a_color() {
     let label = stage.find("Color");
     let green = pos2(stage.place.left(), label.y) + vec2(16.0 + 15.0 + 4.0 * 34.0, 28.0);
     assert_eq!(stage.click_at(green), None);
-    let What::Group(group) = &stage.what else {
+    let What::Name(NameForm { of, name, .. }) = &stage.what else {
         unreachable!()
     };
-    assert_eq!((&*group.name, group.color), ("Trip", 4));
+    assert!(matches!(of, Named::Group { color: 4, .. }));
+    assert_eq!(name, "Trip");
     assert_eq!(stage.click("Done"), Some(Answer::Yes));
     assert_eq!(stage.key(Key::Enter), Some(Answer::Yes));
     assert_eq!(stage.key(Key::Escape), Some(Answer::No));

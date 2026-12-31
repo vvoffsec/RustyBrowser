@@ -61,6 +61,10 @@ pub const STOP: &str = "window.stop()";
 /// isn't sent.
 pub const SAVE: &str = "x-rustybrowser-save";
 
+/// When the window loads an address with this header, the tab shows the text that the server sends. The
+/// header isn't sent.
+pub const SOURCE: &str = "x-rustybrowser-source";
+
 /// The title of a tab starts with this if its page couldn't be loaded. Pages can't have it in theirs.
 pub const FAILED: char = '\0';
 

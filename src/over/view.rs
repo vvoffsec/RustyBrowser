@@ -39,7 +39,7 @@ pub enum What {
     Files(Files),
     Places(Places),
     Bookmark(Bookmark),
-    Group(GroupForm),
+    Name(NameForm),
     Settings(Choices),
     Start(Start),
 }
@@ -72,12 +72,18 @@ pub struct Bookmark {
     pub beside: Rect,
 }
 
-/// A group of tabs, to change it.
-pub struct GroupForm {
-    pub number: u64,
+/// Something with a name, to change it.
+pub struct NameForm {
+    pub of: Named,
     pub name: String,
-    pub color: usize,
     pub beside: Rect,
+}
+
+pub enum Named {
+    /// A group of tabs, by its number.
+    Group { number: u64, color: usize },
+    /// Bookmarks, by the name so far.
+    Folder(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -257,7 +263,7 @@ impl What {
     pub fn has_fields(&self) -> bool {
         match self {
             Self::Question(question) => !question.fields.is_empty(),
-            Self::Places(_) | Self::Bookmark(_) | Self::Group(_) => true,
+            Self::Places(_) | Self::Bookmark(_) | Self::Name(_) => true,
             _ => false,
         }
     }
@@ -267,7 +273,7 @@ impl What {
         match self {
             Self::List(list) => list.close(),
             // Nothing asks before it's lost.
-            Self::Bookmark(_) | Self::Group(_) => Answer::Yes,
+            Self::Bookmark(_) | Self::Name(_) => Answer::Yes,
             _ => Answer::No,
         }
     }
@@ -814,34 +820,42 @@ impl Bookmark {
     }
 }
 
-impl GroupForm {
+impl NameForm {
     fn show(&mut self, ui: &mut Ui, ready: f32) -> Option<Answer> {
-        look::title(ui, "Tab group");
-        let name = look::text_field(ui, "Name", &mut self.name, "No name");
+        let (title, hint) = match &self.of {
+            Named::Group { .. } => ("Tab group", "No name"),
+            Named::Folder(last) => ("Bookmark folder", &**last),
+        };
+        look::title(ui, title);
+        let name = look::text_field(ui, "Name", &mut self.name, hint);
         if ui.memory(|memory| memory.focused().is_none()) {
             name.request_focus();
         }
-        look::label(ui, "Color");
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            for (color, (name, _)) in GROUP_COLORS.into_iter().enumerate() {
-                let (rect, dot) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-                let ink = group_color(ui, color);
-                let is_chosen = color == self.color;
-                let grown = f32::from(u8::from(dot.hovered()));
-                let grown = motion::follow(ui, dot.id, grown, motion::HOVER);
-                ui.painter().circle_filled(rect.center(), 8.0 + grown, ink);
-                if is_chosen {
-                    let ring = Stroke::new(2.0, ink);
-                    ui.painter().circle_stroke(rect.center(), 12.5, ring);
+        if let Named::Group { color: chosen, .. } = &mut self.of {
+            look::label(ui, "Color");
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                for (color, (name, _)) in GROUP_COLORS.into_iter().enumerate() {
+                    let (rect, dot) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+                    let ink = group_color(ui, color);
+                    let is_chosen = color == *chosen;
+                    let grown = f32::from(u8::from(dot.hovered()));
+                    let grown = motion::follow(ui, dot.id, grown, motion::HOVER);
+                    ui.painter().circle_filled(rect.center(), 8.0 + grown, ink);
+                    if is_chosen {
+                        let ring = Stroke::new(2.0, ink);
+                        ui.painter().circle_stroke(rect.center(), 12.5, ring);
+                    }
+                    look::focus_ring(ui, rect, &dot, 9);
+                    dot.widget_info(|| {
+                        WidgetInfo::selected(Role::RadioButton, true, is_chosen, name)
+                    });
+                    if dot.clicked() {
+                        *chosen = color;
+                    }
                 }
-                look::focus_ring(ui, rect, &dot, 9);
-                dot.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, is_chosen, name));
-                if dot.clicked() {
-                    self.color = color;
-                }
-            }
-        });
+            });
+        }
         ui.add_space(6.0);
         let mut answer = None;
         ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| {
@@ -1518,11 +1532,11 @@ pub fn show(
                 let top = pos2(left, bookmark.beside.bottom());
                 boxed(ui, top, width, |ui| bookmark.show(ui, ready))
             }
-            What::Group(group) => {
+            What::Name(form) => {
                 let width = (room.width() - 16.0).clamp(200.0, 310.0);
-                let left = group.beside.left().min(room.right() - 8.0 - width);
-                let top = pos2(left.max(room.left() + 8.0), group.beside.bottom());
-                boxed(ui, top, width, |ui| group.show(ui, ready))
+                let left = form.beside.left().min(room.right() - 8.0 - width);
+                let top = pos2(left.max(room.left() + 8.0), form.beside.bottom());
+                boxed(ui, top, width, |ui| form.show(ui, ready))
             }
             What::Settings(choices) => {
                 let width = (room.width() - 16.0).clamp(200.0, 460.0);

@@ -14,9 +14,10 @@ use url::Url;
 
 use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
+use crate::folders;
 use crate::logins;
 use crate::over::{
-    Answer, Bookmark, Calendar, Choices, Color, Field, Files, GroupForm, Line, List, Places,
+    Answer, Bookmark, Calendar, Choices, Color, Field, Files, Line, List, NameForm, Named, Places,
     Question, Row, What,
 };
 use crate::passkeys::{Held, Refusal};
@@ -56,7 +57,7 @@ enum From {
     Files,
     Places,
     Bookmark,
-    Group,
+    Name,
     Settings,
     /// What each line does.
     Browser(Vec<Option<Order>>),
@@ -403,8 +404,8 @@ impl Ask {
         Self::own(number, None, What::Bookmark(bookmark), From::Bookmark)
     }
 
-    pub fn group(number: u64, group: GroupForm) -> Self {
-        Self::own(number, None, What::Group(group), From::Group)
+    pub fn name(number: u64, form: NameForm) -> Self {
+        Self::own(number, None, What::Name(form), From::Name)
     }
 
     pub fn settings(number: u64, page: Option<WebView>, choices: Choices) -> Self {
@@ -424,7 +425,7 @@ impl Ask {
             let is_enabled = match order {
                 Order::Reopen => can_reopen,
                 Order::ShowVault => has_vault,
-                Order::Search | Order::Print | Order::Save => page.is_some(),
+                Order::Search | Order::Print | Order::Save | Order::ShowSource => page.is_some(),
                 _ => true,
             };
             Some((*text, order, is_enabled))
@@ -642,8 +643,15 @@ impl Ask {
             (From::Bookmark, What::Bookmark(it), Answer::Yes) => {
                 return Then::Do(Order::KeepMark(it.address, [it.name, it.folder]));
             }
-            (From::Group, What::Group(it), Answer::Yes) => {
-                return Then::Do(Order::KeepGroup(it.number, it.name, it.color));
+            (From::Name, What::Name(it), Answer::Yes) => {
+                return Then::Do(match it.of {
+                    Named::Group { number, color } => Order::KeepGroup(number, it.name, color),
+                    // The empty field shows the last name.
+                    Named::Folder(last) if folders::name(&it.name).is_empty() => {
+                        Order::RenameFolder(last.clone(), last)
+                    }
+                    Named::Folder(last) => Order::RenameFolder(last, it.name),
+                });
             }
             (From::Color(mut picker), What::Color(color), Answer::Yes) => {
                 let [red, green, blue, _] = color.chosen().to_array();
@@ -723,7 +731,7 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 17] = [
+const BROWSER: [(&str, Option<Order>); 18] = [
     ("New tab", Some(Order::NewTab)),
     ("New window", Some(Order::OpenWindow)),
     ("New private window", Some(Order::OpenPrivate)),
@@ -739,6 +747,7 @@ const BROWSER: [(&str, Option<Order>); 17] = [
     ("Reading mode", Some(Order::Read)),
     ("Print", Some(Order::Print)),
     ("Save page", Some(Order::Save)),
+    ("Show page source", Some(Order::ShowSource)),
     ("", None),
     ("Settings", Some(Order::ShowSettings)),
 ];

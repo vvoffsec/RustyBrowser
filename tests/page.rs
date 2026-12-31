@@ -11604,6 +11604,41 @@ fn an_article_can_be_read_without_the_rest() {
     });
 }
 
+/// It's a text in a tab of its own, in which nothing runs, until the person loads the page there.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_source_of_a_page_is_shown_as_text() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html\r\nRefresh: 600; url=/other",
+        r#"<!doctype html><title>made</title><body style="margin: 0; background: red"><script>SAY
+        onload = () => say("end");</script>"#,
+    )];
+    say_and_look("source", pages, |browser| {
+        const WHITE: [u8; 3] = [255; 3];
+        let shows = |color: [u8; 3]| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while color_at(browser, 3, 500) != color {
+                let last = color_at(browser, 3, 500);
+                assert!(Instant::now() < end, "it is still {last:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        shows(RED);
+        type_keys(browser, &[]);
+        write(browser, &[37], "u");
+        shows(WHITE);
+        // Some of the letters are dark.
+        let end = Instant::now() + Duration::from_secs(60);
+        while !(8..200).any(|x| (90..110).any(|y| color_at(browser, x, y)[0] < 100)) {
+            assert!(Instant::now() < end, "there is no text");
+        }
+        write(browser, &[37], "r");
+        shows(RED);
+    });
+}
+
 /// They have the same cookies, and each one draws its own page and gets its own keys. Tabs can move
 /// between them, and a closed window comes back with all of its tabs.
 #[test]
