@@ -43,8 +43,10 @@ use crate::blocking::BLOCKING;
 use crate::downloads::{self, Download, Downloads, State as FileState};
 use crate::drag::{self, Drag};
 use crate::logins::{self, Logins};
-use crate::over::{Answer, Deed, Note, Over, Row, Spot, What};
+use crate::memory::{Memory, Session};
+use crate::over::{self, Answer, Deed, Note, Over, Places, Row, Spot, What, Wish};
 use crate::pace::{Pace, Timer};
+use crate::places::{self, now};
 use crate::printing::{self, Document, Job};
 use crate::shown_text::{self, Address};
 use crate::tabs::{Files, Tab, Tabs, Verdict};
@@ -58,6 +60,9 @@ pub struct Wake;
 
 /// The person holds files over the window, but not over this page any more.
 const LEAVE: &str = "document.servoDragFiles(-1, -1, false)";
+
+/// The title that Servo gives to its own page about an error.
+const ERROR: &str = "Error loading page";
 
 /// The longest time that is left for other things between two turns of Servo.
 const LONGEST_PAUSE: Duration = Duration::from_millis(5);
@@ -150,6 +155,15 @@ pub struct App {
     vault: &'static Vault,
     updates: Option<&'static Updates>,
     browser: Option<Rc<Browser>>,
+}
+
+/// The lists that the browser itself opens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Listed {
+    Files,
+    Menu,
+    History,
+    Bookmarks,
 }
 
 /// The parts of the window.
@@ -256,12 +270,19 @@ struct Browser {
     /// What to print, once its sheets are ready, and what other threads say about it.
     printed: (Sender<Printed>, Receiver<Printed>),
     downloads: RefCell<Downloads>,
+    memory: RefCell<Memory>,
+    /// A page has another address or title, or there are other tabs.
+    has_moved: Cell<bool>,
+    /// The browser only ends to start again.
+    starts_again: Cell<bool>,
+    /// What the person may want to open when they've typed this.
+    suggested: RefCell<(String, Vec<bar::Suggestion>)>,
     /// Files that have come since the window last looked.
     new_files: Arc<Mutex<Vec<NewFile>>>,
     /// More of a file has arrived, or it has ended.
     has_file_news: Arc<AtomicBool>,
-    /// The mouse button that is down closed the list of files, so its button doesn't open it again.
-    closed_files: Cell<bool>,
+    /// The mouse button that is down closed this list, so the list's button doesn't open it again.
+    closed_list: Cell<Option<Listed>>,
     /// A closed page ends only if nothing here keeps it, so this only has its id.
     field: RefCell<Option<Field>>,
     writes: Cell<Writes>,
@@ -416,6 +437,9 @@ impl Browser {
             wake.wake();
         });
 
+        let wake = waker.clone();
+        let memory = Memory::new(move || wake.wake());
+
         let browser = Rc::new_cyclic(|this| Self {
             this: this.clone(),
             window,
@@ -446,9 +470,13 @@ impl Browser {
             laid_out: Cell::default(),
             printed: channel(),
             downloads: RefCell::new(downloads),
+            memory: RefCell::new(memory),
+            has_moved: Cell::new(true),
+            starts_again: Cell::new(false),
+            suggested: RefCell::default(),
             new_files,
             has_file_news,
-            closed_files: Cell::new(false),
+            closed_list: Cell::new(None),
             field: RefCell::default(),
             writes: Cell::new(Writes::Nobody),
             is_composing: Cell::new(false),
@@ -579,6 +607,16 @@ impl Browser {
 
     /// Brings everything in line with the tabs after another one came to the front.
     fn show_front(&self) {
+        self.has_moved.set(true);
+        // A tab from before that nobody has looked at yet.
+        let address = {
+            let tabs = self.tabs.borrow();
+            let front = tabs.front();
+            front.opened.clone().filter(|_| front.page.is_none())
+        };
+        if let Some(address) = address {
+            return self.load(address);
+        }
         self.end_print();
         self.leave_full_screen();
         // Lists belong to what the person was just doing.
@@ -636,6 +674,20 @@ impl Browser {
             }
             (Order::SaveLogin, Some(page)) => self.logins.borrow_mut().save(page.id()),
             (Order::ShowFiles, page) => self.show_files(page),
+            (Order::ShowMenu, page) => self.show_menu(page),
+            (Order::ShowHistory, page) => self.show_places(page, false),
+            (Order::ShowBookmarks, page) => self.show_places(page, true),
+            (Order::Reopen, _) => {
+                let last = self.memory.borrow_mut().reopen();
+                if let Some(last) = last {
+                    self.restore(&last, true);
+                }
+            }
+            (Order::Suggest(text), _) => {
+                let found = self.suggest(&text);
+                self.suggested.replace((text, found));
+            }
+            (Order::Mark, Some(page)) => self.mark(&page),
             (Order::Reload, Some(page)) => {
                 self.drop_asks(&page);
                 page.reload();
@@ -1150,23 +1202,225 @@ impl Browser {
         self.draw_soon();
     }
 
-    fn has_file_list(&self) -> bool {
-        self.look_at_ask(|ask| matches!(ask.what, What::Files(_))) == Some(true)
+    /// The list that is open below its button.
+    fn open_list(&self) -> Option<Listed> {
+        let listed = self.look_at_ask(|ask| match &ask.what {
+            What::Files(_) => Some(Listed::Files),
+            What::Places(places) if places.are_marked => Some(Listed::Bookmarks),
+            What::Places(_) => Some(Listed::History),
+            _ => ask.is_browser_menu().then_some(Listed::Menu),
+        });
+        listed.flatten()
+    }
+
+    /// Whether this list can come now. If it's there already, it goes.
+    fn may_list(&self, list: Listed) -> bool {
+        let is_open = self.open_list() == Some(list);
+        if is_open {
+            self.close_lists();
+        }
+        !is_open && self.closed_list.get() != Some(list)
+    }
+
+    /// Where the bar's lists hang.
+    fn corner(&self) -> egui::Rect {
+        let room = self.room();
+        let corner = egui::pos2(room.right() - 8.0, room.top() + 4.0);
+        egui::Rect::from_min_max(corner, corner)
+    }
+
+    fn show_menu(&self, page: Option<WebView>) {
+        if self.may_list(Listed::Menu) {
+            let can_reopen = self.memory.borrow().can_reopen();
+            let (number, has_vault) = (self.next_ask(), self.vault.is_there());
+            self.ask(Ask::browser(
+                number,
+                page,
+                can_reopen,
+                has_vault,
+                self.corner(),
+            ));
+        }
+    }
+
+    fn show_places(&self, page: Option<WebView>, are_marked: bool) {
+        let list = if are_marked {
+            Listed::Bookmarks
+        } else {
+            Listed::History
+        };
+        if !self.may_list(list) {
+            return;
+        }
+        // It has a field of its own to type in.
+        self.bar.borrow_mut().leave();
+        self.leave_full_screen();
+        let warning = self.memory.borrow().problem().map(|reason| {
+            format!(
+                "This is gone once RustyBrowser closes, because it can't be kept safely: {reason}."
+            )
+        });
+        let mut places = Places {
+            are_marked,
+            warning,
+            words: String::new(),
+            state: None,
+            rows: Vec::new(),
+            count: 0,
+            is_sure: false,
+            beside: self.corner(),
+        };
+        self.fill_places(&mut places);
+        self.ask(Ask::places(self.next_ask(), page, places));
+    }
+
+    /// Finds the pages for a list again, if there is something new.
+    fn fill_places(&self, list: &mut Places) {
+        const MOST: usize = 200;
+        let memory = self.memory.borrow();
+        let all = if list.are_marked {
+            &memory.bookmarks
+        } else {
+            &memory.history
+        };
+        let state = Some((list.words.clone(), all.version));
+        if list.state == state {
+            return;
+        }
+        list.state = state;
+        let (found, now) = (all.list(&list.words), now());
+        list.count = found.len();
+        list.rows = (found.into_iter().take(MOST))
+            .map(|place| over::Page {
+                address: place.address.clone(),
+                link: Url::parse(&place.address)
+                    .map_or(String::new(), |url| shown_text::link(&url)),
+                title: shown_text::clean(&place.title, 100),
+                about: places::ago(place.time, now),
+            })
+            .collect();
+    }
+
+    fn do_with_place(self: &Rc<Self>, wish: Wish) {
+        const HOUR: u64 = 60 * 60;
+        match wish {
+            Wish::Open(address) => {
+                self.close_lists();
+                self.carry_out(Order::Open(address));
+            }
+            Wish::OpenBehind(address) => {
+                if let Ok(url) = Url::parse(&address) {
+                    self.load_behind(url);
+                }
+            }
+            Wish::Remove(address) => {
+                let are_marked = self.open_list() == Some(Listed::Bookmarks);
+                let mut memory = self.memory.borrow_mut();
+                if are_marked {
+                    memory.bookmarks.remove(&address);
+                } else {
+                    memory.history.remove(&address);
+                }
+                memory.has_changed();
+            }
+            Wish::ForgetHour => {
+                let start = now().saturating_sub(HOUR);
+                self.memory.borrow_mut().forget_since(start);
+            }
+            Wish::ForgetAll => self.memory.borrow_mut().forget_since(0),
+        }
+    }
+
+    fn suggest(&self, text: &str) -> Vec<bar::Suggestion> {
+        let memory = self.memory.borrow();
+        let found = places::suggest(
+            &memory.history,
+            &memory.bookmarks,
+            text,
+            bar::SUGGESTIONS,
+            now(),
+        );
+        let found = found.into_iter().filter_map(|(place, is_marked)| {
+            Some(bar::Suggestion {
+                address: Url::parse(&place.address).ok()?,
+                title: shown_text::clean(&place.title, 100),
+                is_marked,
+            })
+        });
+        found.collect()
+    }
+
+    /// Marks the page, or takes the mark away.
+    fn mark(&self, page: &WebView) {
+        let Some(url) = page.url() else { return };
+        let mut memory = self.memory.borrow_mut();
+        if memory.bookmarks.has(&url) {
+            memory.bookmarks.remove_url(&url);
+        } else {
+            let title = page.page_title().filter(|title| title != ERROR);
+            let title = title.unwrap_or_default();
+            memory.bookmarks.visit(&url, &title, now());
+        }
+        memory.has_changed();
+    }
+
+    fn restore(&self, last: &Session, is_wanted: bool) {
+        let addresses = last.addresses.iter().filter_map(|it| Url::parse(it).ok());
+        // The person can already have begun something else.
+        let is_free = is_wanted || self.page().is_none();
+        let front = is_free.then_some(last.front);
+        self.tabs.borrow_mut().restore(addresses, front);
+        self.has_moved.set(true);
+        self.is_changed.set(true);
+        if is_free {
+            self.show_front();
+        }
+    }
+
+    /// Keeps where the person is. Returns when there is more to do.
+    fn remember(&self) -> Option<Instant> {
+        let mut memory = self.memory.borrow_mut();
+        if self.has_moved.take() {
+            let mut tabs = self.tabs.borrow_mut();
+            let front = tabs.front().number;
+            let mut session = Session::default();
+            for tab in tabs.iter_mut() {
+                let url = match &tab.page {
+                    Some(page) => page.url(),
+                    None => tab.opened.clone(),
+                };
+                let title = tab.page.as_ref().and_then(WebView::page_title);
+                let title = title.unwrap_or_default();
+                if let Some(url) = url
+                    .as_ref()
+                    .filter(|_| tab.page.is_some() && title != ERROR)
+                {
+                    if tab.visited.as_ref() == Some(url) {
+                        memory.history.call(url, &title);
+                    } else {
+                        memory.history.visit(url, &title, now());
+                        tab.visited = Some(url.clone());
+                    }
+                    memory.has_changed();
+                }
+                if let Some(address) = url.as_ref().and_then(places::to_keep) {
+                    if tab.number == front {
+                        session.front = session.addresses.len();
+                    }
+                    session.addresses.push(address);
+                }
+            }
+            memory.set_tabs(session);
+        }
+        memory.follow()
     }
 
     /// Shows the list of files, or takes it away.
     fn show_files(&self, page: Option<WebView>) {
-        if self.has_file_list() {
-            self.close_lists();
-            return;
+        if self.may_list(Listed::Files) {
+            let rows = self.file_rows();
+            self.ask(Ask::files(self.next_ask(), page, rows, self.corner()));
         }
-        if self.closed_files.get() {
-            return;
-        }
-        let room = self.room();
-        let corner = egui::pos2(room.right() - 8.0, room.top() + 4.0);
-        let beside = egui::Rect::from_min_max(corner, corner);
-        self.ask(Ask::files(self.next_ask(), page, self.file_rows(), beside));
     }
 
     fn file_rows(&self) -> Vec<Row> {
@@ -1200,6 +1454,7 @@ impl Browser {
     fn end(&self, updates: bool) {
         if let Some(it) = self.updates.filter(|_| updates) {
             it.start_again();
+            self.starts_again.set(true);
         }
         self.is_over.set(true);
     }
@@ -1535,15 +1790,21 @@ impl Browser {
             }
         }
         let Some(place) = place else { return };
-        if let What::Files(files) = &mut asks[place].what {
-            files.rows = self.file_rows();
+        match &mut asks[place].what {
+            What::Files(files) => files.rows = self.file_rows(),
+            What::Places(places) => self.fill_places(places),
+            _ => {}
         }
         let (answer, moves) = over.update(&mut asks[place].what, self.room());
         drop(over);
-        if let Some(Answer::File(number, deed)) = answer {
-            // The list stays, because there can be more to do.
+        // These lists stay, because there can be more to do.
+        if let Some(Answer::File(..) | Answer::Page(_)) = answer {
             drop(asks);
-            self.do_with_file(number, deed);
+            match answer {
+                Some(Answer::File(number, deed)) => self.do_with_file(number, deed),
+                Some(Answer::Page(wish)) => self.do_with_place(wish),
+                _ => {}
+            }
             self.is_changed.set(true);
             return self.draw_soon();
         }
@@ -1658,8 +1919,11 @@ impl Browser {
         let page = {
             let tabs = self.tabs.borrow();
             let tab = tabs.iter().find(|tab| tab.number == number);
+            let address = tab.and_then(address);
+            self.memory.borrow_mut().close(address.as_ref());
             tab.and_then(|tab| tab.page.clone())
         };
+        self.has_moved.set(true);
         if let Some(page) = page {
             self.drop_all_asks(&page);
         }
@@ -1728,20 +1992,17 @@ impl Browser {
                 "0" => self.zoom(|_| 1.0),
                 "l" if !modifiers.shift_key() => self.edit_address(),
                 "l" if is_first => self.carry_out(Order::ShowVault),
+                "t" if is_first && modifiers.shift_key() => self.carry_out(Order::Reopen),
                 "t" if is_first => self.carry_out(Order::NewTab),
                 "j" if is_first => self.carry_out(Order::ShowFiles),
                 "w" if is_first => {
                     let number = self.tabs.borrow().front().number;
                     self.close(number);
                 }
-                "s" if is_first && self.bar.borrow().has_keyboard() => {
-                    self.carry_out(Order::Save);
-                }
-                "p" if is_first && self.bar.borrow().has_keyboard() => {
-                    self.carry_out(Order::Print);
-                }
-                "f" if is_first && self.bar.borrow().has_keyboard() => {
-                    self.carry_out(Order::Search);
+                key if is_first && self.bar.borrow().has_keyboard() && self.late(key).is_some() => {
+                    if let Some(order) = self.late(key) {
+                        self.carry_out(order);
+                    }
                 }
                 "j" | "l" | "t" | "w" => {}
                 // The last one always is the last tab.
@@ -1755,6 +2016,21 @@ impl Browser {
             _ => return false,
         }
         true
+    }
+
+    /// What a letter does with the key for shortcuts, unless the page does something else with it.
+    fn late(&self, letter: &str) -> Option<Order> {
+        // On a Mac, the system hides the window with H.
+        let history = if cfg!(target_os = "macos") { "y" } else { "h" };
+        match (letter, self.modifiers.get().shift_key()) {
+            ("s", _) => Some(Order::Save),
+            ("p", _) => Some(Order::Print),
+            ("f", _) => Some(Order::Search),
+            ("d", false) => Some(Order::Mark),
+            ("o", true) => Some(Order::ShowBookmarks),
+            (letter, false) if letter == history => Some(Order::ShowHistory),
+            _ => None,
+        }
     }
 
     fn draw_soon(&self) {
@@ -1799,7 +2075,7 @@ impl Browser {
         } else {
             let is_shortcut = self.handle_shortcut(event);
             let mut bar = self.bar.borrow_mut();
-            if !is_shortcut && self.page().is_none() && !bar.has_keyboard() {
+            if !is_shortcut && self.page().is_none() && !bar.has_keyboard() && !self.is_asked() {
                 bar.edit("");
             }
             let has_bar = bar.has_keyboard();
@@ -1837,12 +2113,7 @@ impl Browser {
             Key::Named(NamedKey::Enter | NamedKey::Space)
         );
         let order = match &event.logical_key {
-            Key::Character(text) => match &*text.to_lowercase() {
-                "s" => Some(Order::Save),
-                "p" => Some(Order::Print),
-                "f" => Some(Order::Search),
-                _ => None,
-            },
+            Key::Character(text) => self.late(&text.to_lowercase()),
             _ => None,
         };
         let is_new = event.state == ElementState::Pressed && !marked.repeat;
@@ -1910,6 +2181,11 @@ impl Browser {
             has_files: downloads.iter().next().is_some(),
             arriving: downloads.part(),
             found: self.found.get(),
+            is_marked: page.and_then(WebView::url).and_then(|url| {
+                let is_marked = self.memory.borrow().bookmarks.has(&url);
+                places::to_keep(&url).map(|_| is_marked)
+            }),
+            suggested: self.suggested.borrow().clone(),
         }
     }
 
@@ -1960,8 +2236,8 @@ impl Browser {
         let was_for = self.buttons_in_page.borrow_mut().remove(&button);
         let mut part = self.part.get();
         if is_down {
-            self.closed_files
-                .set(part == Part::Bar && self.has_file_list());
+            let list = self.open_list().filter(|_| part == Part::Bar);
+            self.closed_list.set(list);
         }
         if is_down && part != Part::Over && self.close_lists() {
             // The click was for closing it, but another menu may come in its place.
@@ -1974,7 +2250,7 @@ impl Browser {
             Part::Bar => {
                 self.hear_bar(whole);
                 if !is_down {
-                    self.closed_files.set(false);
+                    self.closed_list.set(None);
                 }
             }
             Part::Over => self.hear_over(whole),
@@ -2134,6 +2410,10 @@ impl Browser {
         self.look_for_files();
         self.look_at_logins();
         self.look_at_files();
+        let last = self.memory.borrow_mut().load();
+        if let Some(last) = last {
+            self.restore(&last, false);
+        }
         self.go_on_printing();
         if self.pace.is_due() {
             if self.moves.take() {
@@ -2201,8 +2481,8 @@ fn page_size(window: PhysicalSize<u32>, bar: u32) -> PhysicalSize<u32> {
 /// Whose page is in a tab. Before the first page has come, nothing of any page can be seen, so it's
 /// where the person wants to go. After that, it only changes together with the page.
 fn address(tab: &Tab<WebView>) -> Option<Url> {
-    let page = tab.page.as_ref()?;
-    page.url().or_else(|| tab.opened.clone())
+    let page = tab.page.as_ref();
+    page.and_then(WebView::url).or_else(|| tab.opened.clone())
 }
 
 /// Who a question comes from.
@@ -2287,6 +2567,7 @@ impl WebViewDelegate for Browser {
             tab.is_waiting = false;
         }
         self.has_new_address.set(true);
+        self.has_moved.set(true);
         self.is_changed.set(true);
     }
 
@@ -2309,6 +2590,7 @@ impl WebViewDelegate for Browser {
     }
 
     fn notify_page_title_changed(&self, _: WebView, _: Option<String>) {
+        self.has_moved.set(true);
         self.is_changed.set(true);
     }
 
@@ -2519,6 +2801,9 @@ impl ApplicationHandler<Wake> for App {
             // A file can wait for an answer, which won't come any more.
             drop(browser.asks.take());
             browser.downloads.borrow_mut().end();
+            browser.remember();
+            let goes_on = browser.starts_again.get();
+            browser.memory.borrow_mut().finish(goes_on);
         }
         if let Some(updates) = updates {
             updates.works();
@@ -2549,6 +2834,7 @@ impl ApplicationHandler<Wake> for App {
             browser.follow_files(),
             browser.end_notice(),
             browser.end_offers(),
+            browser.remember(),
         ];
         let end = ends.into_iter().flatten().min();
         event_loop.set_control_flow(end.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));

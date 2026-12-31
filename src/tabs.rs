@@ -18,6 +18,8 @@ pub struct Tab<Page> {
     pub opened: Option<Url>,
     /// Nothing has come of that yet.
     pub is_waiting: bool,
+    /// The address that the history has already.
+    pub visited: Option<Url>,
     /// The number of the tab whose page opened this one.
     pub opener: Option<u64>,
     pub files: Files,
@@ -63,6 +65,7 @@ impl<Page> Tab<Page> {
             page: None,
             opened: None,
             is_waiting: false,
+            visited: None,
             opener: None,
             files: Files::default(),
         }
@@ -125,6 +128,29 @@ impl<Page> Tabs<Page> {
             self.front += 1;
         }
         self.last_number
+    }
+
+    /// Adds tabs that only load their address once the person looks at them. `front` is the place
+    /// among them of the one to show.
+    pub fn restore(&mut self, addresses: impl Iterator<Item = Url>, front: Option<usize>) {
+        let is_empty = |tab: &Tab<Page>| tab.page.is_none() && tab.opened.is_none();
+        let mut before = self.all.len();
+        for address in addresses {
+            self.last_number += 1;
+            let mut tab = Tab::new(self.last_number);
+            tab.opened = Some(address);
+            self.all.push(tab);
+        }
+        if self.all.len() == before {
+            return;
+        }
+        if let Some(front) = front {
+            if before == 1 && is_empty(&self.all[0]) {
+                self.all.remove(0);
+                before = 0;
+            }
+            self.front = (before + front).min(self.all.len() - 1);
+        }
     }
 
     pub fn show(&mut self, number: u64) {

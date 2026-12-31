@@ -29,6 +29,43 @@ pub enum What {
     Question(Question),
     Color(Color),
     Files(Files),
+    Places(Places),
+}
+
+/// Pages that the person was on, or has marked.
+pub struct Places {
+    pub are_marked: bool,
+    /// Why they don't last longer than the browser is open, if that's so.
+    pub warning: Option<String>,
+    pub words: String,
+    /// What the rows are for.
+    pub state: Option<(String, u64)>,
+    /// Those with these words. `count` is how many there are, also if not all are listed.
+    pub rows: Vec<Page>,
+    pub count: usize,
+    /// The person has already asked once to forget everything.
+    pub is_sure: bool,
+    pub beside: Rect,
+}
+
+pub struct Page {
+    /// As it's kept, and as it's shown.
+    pub address: String,
+    pub link: String,
+    pub title: String,
+    pub about: String,
+}
+
+/// What the person wants with a page in a list.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Wish {
+    Open(String),
+    /// In a tab behind this one.
+    OpenBehind(String),
+    Remove(String),
+    /// Forgets the last hour, or everything.
+    ForgetHour,
+    ForgetAll,
 }
 
 /// The files that the person has saved.
@@ -126,12 +163,17 @@ pub enum Answer {
     Yes,
     No,
     File(u64, Deed),
+    Page(Wish),
 }
 
 impl What {
     /// Whether the person can write in it.
     pub fn has_fields(&self) -> bool {
-        matches!(self, Self::Question(question) if !question.fields.is_empty())
+        match self {
+            Self::Question(question) => !question.fields.is_empty(),
+            Self::Places(_) => true,
+            _ => false,
+        }
     }
 
     /// The answer if the person goes elsewhere.
@@ -481,6 +523,168 @@ impl Files {
     }
 }
 
+impl Places {
+    fn show(&mut self, ui: &mut Ui, room: Rect, ready: f32) -> Option<Answer> {
+        let (title, nothing) = if self.are_marked {
+            ("Bookmarks", "Mark a page with the star beside its address.")
+        } else {
+            ("History", "The pages that you open will be here.")
+        };
+        look::title(ui, title);
+        ui.add_space(4.0);
+        if let Some(warning) = &self.warning {
+            look::note(ui, look::Tone::Warning, warning);
+        }
+        let edit = TextEdit::singleline(&mut self.words).hint_text("Search");
+        let field = look::edit_field(ui, "Search", edit, 14);
+        if ui.memory(|memory| memory.focused().is_none()) {
+            field.request_focus();
+        }
+        if self.rows.is_empty() {
+            let nothing = if self.words.is_empty() {
+                nothing
+            } else {
+                "No page has these words."
+            };
+            look::quiet(ui, nothing);
+        }
+        let mut answer = None;
+        let below = if self.are_marked { 170.0 } else { 210.0 };
+        let height = (room.height() - below).clamp(80.0, 460.0);
+        ScrollArea::vertical().max_height(height).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for page in &self.rows {
+                if let Some(wish) = page.show(ui) {
+                    answer = Some(Answer::Page(wish));
+                }
+            }
+            if self.count > self.rows.len() {
+                ui.add_space(6.0);
+                let text = format!(
+                    "{} more. Type a word to find them.",
+                    self.count - self.rows.len()
+                );
+                look::quiet(ui, &text);
+            }
+        });
+        if !self.are_marked && !self.rows.is_empty() {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 20.0;
+                if look::link(ui, "Forget the last hour").clicked() {
+                    answer = Some(Answer::Page(Wish::ForgetHour));
+                }
+                let all = if self.is_sure {
+                    "Click again to forget everything"
+                } else {
+                    "Forget everything"
+                };
+                if look::link(ui, all).clicked() {
+                    if self.is_sure {
+                        answer = Some(Answer::Page(Wish::ForgetAll));
+                    }
+                    self.is_sure = !self.is_sure;
+                }
+            });
+        }
+        if ui.input(|input| input.key_pressed(Key::Escape)) {
+            answer = Some(Answer::No);
+        } else if ui.input(|input| input.key_pressed(Key::Enter))
+            && let [page] = &*self.rows
+        {
+            answer = Some(Answer::Page(Wish::Open(page.address.clone())));
+        }
+        answer.filter(|_| ready >= 1.0)
+    }
+}
+
+impl Page {
+    fn show(&self, ui: &mut Ui) -> Option<Wish> {
+        let look = Look::of(ui);
+        let size = vec2(ui.available_width(), 50.0);
+        let id = Id::unique(("page", &self.address));
+        let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+        if !ui.is_rect_visible(rect) {
+            return None;
+        }
+        let response = ui.interact(rect, id, Sense::click());
+        let hovered = f32::from(u8::from(response.contains_pointer()));
+        let hovered = motion::follow(ui, id, hovered, motion::HOVER);
+        let plate = rect.expand2(vec2(8.0, 0.0));
+        let ground = look.quiet_hovered.gamma_multiply(hovered);
+        ui.painter().rect_filled(plate, 7, ground);
+        look::focus_ring(ui, plate.shrink(2.0), &response, 5);
+
+        let inside = rect.with_max_x(rect.right() - 34.0);
+        let title = if self.title.is_empty() {
+            &self.link
+        } else {
+            &self.title
+        };
+        let title = look::readable(ui, title).into_owned();
+        let title = shorten(ui, title, inside.width());
+        let painter = ui.painter_at(inside);
+        painter.text(
+            inside.min + vec2(0.0, 7.0),
+            Align2::LEFT_TOP,
+            title,
+            FONT,
+            look.text,
+        );
+        let small = FontId::proportional(12.5);
+        let about = painter.layout_no_wrap(self.about.clone(), small.clone(), look.muted);
+        let low = inside.top() + 28.0;
+        let link = inside.with_max_x(inside.right() - about.size().x - 12.0);
+        painter.galley(pos2(link.right() + 12.0, low), about, look.muted);
+        let painter = ui.painter_at(link);
+        painter.text(
+            pos2(link.left(), low),
+            Align2::LEFT_TOP,
+            &self.link,
+            small,
+            look.muted,
+        );
+
+        let name = format!("{}, {}, {}", self.title, self.link, self.about);
+        response
+            .widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Link, true, &name));
+        let cross =
+            Rect::from_center_size(pos2(rect.right() - 12.0, rect.center().y), vec2(26.0, 26.0));
+        let remove = ui.interact(cross, id.with("remove"), Sense::click());
+        remove.widget_info(|| {
+            let name = format!("Remove {}", self.link);
+            egui::WidgetInfo::labeled(egui::accesskit::Role::Button, true, name)
+        });
+        if hovered > 0.0 || remove.has_focus() {
+            let ink = if remove.contains_pointer() {
+                look.text
+            } else {
+                look.muted
+            };
+            let ink = if remove.has_focus() {
+                look.text
+            } else {
+                ink.gamma_multiply(hovered)
+            };
+            let at = |x: f32, y: f32| cross.center() + vec2(x, y);
+            let stroke = Stroke::new(1.5, ink);
+            ui.painter()
+                .line_segment([at(-4.0, -4.0), at(4.0, 4.0)], stroke);
+            ui.painter()
+                .line_segment([at(-4.0, 4.0), at(4.0, -4.0)], stroke);
+        }
+        look::focus_ring(ui, cross, &remove, 5);
+        let behind = ui.input(|input| input.modifiers.command);
+        if remove.clicked() {
+            Some(Wish::Remove(self.address.clone()))
+        } else if response.middle_clicked() || response.clicked() && behind {
+            Some(Wish::OpenBehind(self.address.clone()))
+        } else {
+            response.clicked().then(|| Wish::Open(self.address.clone()))
+        }
+    }
+}
+
 impl Row {
     fn show(&self, ui: &mut Ui) -> Option<Deed> {
         let look = Look::of(ui);
@@ -753,6 +957,12 @@ pub fn show(
                 let left = (files.beside.right() - width).max(room.left() + 8.0);
                 let top = pos2(left, files.beside.bottom());
                 boxed(ui, top, width, |ui| files.show(ui, room, ready))
+            }
+            What::Places(places) => {
+                let width = (room.width() - 16.0).clamp(200.0, 560.0);
+                let left = (places.beside.right() - width).max(room.left() + 8.0);
+                let top = pos2(left, places.beside.bottom());
+                boxed(ui, top, width, |ui| places.show(ui, room, ready))
             }
         };
         let shape =

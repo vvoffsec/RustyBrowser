@@ -1,0 +1,312 @@
+//! Files that belong to the person, encrypted with a key that the system keeps for their account.
+//!
+//! A copy of the disk or a backup says nothing without that key. Programs that run as the person can
+//! ask the system for it too, so what needs more than that belongs in the vault.
+//!
+//! The encryption is AES-256, which quantum computers don't break. The systems keep the key with
+//! symmetric encryption too.
+
+use std::fs::{self, File, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::Duration;
+
+use aws_lc_rs::aead::{AES_256_GCM, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
+use rustybrowser_vault::data_folder;
+use zeroize::Zeroizing;
+
+#[cfg(target_os = "linux")]
+#[path = "keep/linux.rs"]
+mod system;
+#[cfg(target_os = "macos")]
+#[path = "keep/macos.rs"]
+mod system;
+#[cfg(windows)]
+#[path = "keep/windows.rs"]
+mod system;
+
+pub const KEY_LENGTH: usize = 32;
+type Key = Zeroizing<[u8; KEY_LENGTH]>;
+
+/// Far more than there can be. A damaged file can say anything.
+const LARGEST: u64 = 256 * 1024 * 1024;
+
+/// One file for each of these.
+const NAMES: [&str; 3] = ["history", "bookmarks", "tabs"];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Name {
+    History,
+    Bookmarks,
+    Tabs,
+}
+
+/// What was in the files, each piece as it was added.
+pub type Found = [Vec<Vec<u8>>; NAMES.len()];
+
+enum Order {
+    Add(Name, Vec<u8>),
+    Replace(Name, Vec<u8>),
+    End,
+}
+
+/// Writes the files on a thread of its own, because the disk and the system can take their time.
+pub struct Keeper {
+    orders: Sender<Order>,
+    done: Receiver<()>,
+}
+
+impl Keeper {
+    /// Calls `tell` with what is there. If the system can't keep a key or another window of the
+    /// browser has the files, it says why, and nothing is kept.
+    pub fn start(tell: impl FnOnce(Result<Found, String>) + Send + 'static) -> Self {
+        let (orders, new_orders) = channel();
+        let (is_done, done) = channel();
+        thread::spawn(move || {
+            match open() {
+                Ok((mut files, found, _lock)) => {
+                    tell(Ok(found));
+                    for order in new_orders {
+                        let result = match order {
+                            Order::Add(name, piece) => files[name as usize].add(&piece),
+                            Order::Replace(name, all) => files[name as usize].replace(&all),
+                            Order::End => break,
+                        };
+                        if let Err(error) = result {
+                            eprintln!("Couldn't write the history or the bookmarks: {error}");
+                        }
+                    }
+                }
+                Err(reason) => tell(Err(reason)),
+            }
+            let _ = is_done.send(());
+        });
+        Self { orders, done }
+    }
+
+    pub fn add(&self, name: Name, piece: Vec<u8>) {
+        let _ = self.orders.send(Order::Add(name, piece));
+    }
+
+    /// All that was in the file before is gone.
+    pub fn replace(&self, name: Name, all: Vec<u8>) {
+        let _ = self.orders.send(Order::Replace(name, all));
+    }
+
+    /// Waits until all is written.
+    pub fn finish(&self) {
+        let _ = self.orders.send(Order::End);
+        let _ = self.done.recv_timeout(Duration::from_secs(3));
+    }
+}
+
+fn open() -> Result<([Kept; NAMES.len()], Found, File), String> {
+    let folder = data_folder::local().ok_or("there is no folder for it")?;
+    let folder = folder.join("RustyBrowser").join("Places");
+    let lock = lock(&folder).map_err(|error| error.to_string())?;
+    let key = system::key(&folder)?;
+    let mut found = Found::default();
+    let mut files = NAMES.map(|name| Kept::new(&folder, name, &key));
+    for (file, found) in files.iter_mut().zip(&mut found) {
+        // Without the old contents, the next ones would take their place.
+        *found = file.read().map_err(|error| error.to_string())?;
+    }
+    Ok((files, found, lock))
+}
+
+/// Only one browser at a time can write there. One that starts again after an update waits for the
+/// other to end.
+fn lock(folder: &Path) -> io::Result<File> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(folder)?;
+    let file = private().open(folder.join("lock"))?;
+    for _ in 0..50 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(100)),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+    }
+    Err(io::Error::other("another RustyBrowser is open"))
+}
+
+/// A file that only the person can open.
+fn private() -> fs::OpenOptions {
+    let mut options = File::options();
+    options.write(true).create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+fn new_key() -> Result<Key, String> {
+    let mut key = Key::default();
+    aws_lc_rs::rand::fill(&mut *key).map_err(|_| "there are no random numbers")?;
+    Ok(key)
+}
+
+/// A file with encrypted pieces, one after the other: its length, a number that is used once, and the
+/// piece.
+struct Kept {
+    path: PathBuf,
+    key: RandomizedNonceKey,
+    /// How many pieces there are. Each has its place, and is no good anywhere else.
+    count: u64,
+    /// How long the file is up to there. What comes after that isn't whole, and goes with the next piece.
+    length: u64,
+}
+
+impl Kept {
+    fn new(folder: &Path, name: &str, key: &Key) -> Self {
+        Self {
+            path: folder.join(name),
+            key: RandomizedNonceKey::new(&AES_256_GCM, &**key).expect("the key has this length"),
+            count: 0,
+            length: 0,
+        }
+    }
+
+    fn about(&self, place: u64) -> Aad<Vec<u8>> {
+        let name = self.path.file_name().unwrap_or_default();
+        Aad::from([name.as_encoded_bytes(), b" ", &place.to_le_bytes()].concat())
+    }
+
+    /// Reads all pieces up to the first that isn't whole, such as after a power cut.
+    fn read(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        let mut bytes = Vec::new();
+        match File::open(&self.path) {
+            Ok(file) => file.take(LARGEST).read_to_end(&mut bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error),
+        };
+        let mut pieces = Vec::new();
+        let mut rest = &*bytes;
+        while let Some((piece, after)) = self.open_first(rest) {
+            pieces.push(piece);
+            rest = after;
+            self.count += 1;
+        }
+        self.length = (bytes.len() - rest.len()) as u64;
+        Ok(pieces)
+    }
+
+    fn open_first<'a>(&self, bytes: &'a [u8]) -> Option<(Vec<u8>, &'a [u8])> {
+        let (length, rest) = bytes.split_first_chunk()?;
+        let (piece, after) = rest.split_at_checked(u32::from_le_bytes(*length) as usize)?;
+        let (nonce, piece) = piece.split_first_chunk::<NONCE_LEN>()?;
+        let mut piece = piece.to_vec();
+        let nonce = Nonce::assume_unique_for_key(*nonce);
+        let opened = self
+            .key
+            .open_in_place(nonce, self.about(self.count), &mut piece);
+        let length = opened.ok()?.len();
+        piece.truncate(length);
+        Some((piece, after))
+    }
+
+    fn seal(&self, piece: &[u8], place: u64) -> io::Result<Vec<u8>> {
+        let mut sealed = piece.to_vec();
+        let nonce = self
+            .key
+            .seal_in_place_append_tag(self.about(place), &mut sealed)
+            .map_err(io::Error::other)?;
+        let length = u32::try_from(NONCE_LEN + sealed.len()).map_err(io::Error::other)?;
+        Ok([&length.to_le_bytes(), &nonce.as_ref()[..], &sealed].concat())
+    }
+
+    fn add(&mut self, piece: &[u8]) -> io::Result<()> {
+        let sealed = self.seal(piece, self.count)?;
+        let mut file = private().open(&self.path)?;
+        file.set_len(self.length)?;
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(&sealed)?;
+        self.length += sealed.len() as u64;
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Either the old or the new contents are there, also after a power cut.
+    fn replace(&mut self, all: &[u8]) -> io::Result<()> {
+        let sealed = self.seal(all, 0)?;
+        let new = self.path.with_extension("new");
+        let mut file = private().truncate(true).open(&new)?;
+        file.write_all(&sealed)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&new, &self.path)?;
+        self.count = 1;
+        self.length = sealed.len() as u64;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kept(folder: &Path, name: &str, key: u8) -> Kept {
+        Kept::new(folder, name, &Zeroizing::new([key; KEY_LENGTH]))
+    }
+
+    #[test]
+    fn files_can_only_be_read_with_the_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let mut file = kept(folder, "history", 1);
+        assert!(file.read().unwrap().is_empty());
+        for piece in ["https://one.test", "https://two.test"] {
+            file.add(piece.as_bytes()).unwrap();
+        }
+        let bytes = fs::read(&file.path).unwrap();
+        assert!(!bytes.windows(3).any(|part| part == b"one"));
+        let pieces = |name, key| kept(folder, name, key).read().unwrap();
+        assert_eq!(
+            pieces("history", 1),
+            [b"https://one.test", b"https://two.test"]
+        );
+        assert!(pieces("history", 2).is_empty());
+        // Nor as another file, or in another order.
+        fs::write(folder.join("bookmarks"), &bytes).unwrap();
+        assert!(pieces("bookmarks", 1).is_empty());
+        let (one, two) = bytes.split_at(bytes.len() / 2);
+        fs::write(&file.path, [two, one].concat()).unwrap();
+        assert!(pieces("history", 1).is_empty());
+    }
+
+    #[test]
+    fn a_damaged_end_loses_only_the_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path();
+        let mut file = kept(folder, "history", 1);
+        file.add(b"one").unwrap();
+        file.add(b"two").unwrap();
+        let bytes = fs::read(&file.path).unwrap();
+        for length in [bytes.len() - 1, bytes.len() / 2 + 2] {
+            fs::write(&file.path, &bytes[..length]).unwrap();
+            let mut file = kept(folder, "history", 1);
+            assert_eq!(file.read().unwrap(), [b"one"]);
+            file.add(b"three").unwrap();
+            let pieces = kept(folder, "history", 1).read().unwrap();
+            assert_eq!(pieces, [&b"one"[..], b"three"]);
+            file.replace(b"all").unwrap();
+            file.add(b"four").unwrap();
+            let pieces = kept(folder, "history", 1).read().unwrap();
+            assert_eq!(pieces, [&b"all"[..], b"four"]);
+        }
+    }
+
+    /// Only where the system can keep a key: GitHub's machines and the person's own.
+    #[test]
+    #[ignore = "asks the system for a key"]
+    fn the_system_keeps_the_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let key = system::key(folder.path()).unwrap();
+        assert_ne!(*key, [0; KEY_LENGTH]);
+        assert_eq!(system::key(folder.path()).unwrap(), key);
+    }
+}

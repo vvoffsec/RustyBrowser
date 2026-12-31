@@ -22,11 +22,17 @@ use crate::shown_text::{self, Address};
 pub const HEIGHT: f32 = 84.0;
 /// How high the strip is that comes below it while the person looks for words in a page.
 const STRIP: f32 = 44.0;
+/// The room above and below the suggested pages.
+const EDGE: f32 = 6.0;
 const TABS: f32 = 38.0;
 const WIDEST_TAB: f32 = 220.0;
 const NARROWEST_TAB: f32 = 88.0;
 const BUTTON: f32 = 32.0;
-const HIGHEST_DRAWER: f32 = 200.0;
+const HIGHEST_DRAWER: f32 = 240.0;
+/// How high a suggested page is in the list below the address.
+const LINE: f32 = 36.0;
+/// How many pages are suggested.
+pub const SUGGESTIONS: usize = 6;
 /// How wide the address has to be before another button may have a text.
 const ROOM_FOR_TEXT: f32 = 480.0;
 /// In letters. Laying out much more would take long, and a page can have an address of any length.
@@ -61,6 +67,15 @@ pub enum Order {
     FindLogins,
     SaveLogin,
     ShowFiles,
+    /// The person has typed this, and may want to open a page from before.
+    Suggest(String),
+    /// Marks the page in front, or takes the mark away.
+    Mark,
+    /// Opens the tab again that was closed last, or the tabs from before the start.
+    Reopen,
+    ShowMenu,
+    ShowHistory,
+    ShowBookmarks,
 }
 
 /// What there is to show.
@@ -92,6 +107,18 @@ pub struct Shown {
     /// The number of the place that the page shows, and how many have the words that the person
     /// looks for.
     pub found: Option<[u32; 2]>,
+    /// Whether the person has marked this page. Nothing if it can't be marked.
+    pub is_marked: Option<bool>,
+    /// What the person may want to open when they've typed this.
+    pub suggested: (String, Vec<Suggestion>),
+}
+
+/// A page from before.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Suggestion {
+    pub address: Url,
+    pub title: String,
+    pub is_marked: bool,
 }
 
 pub struct Tab {
@@ -158,6 +185,14 @@ pub struct View {
     reach: f32,
     /// Where the button for logins was the last time.
     pub login_button: Rect,
+    /// The pages in the list below the address, and which one the arrow keys are at.
+    suggested: Vec<Suggestion>,
+    at: Option<usize>,
+    /// The person has changed the address, so that the list helps.
+    has_typed: bool,
+    list: Tween,
+    /// Where the address is.
+    field: Rect,
     search: Option<Search>,
     /// What the person looked for the last time.
     words: String,
@@ -191,6 +226,11 @@ impl View {
             drawer_height: 0.0,
             reach: HEIGHT,
             login_button: Rect::ZERO,
+            suggested: Vec::new(),
+            at: None,
+            has_typed: false,
+            list: Tween::resting(0.0),
+            field: Rect::NOTHING,
             search: None,
             words: String::new(),
         }
@@ -261,6 +301,8 @@ impl View {
         self.context
             .memory_mut(|memory| memory.request_focus(field()));
         self.typed = Some(text.into());
+        self.has_typed = false;
+        self.at = None;
         self.typed_in_click = self.context.input(|input| input.pointer.any_down());
         self.caret = None;
     }
@@ -299,6 +341,7 @@ impl View {
             self.show_search(ui, all, shown, &mut orders);
             let all = all.with_max_y(self.height());
             self.show_drawer(ui, all, shown, &mut orders);
+            self.show_list(ui, all);
         });
         self.front = shown.front;
         self.width = width;
@@ -393,6 +436,15 @@ impl View {
         }
         let left = place.x - BUTTON / 2.0 + 6.0;
         place.x = all.right() - 8.0 - BUTTON / 2.0;
+        let menu = sign_button(ui, place, "Menu", true, |painter, at, ink| {
+            for y in [-5.0, 0.0, 5.0] {
+                painter.circle_filled(at + vec2(0.0, y), 1.6, ink);
+            }
+        });
+        if menu.clicked() {
+            orders.push(Order::ShowMenu);
+        }
+        place.x -= BUTTON + 2.0;
         let vault = sign_button(ui, place, "Vault", shown.has_vault, |painter, at, ink| {
             look::icon(painter, Icon::Key, at, 16.0, ink);
         });
@@ -421,7 +473,7 @@ impl View {
             orders.push(Order::ShowFiles);
         }
         if self.typed.is_none() {
-            self.show_address(ui, field, shown);
+            self.show_address(ui, field, shown, orders);
         }
         // Also right after the click, so that no letter goes to the page.
         if self.typed.is_some() {
@@ -478,7 +530,7 @@ impl View {
     }
 
     /// Shows whose page is in front. The site always fits, whatever else its owner puts around it.
-    fn show_address(&mut self, ui: &mut Ui, rect: Rect, shown: &Shown) {
+    fn show_address(&mut self, ui: &mut Ui, rect: Rect, shown: &Shown, orders: &mut Vec<Order>) {
         let look = Look::of(ui);
         let address = shown.address.as_ref();
         let id = ui.make_persistent_id("address");
@@ -490,7 +542,9 @@ impl View {
         // After the address, so that the Tab key leads from it to the button in the drawer.
         let shield = self.show_shield(ui, rect, shown);
         // Not a click, because its end would take the selection from the field that comes here.
-        let mut signs = [lock, shield].into_iter().flatten();
+        let right = shield.map_or(rect.right() - 5.0, |shield| shield.left());
+        let star = self.show_star(ui, rect, right, shown, orders);
+        let mut signs = [lock, shield, star].into_iter().flatten();
         let is_on_sign = signs.any(|sign| ui.rect_contains_pointer(sign));
         let is_pressed = response.contains_pointer()
             && !is_on_sign
@@ -500,8 +554,8 @@ impl View {
             return;
         }
         let mut inside = rect.shrink2(vec2(12.0, 0.0));
-        if let Some(shield) = shield {
-            inside.max.x = shield.left() - 5.0;
+        if let Some(sign) = star.or(shield) {
+            inside.max.x = sign.left() - 5.0;
         }
         let painter = ui.painter_at(inside);
         let Some(address) = address.map(Address::of) else {
@@ -565,12 +619,45 @@ impl View {
     }
 
     fn show_field(&mut self, ui: &mut Ui, rect: Rect, shown: &Shown, orders: &mut Vec<Order>) {
+        let Some(typed) = &self.typed else { return };
+        self.field = rect;
+        let (suggested_for, suggested) = &shown.suggested;
+        if !self.has_typed {
+            self.suggested.clear();
+        } else if suggested_for == typed {
+            self.suggested.clone_from(suggested);
+        }
+        // A press, because the field and with it the list are gone at its end.
+        let pressed = ui.input(|input| {
+            let is_pressed = input.pointer.button_pressed(PointerButton::Primary);
+            input.pointer.interact_pos().filter(|_| is_pressed)
+        });
+        if let Some(line) = pressed.and_then(|at| self.line_at(at)) {
+            orders.push(Order::Open(self.suggested[line].address.to_string()));
+            self.leave();
+            return;
+        }
         let Some(typed) = &mut self.typed else { return };
+        let before = typed.clone();
         let response = show_text(ui, rect, field(), typed, &mut self.caret, ["Address", HINT]);
         let (is_entered, is_ended) = (is_pressed(ui, Key::Enter), is_pressed(ui, Key::Escape));
+        if *typed != before {
+            self.has_typed = true;
+            self.at = None;
+            orders.push(Order::Suggest(typed.clone()));
+        }
+        let count = self.suggested.len();
+        // Above the first and below the last one is what the person has typed.
+        if is_pressed(ui, Key::ArrowDown) {
+            self.at = self.at.map_or(0, |at| at + 1).into();
+        } else if is_pressed(ui, Key::ArrowUp) {
+            self.at = self.at.map_or(count.checked_sub(1), |at| at.checked_sub(1));
+        }
+        self.at = self.at.filter(|at| *at < count);
         // An input method uses the Enter key too, and then the field keeps the keyboard.
         if response.lost_focus() && is_entered && !typed.trim().is_empty() {
-            orders.push(Order::Open(std::mem::take(typed)));
+            let chosen = self.at.map(|at| self.suggested[at].address.to_string());
+            orders.push(Order::Open(chosen.unwrap_or(std::mem::take(typed))));
         }
         if self.typed_in_click && ui.input(|input| input.pointer.any_click()) {
             self.typed_in_click = false;
@@ -677,6 +764,80 @@ impl View {
         } else if let Some(step) = search.step.take() {
             orders.push(Order::Find(self.words.clone(), step));
         }
+    }
+
+    fn line(&self, number: usize) -> Rect {
+        let top = self.height() + EDGE + number as f32 * LINE;
+        Rect::from_x_y_ranges(self.field.x_range(), top..=top + LINE)
+    }
+
+    /// The suggestion in this place, if all of it can be seen.
+    fn line_at(&self, at: Pos2) -> Option<usize> {
+        (0..self.suggested.len()).find(|line| {
+            let rect = self.line(*line);
+            rect.contains(at) && rect.bottom() <= self.reach
+        })
+    }
+
+    /// The pages that the person may want, over the page in front.
+    fn show_list(&mut self, ui: &Ui, all: Rect) {
+        let is_open = self.typed.is_some() && self.has_typed && !self.suggested.is_empty();
+        let height = if is_open {
+            self.suggested.len() as f32 * LINE + 2.0 * EDGE
+        } else {
+            0.0
+        };
+        let height = self.list.follow(ui, height, motion::CHANGE);
+        if height == 0.0 {
+            return;
+        }
+        // Always the same, so that the picture doesn't change its size while the list moves.
+        self.drawer_height = SUGGESTIONS as f32 * LINE + 2.0 * EDGE;
+        self.reach = all.bottom() + height;
+        let look = Look::of(ui);
+        let ground = Rect::from_min_size(all.left_bottom(), vec2(all.width(), self.drawer_height));
+        ui.painter().rect_filled(ground, 0, look.page);
+        let pointer = ui.input(|input| {
+            let moves = input.pointer.delta() != Vec2::ZERO;
+            input.pointer.latest_pos().filter(|_| moves)
+        });
+        if let Some(line) = pointer.and_then(|at| self.line_at(at)).filter(|_| is_open) {
+            self.at = Some(line);
+        }
+        for (number, suggestion) in self.suggested.iter().enumerate() {
+            show_suggestion(ui, self.line(number), suggestion, self.at == Some(number));
+        }
+        let edge = Stroke::new(1.0, look.line);
+        ui.painter().hline(all.x_range(), self.reach - 0.5, edge);
+    }
+
+    /// Returns where the star is, if the page can be marked. It's at this place from the right.
+    fn show_star(
+        &self,
+        ui: &Ui,
+        field: Rect,
+        right: f32,
+        shown: &Shown,
+        orders: &mut Vec<Order>,
+    ) -> Option<Rect> {
+        let is_marked = shown.is_marked.filter(|_| has_room(field))?;
+        let name = if is_marked {
+            "Remove bookmark"
+        } else {
+            "Add bookmark"
+        };
+        let center = pos2(right - 13.0, field.center().y);
+        let accent = Look::of(ui).accent;
+        let sign = |painter: &Painter, at, ink| {
+            star(painter, at, if is_marked { accent } else { ink }, is_marked);
+        };
+        let id = Id::unique("star");
+        let response = small_sign_button(ui, id, center, 26.0, name, true, sign);
+        if response.clicked() {
+            orders.push(Order::Mark);
+            response.surrender_focus();
+        }
+        Some(response.rect)
     }
 
     /// Returns where the lock is, if the page was encrypted.
@@ -888,6 +1049,54 @@ fn lock() -> Id {
 
 fn shield() -> Id {
     Id::unique("shield")
+}
+
+fn show_suggestion(ui: &Ui, rect: Rect, suggestion: &Suggestion, is_at: bool) {
+    let look = Look::of(ui);
+    let address = shown_text::link(&suggestion.address);
+    let title = look::readable(ui, &suggestion.title).into_owned();
+    ui.interact(
+        rect,
+        Id::unique(("suggestion", rect.top() as i32)),
+        Sense::hover(),
+    )
+    .widget_info(|| {
+        let name = format!("{title}, {address}");
+        WidgetInfo::selected(Role::ListBoxOption, true, is_at, name)
+    });
+    if is_at {
+        let plate = rect.shrink2(vec2(0.0, 1.0));
+        ui.painter().rect_filled(plate, 7, look.quiet_hovered);
+    }
+    let sign = rect.left_center() + vec2(18.0, 0.0);
+    if suggestion.is_marked {
+        star(ui.painter(), sign, look.accent, true);
+    } else {
+        clock(ui.painter(), sign, look.muted);
+    }
+    let inside = rect
+        .with_min_x(rect.left() + 36.0)
+        .with_max_x(rect.right() - 12.0);
+    // The title is the page's own words, so there is always room for the address.
+    let mut parts = vec![(address, look.muted, inside.width())];
+    if !title.is_empty() {
+        parts.insert(0, (title, look.text, inside.width() * 0.55));
+    }
+    let mut left = inside.left();
+    for (text, color, room) in parts {
+        let galley = ui.painter().layout_no_wrap(text, FONT, color);
+        let end = (left + galley.size().x.min(room)).min(inside.right());
+        let part = Rect::from_x_y_ranges(left..=end, rect.y_range());
+        let painter = ui.painter_at(part);
+        let at = pos2(left, rect.center().y - galley.size().y / 2.0);
+        let is_cut = left + galley.size().x > end + 0.5;
+        painter.galley(at, galley, color);
+        if is_cut {
+            let ground = if is_at { look.quiet_hovered } else { look.page };
+            fade_out(&painter, part, ground);
+        }
+        left = end + 12.0;
+    }
 }
 
 /// The text field with the words that the person looks for.
@@ -1173,6 +1382,39 @@ fn forward(painter: &Painter, center: Pos2, ink: Color32) {
         center,
         ink,
         &[&[(-2.4, -5.2), (2.8, 0.0), (-2.4, 5.2)]],
+    );
+}
+
+fn star(painter: &Painter, center: Pos2, ink: Color32, is_full: bool) {
+    let points: Vec<_> = (0..=10_u8)
+        .map(|step| {
+            let angle = (36.0 * f32::from(step) - 90.0).to_radians();
+            let away = if step % 2 == 0 { 7.2 } else { 3.2 };
+            center + away * vec2(angle.cos(), angle.sin()) + vec2(0.0, 0.5)
+        })
+        .collect();
+    if is_full {
+        // It isn't convex, so it's made of a triangle from the middle to each side.
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(center + vec2(0.0, 0.5), ink);
+        for point in &points {
+            mesh.colored_vertex(*point, ink);
+        }
+        for corner in 1..=10 {
+            mesh.add_triangle(0, corner, corner + 1);
+        }
+        painter.add(mesh);
+    }
+    painter.line(points, Stroke::new(1.4, ink));
+}
+
+fn clock(painter: &Painter, center: Pos2, ink: Color32) {
+    painter.circle_stroke(center, 6.5, Stroke::new(1.5, ink));
+    draw_lines(
+        painter,
+        center,
+        ink,
+        &[&[(0.0, -3.8), (0.0, 0.4), (2.8, 1.8)]],
     );
 }
 

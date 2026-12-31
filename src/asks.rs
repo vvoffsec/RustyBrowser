@@ -14,7 +14,7 @@ use url::Url;
 use crate::bar::Order;
 use crate::downloads::{self, Download, Keep};
 use crate::logins;
-use crate::over::{Answer, Color, Field, Files, Line, List, Question, Row, What};
+use crate::over::{Answer, Color, Field, Files, Line, List, Places, Question, Row, What};
 use crate::printing;
 use crate::shown_text::{self, Address};
 
@@ -47,6 +47,8 @@ enum From {
     Logins(LoginField, Vec<ItemId>),
     File(Keep),
     Files,
+    Places,
+    Browser,
     Print,
     Close {
         updates: bool,
@@ -313,6 +315,55 @@ impl Ask {
         }
     }
 
+    /// The history or the bookmarks.
+    pub fn places(number: u64, page: Option<WebView>, places: Places) -> Self {
+        Self {
+            number,
+            page,
+            id: None,
+            asker: None,
+            what: What::Places(places),
+            from: From::Places,
+        }
+    }
+
+    /// The browser's own menu, below its button.
+    pub fn browser(
+        number: u64,
+        page: Option<WebView>,
+        can_reopen: bool,
+        has_vault: bool,
+        beside: Rect,
+    ) -> Self {
+        let lines = BROWSER.iter().enumerate().map(|(key, (text, order))| {
+            let Some(order) = order else { return Line::Gap };
+            Line::Choice {
+                key,
+                text: (*text).into(),
+                is_enabled: match order {
+                    Order::Reopen => can_reopen,
+                    Order::ShowVault => has_vault,
+                    Order::Search | Order::Print | Order::Save => page.is_some(),
+                    _ => true,
+                },
+                is_inset: false,
+            }
+        });
+        let what = What::List(List::new(lines.collect(), Vec::new(), false, beside));
+        Self {
+            number,
+            page,
+            id: None,
+            asker: None,
+            what,
+            from: From::Browser,
+        }
+    }
+
+    pub fn is_browser_menu(&self) -> bool {
+        matches!(self.from, From::Browser)
+    }
+
     /// The person closes the browser while files arrive, or starts it again for an update.
     pub fn close(number: u64, updates: bool) -> Self {
         let (title, yes) = if updates {
@@ -400,6 +451,12 @@ impl Ask {
                 }
             }
             (From::Menu(menu), ..) => menu.dismiss(),
+            (From::Browser, _, Answer::Picked(keys)) => {
+                let line = keys.first().and_then(|key| BROWSER.get(*key));
+                if let Some((_, Some(order))) = line {
+                    return Then::Do(order.clone());
+                }
+            }
             (From::Color(mut picker), What::Color(color), Answer::Yes) => {
                 let [red, green, blue, _] = color.chosen().to_array();
                 picker.select(Some(RgbColor { red, green, blue }));
@@ -467,6 +524,21 @@ impl Field {
         }
     }
 }
+
+/// The browser's own menu. The key of a line is its place here.
+const BROWSER: [(&str, Option<Order>); 11] = [
+    ("New tab", Some(Order::NewTab)),
+    ("Reopen closed tab", Some(Order::Reopen)),
+    ("", None),
+    ("History", Some(Order::ShowHistory)),
+    ("Bookmarks", Some(Order::ShowBookmarks)),
+    ("Downloads", Some(Order::ShowFiles)),
+    ("Passwords", Some(Order::ShowVault)),
+    ("", None),
+    ("Find in page", Some(Order::Search)),
+    ("Print", Some(Order::Print)),
+    ("Save page", Some(Order::Save)),
+];
 
 /// All that can be in the menu, in the browser's own words. The key of a line is its place here.
 const MENU: [(Action, &str); 15] = [

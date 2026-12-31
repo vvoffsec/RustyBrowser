@@ -10,6 +10,7 @@ mod blocking;
 mod downloads;
 mod drag;
 mod input;
+mod keep;
 #[allow(dead_code, unused_imports)]
 #[path = "../vault/src/window/known_folders.rs"]
 mod known_folders;
@@ -17,8 +18,10 @@ mod known_folders;
 mod less_motion;
 mod lifetime;
 mod logins;
+mod memory;
 mod over;
 mod pace;
+mod places;
 mod policy;
 mod printing;
 mod sandbox;
