@@ -14092,6 +14092,12 @@ fn fonts_load_when_a_letter_needs_them() {
                     late.textContent = "A";
                     late.style.fontFamily = "half, serif";
                     await width(late);
+                    // The first address can't be read.
+                    document.styleSheets[0].insertRule(
+                        `@font-face { font-family: broken; src: url("https://"), url(${FONT}) }`);
+                    late.style.fontFamily = "broken, serif";
+                    await document.fonts.ready;
+                    await say("broken-" + late.getBoundingClientRect().width);
                     const context = document.createElement("canvas").getContext("2d");
                     context.font = "100px canvas";
                     context.fillText("A", 0, 0);
@@ -14113,6 +14119,7 @@ fn fonts_load_when_a_letter_needs_them() {
         "early-half from ",
         "early-half-bold from ",
         "60",
+        "broken-60",
         "early-canvas from ",
         "60",
     ];

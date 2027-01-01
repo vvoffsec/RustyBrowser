@@ -707,7 +707,7 @@ impl FontContext {
 
     /// Handle a web font load finishing, adding the new font to the [`FontStore`]. If the web font
     /// load was canceled (for instance, if the stylesheet was removed), then do nothing and return
-    /// false.
+    /// false. Also return false if the font can't be read, and those who wait for it still do.
     ///
     /// All download states waiting for this entry to load will have their promise fulfilled.
     pub(crate) fn handle_web_font_request_succeeded(
@@ -715,6 +715,13 @@ impl FontContext {
         font_data: FontData,
         url: ServoUrl,
     ) -> bool {
+        let identifier = FontIdentifier::Web(url.clone());
+        let Some(skrifa_font) = self.skrifa_font_cache().get(&identifier, || {
+            SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
+        }) else {
+            return false;
+        };
+
         let Some(download_states) = self.currently_downloading_fonts.lock().remove(&url) else {
             // No one is waiting for this web font to load ):
             return false;
@@ -723,13 +730,6 @@ impl FontContext {
             !download_states.is_empty(),
             "Should have removed this entry"
         );
-
-        let identifier = FontIdentifier::Web(url);
-        let Some(skrifa_font) = self.skrifa_font_cache().get(&identifier, || {
-            SkrifaFont::new(Blob::Shared(Arc::new(font_data.clone())), 0)
-        }) else {
-            return false;
-        };
 
         // If the server sent another file before, that one is in the cache above.
         self.font_data
@@ -1526,9 +1526,8 @@ impl RemoteWebFontDownloader {
         state: WebFontDownloadState,
     ) {
         // https://drafts.csswg.org/css-fonts/#font-fetching-requirements
-        let url = match url_source.url.url() {
-            Some(url) => url.clone(),
-            None => return,
+        let Some(url) = url_source.url.url().cloned() else {
+            return font_context.process_next_web_font_source(state);
         };
 
         let webview_id = state.webview_id;
@@ -1605,8 +1604,12 @@ impl RemoteWebFontDownloader {
         };
 
         let url: ServoUrl = self.url.clone().into();
-        self.font_context
-            .handle_web_font_request_succeeded(font_data, url);
+        if !self
+            .font_context
+            .handle_web_font_request_succeeded(font_data, url.clone())
+        {
+            self.font_context.handle_web_font_request_failed(url);
+        }
     }
 
     fn handle_web_font_fetch_message(
