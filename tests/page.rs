@@ -13133,6 +13133,73 @@ fn the_note_about_the_whole_screen_is_above_all_others() {
     });
 }
 
+/// It isn't there once the window is small, and comes again if the window stays large.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_note_about_the_whole_screen_follows_the_window() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>html { background: #00f }</style><script>SAY
+        let count = 0;
+        onclick = () => document.fullscreenElement ? document.exitFullscreen()
+            : document.documentElement.requestFullscreen();
+        document.onfullscreenchange = () => { document.title = `changed ${++count}`; };
+        onload = () => { document.title = "ready"; say("end"); };</script>"#,
+    )];
+    say_and_look("screen-note-end", pages, |browser| {
+        let titles = Titles::new(browser);
+        titles.wait_for(|title| title.contains("ready"));
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        // Below the bar, if that is there.
+        let is_there = |top: usize| {
+            let size = display.get_geometry(window).unwrap().reply().unwrap();
+            let format = ImageFormat::Z_PIXMAP;
+            let (width, height) = (size.width, size.height);
+            let picture = display.get_image(format, window, 0, 0, width, height, !0);
+            let picture = picture.unwrap().reply().unwrap().data;
+            let rows = picture.chunks_exact(4 * usize::from(width));
+            rows.skip(top).any(|row| {
+                let dots = row.as_chunks::<4>().0.iter();
+                dots.filter(|dot| dot[..3] != [255, 0, 0]).count() > 200
+            })
+        };
+        let wait_until = |top: usize, is_wanted: bool| {
+            let end = Instant::now() + Duration::from_secs(3);
+            while is_there(top) != is_wanted {
+                assert!(
+                    Instant::now() < end,
+                    "the note should be there: {is_wanted}"
+                );
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let change = |count: usize| {
+            click(browser, 300, 300);
+            titles.wait_for(|title| title.contains(&format!("changed {count}")));
+            rest(browser);
+        };
+        type_keys(browser, &[]);
+        change(1);
+        wait_until(0, true);
+        change(2);
+        wait_until(84, false);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!is_there(84));
+
+        // F11, and its note goes.
+        type_keys(browser, &[95]);
+        wait_until(0, true);
+        std::thread::sleep(Duration::from_secs(5));
+        wait_until(0, false);
+        change(3);
+        change(4);
+        wait_until(0, true);
+    });
+}
+
 /// The title says who asks.
 #[test]
 #[ignore = "opens a browser window"]

@@ -21,7 +21,7 @@ const LENGTH_OF_CHECKSUM: usize = 32;
 
 #[derive(Clone, Default, Debug, PartialEq)]
 pub struct List {
-    /// Only Google knows what it means. It's empty if there is no list yet.
+    /// Only Google knows what it means. If it's empty, Google sends a whole new list.
     pub version: Vec<u8>,
     /// Sorted.
     entries: Vec<u32>,
@@ -103,6 +103,18 @@ impl List {
 
     /// If this fails, only a whole new list helps.
     pub fn change(&mut self, update: Update) -> Result<(), &'static str> {
+        match self.changed(update) {
+            Ok(list) => *self = list,
+            Err(error) => {
+                // What is there still counts, but the next one has to be whole.
+                self.version.clear();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn changed(&self, update: Update) -> Result<Self, &'static str> {
         let read = |numbers: Option<Numbers>| match numbers {
             Some(numbers) => numbers.read().ok_or("an update has wrong numbers"),
             None => Ok(Vec::new()),
@@ -110,7 +122,7 @@ impl List {
         let removed = read(update.compressed_removals)?;
         let added = read(update.additions_four_bytes)?;
         let mut entries = if update.partial_update {
-            std::mem::take(&mut self.entries)
+            self.entries.clone()
         } else {
             Vec::new()
         };
@@ -133,11 +145,10 @@ impl List {
         if has_checksum && checksum(&entries)[..] != update.sha256_checksum {
             return Err("a list doesn't have its checksum");
         }
-        *self = Self {
+        Ok(Self {
             version: update.version,
             entries,
-        };
-        Ok(())
+        })
     }
 
     pub fn read(path: &Path) -> Option<Self> {
@@ -244,7 +255,9 @@ mod tests {
         list.change(update(json!({ "version": "Aw==", "partialUpdate": true })))
             .unwrap();
         assert_eq!(list.entries, expected);
+        // The old one still warns until a whole new one comes.
         assert!(list.change(change(sum(&THREE))).is_err());
+        assert_eq!((list.version.len(), &list.entries[..]), (0, &expected[..]));
     }
 
     #[test]

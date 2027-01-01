@@ -213,6 +213,10 @@ impl Memory {
     pub fn choose(&mut self, settings: Settings) -> Settings {
         self.has_news = true;
         let before = std::mem::replace(&mut self.settings, settings);
+        if self.settings.keeps_history && !before.keeps_history {
+            // What the person did until now isn't kept.
+            self.forget_sites();
+        }
         if matches!(self.disk, Disk::Waits) {
             self.changes.push([before.clone(), self.settings.clone()]);
         }
@@ -234,8 +238,10 @@ impl Memory {
     /// The person has said it, so the settings can be written again.
     pub fn go_on_with(&mut self, keeps_history: bool) {
         self.has_lost_settings = false;
-        self.settings.keeps_history = keeps_history;
-        self.has_news = true;
+        self.choose(Settings {
+            keeps_history,
+            ..self.settings.clone()
+        });
     }
 
     /// Why nothing is kept, if that's so.
@@ -682,9 +688,13 @@ mod tests {
             settings.zooms.insert("a.test".into(), 150);
         });
         assert_eq!(memory.settings.zooms.len(), 1);
+        memory.write();
+        let settings = memory.kept_settings.clone().unwrap();
+        assert!(!settings.keeps_history && settings.zooms.is_empty());
+        change(&mut memory, |settings| settings.keeps_history = true);
         memory.finish(false);
         let settings = memory.kept_settings.take().unwrap();
-        assert!(!settings.keeps_history && settings.zooms.is_empty());
+        assert!(settings.keeps_history && settings.zooms.is_empty());
     }
 
     #[test]
@@ -750,8 +760,12 @@ mod tests {
         for keeps_history in [true, false] {
             let _ = fs::write(&file, "?");
             let mut memory = again();
+            change(&mut memory, |settings| {
+                settings.zooms.insert("early.test".into(), 150);
+            });
             memory.go_on_with(keeps_history);
             memory.finish(false);
+            assert!(memory.kept_settings.take().unwrap().zooms.is_empty());
             let memory = again();
             assert!(!memory.has_lost_settings());
             assert_eq!(memory.settings.keeps_history, keeps_history);

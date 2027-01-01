@@ -45,14 +45,19 @@ impl Tabs {
         processes.flatten().chain(&self.ended).copied().collect()
     }
 
-    fn set_processes(&mut self, processes: impl Iterator<Item = (WebViewId, u64)>) {
+    fn set_processes(
+        &mut self,
+        processes: impl Iterator<Item = (WebViewId, u64)>,
+        runs: impl Fn(&u64) -> bool,
+    ) {
         let silenced = self.silenced();
         self.processes.clear();
         for (tab, process) in processes {
             self.processes.entry(tab).or_default().insert(process);
         }
         let is_used = |process: &u64| self.processes.values().any(|all| all.contains(process));
-        self.ended = silenced.into_iter().filter(|it| !is_used(it)).collect();
+        let ended = silenced.into_iter().filter(|it| !is_used(it) && runs(it));
+        self.ended = ended.collect();
     }
 }
 
@@ -80,10 +85,13 @@ pub fn is_heard(tab: WebViewId) -> bool {
     processes.any(|process| sounds::is_heard(*process))
 }
 
-/// Pages have come or gone.
-pub(crate) fn set_processes(processes: impl Iterator<Item = (WebViewId, u64)>) {
+/// Pages have come or gone. `runs` says whether a process is still there.
+pub(crate) fn set_processes(
+    processes: impl Iterator<Item = (WebViewId, u64)>,
+    runs: impl Fn(&u64) -> bool,
+) {
     let mut tabs = tabs();
-    tabs.set_processes(processes);
+    tabs.set_processes(processes, runs);
     silence(tabs.silenced());
 }
 
@@ -104,10 +112,12 @@ mod tests {
         assert_eq!(tabs.silenced(), [1].into());
         tabs.processes.insert(quiet, [1, 3].into());
         assert_eq!(tabs.silenced(), [1, 3].into());
-        tabs.set_processes([(loud, 2), (loud, 3)].into_iter());
+        tabs.set_processes([(loud, 2), (loud, 3)].into_iter(), |_| true);
         assert_eq!(tabs.silenced(), [1].into());
         tabs.muted.clear();
-        tabs.set_processes([(quiet, 4)].into_iter());
+        tabs.set_processes([(quiet, 4)].into_iter(), |_| true);
         assert_eq!(tabs.silenced(), [1].into());
+        tabs.set_processes([(quiet, 4)].into_iter(), |process| *process != 1);
+        assert_eq!(tabs.silenced(), [].into());
     }
 }

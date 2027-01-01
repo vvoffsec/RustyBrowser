@@ -932,10 +932,11 @@ where
                 .collect();
             self.process_manager.keep_only(&used);
             let processes = self.process_manager.sound_processes();
-            sounds::set_processes(self.pipelines.values().filter_map(|pipeline| {
+            let of_tabs = self.pipelines.values().filter_map(|pipeline| {
                 let process = processes.get(&pipeline.event_loop.id())?;
                 Some((pipeline.webview_id, *process))
-            }));
+            });
+            sounds::set_processes(of_tabs, |process| processes.values().any(|it| it == process));
         }
         let (killed, next_end) = self.process_manager.kill_unused();
         // The end is only noticed later, and until then a new page could get into the old process.

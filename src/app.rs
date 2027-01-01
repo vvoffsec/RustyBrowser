@@ -1056,8 +1056,12 @@ impl Browser {
             self.leave_full_screen();
         }
         if self.gets_small.get() && self.has_keyboard() {
-            self.gets_small.set(false);
-            self.window.set_fullscreen(None);
+            // On Wayland, it takes until the desktop has answered.
+            if self.window.fullscreen().is_some() {
+                self.window.set_fullscreen(None);
+            } else {
+                self.gets_small.set(false);
+            }
         }
         let ends = [
             self.follow_files(),
@@ -1790,6 +1794,8 @@ impl Browser {
             self.notice.replace(Some((text, Instant::now() + LONG)));
         } else {
             self.notice.replace(None);
+            // If the window stays as large, the person hears again who fills it.
+            self.named.replace(None);
         }
         // The page gets the room of the bar, or gives it back.
         self.resize();
@@ -1826,29 +1832,36 @@ impl Browser {
         self.draw_soon();
     }
 
-    /// Whether the bar lies over the page, and only while the person needs it. On macOS, it stays as in
-    /// other programs there.
-    fn is_bar_over_page(&self) -> bool {
+    /// Whether the person gave the window the whole screen. On macOS, the bar stays then, as in other
+    /// programs there.
+    fn is_window_full(&self) -> bool {
         !cfg!(target_os = "macos")
             && !self.is_page_full.get()
+            && !self.gets_small.get()
             && self.window.fullscreen().is_some()
-            && self.page().is_some()
+    }
+
+    /// Whether the bar lies over the page, and only while the person needs it.
+    fn is_bar_over_page(&self) -> bool {
+        self.is_window_full() && self.page().is_some()
     }
 
     /// While the bar is away, a page could draw one with another address. So the person hears where they
     /// are, each time that it changes.
     fn name_site(&self) {
-        let is_full = !cfg!(target_os = "macos")
-            && !self.is_page_full.get()
-            && self.window.fullscreen().is_some();
-        let site = is_full.then(|| {
+        let site = self.is_window_full().then(|| {
             let address = address(self.tabs.borrow().front());
             address.map(|url| Address::of(&url).site)
         });
         if self.named.replace(site.clone()) == site {
             return;
         }
-        let Some(site) = site else { return };
+        let Some(site) = site else {
+            if !self.is_page_full.get() {
+                (self.notice.borrow_mut()).take_if(|(text, _)| text.contains(FILLS));
+            }
+            return;
+        };
         let text = match site {
             Some(site) => format!("{site} {FILLS}. Press F11 to go back. Tabs are at the top."),
             None => "Press F11 to leave the full screen.".into(),
@@ -2065,9 +2078,7 @@ impl Browser {
 
     /// Where the bar's lists hang.
     fn corner(&self) -> egui::Rect {
-        let room = self.room();
-        let corner = egui::pos2(room.right() - 8.0, room.top() + 4.0);
-        egui::Rect::from_min_max(corner, corner)
+        self.below_bar(self.room().right() as i32 - 8)
     }
 
     fn show_menu(&self, page: Option<WebView>) {
@@ -2235,7 +2246,13 @@ impl Browser {
 
     /// Where a menu hangs that begins so far from the left.
     fn below_bar(&self, left: i32) -> egui::Rect {
-        let corner = egui::pos2(left.max(8) as f32, self.room().top() + 4.0);
+        // A list brings the bar out.
+        let top = if self.is_bar_over_page() {
+            self.bar.borrow().height() as f32 / self.window.scale_factor() as f32
+        } else {
+            self.room().top()
+        };
+        let corner = egui::pos2(left.max(8) as f32, top + 4.0);
         egui::Rect::from_min_max(corner, corner)
     }
 

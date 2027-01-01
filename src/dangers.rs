@@ -235,20 +235,17 @@ impl Dangers {
             wait = wait.min(duration(&update.minimum_wait_duration));
             // Pages and the window don't wait for the work.
             let mut list = self.state().lists.get(name).cloned().unwrap_or_default();
-            if let Err(error) = list.change(update) {
-                // The next one is a whole new list. Until then, the old one still warns.
-                if let Some(list) = self.state().lists.get_mut(name) {
-                    list.version.clear();
-                }
-                return Err(error.into());
-            }
-            if let Some(folder) = folder {
+            let changed = list.change(update);
+            if changed.is_ok()
+                && let Some(folder) = folder
+            {
                 let written = std::fs::create_dir_all(folder);
                 if let Err(error) = written.and_then(|()| list.write(&folder.join(name))) {
                     log(&format!("A list of dangerous websites isn't kept: {error}"));
                 }
             }
             self.state().lists.insert(name, list);
+            changed?;
         }
         Ok(wait)
     }
@@ -417,11 +414,11 @@ struct Detail {
 
 impl FullHash {
     fn kind(&self) -> Option<Kind> {
-        // The attributes say that it isn't meant for pages in a tab. Google may add others, and wants
-        // them to be left alone then.
+        // Nothing else than pages and frames is looked up, and for Google, both are frames. What has
+        // another attribute isn't meant for warnings, or nobody knows what it means yet.
         let mut details = self.full_hash_details.iter();
         details.find_map(|detail| match detail.threat_type.as_str() {
-            _ if !detail.attributes.is_empty() => None,
+            _ if detail.attributes.iter().any(|it| it != "FRAME_ONLY") => None,
             "SOCIAL_ENGINEERING" => Some(Kind::Phishing),
             "MALWARE" => Some(Kind::Malware),
             "UNWANTED_SOFTWARE" => Some(Kind::UnwantedPrograms),
@@ -480,18 +477,21 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_meant_for_tabs_counts() {
+    fn only_what_is_meant_for_warnings_counts() {
         let kind = |details: &str| {
             let text = format!(r#"{{ "fullHash": "", "fullHashDetails": [{details}] }}"#);
             serde_json::from_str::<FullHash>(&text).unwrap().kind()
         };
         let phishing = r#"{ "threatType": "SOCIAL_ENGINEERING" }"#;
         let in_frames = r#"{ "threatType": "MALWARE", "attributes": ["FRAME_ONLY"] }"#;
+        let to_try = r#"{ "threatType": "MALWARE", "attributes": ["CANARY"] }"#;
+        let both = r#"{ "threatType": "MALWARE", "attributes": ["FRAME_ONLY", "NEW"] }"#;
         let new = r#"{ "threatType": "SOMETHING_NEW" }"#;
         assert_eq!(kind(phishing), Some(Kind::Phishing));
-        assert_eq!(kind(&[in_frames, new].join(",")), None);
+        assert_eq!(kind(in_frames), Some(Kind::Malware));
+        assert_eq!(kind(&[to_try, both, new].join(",")), None);
         assert_eq!(
-            kind(&[in_frames, new, phishing].join(",")),
+            kind(&[to_try, both, new, phishing].join(",")),
             Some(Kind::Phishing)
         );
     }
