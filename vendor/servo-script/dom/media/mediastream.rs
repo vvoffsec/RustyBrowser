@@ -11,16 +11,22 @@ use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
+use stylo_atoms::Atom;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
 use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
 use crate::dom::bindings::error::Fallible;
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::event::Event;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::htmlmediaelement::{HTMLMediaElement, MediaElementWeakRef};
 use crate::dom::media::mediastreamtrack::MediaStreamTrack;
+use crate::dom::media::mediastreamtrackevent::MediaStreamTrackEvent;
 use crate::dom::window::Window;
 
 #[dom_struct]
@@ -28,6 +34,8 @@ pub(crate) struct MediaStream {
     eventtarget: EventTarget,
     id: String,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
+    /// Those that play it, and some that no longer do.
+    players: DomRefCell<Vec<MediaElementWeakRef>>,
 }
 
 impl MediaStream {
@@ -36,6 +44,7 @@ impl MediaStream {
             eventtarget: EventTarget::new_inherited(),
             id,
             tracks: DomRefCell::new(vec![]),
+            players: DomRefCell::new(vec![]),
         }
     }
 
@@ -82,6 +91,65 @@ impl MediaStream {
 
     pub(crate) fn add_track(&self, track: &MediaStreamTrack) {
         self.tracks.borrow_mut().push(Dom::from_ref(track))
+    }
+
+    fn players(&self) -> Vec<DomRoot<HTMLMediaElement>> {
+        let mut players = vec![];
+        self.players.borrow_mut().retain(|player| {
+            let player = player.root().filter(|it| it.is_playing(self));
+            let is_there = player.is_some();
+            players.extend(player);
+            is_there
+        });
+        players
+    }
+
+    /// From now on, the element plays this.
+    pub(crate) fn add_player(&self, player: &HTMLMediaElement) {
+        if !self.players().iter().any(|it| &**it == player) {
+            self.players.borrow_mut().push(MediaElementWeakRef::new(player));
+        }
+    }
+
+    /// Lets those that play it know of its tracks, once the page's script has changed all of them.
+    fn tell_players(&self) {
+        if self.players().is_empty() {
+            return;
+        }
+        let this = Trusted::new(self);
+        self.global()
+            .task_manager()
+            .media_element_task_source()
+            .queue(task!(change_tracks: move |_cx| {
+                for player in this.root().players() {
+                    player.follow_stream();
+                }
+            }));
+    }
+
+    /// The other side of a call has added or removed it.
+    ///
+    /// <https://w3c.github.io/mediacapture-main/#track-set-update>
+    pub(crate) fn change_track(
+        &self,
+        cx: &mut js::context::JSContext,
+        track: &MediaStreamTrack,
+        is_there: bool,
+    ) {
+        if self.tracks.borrow().iter().any(|it| it == &track) == is_there {
+            return;
+        }
+        let name = if is_there {
+            self.AddTrack(track);
+            "addtrack"
+        } else {
+            self.RemoveTrack(track);
+            "removetrack"
+        };
+        let global = self.global();
+        let event =
+            MediaStreamTrackEvent::new(cx, global.as_window(), None, Atom::from(name), track);
+        event.upcast::<Event>().fire(cx, self.upcast());
     }
 }
 
@@ -182,12 +250,14 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         if existing {
             return;
         }
-        self.add_track(track)
+        self.add_track(track);
+        self.tell_players();
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-removetrack>
     fn RemoveTrack(&self, track: &MediaStreamTrack) {
         self.tracks.borrow_mut().retain(|x| *x != track);
+        self.tell_players();
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>

@@ -157,10 +157,11 @@ fn connect(
 #[test]
 fn messages_arrive() {
     let one = Call::default();
-    let channel = one.add_channel(ChannelConfig {
+    let config = ChannelConfig {
         label: "chat".into(),
         ..ChannelConfig::default()
-    });
+    };
+    let channel = one.add_channel(config).unwrap();
     assert!(one.wants_messages());
     let (one, other) = connect(one, Call::default(), &mut [], None);
     one.wait(|event| matches!(event, Event::ChannelOpen(it, _) if it == channel).then_some(()));
@@ -185,14 +186,21 @@ fn messages_arrive() {
     assert_eq!(message(), (false, long));
 
     // A second one needs no new agreement, and the other side can write too.
-    let second = other.call.add_channel(ChannelConfig::default());
+    let second = other.call.add_channel(ChannelConfig::default()).unwrap();
     assert!(!other.call.wants_messages());
     other.wait(|event| matches!(event, Event::ChannelOpen(it, _) if it == second).then_some(()));
     assert!(other.call.send(theirs, true, b"yes"));
     one.wait(|event| matches!(event, Event::Message { .. }).then_some(()));
 
+    // One that is closed before it opened stays closed.
+    let third = one.call.add_channel(ChannelConfig::default()).unwrap();
+    one.call.close_channel(third);
+    one.wait(|event| matches!(event, Event::ChannelClosed(it) if it == third).then_some(()));
+    assert!(one.call.send(channel, true, b"still here"));
+    assert_eq!(message(), (true, "still here".into()));
+
     other.call.close();
-    one.wait(|event| matches!(event, Event::ChannelClosed(_)).then_some(()));
+    one.wait(|event| matches!(event, Event::ChannelClosed(it) if it == channel).then_some(()));
     one.wait(|event| matches!(event, Event::Left).then_some(()));
 }
 
@@ -329,6 +337,15 @@ fn call(routers: Option<&Arc<Routers>>) {
     let [blue, _, red, _] = last.pixels.as_chunks().0[120 * 320 + 280];
     assert!(blue < 50 && red > 200, "{blue} {red}");
 
+    // Nothing more comes from a track that was stopped, although its copy goes on.
+    let _copy = tracks[0].fork();
+    tracks[0].stop();
+    thread::sleep(Duration::from_millis(500));
+    let samples = || played.tone.lock().unwrap().2;
+    let before = samples();
+    play(&from[0], &from[1], Duration::from_millis(500));
+    assert_eq!(samples(), before);
+
     // Nothing more comes once the page takes the track away.
     send(&[0]);
     thread::sleep(Duration::from_millis(200));
@@ -340,8 +357,112 @@ fn call(routers: Option<&Arc<Routers>>) {
 #[test]
 fn a_call_without_an_answer_says_so() {
     let one = Call::default();
-    one.add_channel(ChannelConfig::default());
+    one.add_channel(ChannelConfig::default()).unwrap();
     assert!(one.take_answer("v=0\r\n").is_err());
     one.create_offer(&mut [], false).unwrap();
     assert!(one.take_answer("nonsense").is_err());
+}
+
+#[test]
+fn channels_with_an_id_of_the_page_open_once() {
+    let config = |id| ChannelConfig {
+        negotiated: Some(id),
+        ..ChannelConfig::default()
+    };
+    let sides = [Call::default(), Call::default()];
+    for side in &sides {
+        assert_eq!(side.add_channel(config(0)), Some(0));
+        assert_eq!(side.add_channel(config(0)), None);
+        assert_eq!(side.add_channel(config(u16::MAX - 1)), None);
+        // Each offer starts again, also after one that was given up.
+        side.create_offer(&mut [], false).unwrap();
+        side.create_offer(&mut [], false).unwrap();
+        side.forget_offer();
+        // Its id is free again at once, because the other side never knew it.
+        side.add_channel(config(7)).unwrap();
+        side.close_channel(1);
+        assert_eq!(side.add_channel(config(7)), Some(2));
+    }
+    let [one, other] = sides;
+    // This one gets an id that is free.
+    assert_eq!(one.add_channel(ChannelConfig::default()), Some(3));
+    let (one, other) = connect(one, other, &mut [], None);
+    let mut open = vec![];
+    one.wait(|event| {
+        if let Event::ChannelOpen(number, id) = event {
+            open.push((number, id));
+        }
+        (open.len() == 3).then_some(())
+    });
+    open.sort();
+    assert_eq!(open[..2], [(0, 0), (2, 7)]);
+    assert!(![0, 7].contains(&open[2].1), "{open:?}");
+    let mut seen = vec![];
+    other.wait(|event| {
+        match event {
+            Event::ChannelOpen(number, _) => seen.push(number),
+            Event::NewChannel(number, ..) => seen.push(number),
+            _ => {}
+        }
+        (seen.len() == 3).then_some(())
+    });
+    seen.sort();
+    assert_eq!(seen, [0, 2, 3]);
+    // That of the other side is taken too.
+    assert_eq!(other.call.add_channel(config(open[2].1)), None);
+    assert!(one.call.send(2, true, b"seven"));
+    let heard = other.wait(|event| match event {
+        Event::Message { channel, data, .. } => Some((channel, data)),
+        _ => None,
+    });
+    assert_eq!(heard, (2, b"seven".to_vec()));
+}
+
+#[test]
+fn messages_that_the_other_side_refuses_arent_offered_again() {
+    let one = Call::default();
+    one.add_channel(ChannelConfig::default()).unwrap();
+    let mut wishes = [Wish {
+        mid: None,
+        is_sound: true,
+        direction: Direction::SendRecv,
+        streams: vec![],
+        track: "voice".into(),
+        is_stopped: false,
+    }];
+    let offer = one.create_offer(&mut wishes, false).unwrap();
+    let one = Side::start(one, None);
+    let other = Call::default();
+    other.take_offer(&offer).unwrap();
+    let answer = other.create_answer(&wishes).unwrap();
+    // As somebody answers who only knows calls.
+    let refused = answer.lines().map(|line| {
+        let line = line.replace("m=application 9 ", "m=application 0 ");
+        let group = line.strip_prefix("a=group:BUNDLE ");
+        let mid = wishes[0].mid.as_deref().unwrap();
+        group
+            .map(|_| format!("a=group:BUNDLE {mid}"))
+            .unwrap_or(line)
+    });
+    let refused = refused.collect::<Vec<_>>().join("\r\n") + "\r\n";
+    one.call.take_answer(&refused).unwrap();
+    one.wait(|event| matches!(event, Event::ChannelClosed(0)).then_some(()));
+    assert!(!one.call.wants_messages());
+    // The next one is a new try.
+    one.call.add_channel(ChannelConfig::default()).unwrap();
+    assert!(one.call.wants_messages());
+    one.call.create_offer(&mut wishes, false).unwrap();
+}
+
+#[test]
+fn an_answer_can_be_given_up() {
+    let [one, other] = [Call::default(), Call::default()];
+    one.add_channel(ChannelConfig::default()).unwrap();
+    other
+        .take_offer(&one.create_offer(&mut [], false).unwrap())
+        .unwrap();
+    other.create_answer(&[]).unwrap();
+    assert!(other.create_offer(&mut [], false).is_err());
+    other.forget_offer();
+    other.create_offer(&mut [], false).unwrap();
 }

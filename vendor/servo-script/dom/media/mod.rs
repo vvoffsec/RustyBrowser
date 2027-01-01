@@ -16,6 +16,7 @@ pub(crate) mod mediasession;
 pub(crate) mod mediasource;
 pub(crate) mod mediastream;
 pub(crate) mod mediastreamtrack;
+pub(crate) mod mediastreamtrackevent;
 pub(crate) mod sourcebuffer;
 pub(crate) mod sourcebufferlist;
 pub(crate) mod videoplaybackquality;

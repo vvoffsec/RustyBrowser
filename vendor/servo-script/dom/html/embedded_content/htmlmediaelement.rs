@@ -1821,21 +1821,8 @@ impl HTMLMediaElement {
                             self.fetch_request(cx, None, None);
                         },
                         SrcObject::MediaStream(stream) => {
-                            let tracks = &*stream.get_tracks();
-                            for (pos, track) in tracks.iter().enumerate() {
-                                if self
-                                    .player
-                                    .borrow()
-                                    .as_ref()
-                                    .unwrap()
-                                    .lock()
-                                    .unwrap()
-                                    .set_stream(&track.id(), pos == tracks.len() - 1)
-                                    .is_err()
-                                {
-                                    self.resource_selection_algorithm_failure_steps(cx);
-                                }
-                            }
+                            stream.add_player(self);
+                            self.follow_stream();
                         },
                         // This is a kind of resource of its own.
                         SrcObject::MediaSource(_) => {},
@@ -1848,6 +1835,26 @@ impl HTMLMediaElement {
                 // Set the media element's delaying-the-load-event-flag to false.
                 self.queue_end_of_load_event_delay();
             },
+        }
+    }
+
+    pub(crate) fn is_playing(&self, stream: &MediaStream) -> bool {
+        matches!(&*self.src_object.borrow(), Some(SrcObject::MediaStream(it)) if **it == *stream)
+    }
+
+    /// Plays the tracks that its stream has now.
+    pub(crate) fn follow_stream(&self) {
+        let (src_object, player) = (self.src_object.borrow(), self.player.borrow());
+        let (Some(SrcObject::MediaStream(stream)), Some(player)) = (&*src_object, &*player) else {
+            return;
+        };
+        let player = player.lock().unwrap();
+        let tracks = stream.get_tracks();
+        for (number, track) in tracks.iter().enumerate() {
+            let _ = player.set_stream(&track.id(), number == tracks.len() - 1);
+        }
+        if tracks.is_empty() {
+            let _ = player.end_of_stream();
         }
     }
 

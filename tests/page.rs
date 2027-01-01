@@ -8869,10 +8869,24 @@ fn two_sides_of_a_call_send_messages() {
             one.onnegotiationneeded = () => isNeeded++;
             const chat = one.createDataChannel("chat", { protocol: "words" });
             say(chat.readyState);
+            // Both sides know this one by its id, which nothing else can have.
+            const known = [one, other].map(it =>
+                it.createDataChannel("known", { negotiated: true, id: 5 }));
+            try { one.createDataChannel("same", { negotiated: true, id: 5 }) }
+            catch (error) { say(error.name) }
             const arrived = next(other, "datachannel");
+            // The page can send something before it opens for it.
+            other.addEventListener("datachannel", ({ channel }) => channel.send("first"), { once: true });
+            const first = next(chat, "message");
             await next(one, "negotiationneeded");
+            await one.createOffer();
             await connect(one, other);
             const answer = (await arrived).channel;
+            say((await first).data);
+            const both = next(known[1], "message");
+            if (known[0].readyState != "open") await next(known[0], "open");
+            known[0].send("known");
+            say((await both).data);
             answer.binaryType = "blob";
             if (chat.readyState != "open") await next(chat, "open");
             const heard = [];
@@ -8893,6 +8907,25 @@ fn two_sides_of_a_call_send_messages() {
             const second = next(one, "datachannel");
             other.createDataChannel("second");
             say([(await second).channel.label, isNeeded, ...Object.values(states)].join());
+            // A new way is wanted while an offer waits for its answer, which is too late for that one.
+            const user = () => one.localDescription.sdp.match(/ice-ufrag:.*/)[0];
+            await one.setLocalDescription();
+            one.restartIce();
+            const users = [user()];
+            const again = next(one, "negotiationneeded");
+            await other.setRemoteDescription(one.localDescription);
+            await other.setLocalDescription();
+            // The other side only takes short messages now.
+            const { type, sdp } = other.localDescription;
+            const short = sdp.replace(/max-message-size:.*/, "max-message-size:100");
+            await one.setRemoteDescription({ type, sdp: short });
+            try { chat.send("x".repeat(101)) } catch (error) { say(error.name) }
+            await again;
+            await connect(one, other);
+            say(user() != users[0]);
+            const later = next(answer, "message");
+            chat.send("later");
+            say((await later).data);
             const names = one.localDescription.sdp.match(/candidate:.*/g).map(it => it.split(" ")[4]);
             say([names.length, names.every(it => it.endsWith(".local"))].join());
             const closed = next(answer, "close");
@@ -8908,10 +8941,16 @@ fn two_sides_of_a_call_send_messages() {
     let said = say_in_order("call-messages", pages);
     let expected = [
         "connecting",
+        "OperationError",
+        "first",
+        "known",
         "true,200000,7",
         "chat,words,open,true",
         "1+2",
         "second,1,have-local-offer,stable,gathering,complete,connecting,connected",
+        "TypeError",
+        "true",
+        "later",
         "1,true",
         "true,closed",
         "closed,closed",
@@ -9080,10 +9119,11 @@ fn two_sides_of_a_call_hear_each_other() {
             note(await hear(there, 5000));
             // The other side hears that it's gone.
             const mutes = next(track, "mute");
+            const removed = next(there, "removetrack");
             one.removeTrack(sender);
             await agree();
             await mutes;
-            note([track.muted, track.readyState, there.getTracks().length].join());
+            note([(await removed).track == track, track.muted, track.readyState, there.getTracks().length].join());
             const ends = next(track, "ended");
             one.getTransceivers()[0].stop();
             await agree();
@@ -9097,8 +9137,61 @@ fn two_sides_of_a_call_hear_each_other() {
         wait_for_color(browser, RED);
         click(browser, 100, 500);
         let seen = titles.wait_for(|seen| seen.contains(" end") || seen.contains("Error"));
-        let expected = "true,true,audio sendrecv,1 true,true 111111 true true,live,0 ended,0 end";
+        let expected =
+            "true,true,audio sendrecv,1 true,true 111111 true true,true,live,0 ended,0 end";
         let is_right = seen.last().is_some_and(|seen| seen.contains(expected));
+        assert!(is_right, "{seen:?}");
+    });
+}
+
+/// A call often has its tracks only after the page shows its stream.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_media_element_plays_tracks_that_come_later() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>html { height: 100%; background: red }</style><script>SAY
+        const all = [];
+        const note = text => { all.push(text); document.title = all.join(" "); };
+        onload = () => say("end");
+        onclick = async () => {
+            onclick = null;
+            const context = new AudioContext;
+            const tone = new OscillatorNode(context);
+            const end = context.createMediaStreamDestination();
+            tone.connect(end);
+            tone.start();
+            const [track] = end.stream.getTracks();
+            const stream = new MediaStream;
+            const player = new Audio;
+            player.srcObject = stream;
+            const plays = player.play();
+            const moves = async () => {
+                await wait(300);
+                const time = player.currentTime;
+                await wait(700);
+                return player.currentTime > time;
+            };
+            note([player.readyState, await moves()].join());
+            stream.addTrack(track);
+            await plays;
+            note([player.readyState > 0, await moves()].join());
+            stream.removeTrack(track);
+            note(await moves());
+            stream.addTrack(track.clone());
+            note([await moves(), player.paused].join());
+            note("end");
+        };</script>"#,
+    )];
+    say_and_look("later-tracks", pages, |browser| {
+        let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
+        click(browser, 100, 500);
+        let seen = titles.wait_for(|seen| seen.contains(" end"));
+        let is_right = (seen.last())
+            .is_some_and(|seen| seen.contains("0,false true,true false true,false end"));
         assert!(is_right, "{seen:?}");
     });
 }

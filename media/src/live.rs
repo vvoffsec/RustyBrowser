@@ -70,10 +70,14 @@ impl Source {
         self.kind
     }
 
+    /// Without those that were stopped, because nothing may come from them any more.
     fn tracks(&self) -> Vec<Arc<Track>> {
-        let mut tracks = lock(&self.tracks);
-        tracks.retain(|track| track.strong_count() > 0);
-        tracks.iter().filter_map(Weak::upgrade).collect()
+        let all: Vec<_> = {
+            let mut tracks = lock(&self.tracks);
+            tracks.retain(|track| track.strong_count() > 0);
+            tracks.iter().filter_map(Weak::upgrade).collect()
+        };
+        all.into_iter().filter(|it| !it.has_stopped()).collect()
     }
 
     pub fn push_sound(&self, sound: &[[f32; 2]]) {
@@ -357,10 +361,12 @@ struct State {
     volume: f64,
     converter: Converter,
     pushed: u64,
-    has_sound: bool,
-    has_video: bool,
-    /// How many tracks still go on.
-    alive: usize,
+    /// What it plays.
+    feeds: Vec<Arc<Feed>>,
+    /// What it plays once all tracks are named.
+    next: Vec<Arc<Feed>>,
+    /// The next picture is shown in any case.
+    wants_picture: bool,
     /// Whether all tracks are there.
     is_complete: bool,
     /// The page knows what there is.
@@ -371,9 +377,46 @@ struct State {
     reported: Instant,
 }
 
+/// Brings one track to a player, for as long as that has it.
+struct Feed {
+    player: Weak<Shared>,
+    track: MediaStreamId,
+    kind: MediaStreamType,
+    is_over: AtomicBool,
+}
+
+impl Listener for Feed {
+    fn hear(&self, sound: &[[f32; 2]]) {
+        if let Some(player) = self.player.upgrade() {
+            player.hear(sound);
+        }
+    }
+
+    fn see(&self, picture: &Frame) {
+        if let Some(player) = self.player.upgrade() {
+            player.see(picture);
+        }
+    }
+
+    fn end(&self) {
+        self.is_over.store(true, Ordering::Relaxed);
+        if let Some(player) = self.player.upgrade() {
+            player.look_for_end();
+        }
+    }
+}
+
+fn has(feeds: &[Arc<Feed>], kind: MediaStreamType) -> bool {
+    feeds.iter().any(|feed| feed.kind == kind)
+}
+
 impl State {
+    fn is_over(&self) -> bool {
+        (self.feeds.iter()).all(|feed| feed.is_over.load(Ordering::Relaxed))
+    }
+
     fn is_running(&self) -> bool {
-        self.wants_to_play && !self.is_suspended && self.is_known && self.alive > 0
+        self.wants_to_play && !self.is_suspended && self.is_known && !self.is_over()
     }
 
     fn position(&self) -> Duration {
@@ -436,7 +479,8 @@ impl Shared {
             if std::mem::replace(&mut state.is_known, true) {
                 return;
             }
-            (state.has_sound, state.has_video)
+            let has = |kind| has(&state.feeds, kind);
+            (has(MediaStreamType::Audio), has(MediaStreamType::Video))
         };
         let names = |exists: bool| Vec::from_iter(exists.then(String::new));
         self.send(PlayerEvent::MetadataUpdated(Metadata {
@@ -471,9 +515,7 @@ impl Shared {
             self.send(PlayerEvent::PositionChanged(state.position().as_secs_f64()));
         }
     }
-}
 
-impl Listener for Shared {
     fn hear(&self, sound: &[[f32; 2]]) {
         let mut state = lock(&self.state);
         self.report_position(&mut state);
@@ -501,9 +543,11 @@ impl Listener for Shared {
         let Some(renderer) = &self.renderer else {
             return;
         };
-        // The first one is shown in any case.
-        if lock(&self.state).is_known && !lock(&self.state).is_running() {
-            return;
+        {
+            let state = lock(&self.state);
+            if !state.wants_picture && !state.is_running() {
+                return;
+            }
         }
         if let Some(frame) = video_frame(picture.width, picture.height, picture.pixels.clone()) {
             let mut renderer = lock(renderer);
@@ -514,18 +558,16 @@ impl Listener for Shared {
             self.counts.all.fetch_add(1, Ordering::Relaxed);
             renderer.render(frame);
             drop(renderer);
+            lock(&self.state).wants_picture = false;
             self.describe(picture.width, picture.height);
             self.send(PlayerEvent::VideoFrameUpdated);
             self.report_position(&mut lock(&self.state));
         }
     }
 
-    fn end(&self) {
+    fn look_for_end(&self) {
         let mut is_over = false;
-        self.change(|state| {
-            state.alive = state.alive.saturating_sub(1);
-            is_over = state.alive == 0 && state.is_complete && !state.is_closed;
-        });
+        self.change(|state| is_over = state.is_over() && state.is_complete && !state.is_closed);
         if is_over {
             self.send(PlayerEvent::EndOfStream);
         }
@@ -556,9 +598,9 @@ impl Player {
                 volume: 1.,
                 converter: Converter::new(voice.rate()),
                 pushed: 0,
-                has_sound: false,
-                has_video: false,
-                alive: 0,
+                feeds: vec![],
+                next: vec![],
+                wants_picture: true,
                 is_complete: false,
                 is_known: false,
                 played: Duration::ZERO,
@@ -699,7 +741,9 @@ impl servo_media::player::Player for Player {
         Err(PlayerError::BufferPushFailed)
     }
 
+    /// The stream has no tracks, for now.
     fn end_of_stream(&self) -> Result<(), PlayerError> {
+        self.0.change(|state| state.feeds.clear());
         Ok(())
     }
 
@@ -707,29 +751,43 @@ impl servo_media::player::Player for Player {
         vec![]
     }
 
-    /// Like other browsers, only plays the first picture track, but all that can be heard.
+    /// Like other browsers, only plays the first picture track, but all that can be heard. Each time
+    /// that the tracks of the stream change, this is called for all of them again.
     fn set_stream(&self, id: &MediaStreamId, is_last: bool) -> Result<(), PlayerError> {
         let track = Track::by_id(id);
         if let Some(track) = track.filter(|track| !track.has_stopped()) {
             let is_video = track.kind() == MediaStreamType::Video;
-            let mut is_wanted = true;
+            let mut new: Option<Weak<Feed>> = None;
             self.0.change(|state| {
-                is_wanted = !(is_video && state.has_video);
-                if is_wanted {
-                    state.has_video |= is_video;
-                    state.has_sound |= !is_video;
-                    state.alive += 1;
+                if is_video && has(&state.next, MediaStreamType::Video) {
+                    return;
                 }
+                let old = state.feeds.iter().find(|feed| feed.track == *id).cloned();
+                let feed = old.unwrap_or_else(|| {
+                    state.wants_picture |= is_video;
+                    let feed = Arc::new(Feed {
+                        player: Arc::downgrade(&self.0),
+                        track: *id,
+                        kind: track.kind(),
+                        is_over: AtomicBool::new(false),
+                    });
+                    new = Some(Arc::downgrade(&feed));
+                    feed
+                });
+                state.next.push(feed);
             });
-            if is_wanted {
-                let listener: Weak<Shared> = Arc::downgrade(&self.0);
+            if let Some(listener) = new {
                 track.lead_to(listener);
             }
         }
         if is_last {
-            self.0.change(|state| state.is_complete = true);
+            self.0.change(|state| {
+                state.feeds = std::mem::take(&mut state.next);
+                state.is_complete = true;
+            });
+            let has_video = has(&lock(&self.0.state).feeds, MediaStreamType::Video);
             // Otherwise the first picture says how large it is.
-            if !lock(&self.0.state).has_video || self.0.renderer.is_none() {
+            if !has_video || self.0.renderer.is_none() {
                 self.0.describe(0, 0);
             }
         }
@@ -778,6 +836,10 @@ mod tests {
 
         other.stop();
         assert!(other.has_stopped() && !one.has_stopped());
+        // Nothing comes from it any more, although the source goes on.
+        let waiting = lock(&ears[1].0.0).waiting.len();
+        source.push_sound(&sound[..480]);
+        assert_eq!(lock(&ears[1].0.0).waiting.len(), waiting);
         assert!(other.fork().has_stopped());
         source.end();
         assert!(one.has_stopped());

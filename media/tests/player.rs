@@ -12,6 +12,7 @@ use rustybrowser_media::demux::{
 };
 use rustybrowser_media::files;
 use rustybrowser_media::graph::{Wire, decode};
+use rustybrowser_media::live::{self, Frame, Source, Track as LiveTrack};
 use rustybrowser_media::loading::{Loading, Need};
 use rustybrowser_media::mp4::Mp4;
 use rustybrowser_media::pictures::{self, Picture, Show};
@@ -22,6 +23,7 @@ use servo_media::ClientContextId;
 use servo_media::audio::AudioStreamReader;
 use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
 use servo_media::player::{Player as _, PlayerEvent};
+use servo_media::streams::MediaStreamType;
 
 const VIDEO: u8 = 1;
 const SOUND: u8 = 2;
@@ -701,4 +703,60 @@ fn a_broken_picture_is_passed() {
             "{broken:?}"
         );
     }
+}
+
+/// A call often begins with sound, and its pictures come later.
+#[test]
+fn a_live_player_follows_the_tracks_of_its_stream() {
+    let (sender, events) = mpsc::channel();
+    let callback = GenericCallback::new(move |event: Result<PlayerEvent, _>| {
+        let _ = sender.send(event.unwrap());
+    });
+    let count = Arc::new(Mutex::new(0));
+    let renderer: Arc<Mutex<dyn VideoFrameRenderer>> = Arc::new(Mutex::new(Counter(count.clone())));
+    let page = ClientContextId::build(1, 2);
+    let player = live::Player::new(page, callback.unwrap(), Some(renderer), None);
+    let (voice, camera) = (
+        Source::new(MediaStreamType::Audio),
+        Source::new(MediaStreamType::Video),
+    );
+    let (sound, pictures) = (LiveTrack::new(&voice), LiveTrack::new(&camera));
+    let picture = Frame {
+        width: 2,
+        height: 2,
+        pixels: Arc::new(vec![255; 16]),
+    };
+    let shown = || {
+        camera.push_picture(&picture);
+        std::mem::take(&mut *count.lock().unwrap())
+    };
+    player.set_stream(&sound.id(), true).unwrap();
+    player.play().unwrap();
+    assert_eq!(shown(), 0);
+
+    player.set_stream(&sound.id(), false).unwrap();
+    player.set_stream(&pictures.id(), true).unwrap();
+    assert_eq!(shown(), 1);
+    // Only the first pictures are shown, each of them once.
+    let other = pictures.fork();
+    for (number, track) in [&sound, &pictures, &other].iter().enumerate() {
+        player.set_stream(&track.id(), number == 2).unwrap();
+    }
+    assert_eq!(shown(), 1);
+
+    // One that is stopped shows nothing, although its copy goes on.
+    pictures.stop();
+    assert_eq!(shown(), 0);
+    player.set_stream(&other.id(), true).unwrap();
+    assert_eq!(shown(), 1);
+    player.end_of_stream().unwrap();
+    assert_eq!(shown(), 0);
+
+    // It hasn't ended before, because there was always a track that went on.
+    let has_ended = || (events.try_iter()).any(|it| matches!(it, PlayerEvent::EndOfStream));
+    assert!(!has_ended());
+    player.set_stream(&other.id(), true).unwrap();
+    other.stop();
+    thread::sleep(Duration::from_millis(100));
+    assert!(has_ended());
 }

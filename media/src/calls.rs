@@ -102,6 +102,10 @@ const MOST_WAITING: usize = 16 * 1024 * 1024;
 /// How much the way to the other side carries, until that is known. In bits per second.
 const FIRST_RATE: u32 = 800_000;
 
+/// From here on, numbers of channels aren't for the page. An offer with messages needs a channel, and
+/// only the last one counts, so each offer gets one of its own that nobody uses.
+const FIRST_UNUSED: u16 = 0x8000;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -111,6 +115,8 @@ struct Channel {
     config: ChannelConfig,
     /// None until both sides have agreed to send messages.
     id: Option<ChannelId>,
+    is_open: bool,
+    /// The page knows it.
     is_closed: bool,
 }
 
@@ -144,8 +150,14 @@ struct State {
     /// Addresses of the other side that came before its offer was accepted.
     early: Vec<Candidate>,
     channels: Vec<Channel>,
+    /// How many offers had a channel that nobody uses.
+    unused: u16,
+    /// How many bytes the other side takes in one message.
+    longest: usize,
     /// Whether the two sides have agreed to send messages.
     has_messages: bool,
+    /// The other side didn't want them.
+    are_messages_refused: bool,
     events: VecDeque<Event>,
     /// When it has to look again at the latest.
     next: Instant,
@@ -199,7 +211,10 @@ impl Default for Call {
                 remote_lines: vec![],
                 early: vec![],
                 channels: vec![],
+                unused: 0,
+                longest: 0,
                 has_messages: false,
+                are_messages_refused: false,
                 events: VecDeque::new(),
                 next: now,
                 wake: None,
@@ -260,7 +275,7 @@ impl Call {
     pub fn close(&self) {
         self.change(|state| {
             state.is_closed = true;
-            state.parts.clear();
+            state.end_parts();
             if let Err(error) = state.rtc.close() {
                 debug!("A call didn't end well: {error}");
             }
@@ -301,6 +316,7 @@ impl Call {
         self.change(|state| {
             state.offer = None;
             state.remote_offer = None;
+            state.answer = None;
         });
     }
 
@@ -357,17 +373,27 @@ impl Call {
         self.change(|state| state.add_candidate(text))
     }
 
-    /// Returns its number. It opens once both sides have agreed on it.
-    pub fn add_channel(&self, config: ChannelConfig) -> usize {
+    /// Returns its number. It opens once both sides have agreed on it. None if the page has chosen an
+    /// id that isn't free.
+    pub fn add_channel(&self, config: ChannelConfig) -> Option<usize> {
         self.change(|state| {
+            if config.negotiated.is_some_and(|id| !state.is_free(id)) {
+                return None;
+            }
             state.channels.push(Channel {
                 config,
                 id: None,
+                is_open: false,
                 is_closed: false,
             });
             state.open_channels();
-            state.channels.len() - 1
+            Some(state.channels.len() - 1)
         })
+    }
+
+    /// How many bytes the other side takes in one message.
+    pub fn longest_message(&self) -> usize {
+        lock(&self.state).longest
     }
 
     /// Whether something has to be agreed on before messages can be sent.
@@ -417,12 +443,12 @@ impl Call {
                 return;
             };
             match channel.id {
-                Some(id) => state.rtc.direct_api().close_data_channel(id),
-                None if !channel.is_closed => {
+                Some(id) if channel.is_open => state.rtc.direct_api().close_data_channel(id),
+                _ if !channel.is_closed => {
                     channel.is_closed = true;
                     state.events.push_back(Event::ChannelClosed(number));
                 }
-                None => {}
+                _ => {}
             }
         });
     }
@@ -521,14 +547,25 @@ impl State {
     fn leave(&mut self) {
         self.rtc.disconnect();
         self.next = Instant::now() + Duration::from_secs(1);
+        self.end_parts();
+        self.end_channels();
+        self.events.push_back(Event::Candidate(None));
+        self.connect(Connection::Failed);
+        self.events.push_back(Event::Left);
+    }
+
+    /// Nothing gets encoded any more that nobody would hear.
+    fn end_parts(&mut self) {
+        self.is_encrypted = false;
+        self.parts.clear();
+    }
+
+    fn end_channels(&mut self) {
         for (number, channel) in self.channels.iter_mut().enumerate() {
             if !std::mem::replace(&mut channel.is_closed, true) {
                 self.events.push_back(Event::ChannelClosed(number));
             }
         }
-        self.events.push_back(Event::Candidate(None));
-        self.connect(Connection::Failed);
-        self.events.push_back(Event::Left);
     }
 
     fn connect(&mut self, connection: Connection) {
@@ -541,6 +578,16 @@ impl State {
 
     fn number(&self, id: ChannelId) -> Option<usize> {
         self.channels.iter().position(|it| it.id == Some(id))
+    }
+
+    /// Whether the page can choose this id for a channel.
+    fn is_free(&mut self, id: u16) -> bool {
+        // str0m knows one that the page has closed until the other side has heard of it.
+        let is_used =
+            |it: &Channel| it.config.negotiated == Some(id) && (!it.is_closed || it.id.is_some());
+        id < FIRST_UNUSED
+            && !self.channels.iter().any(is_used)
+            && (self.rtc.direct_api().channel_id_by_sctp_stream_id(id)).is_none()
     }
 
     fn channel(&mut self, number: usize) -> Option<str0m::channel::Channel<'_>> {
@@ -564,6 +611,7 @@ impl State {
                     sender.open();
                 }
                 self.events.push_back(Event::Encrypted);
+                self.open_channels();
             }
             RtcEvent::MediaData(data) => {
                 let part = self.parts.get_mut(&data.mid);
@@ -599,7 +647,15 @@ impl State {
             RtcEvent::ChannelOpen(id, label) => {
                 let stream = self.rtc.direct_api().sctp_stream_id_by_channel_id(id);
                 let stream = stream.unwrap_or_default();
+                if stream >= FIRST_UNUSED {
+                    return;
+                }
                 if let Some(number) = self.number(id) {
+                    let channel = &mut self.channels[number];
+                    channel.is_open = true;
+                    if channel.is_closed {
+                        return self.rtc.direct_api().close_data_channel(id);
+                    }
                     self.events.push_back(Event::ChannelOpen(number, stream));
                     return;
                 }
@@ -611,6 +667,7 @@ impl State {
                 self.channels.push(Channel {
                     config: config.clone(),
                     id: Some(id),
+                    is_open: true,
                     is_closed: false,
                 });
                 let number = self.channels.len() - 1;
@@ -631,9 +688,11 @@ impl State {
             }
             RtcEvent::ChannelClose(id) => {
                 if let Some(number) = self.number(id) {
-                    self.channels[number].is_closed = true;
-                    self.channels[number].id = None;
-                    self.events.push_back(Event::ChannelClosed(number));
+                    let channel = &mut self.channels[number];
+                    channel.id = None;
+                    if !std::mem::replace(&mut channel.is_closed, true) {
+                        self.events.push_back(Event::ChannelClosed(number));
+                    }
                 }
             }
             RtcEvent::Closed => self.leave(),
@@ -771,7 +830,9 @@ impl State {
             return;
         }
         for channel in &mut self.channels {
-            if channel.id.is_none() && !channel.is_closed {
+            // The others get a free id, which is only certain once those with an id are there.
+            let is_ready = self.is_encrypted || channel.config.negotiated.is_some();
+            if channel.id.is_none() && !channel.is_closed && is_ready {
                 let mut changes = self.rtc.sdp_api();
                 channel.id = Some(changes.add_channel_with_config(channel.config.clone()));
                 changes.apply();
@@ -801,13 +862,20 @@ impl State {
                 }
             }
         }
-        if !self.has_messages {
-            for channel in self.channels.iter_mut().filter(|it| !it.is_closed) {
-                channel.id = Some(changes.add_channel_with_config(channel.config.clone()));
+        if !self.has_messages && self.channels.iter().any(|it| !it.is_closed) {
+            let id = FIRST_UNUSED + self.unused;
+            if id == u16::MAX {
+                return Err(Trouble::Order("There were too many offers"));
             }
+            self.unused += 1;
+            changes.add_channel_with_config(ChannelConfig {
+                negotiated: Some(id),
+                ..ChannelConfig::default()
+            });
         }
-        if is_restart || !changes.has_changes() {
-            // str0m only makes an offer if it has something new.
+        if is_restart || !changes.has_changes() || self.are_messages_refused {
+            // str0m only makes an offer if it has something new, and messages that were offered once
+            // aren't new to it.
             changes.ice_restart(true);
         }
         let Some((offer, pending)) = changes.apply() else {
@@ -827,17 +895,12 @@ impl State {
         self.answer = None;
         self.remote_offer = Some(offer);
         self.remote_lines = sdp::lines(&text);
+        self.longest = sdp::longest_message(&text);
         Ok(self.remote_lines.clone())
     }
 
     fn create_answer(&mut self, wishes: &[Wish]) -> Result<String, Trouble> {
         if let Some(offer) = self.remote_offer.take() {
-            // Those that were in an offer that the other side hasn't seen.
-            if !self.has_messages {
-                self.channels
-                    .iter_mut()
-                    .for_each(|channel| channel.id = None);
-            }
             let answer = self.rtc.sdp_api().accept_offer(offer)?;
             self.answer = Some(answer.to_sdp_string());
             self.agreed();
@@ -865,13 +928,23 @@ impl State {
         };
         self.rtc.sdp_api().accept_answer(pending, answer)?;
         self.remote_lines = sdp::lines(&text);
+        self.longest = sdp::longest_message(&text);
         self.agreed();
         Ok(self.remote_lines.clone())
     }
 
     fn agreed(&mut self) {
-        let is_messages = |line: &Line| line.kind == Kind::Messages && !line.is_rejected;
-        self.has_messages |= self.remote_lines.iter().any(is_messages);
+        let mut lines = self.remote_lines.iter();
+        let messages = lines.find(|line| line.kind == Kind::Messages);
+        match messages.map(|line| line.is_rejected) {
+            Some(false) => self.has_messages = true,
+            // The page would offer them again and again.
+            Some(true) if !self.has_messages => {
+                self.are_messages_refused = true;
+                self.end_channels();
+            }
+            _ => {}
+        }
         for candidate in std::mem::take(&mut self.early) {
             self.rtc.add_remote_candidate(candidate);
         }

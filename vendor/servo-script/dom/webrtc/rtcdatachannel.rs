@@ -78,10 +78,17 @@ impl RTCDataChannel {
         (self.upcast::<EventTarget>()).fire_event(cx, Atom::from(name));
     }
 
+    /// The other side has made it, and the page can send something at once.
+    pub(crate) fn set_open(&self) {
+        self.ready_state.set(RTCDataChannelState::Open);
+    }
+
+    /// Lets the page know that both sides have it.
     pub(crate) fn open(&self, cx: &mut JSContext, id: u16) {
-        if self.ready_state.get() == RTCDataChannelState::Connecting {
+        let state = self.ready_state.get();
+        if matches!(state, RTCDataChannelState::Connecting | RTCDataChannelState::Open) {
             self.id.set(Some(id));
-            self.ready_state.set(RTCDataChannelState::Open);
+            self.set_open();
             self.connection
                 .call()
                 .set_low(self.number, self.low.get() as usize);
@@ -145,7 +152,7 @@ impl RTCDataChannel {
         if self.ready_state.get() != RTCDataChannelState::Open {
             return Err(Error::InvalidState(None));
         }
-        if data.len() > LONGEST {
+        if data.len() > LONGEST.min(self.connection.call().longest_message()) {
             return Err(Error::Type(c"The message is too long".to_owned()));
         }
         if !self.connection.call().send(self.number, is_text, data) {

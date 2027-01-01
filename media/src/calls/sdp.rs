@@ -160,6 +160,17 @@ pub fn with_candidate(text: &str, candidate: &str) -> String {
     format!("{head}\r\nm={first}\r\na={candidate}{rest}")
 }
 
+/// How many bytes one message may have for the one who wrote it (RFC 8841).
+pub fn longest_message(text: &str) -> usize {
+    let mut lines = text.lines();
+    let size = lines.find_map(|line| line.strip_prefix("a=max-message-size:"));
+    match size.and_then(|size| size.trim().parse().ok()) {
+        Some(0) => usize::MAX,
+        Some(size) => size,
+        None => 64 * 1024,
+    }
+}
+
 /// The name that a side gives itself for finding a way.
 pub fn user(text: &str) -> Option<&str> {
     let mut lines = text.lines();
@@ -187,6 +198,14 @@ mod tests {
         assert_eq!(lines[1].direction, Direction::SendRecv);
         let rejected: Vec<_> = lines.iter().map(|line| line.is_rejected).collect();
         assert_eq!(rejected, [false, false, false, true]);
+    }
+
+    #[test]
+    fn messages_have_a_longest_size() {
+        let size = |line| longest_message(&format!("{TEXT}{line}"));
+        assert_eq!(size(""), 65536);
+        assert_eq!(size("a=max-message-size:100\r\n"), 100);
+        assert_eq!(size("a=max-message-size:0\r\n"), usize::MAX);
     }
 
     #[test]

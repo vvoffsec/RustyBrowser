@@ -106,8 +106,10 @@ pub(crate) struct RTCPeerConnection {
     state: Cell<RTCPeerConnectionState>,
     is_encrypted: Cell<bool>,
     has_started: Cell<bool>,
-    /// The page wants to find a new way.
-    wants_restart: Cell<bool>,
+    /// The names of this side that the page wants to replace, to find a new way.
+    ///
+    /// <https://w3c.github.io/webrtc-pc/#dfn-localicecredentialstoreplace>
+    old_names: DomRefCell<Vec<String>>,
     /// The page has heard of it.
     is_negotiation_needed: Cell<bool>,
     /// Has to be looked at again once all operations are done.
@@ -204,7 +206,7 @@ impl RTCPeerConnection {
             state: Cell::new(RTCPeerConnectionState::New),
             is_encrypted: Cell::new(false),
             has_started: Cell::new(false),
-            wants_restart: Cell::new(false),
+            old_names: Default::default(),
             is_negotiation_needed: Cell::new(false),
             is_negotiation_open: Cell::new(false),
             operations: Cell::new(0),
@@ -371,9 +373,24 @@ impl RTCPeerConnection {
                 local.direction != sdp::both(wanted, turned(remote.direction))
             }
         };
-        self.wants_restart.get()
+        self.wants_restart()
             || self.call.wants_messages()
             || self.transceivers().iter().any(needs)
+    }
+
+    /// Those that this side has for finding a way.
+    fn names(&self) -> Vec<String> {
+        let all = [self.current_local.get(), self.pending_local.get()];
+        let names = all.iter().flatten();
+        names.filter_map(|it| sdp::user(&it.text()).map(str::to_owned)).collect()
+    }
+
+    fn restart(&self) {
+        *self.old_names.borrow_mut() = self.names();
+    }
+
+    fn wants_restart(&self) -> bool {
+        !self.old_names.borrow().is_empty()
     }
 
     fn wishes(&self) -> Vec<Wish> {
@@ -403,7 +420,7 @@ impl RTCPeerConnection {
             _ => return Err(wrong_state("The other side waits for an answer")),
         }
         let mut wishes = self.wishes();
-        let text = self.call.create_offer(&mut wishes, self.wants_restart.get());
+        let text = self.call.create_offer(&mut wishes, self.wants_restart());
         let text = text.map_err(explain)?;
         *self.last_offer.borrow_mut() = Some(Offer {
             text: text.clone(),
@@ -630,7 +647,10 @@ impl RTCPeerConnection {
         *self.last_offer.borrow_mut() = None;
         *self.last_answer.borrow_mut() = None;
         self.signaling_state.set(RTCSignalingState::Stable);
-        self.wants_restart.set(false);
+        let is_old = self.names().iter().any(|name| self.old_names.borrow().contains(name));
+        if !is_old {
+            self.old_names.borrow_mut().clear();
+        }
         self.is_negotiation_needed.set(false);
         self.update_negotiation_needed();
         self.let_flow();
@@ -690,17 +710,17 @@ impl RTCPeerConnection {
                     .collect();
                 let old = receiver.set_streams(Some(&streams));
                 for stream in old.iter().flatten().filter(|it| !streams.contains(it)) {
-                    stream.RemoveTrack(receiver.track());
+                    stream.change_track(cx, receiver.track(), false);
                 }
                 for stream in &streams {
-                    stream.AddTrack(receiver.track());
+                    stream.change_track(cx, receiver.track(), true);
                 }
                 if old.is_none() {
                     new.push((transceiver, streams));
                 }
             } else {
                 for stream in receiver.set_streams(None).iter().flatten() {
-                    stream.RemoveTrack(receiver.track());
+                    stream.change_track(cx, receiver.track(), false);
                 }
                 receiver.track().mute(cx, true);
             }
@@ -788,6 +808,7 @@ impl RTCPeerConnection {
             },
             CallEvent::NewChannel(number, config, id) => {
                 let channel = RTCDataChannel::new(cx, self, number, config, Some(id));
+                channel.set_open();
                 self.keep_channel(number, &channel);
                 let window = self.global();
                 let event = RTCDataChannelEvent::new(
@@ -1030,7 +1051,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
                 }
             }
             if is_restart {
-                this.wants_restart.set(true);
+                this.restart();
             }
             this.make_offer().map(Some)
         })
@@ -1126,7 +1147,7 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcpeerconnection-restartice>
     fn RestartIce(&self) {
         if !self.is_closed() {
-            self.wants_restart.set(true);
+            self.restart();
             self.update_negotiation_needed();
         }
     }
@@ -1330,7 +1351,10 @@ impl RTCPeerConnectionMethods<crate::DomTypeHolder> for RTCPeerConnection {
             negotiated: id,
             protocol: init.protocol.0.clone(),
         };
-        let number = self.call.add_channel(config.clone());
+        let Some(number) = self.call.add_channel(config.clone()) else {
+            let text = "Another channel has this id".to_owned();
+            return Err(Error::Operation(Some(text)));
+        };
         let channel = RTCDataChannel::new(cx, self, number, config, id);
         self.keep_channel(number, &channel);
         self.update_negotiation_needed();
