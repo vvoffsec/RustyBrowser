@@ -56,6 +56,10 @@ fn blocks_of(
     is_list: bool,
 ) -> Vec<DomRoot<Node>> {
     let wrapper = if is_list { "li" } else { "div" };
+    let nodes = nodes.into_iter().flat_map(|it| match is_list && is_named(&it, &["ol", "ul"]) {
+        true => children(&it),
+        false => vec![it],
+    });
     let mut blocks: Vec<DomRoot<Node>> = Vec::new();
     let mut line: Option<DomRoot<Node>> = None;
     for node in nodes {
@@ -75,10 +79,7 @@ fn blocks_of(
             continue;
         }
         line = None;
-        if is_list && is_named(&node, &["ol", "ul"]) {
-            let items = children(&node);
-            blocks.extend(items.into_iter().filter(|it| is_named(it, &["li"])));
-        } else if is_list && !is_named(&node, &["li"]) {
+        if is_list && !is_named(&node, &["li", "ol", "ul"]) {
             let item = DomRoot::upcast::<Node>(document.create_element(cx, wrapper));
             let content = match is_simple(&node) {
                 true => children(&node),

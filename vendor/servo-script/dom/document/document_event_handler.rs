@@ -2516,10 +2516,13 @@ impl DocumentEventHandler {
             }
         }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
+            // Nothing but a paste looks at it, and the next one can come from the menu.
             let is_plain = event.modifiers.contains(Modifiers::SHIFT);
             document.pastes_plain().set(is_plain);
             let editing_host = document.editing_context(cx.no_gc(), node);
-            if editing_host.perform_editing_action(cx, editing_action) {
+            let is_done = editing_host.perform_editing_action(cx, editing_action);
+            document.pastes_plain().set(false);
+            if is_done {
                 return input_event_result | InputEventResult::Consumed;
             }
         }

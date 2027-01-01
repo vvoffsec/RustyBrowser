@@ -815,7 +815,10 @@ impl Selection {
         let (start, end) = (boundary(start), boundary(end));
         Clip {
             text: text_between(cx, &start, &end).unwrap_or_default(),
-            html: html_between(cx, &start, &end).unwrap_or_default(),
+            // A cut would lose a picture that is left out later.
+            html: html_between(cx, &start, &end)
+                .filter(|html| html.len() <= Clip::LONGEST_HTML)
+                .unwrap_or_default(),
         }
     }
 

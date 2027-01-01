@@ -391,6 +391,9 @@ impl Document {
             {
                 return document.take_action_for_command(cx, CommandName::InsertHtml, html.into());
             }
+            if clip.text.is_empty() {
+                return false;
+            }
             let text = clip.text.replace("\r\n", "\n").replace('\r', "\n");
             for (number, line) in text.split('\n').enumerate() {
                 if number > 0 {

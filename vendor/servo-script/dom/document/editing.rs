@@ -208,7 +208,10 @@ impl Document {
                 ClipboardEventType::Paste => {
                     if editing_context.has_selection_or_cursor() &&
                         editing_context.pasting_enabled(cx) &&
-                        let Some(clip) = clipboard_event.clip()
+                        let Some(clip) = clipboard_event.clip() &&
+                        // A text field has no use for a picture.
+                        !(clip.text.is_empty() &&
+                            matches!(editing_context, EditingContext::TextControl(..)))
                     {
                         let canceled =
                             editing_context.fire_paste_beforeinput_event(cx, &clip.text);
@@ -311,7 +314,7 @@ impl Document {
                     .ok()
                     .and_then(|message| Clip::from_message(&message.ok()?))
                     .unwrap_or_default();
-                if self.pastes_plain().take() {
+                if self.pastes_plain().get() {
                     clip.html.clear();
                 }
 

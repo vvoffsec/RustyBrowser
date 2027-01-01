@@ -1,13 +1,14 @@
 //! Puts text with its formatting on the system's clipboard, and gets it from there.
 
 use std::cell::{OnceCell, RefCell};
+use std::time::{Duration, Instant};
 
 use arboard::{Clipboard, Error};
 use servo::{ClipboardDelegate, StringRequest, WebView};
 use servo_constellation_traits::clip::Clip;
 
-/// In bytes. Longer HTML is left out, and the plain text stays.
-const LONGEST_HTML: usize = 20_000_000;
+/// The program that has copied something may hang, and is asked for each part by itself.
+const PATIENCE: Duration = Duration::from_secs(1);
 /// Other programs would guess which letters these are. On Windows and macOS, arboard says it.
 const LETTERS: &str = r#"<meta charset="utf-8">"#;
 
@@ -28,12 +29,17 @@ impl SystemClipboard {
     }
 
     fn read(&self) -> Clip {
+        let begin = Instant::now();
         let text = self.with(|it| it.get_text());
-        let html = self.with(|it| it.get().html());
+        let hangs = text.is_none() && begin.elapsed() > PATIENCE;
+        let html = match hangs {
+            true => None,
+            false => self.with(|it| it.get().html()),
+        };
         if text.is_none() && html.is_none() {
             return self.own.borrow().clone();
         }
-        let html = html.filter(|html| html.len() <= LONGEST_HTML);
+        let html = html.filter(|html| html.len() <= Clip::LONGEST_HTML);
         Clip {
             text: text.unwrap_or_default(),
             html: html.unwrap_or_default(),
@@ -41,7 +47,7 @@ impl SystemClipboard {
     }
 
     fn write(&self, mut clip: Clip) {
-        if clip.html.len() > LONGEST_HTML {
+        if clip.html.len() > Clip::LONGEST_HTML {
             clip.html.clear();
         }
         let is_done = self.with(|it| {
@@ -55,9 +61,10 @@ impl SystemClipboard {
             };
             it.set_html(format!("{letters}{}", clip.html), Some(clip.text.clone()))
         });
-        if is_done.is_none() {
-            self.own.replace(clip);
-        }
+        self.own.replace(match is_done {
+            Some(()) => Clip::default(),
+            None => clip,
+        });
     }
 }
 

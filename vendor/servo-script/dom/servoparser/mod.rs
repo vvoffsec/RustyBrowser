@@ -259,6 +259,63 @@ impl ServoParser {
         input: DOMString,
         allow_declarative_shadow_roots: bool,
     ) -> impl Iterator<Item = DomRoot<Node>> + use<'el> {
+        let parser = Self::new_for_fragment(cx, context, allow_declarative_shadow_roots);
+        parser.parse_complete_string_chunk(
+            cx,
+            String::from(input),
+            SetParserReason::ParsingHtmlFragment,
+        );
+        parser.parsed_fragment()
+    }
+
+    /// The same for HTML from outside of the page. Returns nothing if more elements than `most` are
+    /// open at once somewhere, because each one makes reading the rest slower.
+    pub(crate) fn parse_flat_html_fragment(
+        cx: &mut JSContext,
+        context: &Element,
+        mut input: &str,
+        most: usize,
+    ) -> Option<Vec<DomRoot<Node>>> {
+        const PART: usize = 4096;
+        let parser = Self::new_for_fragment(cx, context, false);
+        parser
+            .document
+            .set_current_parser(Some(&parser), SetParserReason::ParsingHtmlFragment);
+        while input.len() > PART {
+            let (part, rest) = input.split_at(input.floor_char_boundary(PART));
+            input = rest;
+            parser.push_string_input_chunk(part.to_owned());
+            parser.parse_sync(cx);
+            if let Tokenizer::Html(tokenizer) = &parser.tokenizer &&
+                tokenizer.open_elements() > most
+            {
+                return None;
+            }
+        }
+        parser.parse_complete_string_chunk(
+            cx,
+            input.to_owned(),
+            SetParserReason::ParsingHtmlFragment,
+        );
+        Some(parser.parsed_fragment().collect())
+    }
+
+    fn parsed_fragment<'el>(&self) -> FragmentParsingResult<impl Iterator<Item = DomRoot<Node>> + use<'el>> {
+        // Step 14.
+        let root_element = self
+            .document
+            .GetDocumentElement()
+            .expect("no document element");
+        FragmentParsingResult {
+            inner: root_element.upcast::<Node>().children(),
+        }
+    }
+
+    fn new_for_fragment(
+        cx: &mut JSContext,
+        context: &Element,
+        allow_declarative_shadow_roots: bool,
+    ) -> DomRoot<Self> {
         let context_node = context.upcast::<Node>();
         let context_document = context_node.owner_doc();
         let window = context_document.window();
@@ -314,7 +371,7 @@ impl ServoParser {
             context_element_allows_scripting: context_document.scripting_enabled(),
         };
 
-        let parser = ServoParser::new(
+        ServoParser::new(
             cx,
             &document,
             Tokenizer::Html(self::html::Tokenizer::new(
@@ -326,18 +383,7 @@ impl ServoParser {
             ParserKind::Normal,
             None,
             None,
-        );
-        parser.parse_complete_string_chunk(
-            cx,
-            String::from(input),
-            SetParserReason::ParsingHtmlFragment,
-        );
-
-        // Step 14.
-        let root_element = document.GetDocumentElement().expect("no document element");
-        FragmentParsingResult {
-            inner: root_element.upcast::<Node>().children(),
-        }
+        )
     }
 
     pub(crate) fn parse_html_script_input(cx: &mut JSContext, document: &Document, url: ServoUrl) {

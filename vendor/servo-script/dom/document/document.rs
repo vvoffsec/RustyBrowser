@@ -7756,7 +7756,7 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         _show_ui: bool,
         value: TrustedHTMLOrString,
     ) -> Fallible<bool> {
-        let value = if command_id == "insertHTML" {
+        let value = if command_id.eq_ignore_ascii_case("insertHTML") {
             TrustedHTML::get_trusted_type_compliant_string(
                 cx,
                 self.window.as_global_scope(),

@@ -28,6 +28,10 @@ use crate::dom::selection_range::RootedSelectionBoundary;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::text::Text;
 
+/// How many elements may be in each other. Reading them gets slower with each one, and the page that
+/// they're pasted into could crash.
+const DEEPEST: usize = 500;
+
 /// What letters look like.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct Look {
@@ -343,18 +347,33 @@ impl Writer {
 struct Part<'a> {
     start: &'a RootedSelectionBoundary,
     end: &'a RootedSelectionBoundary,
+    /// The nodes behind the two places. None at the end of what they're in.
+    behind: [Option<DomRoot<Node>>; 2],
     is_in: bool,
 }
 
-impl Part<'_> {
-    /// Whether this place is where the element begins that `node` is before. Returns whether the end
-    /// has come.
-    fn come_to(&mut self, parent: &Node, offset: u32) -> bool {
-        let is_at = |place: &RootedSelectionBoundary| {
-            *place.container == *parent && place.offset == offset
-        };
-        self.is_in |= is_at(self.start);
-        is_at(self.end)
+impl<'a> Part<'a> {
+    fn new(start: &'a RootedSelectionBoundary, end: &'a RootedSelectionBoundary) -> Self {
+        Self {
+            start,
+            end,
+            behind: [start, end].map(|it| it.container.children().nth(it.offset as usize)),
+            is_in: false,
+        }
+    }
+
+    /// Before `node`. Returns whether that's the end.
+    fn enter(&mut self, node: &Node) -> bool {
+        let [start, end] = &self.behind;
+        self.is_in |= start.as_deref() == Some(node);
+        end.as_deref() == Some(node)
+    }
+
+    /// Behind everything in `node`. Returns whether that's the end.
+    fn leave(&mut self, node: &Node) -> bool {
+        let [start, end] = &self.behind;
+        self.is_in |= start.is_none() && *self.start.container == *node;
+        end.is_none() && *self.end.container == *node
     }
 
     fn of_text(&mut self, node: &Node, text: &str) -> (String, bool) {
@@ -376,7 +395,7 @@ impl Part<'_> {
     }
 }
 
-/// Writes what's in `root`, and `root` itself if that's wanted.
+/// Writes what's in `root`, and `root` itself if that's wanted. Nothing if it's too deep.
 fn write(
     no_gc: &NoGC,
     root: &Node,
@@ -394,16 +413,17 @@ fn write(
             PrePostIteration::Enter(node) => {
                 if **node != *root &&
                     let Some(part) = &mut part &&
-                    let Some(parent) = node.GetParentNode() &&
-                    part.come_to(&parent, node.index())
+                    part.enter(&node)
                 {
                     break;
                 }
                 let is_in = part.as_ref().is_none_or(|part| part.is_in);
+                let is_for_all = part.is_none() ||
+                    node.used_user_select(no_gc, &mut selects) != UsedUserSelect::None;
                 if let Some(element) = node.downcast::<Element>() {
                     let setting = setting_of(element, writer.setting());
                     let is_shown = !setting.is_hidden && (**node == *root || !is_left_out(element));
-                    if is_in && is_shown {
+                    if is_in && is_shown && is_for_all {
                         if has_name(element, &["br", "hr"]) {
                             let name = if has_name(element, &["br"]) { "br" } else { "hr" };
                             writer.void(name, "");
@@ -420,6 +440,9 @@ fn write(
                             let attributes = attributes_for(element, name, base)?;
                             Some(Tag { name, attributes })
                         });
+                    if writer.open.len() == DEEPEST {
+                        return String::new();
+                    }
                     // Skipped ones are left, too.
                     writer.open.push(Open {
                         setting,
@@ -448,8 +471,6 @@ fn write(
                         Some(part) => part.of_text(&node, &data.data()),
                         None => (data.data().clone(), false),
                     };
-                    let is_for_all = part.is_none() ||
-                        node.used_user_select(no_gc, &mut selects) != UsedUserSelect::None;
                     if is_for_all && !text.is_empty() {
                         writer.write(&text);
                     }
@@ -461,7 +482,7 @@ fn write(
             PrePostIteration::Leave(node) => {
                 let is_end = part
                     .as_mut()
-                    .is_some_and(|part| part.come_to(&node, node.len()));
+                    .is_some_and(|part| part.leave(&node));
                 if node.is::<Element>() {
                     writer.close();
                 }
@@ -533,6 +554,7 @@ fn written_setting(element: &Element, around: Setting) -> Setting {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
+        let value = value.split('!').next().unwrap_or_default();
         let value = value.trim().to_ascii_lowercase();
         match name.trim().to_ascii_lowercase().as_str() {
             "font-weight" => {
@@ -588,8 +610,7 @@ pub(crate) fn html_between(
     let writes_root = whole.is_some();
     let root = whole.unwrap_or(common);
     let base = root.owner_doc().base_url();
-    let is_in = false;
-    let part = Part { start, end, is_in };
+    let part = Part::new(start, end);
     let html = write(cx.no_gc(), &root, writes_root, Some(part), Some(&base), |it, around| {
         let mut setting = shown_setting(it, around);
         if let Some(style) = it.style_without_reflow() {
@@ -607,12 +628,20 @@ pub(crate) fn cleaned(cx: &mut JSContext, document: &Document, html: &str) -> Op
     let html = html.split_once(MARKS.0).map_or(html, |(_, html)| html);
     let html = html.split_once(MARKS.1).map_or(html, |(html, _)| html);
     let html = html.trim_matches(['\r', '\n']);
+    // Some programs have the mark behind the beginning of the table.
+    let begins = |tag: &&str| {
+        let start = html.trim_start().get(..tag.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(tag))
+    };
+    let is_in_table = ["<col", "<tbody", "<td", "<tfoot", "<th", "<tr"].iter().any(begins);
+    let html = match is_in_table {
+        true => &format!("<table>{html}"),
+        false => html,
+    };
     // In here no script runs, and nothing gets loaded.
     let document = document.appropriate_template_contents_owner_document(cx);
     let root = document.create_element(cx, "body");
-    let nodes: Vec<_> =
-        ServoParser::parse_html_fragment(cx, &root, DOMString::from(html), false).collect();
-    for node in nodes {
+    for node in ServoParser::parse_flat_html_fragment(cx, &root, html, DEEPEST)? {
         let _ = root.upcast::<Node>().AppendChild(cx, &node);
     }
     let html = write(cx.no_gc(), root.upcast(), false, None, None, written_setting);

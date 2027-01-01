@@ -14981,7 +14981,8 @@ fn wrong_words_are_underlined_and_corrected() {
 fn copied_text_keeps_its_formatting() {
     const PAGE: &str = r##"<!DOCTYPE html><title>page</title><style>
         body { margin: 0; background: white } .strong { font-weight: 700 } .gone { display: none }
-        pre, .lines { white-space: pre-wrap }
+        pre, .lines { white-space: pre-wrap } .alone { user-select: none }
+        main { height: 100px; overflow: hidden } #host { height: 100px }
         </style><main></main><div contenteditable id="host"></div><textarea></textarea>
         <script>SAY
         const [main, host, field] = ["main", "#host", "textarea"].map(it => document.querySelector(it));
@@ -15014,6 +15015,9 @@ fn copied_text_keeps_its_formatting() {
                 ["<p>a<b>b</b></p><p>x<b>c</b></p>", "<p>a<b>b|c</b></p>", "<p></p><p>x</p>"],
                 ["<ul><li>a1</li><li>2b</li></ul>", "<ul><li>a|b</li></ul>", list],
                 ["<ul><li>ax</li><li>yb</li></ul>", "<ul><li>a|b</li></ul>", "<p>x</p><p>y</p>"],
+                ["<ul><li>a1</li><ul><li>2</li></ul><li>b</li></ul>", "<ul><li>a|b</li></ul>",
+                    "<ul><li>1</li><ul><li>2</li></ul></ul>"],
+                ["<ul><li>a1</li><li>2b</li></ul>", "<ul><li>a|b</li></ul>", "<ul>1<li>2</li></ul>"],
                 ["<div>ax</div><div>yb</div>", "a|b", "<p>x</p><p>y</p>"],
                 ["<div>one</div><div>ax</div><p>y</p><div>two</div>",
                     "<div>one</div>a|<div>two</div>", "<p>x</p><p>y</p>"],
@@ -15037,7 +15041,7 @@ fn copied_text_keeps_its_formatting() {
             [`<table><tbody><tr><td>1</td><td></td><td>2</td></tr></tbody></table><div><br></div>`,
                 `<table><tbody><tr><td>~1</td><td></td><td>2|</td></tr></tbody></table>`],
             [`a<br>__b`, `<div class="lines">~a\n  b|</div>`],
-            [`shown`, `~sh<i class="gone">hidden</i>own|`],
+            [`shown`, `~sh<i class="gone">hidden</i><img class="alone" src="https://a.test/b.png">own|`],
             [`<a href="https://a.test/">in</a>`, `<a href="https://a.test/">l~in|k</a>`],
         ];
         // What other programs could have put there.
@@ -15052,6 +15056,14 @@ fn copied_text_keeps_its_formatting() {
         // A picture by itself, which is cut from the editor the second time.
         const picture = `<img src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=">`;
         cases.push([picture, `~${picture}|`], [picture, `~${picture}|`, null, false, true]);
+        // Of a table, Excel marks only the rows.
+        cases.push([`<table><tbody><tr><td>1</td></tr></tbody></table><div><br></div>`, "~1|",
+            "<table><!--StartFragment--><col width=64><tr><td>1</td></tr><!--EndFragment--></table>"]);
+        cases.push([`<b>x</b>`, "~x|", `<i style="display: none !important">y</i><b>x</b>`]);
+        // Too deep for most pages.
+        cases.push(["x", "~x|", "<div>".repeat(100000) + "y"]);
+        // A picture in a field, which keeps what is selected there.
+        cases.push(["old", `~${picture}|`, null, true, false, true]);
         let number = -1, html = "", ran = 0;
         globalThis.ran = () => ran++;
         addEventListener("copy", event => {
@@ -15063,7 +15075,7 @@ fn copied_text_keeps_its_formatting() {
         });
         host.addEventListener("beforeinput", event => html = event.dataTransfer?.getData("text/html"));
         const begin = () => {
-            host.innerHTML = "";
+            host.innerHTML = html = "";
             select(cases[number][4] ? host : main, cases[number][1]);
             if (cases[number][4]) host.focus();
             document.title = `copy${number}`;
@@ -15071,18 +15083,37 @@ fn copied_text_keeps_its_formatting() {
         addEventListener("keyup", event => {
             if (event.key == "F2") {
                 if (host.querySelector("img")) wrong.push(`${number} wasn't cut`);
-                host.focus();
+                if (!cases[number][5]) return host.focus();
+                field.value = "old";
+                field.focus();
+                field.select();
             }
             if (event.key != "Insert") return;
+            if (number == cases.length) {
+                if (!host.querySelector("b")) wrong.push("the menu pastes without formatting");
+                // Long enough to notice if each one looks at all others.
+                host.blur();
+                select(main, `~<p>x</p>${"<p>y</p>".repeat(100000)}|`);
+                number++;
+                document.title = "many";
+                return;
+            }
+            if (number > cases.length) {
+                document.title = `done: ${wrong.join("; ")}!`;
+                return;
+            }
             if (number >= 0) {
-                const [expected, , , isPlain] = cases[number];
-                const is = plain(host.innerHTML);
+                const [expected, , , isPlain, , isField] = cases[number];
+                const is = isField ? field.value : plain(host.innerHTML);
                 if (is != expected || !html != !!isPlain) wrong.push(`${number}: ${is}, ${html}`);
             }
             if (++number < cases.length) return begin();
             insert();
             if (ran) wrong.push("it ran");
-            document.title = `done: ${wrong.join("; ")}!`;
+            field.blur();
+            select(main, "~<b>bold|</b>");
+            host.innerHTML = "";
+            document.title = "menu";
         });
         onload = () => say("end");
         </script>"##;
@@ -15092,7 +15123,7 @@ fn copied_text_keeps_its_formatting() {
         type_keys(browser, &[]);
         let titles = Titles::new(browser);
         write_in_front(browser, &[], "⎀");
-        for number in 0..10 {
+        for number in 0..14 {
             titles.wait_for(|seen| seen.contains(&format!("copy{number}")));
             write_in_front(browser, CONTROL, if number == 9 { "x" } else { "c" });
             write_in_front(browser, &[], "②");
@@ -15100,6 +15131,20 @@ fn copied_text_keeps_its_formatting() {
             write_in_front(browser, held, "v");
             write_in_front(browser, &[], "⎀");
         }
+        // A letter with Shift, and then the menu.
+        titles.wait_for(|seen| seen.contains("menu"));
+        write_in_front(browser, CONTROL, "c");
+        click_with(browser, 1, 300, 84 + 150);
+        write_in_front(browser, SHIFT, "a");
+        write_in_front(browser, SHIFT, "→");
+        click_with(browser, 3, 300, 84 + 150);
+        std::thread::sleep(Duration::from_millis(700));
+        type_keys(browser, &[116, 36]);
+        std::thread::sleep(Duration::from_millis(700));
+        write_in_front(browser, &[], "⎀");
+        titles.wait_for(|seen| seen.contains("many"));
+        write_in_front(browser, CONTROL, "c");
+        write_in_front(browser, &[], "⎀");
         let seen = titles.wait_for(|seen| seen.contains("done"));
         let last = seen.last().unwrap();
         assert!(last.contains("done: !"), "{last}");

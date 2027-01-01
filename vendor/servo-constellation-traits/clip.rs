@@ -13,6 +13,9 @@ pub struct Clip {
 }
 
 impl Clip {
+    /// In bytes. Longer HTML is left out, and the plain text stays.
+    pub const LONGEST_HTML: usize = 20_000_000;
+
     pub fn plain(text: String) -> Self {
         let html = String::new();
         Self { text, html }
