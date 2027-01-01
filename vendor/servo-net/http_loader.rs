@@ -2817,7 +2817,8 @@ async fn cors_preflight_fetch(request: &Request, context: &FetchContext) -> Resp
 
         debug!(
             "CORS check: Allowed headers: {:?}, current headers: {:?}",
-            header_names, request.headers
+            header_names,
+            request.headers.keys()
         );
 
         // Step 7.6 If one of request’s header list’s names is a CORS non-wildcard request-header name

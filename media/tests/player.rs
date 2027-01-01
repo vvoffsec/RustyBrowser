@@ -744,20 +744,24 @@ fn a_live_player_follows_the_tracks_of_its_stream() {
     }
     assert_eq!(shown(), 1);
 
-    // One that is stopped shows nothing, although its copy goes on.
+    let has_ended = || {
+        thread::sleep(Duration::from_millis(100));
+        (events.try_iter()).any(|it| matches!(it, PlayerEvent::EndOfStream))
+    };
+    // One that is stopped shows nothing, although its copy goes on. The page hears of it, so that it
+    // can choose the next one.
+    assert!(!has_ended());
     pictures.stop();
     assert_eq!(shown(), 0);
+    assert!(has_ended());
     player.set_stream(&other.id(), true).unwrap();
     assert_eq!(shown(), 1);
     player.end_of_stream().unwrap();
     assert_eq!(shown(), 0);
 
-    // It hasn't ended before, because there was always a track that went on.
-    let has_ended = || (events.try_iter()).any(|it| matches!(it, PlayerEvent::EndOfStream));
     assert!(!has_ended());
     player.set_stream(&other.id(), true).unwrap();
     other.stop();
-    thread::sleep(Duration::from_millis(100));
     assert!(has_ended());
 }
 

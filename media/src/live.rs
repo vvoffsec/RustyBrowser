@@ -403,7 +403,7 @@ impl Listener for Feed {
     fn end(&self) {
         self.is_over.store(true, Ordering::Relaxed);
         if let Some(player) = self.player.upgrade() {
-            player.look_for_end();
+            player.look_for_end(self.kind);
         }
     }
 }
@@ -593,9 +593,14 @@ impl Shared {
         }
     }
 
-    fn look_for_end(&self) {
+    /// After the track with the pictures, the page looks for another one.
+    fn look_for_end(&self, kind: MediaStreamType) {
         let mut is_over = false;
-        self.change(|state| is_over = state.is_over() && state.is_complete && !state.is_closed);
+        self.change(|state| {
+            is_over = (state.is_over() || kind == MediaStreamType::Video)
+                && state.is_complete
+                && !state.is_closed;
+        });
         if is_over {
             self.send(PlayerEvent::EndOfStream);
         }

@@ -9320,6 +9320,73 @@ fn a_media_element_plays_tracks_that_come_later() {
     });
 }
 
+/// Nobody has used the page, so it can only play what has no sound.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_stream_that_gets_a_sound_later_waits_for_the_person() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<script>SAY
+        const note = (...values) => say(values.map(Number).join(""));
+        onunhandledrejection = event => { say(event.reason); say("end"); };
+        // The other side of a call, which never comes.
+        const pictures = () => new RTCPeerConnection().addTransceiver("video").receiver.track;
+        const sound = () => new AudioContext().createMediaStreamDestination().stream.getTracks()[0];
+        onload = async () => {
+            const stream = new MediaStream([pictures()]);
+            const player = document.createElement("video");
+            player.srcObject = stream;
+            const plays = player.play().catch(error => error.name);
+            await wait(200);
+            note(player.paused, player.readyState);
+            stream.addTrack(sound());
+            say(await plays);
+            note(player.paused);
+            player.muted = true;
+            player.play();
+            await wait(200);
+            note(player.paused, player.readyState);
+
+            // Its pictures never came, so they don't keep the sound waiting.
+            const loads = new Promise(done => player.onloadedmetadata = done);
+            stream.getVideoTracks()[0].stop();
+            await loads;
+            note(player.paused, player.readyState > 0, player.ended);
+            // It ends only once.
+            let ends = 0;
+            player.onended = () => ends++;
+            stream.addTrack(pictures());
+            await wait(200);
+            stream.getTracks().forEach(track => track.stop());
+            await wait(500);
+            note(ends, player.ended);
+
+            // A stream that is over before it has shown anything starts with its next track.
+            const other = document.createElement("video");
+            other.muted = true;
+            const empty = new MediaStream([pictures()]);
+            other.srcObject = empty;
+            other.play();
+            await wait(200);
+            empty.getTracks()[0].stop();
+            await wait(200);
+            note(other.readyState);
+            const starts = new Promise(done => other.onloadedmetadata = done);
+            empty.addTrack(sound());
+            await starts;
+            note(other.paused, other.ended);
+            say("end");
+        };</script>"#,
+    )];
+    let said = say_in_order("later-sound", pages);
+    assert_eq!(
+        said,
+        ["00", "AbortError", "1", "00", "010", "11", "0", "00"]
+    );
+}
+
 /// It wouldn't be there after an update if it was only in a file of the app.
 #[test]
 #[cfg(target_os = "macos")]

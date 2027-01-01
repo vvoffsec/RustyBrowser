@@ -1017,10 +1017,16 @@ impl HTMLMediaElement {
     /// <https://html.spec.whatwg.org/multipage/#allowed-to-play>
     ///
     /// Pages can't make a sound before the person used them, as in other browsers. The tracks of a
-    /// media source don't change any more once they are known, so sound can't come later.
+    /// media source don't change any more once they are known, so sound can't come later. Those of a
+    /// stream can, see [`Self::send_tracks`].
     fn is_allowed_to_play(&self) -> bool {
-        let has_no_sound = self.ready_state.get() != ReadyState::HaveNothing &&
-            self.audio_tracks_list.get().is_none_or(|tracks| tracks.len() == 0);
+        let has_no_sound = match &*self.src_object.borrow() {
+            Some(SrcObject::MediaStream(stream)) => stream.GetAudioTracks().is_empty(),
+            _ => {
+                self.ready_state.get() != ReadyState::HaveNothing &&
+                    self.audio_tracks_list.get().is_none_or(|tracks| tracks.len() == 0)
+            },
+        };
         has_no_sound ||
             self.is_muted() ||
             self.volume.get() == 0. ||
@@ -1035,6 +1041,10 @@ impl HTMLMediaElement {
         {
             warn!("Could not set mute state: {error:?}");
         }
+        self.pause_if_not_allowed();
+    }
+
+    fn pause_if_not_allowed(&self) {
         if !self.paused.get() && !self.is_allowed_to_play() {
             self.internal_pause_steps();
         }
@@ -1866,6 +1876,8 @@ impl HTMLMediaElement {
     }
 
     fn send_tracks(&self) {
+        // One of them can be the first with sound.
+        self.pause_if_not_allowed();
         let (src_object, player) = (self.src_object.borrow(), self.player.borrow());
         let (Some(SrcObject::MediaStream(stream)), Some(player)) = (&*src_object, &*player) else {
             return;
@@ -2749,7 +2761,9 @@ impl HTMLMediaElement {
                     // Step 3.2.1. Set the paused attribute to true.
                     this.paused.set(true);
                     // With the autoplay attribute, a stream goes on with its next track.
-                    this.autoplaying.set(this.plays_stream());
+                    if this.plays_stream() {
+                        this.autoplaying.set(true);
+                    }
 
                     // Step 3.2.2. Fire an event named pause at the media element.
                     this.upcast::<EventTarget>().fire_event(cx, atom!("pause"));
@@ -2789,11 +2803,17 @@ impl HTMLMediaElement {
         }
 
         if let Some(SrcObject::MediaStream(stream)) = &*self.src_object.borrow() {
-            // The page can have given it another track since.
+            // The stream can have another track for pictures, also one that came since.
             if stream.Active() {
+                self.send_tracks();
                 return;
             }
-            self.stream_has_ended.set(true);
+            // Without any picture, its next track is like the first one.
+            if self.ready_state.get() == ReadyState::HaveNothing ||
+                self.stream_has_ended.replace(true)
+            {
+                return;
+            }
         }
 
         match self.direction_of_playback() {

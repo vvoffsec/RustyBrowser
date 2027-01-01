@@ -503,11 +503,7 @@ impl XMLHttpRequestMethods<crate::DomTypeHolder> for XMLHttpRequest {
             return Ok(());
         }
 
-        debug!(
-            "SetRequestHeader: name={:?}, value={:?}",
-            name_str,
-            str::from_utf8(value).ok()
-        );
+        debug!("SetRequestHeader: name={name_str:?}");
         let mut headers = self.request_headers.safe_borrow_mut(no_gc);
 
         // Step 6: Combine (name, value) in this’s author request headers.
