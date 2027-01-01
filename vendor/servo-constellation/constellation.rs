@@ -4179,7 +4179,6 @@ where
         connections::show(webview_id, None);
         self.note_shown_page(webview_id);
         logins::forget_tab(webview_id);
-        sounds::forget_tab(webview_id);
         icons::show(webview_id, None);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.

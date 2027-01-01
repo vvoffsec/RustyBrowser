@@ -627,6 +627,10 @@ impl Ask {
         matches!(self.from, From::Close { .. })
     }
 
+    pub fn is_about_settings(&self) -> bool {
+        matches!(self.from, From::LostSettings)
+    }
+
     pub fn is_about_passkey(&self) -> bool {
         matches!(self.from, From::Passkey { .. })
     }

@@ -98,7 +98,7 @@ impl Blocking {
 }
 
 impl Blocker for Blocking {
-    fn is_dangerous(&self, tab: WebViewId, page: &Url) -> Option<Later> {
+    fn is_dangerous(&self, tab: Option<WebViewId>, page: &Url) -> Option<Later> {
         DANGERS.check(tab, page)
     }
 

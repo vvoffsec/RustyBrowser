@@ -37,7 +37,7 @@ A page gets the password that is filled in, and so does everything that the page
 - `src/vault.rs` talks to the vault, one request at a time. All that is about logins runs on another thread, because the vault can wait minutes for you. Only one such request runs at a time, and another click does nothing until then.
 - What the browser asks without you, which is whether you never want to save a login there, and to add a user name to a new password, doesn't count for that. The vault answers at once. If it's waiting for you, the browser doesn't wait for an answer.
 - While the vault asks because of a login, other websites don't wait for it: one that you open for the first time then doesn't know you until its next page. If the vault is still asking about [a sign-in](sign-ins.md), a click on one of the buttons counts, and its turn comes after that.
-- Closing the browser doesn't wait for an open question. The answer is a no then, and sign-ins that have changed since the question came aren't saved.
+- Closing the browser doesn't wait for an open question. It ends as if you had said no, and sign-ins that have changed are still saved, unless the saved ones are locked. Only Windows Hello and Touch ID can't be closed that way, and changes since they opened may be lost.
 
 `tests/logins.rs` runs both programs on Linux, and says how.
 

@@ -164,8 +164,12 @@ impl List {
         let sum = digest(&SHA256, &file[LENGTH_OF_CHECKSUM..]);
         file[..LENGTH_OF_CHECKSUM].copy_from_slice(sum.as_ref());
         let new = path.with_extension(std::process::id().to_string());
-        fs::write(&new, file)?;
-        fs::rename(new, path)
+        let written = fs::write(&new, file).and_then(|()| fs::rename(&new, path));
+        if written.is_err() {
+            // A piece of it would take the room that is missing.
+            let _ = fs::remove_file(new);
+        }
+        written
     }
 }
 

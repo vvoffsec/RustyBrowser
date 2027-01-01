@@ -25,6 +25,8 @@ const NAME: &str = "name";
 /// How long a browser that has just started may need to open its door, or to answer.
 const PATIENCE: Duration = Duration::from_secs(3);
 const PAUSE: Duration = Duration::from_millis(50);
+/// Until the next try after the name couldn't be written.
+const LONG_PAUSE: Duration = Duration::from_secs(1);
 
 /// What another browser has handed over.
 #[derive(Deserialize, Serialize)]
@@ -124,24 +126,30 @@ impl Door {
         let (folder, lock) = (self.folder.clone(), self.lock.clone());
         let waiting = thread::spawn(move || {
             let locked = || lock.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut has_failed = false;
             loop {
                 // While this is locked, the door can't close.
-                let mut file = locked();
+                let file = locked();
                 if file.is_none() {
                     return;
                 }
                 let server = match invite(&folder) {
                     Ok(server) => server,
+                    // The disk may be full only for a while.
                     Err(error) => {
-                        crate::app::log(&format!(
-                            "Another browser can't hand over its address: {error}"
-                        ));
-                        // Others don't have to wait for this one then.
-                        *file = None;
-                        return;
+                        drop(file);
+                        if !has_failed {
+                            crate::app::log(&format!(
+                                "Another browser can't hand over its address: {error}"
+                            ));
+                        }
+                        has_failed = true;
+                        thread::sleep(LONG_PAUSE);
+                        continue;
                     }
                 };
                 drop(file);
+                has_failed = false;
                 let visit = server.accept();
                 if locked().is_none() {
                     return;
@@ -205,12 +213,16 @@ mod tests {
             let folder = folder.clone();
             thread::spawn(move || look_in(&folder, Some("early"), long))
         };
-        thread::sleep(PAUSE);
+        // At first, its name can't be written.
+        let in_the_way = folder.join("name.new");
+        fs::create_dir(&in_the_way).unwrap();
         let (sender, visits) = channel();
         first.open(move |visit| {
             assert!(visit.accept());
             sender.send(visit.text).unwrap();
         });
+        thread::sleep(2 * PAUSE);
+        fs::remove_dir(in_the_way).unwrap();
         let next = || visits.recv_timeout(long).unwrap();
         assert_eq!(next().as_deref(), Some("early"));
         assert!(matches!(early.join().unwrap(), Found::Somebody));

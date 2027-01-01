@@ -56,6 +56,10 @@ mod questions;
 mod session_history;
 #[path = "../vendor/servo-constellation/site.rs"]
 mod site;
+#[path = "../vendor/servo-constellation/slot.rs"]
+mod slot;
+#[path = "../vendor/servo-constellation/sounds.rs"]
+mod sounds;
 
 /// The original needs the rest of the crate. The history only passes it on.
 mod browsingcontext {

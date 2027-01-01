@@ -2323,7 +2323,7 @@ impl Blocker for Hiding {
         load.is_web_socket && load.url.path() == HIDING
     }
 
-    fn is_dangerous(&self, _: WebViewId, _: &Url) -> Option<Later> {
+    fn is_dangerous(&self, _: Option<WebViewId>, _: &Url) -> Option<Later> {
         None
     }
 

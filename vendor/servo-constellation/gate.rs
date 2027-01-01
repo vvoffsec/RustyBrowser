@@ -2147,7 +2147,7 @@ mod tests {
             &[]
         }
 
-        fn is_dangerous(&self, _: WebViewId, _: &Url) -> Option<Later> {
+        fn is_dangerous(&self, _: Option<WebViewId>, _: &Url) -> Option<Later> {
             None
         }
 

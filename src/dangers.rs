@@ -236,8 +236,10 @@ impl Dangers {
             // Pages and the window don't wait for the work.
             let mut list = self.state().lists.get(name).cloned().unwrap_or_default();
             if let Err(error) = list.change(update) {
-                // The next one is a whole new list.
-                self.state().lists.insert(name, List::default());
+                // The next one is a whole new list. Until then, the old one still warns.
+                if let Some(list) = self.state().lists.get_mut(name) {
+                    list.version.clear();
+                }
                 return Err(error.into());
             }
             if let Some(folder) = folder {
@@ -251,11 +253,14 @@ impl Dangers {
         Ok(wait)
     }
 
-    /// Whether the person has to be warned about this page. Nothing if it's in none of the lists.
-    pub fn check(&'static self, tab: WebViewId, page: &Url) -> Option<Later> {
+    /// Whether this page may open. Nothing if it's in none of the lists. The person is warned if it's
+    /// the page of a `tab`, and not that of a frame.
+    pub fn check(&'static self, tab: Option<WebViewId>, page: &Url) -> Option<Later> {
         let source = self.source()?;
         let mut state = self.state();
-        state.found.remove(&tab);
+        if let Some(tab) = tab {
+            state.found.remove(&tab);
+        }
         let is_off = state.is_ready && state.updates.is_none();
         if is_off || !matches!(page.scheme(), "http" | "https") {
             return None;
@@ -282,7 +287,7 @@ impl Dangers {
     fn look_up(
         &'static self,
         source: &'static Source,
-        tab: WebViewId,
+        tab: Option<WebViewId>,
         page: &Url,
     ) -> Option<Later> {
         let host = page.host_str()?.to_owned();
@@ -302,7 +307,9 @@ impl Dangers {
             match state.answers.get(&start) {
                 Some((end, known)) if *end > now => {
                     if let Some(kind) = kind_of(known, &hashes) {
-                        state.found.insert(tab, Danger { host, kind });
+                        if let Some(tab) = tab {
+                            state.found.insert(tab, Danger { host, kind });
+                        }
                         return Some(Box::pin(async { true }));
                     }
                 }
@@ -336,7 +343,7 @@ impl Dangers {
         Some(Box::pin(async move {
             let danger = search.join_next().await.and_then(|it| it.ok().flatten());
             let is_dangerous = danger.is_some();
-            if let Some(danger) = danger {
+            if let Some((tab, danger)) = tab.zip(danger) {
                 self.state().found.insert(tab, danger);
             }
             is_dangerous
@@ -524,7 +531,7 @@ mod tests {
 
         let tab = servo_base::id::TEST_WEBVIEW_ID;
         let check = |page: &str| {
-            let answer = dangers.check(tab, &Url::parse(page).unwrap());
+            let answer = dangers.check(Some(tab), &Url::parse(page).unwrap());
             let is_dangerous = answer.is_some_and(|answer| source.runtime.block_on(answer));
             let kind = dangers.found(tab).map(|danger| danger.kind);
             assert_eq!(is_dangerous, kind.is_some(), "{page}");

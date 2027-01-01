@@ -113,6 +113,10 @@ pub fn become_default() -> io::Result<&'static str> {
     let program = versions::start_program().ok_or(io::ErrorKind::NotFound)?;
     // No path can have quotes in it.
     let program = program.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+    if program.contains('%') {
+        // Windows would put the address in there.
+        return Err(io::ErrorKind::InvalidFilename.into());
+    }
     let class = format!(r"Software\Classes\{CLASS}");
     let addresses = format!(r"{ABOUT}\URLAssociations");
     let icon = format!("{program},0");

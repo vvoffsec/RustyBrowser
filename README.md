@@ -73,7 +73,7 @@ The settings have the colors, the size of pages, the search engine, what comes b
 - A request that another site starts brings only the cookies that your website meant for that (`SameSite`).
 - Pages can't open local files. Only a file whose address you type, or name on the command line, can open, and it can't load others, not even pictures from the same folder.
 - A website can only show notifications or learn your location after you have allowed it, and only if its connection is secure. It can ask after you click or press a key in the page, and a page from another website inside of it can't. Private windows start without your answers, and have no notifications. Requests for the camera, the microphone and similar are refused.
-- Before a page opens in a tab, its address is compared with Google's lists of dangerous websites on your computer. Only when it seems to be in one, Google gets a short piece of a code for it, never the address.
+- Before a page opens in a tab or a frame, its address is compared with Google's lists of dangerous websites on your computer. Only when it seems to be in one, Google gets a short piece of a code for it, never the address.
 - A page can only open a tab, a list, a calendar or the window for files after you click or press a key in it, and one thing each time.
 - Files only go to your Downloads folder. A page can save one after you click in it, and has to ask for more. Programs and other files that can do harm always need a yes, and Windows and macOS are told that they're from the web.
 - PDFs open in a page of the browser's own, which can't reach the website that they are from.

@@ -1027,7 +1027,12 @@ impl Browser {
         for page in tabs.iter().filter_map(|tab| tab.page.as_ref()) {
             self.drop_all_asks(page);
         }
-        drop(self.asks.take());
+        let asks = self.asks.take();
+        if asks.iter().any(Ask::is_about_settings)
+            && let Some(window) = self.all.windows().last()
+        {
+            window.ask(Ask::lost_settings(window.next_ask()));
+        }
         self.release();
         // They remember without this one's tabs.
         for window in self.all.windows() {
@@ -2536,9 +2541,13 @@ impl Browser {
         address(self.tabs.borrow().front()).and_then(|url| registered(&url))
     }
 
-    /// Deletes what a website has stored, or what all have. The vault comes first, because it may have to
-    /// ask, and a page that loads again would get its saved sign-in back.
+    /// Deletes what a website has stored, or what all have. The cookies go at once. The rest
+    /// waits for the vault, which may have to ask, because a page that loads again would get its saved
+    /// sign-in back.
     fn forget_data(&self, site: Option<String>) {
+        // What has changed since the last time isn't saved then, also if the browser closes before the
+        // vault has its answer.
+        sign_ins::forget(site.as_deref());
         let (vault, sender) = (self.all.vault, self.all.forgotten.0.clone());
         let waker = self.all.waker.clone();
         thread::spawn(move || {
@@ -2557,7 +2566,8 @@ impl Browser {
             let is_empty = {
                 let tabs = self.tabs.borrow();
                 let front = tabs.front();
-                front.page.is_none() && front.opened.is_none()
+                let searches = self.search.borrow().as_ref().map(|(tab, ..)| *tab);
+                front.page.is_none() && front.opened.is_none() && searches != Some(front.number)
             };
             if !is_empty {
                 self.tabs.borrow_mut().open();
@@ -2908,7 +2918,9 @@ impl Browser {
     /// The person wants to close the window, or to start the browser again for an update.
     fn finish(&self, updates: bool) {
         let was_asked = self.asks.borrow().iter().any(Ask::is_about_closing);
-        let is_last = updates || self.all.windows().len() == 1;
+        // Others may close in the same moment.
+        let windows = self.all.windows();
+        let is_last = updates || windows.iter().filter(|it| !it.is_over.get()).count() == 1;
         if was_asked || !is_last || !self.all.downloads.borrow().are_arriving() {
             self.end(updates);
         } else {
@@ -4858,6 +4870,9 @@ impl ApplicationHandler<Wake> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let Some(all) = self.all.clone() else { return };
+        for start in all.wanted.take() {
+            self.open(event_loop, &all, start);
+        }
         if self.windows.iter().any(|window| window.is_over.get()) {
             if all.starts_again.get() || self.windows.iter().all(|window| window.is_over.get()) {
                 // Windows would wait for something else to happen first.
@@ -4866,9 +4881,6 @@ impl ApplicationHandler<Wake> for App {
             }
             let over = self.windows.extract_if(.., |window| window.is_over.get());
             over.for_each(|window| window.leave());
-        }
-        for start in all.wanted.take() {
-            self.open(event_loop, &all, start);
         }
         let ends = self
             .windows

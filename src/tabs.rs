@@ -215,7 +215,8 @@ impl<Page> Tabs<Page> {
 
     /// Puts a tab at the end of a group, or takes it out of its own.
     pub fn join(&mut self, number: u64, group: Option<u64>) {
-        let Some(place) = self.place(number) else {
+        let is_there = group.is_none_or(|group| self.groups.iter().any(|it| it.number == group));
+        let Some(place) = self.place(number).filter(|_| is_there) else {
             return;
         };
         let last = std::mem::replace(&mut self.all[place].group, group);
@@ -394,13 +395,12 @@ impl<Page> Tabs<Page> {
     /// Those that the menu of a tab can close with it: all others, or those after it. Pinned ones
     /// stay.
     pub fn others(&self, number: u64, only_after: bool) -> Vec<u64> {
-        let after = self.all.iter().skip_while(|tab| tab.number != number);
-        let all = if only_after {
-            after.skip(1).collect::<Vec<_>>()
-        } else {
-            self.all.iter().collect()
+        // It may be gone by now.
+        let Some(place) = self.place(number) else {
+            return vec![];
         };
-        let all = all.into_iter().filter(|tab| !tab.is_pinned);
+        let start = if only_after { place } else { 0 };
+        let all = self.all[start..].iter().filter(|tab| !tab.is_pinned);
         let all = all.map(|tab| tab.number);
         all.filter(|other| *other != number).collect()
     }
@@ -604,6 +604,7 @@ mod tests {
         assert_eq!(tabs.others(5, true), [3, 1]);
         assert_eq!(tabs.others(3, false), [5, 1]);
         assert_eq!(tabs.others(2, true), [5, 3, 1]);
+        assert!(tabs.others(99, false).is_empty());
         // New ones never open between them.
         tabs.show(2);
         tabs.open();

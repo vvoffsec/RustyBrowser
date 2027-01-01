@@ -22,12 +22,16 @@ pub static CHANGED: Slot<()> = Slot::new();
 struct Tabs {
     /// The page processes that each tab uses.
     processes: BTreeMap<WebViewId, BTreeSet<u64>>,
+    /// Also those that have closed, because their process can play on for a moment.
     muted: BTreeSet<WebViewId>,
+    /// Processes that were silent when their last page went. They can play until they end.
+    ended: BTreeSet<u64>,
 }
 
 static TABS: Mutex<Tabs> = Mutex::new(Tabs {
     processes: BTreeMap::new(),
     muted: BTreeSet::new(),
+    ended: BTreeSet::new(),
 });
 
 fn tabs() -> MutexGuard<'static, Tabs> {
@@ -38,7 +42,17 @@ impl Tabs {
     fn silenced(&self) -> BTreeSet<u64> {
         let muted = self.muted.iter();
         let processes = muted.filter_map(|tab| self.processes.get(tab));
-        processes.flatten().copied().collect()
+        processes.flatten().chain(&self.ended).copied().collect()
+    }
+
+    fn set_processes(&mut self, processes: impl Iterator<Item = (WebViewId, u64)>) {
+        let silenced = self.silenced();
+        self.processes.clear();
+        for (tab, process) in processes {
+            self.processes.entry(tab).or_default().insert(process);
+        }
+        let is_used = |process: &u64| self.processes.values().any(|all| all.contains(process));
+        self.ended = silenced.into_iter().filter(|it| !is_used(it)).collect();
     }
 }
 
@@ -69,15 +83,8 @@ pub fn is_heard(tab: WebViewId) -> bool {
 /// Pages have come or gone.
 pub(crate) fn set_processes(processes: impl Iterator<Item = (WebViewId, u64)>) {
     let mut tabs = tabs();
-    tabs.processes.clear();
-    for (tab, process) in processes {
-        tabs.processes.entry(tab).or_default().insert(process);
-    }
+    tabs.set_processes(processes);
     silence(tabs.silenced());
-}
-
-pub(crate) fn forget_tab(tab: WebViewId) {
-    tabs().muted.remove(&tab);
 }
 
 #[cfg(test)]
@@ -92,11 +99,15 @@ mod tests {
         let mut tabs = Tabs {
             processes: BTreeMap::from([(quiet, [1].into()), (loud, [2].into())]),
             muted: [quiet].into(),
+            ended: BTreeSet::new(),
         };
         assert_eq!(tabs.silenced(), [1].into());
         tabs.processes.insert(quiet, [1, 3].into());
         assert_eq!(tabs.silenced(), [1, 3].into());
+        tabs.set_processes([(loud, 2), (loud, 3)].into_iter());
+        assert_eq!(tabs.silenced(), [1].into());
         tabs.muted.clear();
-        assert_eq!(tabs.silenced(), [].into());
+        tabs.set_processes([(quiet, 4)].into_iter());
+        assert_eq!(tabs.silenced(), [1].into());
     }
 }

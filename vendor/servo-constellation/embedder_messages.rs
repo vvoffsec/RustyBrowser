@@ -474,8 +474,8 @@ pub(crate) fn check(
         EmbedderMsg::ChangePageTitle(..) => return Err("the title comes from the constellation"),
         EmbedderMsg::SetFavicon(..) => return Err("the icon comes from the constellation"),
 
-        // The time until the window's thread answers would tell what other sites do. The window gives
-        // no permissions yet. Once it does, the rules have to be like those for dialogs.
+        // The time until the window's thread answers would tell what other sites do. Permissions go
+        // through `permissions.rs`.
         EmbedderMsg::GetWindowRect(..)
         | EmbedderMsg::GetScreenMetrics(..)
         | EmbedderMsg::AllowUnload(..)
@@ -483,7 +483,8 @@ pub(crate) fn check(
         | EmbedderMsg::RequestPermission(..) => return Err("pages may not wait for the window"),
 
         // Either only the browser itself sends these, or they're for something that is turned off:
-        // windows that a page opened, notifications, locations, protocol handlers, Bluetooth, screen readers and gamepads.
+        // windows that a page opened, protocol handlers, Bluetooth, screen readers and gamepads.
+        // Notifications and the location go through `permissions.rs`.
         _ => return Err("pages have no use for it in this browser"),
     }
     Ok(Decision::Pass)

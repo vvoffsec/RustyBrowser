@@ -45,9 +45,9 @@ pub struct Style {
 pub type Later = Pin<Box<dyn Future<Output = bool> + Send>>;
 
 pub trait Blocker: Send + Sync {
-    /// Whether the person has to be warned about a page before a tab shows it. Nothing if that's
-    /// already clear.
-    fn is_dangerous(&self, tab: WebViewId, page: &Url) -> Option<Later>;
+    /// Whether a page may be dangerous. Nothing if it clearly isn't. With a `tab`, it's the page of that
+    /// one, and the person is warned. Without, it's for a frame.
+    fn is_dangerous(&self, tab: Option<WebViewId>, page: &Url) -> Option<Later>;
 
     /// Has to be quick, because it holds up a thread of the network code.
     fn blocks(&self, load: &Load) -> bool;
@@ -77,13 +77,20 @@ pub(crate) fn blocks(request: &Request) -> bool {
     ask(request, |blocker, load| blocker.blocks(load)).unwrap_or(false)
 }
 
-/// Only for the pages of tabs, not for what is in them.
+/// Only for the pages of tabs and frames, not for what is in them. A file that is saved can come from
+/// both.
 pub(crate) async fn is_dangerous(request: &Request) -> bool {
     let answer = BLOCKER
         .get()
         .zip(request.target_webview_id)
-        .filter(|_| request.destination == Destination::Document)
-        .and_then(|(blocker, tab)| blocker.is_dangerous(tab, request.current_url().as_url()));
+        .and_then(|(blocker, tab)| {
+            let tab = match request.destination {
+                Destination::Document => Some(tab),
+                Destination::Frame | Destination::IFrame => None,
+                _ => return None,
+            };
+            blocker.is_dangerous(tab, request.current_url().as_url())
+        });
     match answer {
         Some(answer) => answer.await,
         None => false,

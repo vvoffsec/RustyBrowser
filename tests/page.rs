@@ -8524,14 +8524,21 @@ fn dangerous_websites_only_open_after_a_warning() {
         (
             "/",
             "Content-Type: text/html",
-            r#"<body style="background: red"><script>SAY
-            onclick = () => location = "FAR/bad/page";
+            r#"<body style="background: red"><iframe hidden></iframe><script>SAY
+            const frame = document.querySelector("iframe");
+            let seen = "nothing";
+            onmessage = () => { seen = "a dangerous page"; };
+            onclick = event => {
+                if (event.clientX > 200) { location = "FAR/bad/page"; return; }
+                frame.onload = () => { document.title = `the frame shows ${seen}`; };
+                frame.src = "FAR/bad/page";
+            };
             onload = () => say("end");</script>"#,
         ),
         (
             "/bad/page",
             "Content-Type: text/html",
-            r#"<body style="background: lime"><script>SAY say("opened");</script>"#,
+            r#"<body style="background: lime"><script>parent.postMessage("", "*");</script>"#,
         ),
         (
             "/v5/hashLists:batchGet",
@@ -8565,6 +8572,12 @@ fn dangerous_websites_only_open_after_a_warning() {
             rest(browser);
         };
         wait_for_files(&browser.2.join("RustyBrowser/Dangers"), &["se-4b"]);
+        wait_for(RED, false);
+        let titles = Titles::new(browser);
+        click(browser, 100, 500);
+        let seen = titles.wait_for(|title| title.contains("the frame shows"));
+        assert!(seen.last().unwrap().contains("nothing"), "{seen:?}");
+        // There's no warning about a frame.
         wait_for(RED, false);
         click(browser, 400, 500);
         wait_for(WHITE, true);
