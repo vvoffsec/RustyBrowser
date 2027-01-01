@@ -10,7 +10,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use embedder_traits::ViewportDetails;
 use euclid::{Box2D, Point2D, SideOffsets2D, Size2D, Vector2D};
-use paint_api::display_list::{PaintDisplayListInfo, ScrollTree, SpatialTreeNodeInfo};
+use paint_api::display_list::{
+    MOST_MOVING, MovedBoxes, PaintDisplayListInfo, ScrollTree, SpatialTreeNodeInfo, moving_key,
+};
 use servo_base::id::PipelineId as PageId;
 use webrender_api::{
     BorderDetails, BorderRadius, BuiltDisplayList, ClipChainId, ClipId, CommonItemProperties,
@@ -42,6 +44,8 @@ const CUT_OFF: Refused = "a display list is cut off";
 const TOO_DEEP: Refused = "a display list is nested too deep";
 const TOO_MANY_COLORS: Refused = "a gradient has too many colors";
 const BAD_SCROLL_TREE: Refused = "a display list has a broken scroll tree";
+const TOO_MANY_MOVING: Refused = "a display list names too many things as moving";
+const NOT_MOVING: Refused = "it moves something that the display list doesn't name as moving";
 
 /// How deep something is nested.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -78,6 +82,41 @@ pub(crate) struct Drawing {
     pub(crate) images: HashSet<ImageKey>,
     pub(crate) fonts: HashSet<FontInstanceKey>,
     pub(crate) depth: Depth,
+    pub(crate) moving: Moving,
+}
+
+/// What a page may move or fade without a new display list.
+#[derive(Debug, Default)]
+pub(crate) struct Moving {
+    /// The transforms, by their places in the scroll tree, in order.
+    transforms: Vec<usize>,
+    /// How many opacities.
+    opacities: usize,
+}
+
+impl Moving {
+    /// Each value has to be for a place that the display list names as moving, and has the same
+    /// limits as in the display list. In order means that there is only one for each place.
+    pub(crate) fn check(&self, boxes: &MovedBoxes) -> Result<(), Refused> {
+        let transforms = &boxes.transforms;
+        let opacities = &boxes.opacities;
+        ensure(
+            transforms.is_sorted_by(|(one, _), (next, _)| one.index < next.index)
+                && transforms
+                    .iter()
+                    .all(|(id, _)| self.transforms.binary_search(&id.index).is_ok())
+                && opacities.is_sorted_by(|(one, _), (next, _)| one < next)
+                && opacities.iter().all(|(index, _)| *index < self.opacities),
+            NOT_MOVING,
+        )?;
+        ensure(
+            transforms
+                .iter()
+                .all(|(_, transform)| finite(&transform.to_array()))
+                && opacities.iter().all(|(_, value)| is_opacity(*value)),
+            NOT_A_NUMBER,
+        )
+    }
 }
 
 /// Checks a display list, and returns what it draws.
@@ -95,19 +134,21 @@ pub(crate) fn check(
     catch_unwind(AssertUnwindSafe(|| {
         let mut checker = Checker::new(info.pipeline_id);
         checker.spaces(list)?;
-        if checker.spaces.len() != info.scroll_tree.nodes.len() {
-            return Err(BAD_SCROLL_TREE);
-        }
+        let nodes = &info.scroll_tree.nodes;
+        let moving = nodes.iter().enumerate().filter_map(|(index, node)| {
+            matches!(&node.info, SpatialTreeNodeInfo::ReferenceFrame(frame) if frame.is_moving)
+                .then_some(index)
+        });
+        ensure(
+            checker.spaces.len() == nodes.len()
+                && moving.eq(checker.drawing.moving.transforms.iter().copied()),
+            BAD_SCROLL_TREE,
+        )?;
         // Both describe the same nodes.
-        let is_as_deep = info
-            .scroll_tree
-            .nodes
-            .iter()
-            .zip(&checker.spaces)
-            .all(|(node, depth)| {
-                let parent = node.parent.map_or(0, |parent| checker.spaces[parent.index]);
-                *depth == parent + 1
-            });
+        let is_as_deep = nodes.iter().zip(&checker.spaces).all(|(node, depth)| {
+            let parent = node.parent.map_or(0, |parent| checker.spaces[parent.index]);
+            *depth == parent + 1
+        });
         ensure(is_as_deep, BAD_SCROLL_TREE)?;
         checker.items(list)?;
         Ok(checker.drawing)
@@ -273,11 +314,20 @@ impl Checker {
                 )
             }
             SpatialTreeItem::ReferenceFrame(frame) => {
-                let ReferenceTransformBinding::Static {
-                    binding: PropertyBinding::Value(transform),
-                } = frame.reference_frame.transform
+                let ReferenceTransformBinding::Static { binding } = frame.reference_frame.transform
                 else {
                     return Err(NOT_FROM_LAYOUT);
+                };
+                let transform = match binding {
+                    PropertyBinding::Value(transform) => transform,
+                    PropertyBinding::Binding(key, transform) => {
+                        let index = self.spaces.len();
+                        ensure(moving_key(self.page, index) == Some(key), NOT_FROM_LAYOUT)?;
+                        let transforms = &mut self.drawing.moving.transforms;
+                        ensure(transforms.len() < MOST_MOVING, TOO_MANY_MOVING)?;
+                        transforms.push(index);
+                        transform
+                    }
                 };
                 check_kind(&frame.reference_frame.kind, self.page)?;
                 (
@@ -570,7 +620,17 @@ impl Checker {
                 DisplayItem::SetFilterOps => {
                     filters = 0;
                     for filter in item.filters() {
-                        check_filter(&filter)?;
+                        if let FilterOp::Opacity(PropertyBinding::Binding(key, now), value) = filter
+                        {
+                            let moving = &mut self.drawing.moving;
+                            let expected = moving_key(self.page, moving.opacities);
+                            ensure(expected == Some(key), NOT_FROM_LAYOUT)?;
+                            ensure(is_opacity(now) && is_opacity(value), NOT_A_NUMBER)?;
+                            ensure(moving.opacities < MOST_MOVING, TOO_MANY_MOVING)?;
+                            moving.opacities += 1;
+                        } else {
+                            check_filter(&filter)?;
+                        }
                         filters += 1;
                     }
                     continue;
@@ -645,6 +705,10 @@ fn finite(values: &[f32]) -> bool {
     values.iter().all(|value| value.is_finite())
 }
 
+fn is_opacity(value: f32) -> bool {
+    (0.0..=1.0).contains(&value)
+}
+
 fn finite_point<U>(point: Point2D<f32, U>) -> bool {
     finite(&point.to_array())
 }
@@ -688,11 +752,13 @@ pub(crate) mod tests {
     use embedder_traits::ViewportDetails;
     use euclid::{Scale, Size2D};
     use paint_api::display_list::{
-        AxesScrollSensitivity, ScrollType, ScrollableNodeInfo, TouchAction,
+        AxesScrollSensitivity, ReferenceFrameNodeInfo, ScrollType, ScrollableNodeInfo, TouchAction,
     };
     use servo_base::Epoch;
     use servo_base::id::ScrollTreeNodeId;
-    use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+    use webrender_api::units::{
+        LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+    };
     use webrender_api::{
         AlphaType, ColorF, DisplayListBuilder, DisplayListPayload, ExtendMode, FilterData,
         GlyphInstance, GradientStop, HasScrollLinkedEffect, IdNamespace, ImageRendering,
@@ -1071,6 +1137,104 @@ pub(crate) mod tests {
         info.caret_property_binding = Some((caret_key(OTHER).unwrap(), ColorF::BLACK));
         let list = build(PAGE, |_| {});
         assert_eq!(check(&info, &list).unwrap_err(), NOT_FROM_LAYOUT);
+    }
+
+    /// A display list with one transform and one opacity that may change, with these keys.
+    pub(crate) fn with_moving(
+        page: PipelineId,
+        keys: [usize; 2],
+    ) -> (PaintDisplayListInfo, BuiltDisplayList) {
+        let mut info = info(page);
+        info.scroll_tree
+            .add_scroll_tree_node(Some(info.root_scroll_node_id), moving_frame());
+        number_nodes(&mut info);
+        let list = build(page, |builder| {
+            push_moving_frame(builder, page, moving_key(page, keys[0]).unwrap());
+            push_moving_opacity(builder, page, keys[1]);
+        });
+        (info, list)
+    }
+
+    fn moving_frame() -> SpatialTreeNodeInfo {
+        SpatialTreeNodeInfo::ReferenceFrame(ReferenceFrameNodeInfo {
+            origin: LayoutPoint::zero(),
+            frame_origin_for_query: LayoutPoint::zero(),
+            transform_style: TransformStyle::Flat,
+            transform: LayoutTransform::identity().into(),
+            kind: ReferenceFrameKind::default(),
+            is_moving: true,
+        })
+    }
+
+    fn push_moving_frame(
+        builder: &mut DisplayListBuilder,
+        page: PipelineId,
+        key: PropertyBindingKey<LayoutTransform>,
+    ) {
+        builder.push_reference_frame(
+            LayoutPoint::zero(),
+            SpatialId::root_scroll_node(page),
+            TransformStyle::Flat,
+            PropertyBinding::Binding(key, LayoutTransform::identity()),
+            ReferenceFrameKind::default(),
+        );
+        builder.pop_reference_frame();
+    }
+
+    fn push_moving_opacity(builder: &mut DisplayListBuilder, page: PipelineId, index: usize) {
+        let key = moving_key(page, index).unwrap();
+        let opacity = FilterOp::Opacity(PropertyBinding::Binding(key, 0.5), 0.5);
+        push_context(builder, page, None, &[opacity]);
+        builder.pop_stacking_context();
+    }
+
+    #[test]
+    fn what_moves_has_its_own_key() {
+        let (mut info, list) = with_moving(PAGE, [2, 0]);
+        let moving = check(&info, &list).unwrap().moving;
+        assert_eq!((&*moving.transforms, moving.opacities), (&[2][..], 1));
+        for keys in [[1, 0], [3, 0], [2, 1]] {
+            let (info, list) = with_moving(PAGE, keys);
+            assert_eq!(check(&info, &list).unwrap_err(), NOT_FROM_LAYOUT);
+        }
+        let SpatialTreeNodeInfo::ReferenceFrame(frame) = &mut info.scroll_tree.nodes[2].info else {
+            unreachable!();
+        };
+        frame.is_moving = false;
+        assert_eq!(check(&info, &list).unwrap_err(), BAD_SCROLL_TREE);
+        assert!(moving_key::<f32>(PipelineId(1 << 20, 1), 0).is_none());
+    }
+
+    #[test]
+    fn only_so_much_may_move() {
+        let frames = |count| {
+            let mut info = info(PAGE);
+            for _ in 0..count {
+                info.scroll_tree
+                    .add_scroll_tree_node(Some(info.root_scroll_node_id), moving_frame());
+            }
+            number_nodes(&mut info);
+            let list = build(PAGE, |builder| {
+                for index in 0..count {
+                    let key = moving_key(PAGE, index + 2).unwrap();
+                    push_moving_frame(builder, PAGE, key);
+                }
+            });
+            check(&info, &list).map(|drawing| drawing.moving.transforms.len())
+        };
+        assert_eq!(frames(MOST_MOVING), Ok(MOST_MOVING));
+        assert_eq!(frames(MOST_MOVING + 1), Err(TOO_MANY_MOVING));
+
+        let opacities = |count| {
+            let list = build(PAGE, |builder| {
+                for index in 0..count {
+                    push_moving_opacity(builder, PAGE, index);
+                }
+            });
+            check(&info(PAGE), &list).map(|drawing| drawing.moving.opacities)
+        };
+        assert_eq!(opacities(MOST_MOVING), Ok(MOST_MOVING));
+        assert_eq!(opacities(MOST_MOVING + 1), Err(TOO_MANY_MOVING));
     }
 
     #[test]

@@ -32,7 +32,7 @@ use uuid::Uuid;
 use webrender_api::ImageKey;
 use webrender_api::units::{DeviceIntSize, DeviceSize};
 
-use crate::display_list::MaskTiles;
+use crate::display_list::{MaskTiles, Moves};
 
 pub(crate) type CachedImageOrError = Result<CachedImage, ResolveImageError>;
 
@@ -55,6 +55,9 @@ impl ResolvedImageEntry {
 pub(crate) struct LayoutContext<'a> {
     /// Bits shared by the layout and style system.
     pub style_context: SharedStyleContext<'a>,
+
+    /// What animations move.
+    pub moves: Mutex<Moves>,
 
     /// A FontContext to be used during layout.
     pub font_context: Arc<FontContext>,

@@ -20,11 +20,15 @@ use crate::layout_root::LayoutRoot;
 
 pub struct RecalcStyle<'a> {
     context: &'a LayoutContext<'a>,
+    has_animations: bool,
 }
 
 impl<'a> RecalcStyle<'a> {
     pub(crate) fn new(context: &'a LayoutContext<'a>) -> Self {
-        RecalcStyle { context }
+        RecalcStyle {
+            context,
+            has_animations: !context.style_context.animations.sets.read().is_empty(),
+        }
     }
 
     pub(crate) fn context(&self) -> &LayoutContext<'a> {
@@ -59,6 +63,9 @@ where
             element_data.damage = RestyleDamage::reconstruct();
         }
 
+        let old_styles = (self.has_animations && element_data.damage.is_empty())
+            .then(|| element_data.styles.clone());
+
         recalc_style_at(
             self,
             context,
@@ -66,6 +73,17 @@ where
             &mut element_data,
             note_child,
         );
+
+        if let Some(old_styles) = old_styles &&
+            !element_data.damage.is_empty() &&
+            RestyleDamage::RECALCULATE_OVERFLOW.contains(element_data.damage)
+        {
+            self.context.moves.lock().expect(
+                dangerous_style_element.as_node().opaque(),
+                &old_styles,
+                &element_data.styles,
+            );
+        }
     }
 
     #[inline]
@@ -216,6 +234,10 @@ pub(crate) fn compute_damage_and_rebuild_box_tree_below_dirty_root<'dom>(
             element_data.styles.is_display_none(),
         )
     };
+
+    if !element_damage.is_empty() {
+        layout_context.moves.lock().found_damage(node.opaque());
+    }
 
     let has_dirty_descendants;
     #[expect(unsafe_code)]

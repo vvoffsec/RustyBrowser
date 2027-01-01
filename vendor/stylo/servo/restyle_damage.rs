@@ -54,6 +54,23 @@ bitflags! {
 malloc_size_of::malloc_size_of_is_0!(ServoRestyleDamage);
 
 impl ServoRestyleDamage {
+    /// Whether something with these styles moved or faded, or nothing if anything else changed.
+    pub fn has_moved(old: &ComputedValues, new: &ComputedValues) -> Option<bool> {
+        if std::ptr::eq(old, new) {
+            return Some(false);
+        }
+        let old_box = old.get_box();
+        let mut unmoved = new.clone();
+        let new_box = unmoved.mutate_box();
+        new_box.transform = old_box.transform.clone();
+        new_box.rotate = old_box.rotate.clone();
+        new_box.scale = old_box.scale.clone();
+        new_box.translate = old_box.translate.clone();
+        unmoved.mutate_effects().opacity = old.get_effects().opacity;
+        let has_only_moved = compute_damage(old, &unmoved).is_empty();
+        has_only_moved.then(|| !compute_damage(old, new).is_empty())
+    }
+
     /// Compute the `StyleDifference` (including the appropriate restyle damage)
     /// for a given style change between `old` and `new`.
     pub fn compute_style_difference<E: TElement>(

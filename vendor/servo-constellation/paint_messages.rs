@@ -39,7 +39,7 @@ use webrender_api::{
     ImageDescriptorFlags, ImageFormat, ImageKey, NativeFontHandle,
 };
 
-use crate::display_lists::{self, Depth, Drawing, finite_vector, page_id};
+use crate::display_lists::{self, Depth, Drawing, Moving, finite_vector, page_id};
 use crate::font_messages;
 use crate::site::Site;
 
@@ -131,6 +131,8 @@ struct Shown {
     depth: Depth,
     /// What the browser keeps of the display list.
     bytes: u64,
+    epoch: Epoch,
+    moving: Moving,
 }
 
 impl Page {
@@ -601,6 +603,15 @@ impl Rules {
                     return Ok(Vec::new());
                 }
             },
+            PaintMessage::MoveBoxes(tab, page, ref boxes) => {
+                self.own_page(process, tab, page)?;
+                let shows = self.pages.get(&page).map(|page| &page.shows);
+                // These are for a display list that was refused, or never came.
+                let Some(shows) = shows.filter(|shows| shows.epoch == boxes.epoch) else {
+                    return Ok(Vec::new());
+                };
+                shows.moving.check(boxes)?;
+            }
             PaintMessage::ScrollNodeByDelta(tab, page, delta, node) => {
                 ensure(node.1 == page, OTHER_PAGE)?;
                 ensure(finite_vector(delta), NOT_A_NUMBER)?;
@@ -822,6 +833,8 @@ impl Rules {
                 fonts,
                 depth,
                 bytes,
+                epoch: info.epoch,
+                moving: drawing.moving,
             },
         );
         messages.after = self.remove_unused_fonts(process);
@@ -1499,6 +1512,10 @@ impl Checkpoint {
                 self.add_font(painter, key, &data, index)
             }
             message => {
+                if let PaintMessage::MoveBoxes(_, _, boxes) = &message {
+                    self.unhandled_bytes += size_of_val(boxes.transforms.as_slice())
+                        + size_of_val(boxes.opacities.as_slice());
+                }
                 let rules = self.rules.clone();
                 let mut rules = rules.lock();
                 for message in rules.check(self.process, message)? {
@@ -1621,10 +1638,11 @@ pub(crate) mod tests {
 
     use crossbeam_channel::{Receiver, unbounded};
     use embedder_traits::EventLoopWaker;
+    use paint_api::display_list::MovedBoxes;
     use servo_base::generic_channel::SendError;
-    use servo_base::id::{Index, PipelineNamespace};
+    use servo_base::id::{Index, PipelineNamespace, ScrollTreeNodeId};
     use servo_url::ServoUrl;
-    use webrender_api::units::{DeviceIntSize, LayoutVector2D};
+    use webrender_api::units::{DeviceIntSize, LayoutTransform, LayoutVector2D};
     use webrender_api::{
         AlphaType, ColorF, DisplayListBuilder, ExternalImageData, ExternalImageId,
         ExternalImageType, ExternalScrollId, GlyphInstance, ImageDescriptorFlags, ImageRendering,
@@ -1632,7 +1650,7 @@ pub(crate) mod tests {
     };
 
     use super::*;
-    use crate::display_lists::tests::{build, common, info, plain, push_effect, rect};
+    use crate::display_lists::tests::{build, common, info, plain, push_effect, rect, with_moving};
 
     pub(crate) struct NoWaker;
 
@@ -1755,6 +1773,58 @@ pub(crate) mod tests {
             let checkpoint = if of_b { &mut self.b } else { &mut self.a };
             checkpoint.display_list(self.tab, info(id), list)
         }
+    }
+
+    #[test]
+    fn a_page_only_moves_what_its_last_display_list_names() {
+        let mut browser = Browser::new();
+        let (tab, page) = (browser.tab, browser.page_a);
+        let (info, list) = with_moving(page.into(), [2, 0]);
+        assert_eq!(browser.a.display_list(tab, info, list), Ok(()));
+        browser.sent();
+        let still = LayoutTransform::identity();
+        let node = |index| ScrollTreeNodeId { index };
+        let boxes = |transforms: &[(ScrollTreeNodeId, LayoutTransform)], opacities: &[_]| {
+            let (transforms, opacities) = (transforms.to_vec(), opacities.to_vec());
+            let epoch = Epoch(1);
+            MovedBoxes {
+                epoch,
+                transforms,
+                opacities,
+            }
+        };
+        let both = boxes(&[(node(2), still)], &[(0, 1.0)]);
+        let message = PaintMessage::MoveBoxes(tab, page, both.clone());
+        assert_eq!(browser.a.handle(message), Ok(()));
+        assert_eq!(browser.sent(), ["MoveBoxes"]);
+        assert!(browser.a.unhandled_bytes > 0);
+
+        let broken = LayoutTransform::scale(f32::NAN, 1.0, 1.0);
+        for wrong in [
+            boxes(&[(node(1), still)], &[]),
+            boxes(&[(node(2), still), (node(2), still)], &[]),
+            boxes(&[(node(2), broken)], &[]),
+            boxes(&[], &[(1, 0.5)]),
+            boxes(&[], &[(0, 0.5), (0, 0.5)]),
+            boxes(&[], &[(0, 1.5)]),
+            boxes(&[], &[(0, f32::NAN)]),
+        ] {
+            let message = PaintMessage::MoveBoxes(tab, page, wrong);
+            assert!(browser.a.handle(message).is_err());
+        }
+        // Another process, and another page of the same tab.
+        let message = PaintMessage::MoveBoxes(tab, page, both.clone());
+        assert_eq!(browser.b.handle(message), Err(OTHER_PAGE));
+
+        // A new display list without anything that moves, and values for one that never came.
+        assert_eq!(browser.draw(false, page, |_, _| {}), Ok(()));
+        let message = PaintMessage::MoveBoxes(tab, page, both.clone());
+        assert!(browser.a.handle(message).is_err());
+        browser.sent();
+        let epoch = Epoch(2);
+        let message = PaintMessage::MoveBoxes(tab, page, MovedBoxes { epoch, ..both });
+        assert_eq!(browser.a.handle(message), Ok(()));
+        assert!(browser.sent().is_empty());
     }
 
     /// A tab in another window. Can only be called once in each test.

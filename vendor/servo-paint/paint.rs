@@ -473,6 +473,11 @@ impl Paint {
                     painter.scroll_viewport_by_delta(webview_id, delta);
                 }
             },
+            PaintMessage::MoveBoxes(webview_id, pipeline_id, boxes) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.move_boxes(webview_id, pipeline_id, boxes);
+                }
+            },
             PaintMessage::UpdateEpoch {
                 webview_id,
                 pipeline_id,

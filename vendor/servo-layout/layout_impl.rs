@@ -101,8 +101,8 @@ use webrender_api::{ExternalScrollId, SpatialId};
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
 use crate::context::{ImageResolver, LayoutContext, ResolvedImageEntry};
 use crate::display_list::{
-    Caret, DisplayListBuilder, HitTest, MaskTiles, PaintTimingHandler, StackingContextTree,
-    TopLayerContents, distance_drawn,
+    Caret, DisplayListBuilder, HitTest, MaskTiles, Moves, MovingBoxes, PaintTimingHandler,
+    StackingContextTree, TopLayerContents, distance_drawn,
 };
 use crate::dom::NodeExt;
 use crate::query::{
@@ -224,6 +224,12 @@ pub struct LayoutThread {
     /// The styles of elements without boxes that a script has asked for, and the version of the
     /// document that they belong to. A restyle clears them too.
     undisplayed_styles: RefCell<(u64, UndisplayedStyleCache)>,
+
+    /// Whether boxes have moved that the renderer doesn't know of yet, see [`MovingBoxes`].
+    have_moved_boxes: Cell<bool>,
+
+    /// The animations of the last reflow.
+    animations: RefCell<DocumentAnimationSet>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -928,7 +934,7 @@ impl Layout for LayoutThread {
     }
 
     fn needs_new_display_list(&self) -> bool {
-        self.need_new_display_list.get()
+        self.need_new_display_list.get() || self.have_moved_boxes.get()
     }
 
     fn set_needs_new_display_list(&self) {
@@ -1057,6 +1063,8 @@ impl LayoutThread {
             held_scroll_offset: Cell::default(),
             need_new_stacking_context_tree: Cell::new(false),
             undisplayed_styles: Default::default(),
+            have_moved_boxes: Cell::new(false),
+            animations: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -1103,6 +1111,55 @@ impl LayoutThread {
         }
     }
 
+    /// If a restyle only moved boxes that the last display list names as moving, moves them in the
+    /// tree of that display list. Otherwise returns false.
+    fn move_boxes(&self, moves: Moves, animations: &DocumentAnimationSet) -> bool {
+        // shortcut: the accessibility tree isn't told what moved, so there's a new display list each
+        // time while a screen reader runs. Tell it if that gets too slow.
+        if self.need_new_stacking_context_tree.get() || self.accessibility_active() {
+            return false;
+        }
+        let fragment_tree = self.fragment_tree.borrow();
+        let mut stacking_context_tree = self.stacking_context_tree.borrow_mut();
+        let (Some(keys), Some(fragment_tree), Some(tree)) = (
+            moves.all(),
+            fragment_tree.as_ref(),
+            stacking_context_tree.as_mut(),
+        ) else {
+            return false;
+        };
+        if tree.moving_boxes.are_outdated(&keys, animations) {
+            self.need_new_stacking_context_tree.set(true);
+            self.need_new_display_list.set(true);
+            return false;
+        }
+        let have_moved = tree.move_boxes(&keys, fragment_tree);
+        if have_moved {
+            self.have_moved_boxes.set(true);
+        }
+        have_moved
+    }
+
+    /// Tells the renderer where the moving boxes are, unless it gets that with a display list.
+    fn send_moved_boxes(&self, reflow_request: &ReflowRequest) -> bool {
+        let shows_changes = ReflowPhases::necessary(&reflow_request.reflow_goal)
+            .contains(ReflowPhases::DisplayListConstruction);
+        if !shows_changes || self.need_new_display_list.get() || !self.have_moved_boxes.take() {
+            return false;
+        }
+        let stacking_context_tree = self.stacking_context_tree.borrow();
+        let Some(tree) = stacking_context_tree.as_ref() else {
+            return false;
+        };
+        let boxes = tree.moved_boxes();
+        // They may all be hidden.
+        if boxes.transforms.is_empty() && boxes.opacities.is_empty() {
+            return false;
+        }
+        self.paint_api.move_boxes(self.webview_id, self.id, boxes);
+        true
+    }
+
     /// In some cases, if a restyle isn't necessary we can skip doing any work for layout
     /// entirely. This check allows us to return early from layout without doing any work
     /// at all.
@@ -1140,7 +1197,7 @@ impl LayoutThread {
             necessary_phases,
             ReflowPhases::StackingContextTreeConstruction | ReflowPhases::DisplayListConstruction
         );
-        !self.need_new_display_list.get()
+        !self.needs_new_display_list()
     }
 
     fn maybe_print_reflow_event(&self, reflow_request: &ReflowRequest) {
@@ -1255,6 +1312,9 @@ impl LayoutThread {
     )]
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
+        self.animations
+            .borrow_mut()
+            .clone_from(&reflow_request.animations);
 
         if self.can_skip_reflow_request_entirely(&reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
@@ -1314,6 +1374,9 @@ impl LayoutThread {
         }
         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
+        } else if self.send_moved_boxes(&reflow_request) {
+            // Like a new picture, this only needs a frame.
+            reflow_phases_run.insert(ReflowPhasesRun::UpdatedImageData);
         }
         if self.handle_update_scroll_node_request(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
@@ -1516,6 +1579,7 @@ impl LayoutThread {
                     false => TraversalFlags::empty(),
                 },
             ),
+            moves: Mutex::default(),
             font_context: self.font_context.clone(),
             iframe_sizes: Mutex::default(),
             allow_parallel_layout: rayon_pool.is_some(),
@@ -1597,11 +1661,26 @@ impl LayoutThread {
             }
         };
 
-        if damage.contains(LayoutDamage::RebuildStackingContextTree) {
-            self.need_new_stacking_context_tree.set(true);
+        if damage.contains(LayoutDamage::RecalculateOverflow) &&
+            !damage.contains(LayoutDamage::Relayout)
+        {
+            self.fragment_tree
+                .borrow()
+                .as_ref()
+                .expect("Should always have a FragmentTree when layout unnecessary")
+                .clear_scrollable_overflow();
         }
-        if damage.contains(LayoutDamage::Repaint) {
-            self.need_new_display_list.set(true);
+
+        let moves = std::mem::take(&mut *layout_context.moves.lock());
+        let have_moved = LayoutDamage::RecalculateOverflow.contains(damage) &&
+            self.move_boxes(moves, &reflow_request.animations);
+        if !have_moved {
+            if damage.contains(LayoutDamage::RebuildStackingContextTree) {
+                self.need_new_stacking_context_tree.set(true);
+            }
+            if damage.contains(LayoutDamage::Repaint) {
+                self.need_new_display_list.set(true);
+            }
         }
 
         let mut insert_accessibility_damage_if_necessary = |node: ServoLayoutNode<'dom>| {
@@ -1614,16 +1693,6 @@ impl LayoutThread {
         };
 
         if !damage.contains(LayoutDamage::Relayout) {
-            if damage.contains(LayoutDamage::RecalculateOverflow) {
-                assert!(self.need_new_display_list.get());
-                assert!(self.need_new_stacking_context_tree.get());
-                self.fragment_tree
-                    .borrow()
-                    .as_ref()
-                    .expect("Should always have a FragmentTree when layout unnecessary")
-                    .clear_scrollable_overflow();
-            }
-
             if !damage.contains(LayoutDamage::DescendantCollectedAsLayoutRoot) {
                 layout_context.style_context.stylist.rule_tree().maybe_gc();
                 return (
@@ -1739,6 +1808,7 @@ impl LayoutThread {
             self.id.into(),
             TopLayerContents::new(&self.top_layer.borrow()),
             !self.have_ever_generated_display_list.get(),
+            MovingBoxes::new(&self.animations.borrow()),
             &self.debug,
         );
 
@@ -1761,7 +1831,8 @@ impl LayoutThread {
 
         *stacking_context_tree = Some(new_stacking_context_tree);
 
-        // The stacking context tree is up-to-date again.
+        // The stacking context tree is up-to-date again, and the display list for it will be.
+        self.have_moved_boxes.set(false);
         self.need_new_stacking_context_tree.set(false);
         assert!(self.need_new_display_list.get());
 
@@ -1902,6 +1973,7 @@ impl LayoutThread {
         self.paint_api
             .remove_unused_font_resources(self.webview_id.into(), keys, instance_keys);
         self.last_display_list_was_empty.set(false);
+        self.have_moved_boxes.set(false);
         self.have_ever_generated_display_list.set(true);
         // While the caret glides, the next frame needs a display list of its own.
         self.need_new_display_list
@@ -2021,6 +2093,7 @@ impl LayoutThread {
         self.fragment_tree.borrow_mut().take();
         self.stacking_context_tree.borrow_mut().take();
         self.need_new_display_list.set(false);
+        self.have_moved_boxes.set(false);
 
         // If the last display list was also empty a new one is not necessary.
         if self.last_display_list_was_empty.get() {

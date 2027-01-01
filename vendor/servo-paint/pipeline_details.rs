@@ -42,6 +42,9 @@ pub(crate) struct PipelineDetails {
     /// nodes in `Paint` before forwarding new offsets to WebRender.
     pub scroll_tree: ScrollTree,
 
+    /// The opacities that have changed since the last display list, by their number in it.
+    pub changed_opacities: Vec<(usize, f32)>,
+
     /// The CSS pixel to device pixel scale of the viewport of this pipeline, including
     /// page zoom, but not including any pinch zoom amount. This is used to detect
     /// situations where the current display list is for an old scale.
@@ -81,6 +84,7 @@ impl PipelineDetails {
             animation_callbacks_running: false,
             throttled: false,
             scroll_tree: ScrollTree::default(),
+            changed_opacities: Vec::new(),
             exited: PipelineExitSource::empty(),
             display_list_epoch: None,
             animations: Default::default(),
@@ -94,6 +98,7 @@ impl PipelineDetails {
     ) {
         let old_scroll_offsets = self.scroll_tree.scroll_offsets();
         self.scroll_tree = new_scroll_tree;
+        self.changed_opacities.clear();
         self.scroll_tree.set_all_scroll_offsets(&old_scroll_offsets);
         self.iframes = iframes;
     }

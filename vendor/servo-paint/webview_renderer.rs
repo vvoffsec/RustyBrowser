@@ -359,7 +359,10 @@ impl WebViewRenderer {
         self.webview.set_animating(self.animating());
     }
 
-    pub(crate) fn for_each_connected_pipeline(&self, callback: &mut impl FnMut(&PipelineDetails)) {
+    pub(crate) fn for_each_connected_pipeline(
+        &self,
+        callback: &mut impl FnMut(PipelineId, &PipelineDetails),
+    ) {
         if let Some(root_pipeline_id) = self.root_pipeline_id {
             self.for_each_connected_pipeline_internal(root_pipeline_id, callback);
         }
@@ -368,12 +371,12 @@ impl WebViewRenderer {
     fn for_each_connected_pipeline_internal(
         &self,
         pipeline_id: PipelineId,
-        callback: &mut impl FnMut(&PipelineDetails),
+        callback: &mut impl FnMut(PipelineId, &PipelineDetails),
     ) {
         let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
             return;
         };
-        callback(pipeline);
+        callback(pipeline_id, pipeline);
         for child_pipeline_id in &pipeline.children {
             self.for_each_connected_pipeline_internal(*child_pipeline_id, callback);
         }

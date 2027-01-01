@@ -5985,6 +5985,107 @@ fn all_animations_of_an_element_go_on() {
     assert_eq!(said, ["0-1"]);
 }
 
+/// Only so many boxes may move or fade without a new display list. Those after them still do.
+#[test]
+#[ignore = "opens a browser window"]
+fn boxes_over_the_limit_still_fade_and_move() {
+    let page = r#"<style>
+        body { margin: 0; background: lime }
+        i { position: absolute; top: 0; width: 1px; height: 1px; animation: wait 60s linear }
+        div { position: absolute; width: 200px; height: 400px; top: 100px; background: red }
+        #moves { left: 600px; animation: move 60s }
+        #fades { left: 0; animation: fade 60s }
+        @keyframes wait { from { opacity: 0.4; transform: scale(1) } to { opacity: 0.6; transform: scale(2) } }
+        @keyframes move { 0%, 1% { transform: translateX(1px) } 2%, 100% { transform: translateX(-200px) } }
+        @keyframes fade { 0%, 1% { opacity: 0.01 } 2%, 100% { opacity: 0.99 } }
+        </style><script>SAY
+        document.write("<i></i>".repeat(4100), "<div id=fades></div><div id=moves></div>");
+        onload = async () => {
+            await wait(3000);
+            await say(moves.getBoundingClientRect().left);
+            say("end");
+        };</script>"#;
+    let pages = Vec::from([("/", "Content-Type: text/html", page)]).leak();
+    let (said, ()) = say_and_look("moving-boxes-limit", pages, |_browser| {
+        #[cfg(target_os = "linux")]
+        for x in [100, 500] {
+            let [blue, green, red] = color_at(_browser, x, 300);
+            assert!(red > 240 && green < 15 && blue < 15, "{red} {green} {blue} at {x}");
+        }
+    });
+    assert_eq!(said, ["400"]);
+}
+
+/// While only animations change something, there's no new layout. Scripts still get the places of
+/// this moment: of the box itself, of what's in it, and of what scrolls because of it.
+#[test]
+#[ignore = "opens a browser window"]
+fn moving_boxes_are_found_where_they_are() {
+    let said = say_in_order(
+        "moving-boxes",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+            body { margin: 0 }
+            div { width: 40px; height: 40px }
+            b { display: block; width: 10px; height: 10px }
+            #moves, #wide { animation: move 20s linear }
+            #moves b { animation: sink 20s linear }
+            #fades { animation: fade 20s linear }
+            #grows { animation: grow 1s steps(1) forwards }
+            #scrolls { width: 100px; overflow: auto }
+            @keyframes move { to { transform: translateX(20000px) } }
+            @keyframes sink { to { transform: translateY(1px) } }
+            @keyframes fade { from { opacity: 0.9 } to { opacity: 0.1 } }
+            @keyframes grow { from { transform: scale(0) } to { transform: scale(2) } }
+            </style>
+            <div id="moves"><b></b></div>
+            <div id="fades"></div>
+            <div id="grows"></div>
+            <div id="scrolls"><div id="wide"></div></div>
+            <script>SAY
+            const [moves, fades, grows, scrolls] =
+                ["moves", "fades", "grows", "scrolls"].map(id => document.getElementById(id));
+            const frame = () => new Promise(requestAnimationFrame);
+            const left = element => element.getBoundingClientRect().left;
+            const look = () => {
+                const x = left(moves), child = moves.firstChild;
+                const place = new DOMMatrix(getComputedStyle(moves).transform).e;
+                return {
+                    x,
+                    width: scrolls.scrollWidth,
+                    opacity: getComputedStyle(fades).opacity,
+                    fits: Math.abs(place - x) < 1 && Math.abs(left(child) - x) < 1 &&
+                        document.elementFromPoint(x + 5, 5) === child &&
+                        document.elementFromPoint(x + 30, 5) === moves &&
+                        document.elementFromPoint(x - 5, 5) !== moves,
+                };
+            };
+            onload = async () => {
+                await wait(100);
+                const seen = [], hidden = grows.getBoundingClientRect().width;
+                for (let count = 0; count < 20; count++) {
+                    await frame();
+                    if (innerWidth > left(moves) + 40) seen.push(look());
+                }
+                const goesOn = seen.every((now, index) => {
+                    const last = seen[index - 1];
+                    return !last || now.x > last.x && now.width > last.width &&
+                        now.opacity < last.opacity;
+                });
+                await say(`${seen.length > 2}-${goesOn}-${seen.every(({ fits }) => fits)}`);
+                await wait(1500);
+                const { left: side, width } = grows.getBoundingClientRect();
+                await say(`${hidden}-${side}-${width}`);
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["true-true-true", "0--20-80"]);
+}
+
 /// The parts of a drawing have no boxes, which used to end their animations after the first frame.
 #[test]
 #[ignore = "opens a browser window"]
@@ -14082,6 +14183,32 @@ fn an_emptied_page_does_not_show_what_was_there() {
         }, 500);</script>"#;
     let pages = Vec::from([("/", "Content-Type: text/html", page)]).leak();
     assert_ne!(say_and_look("emptied", pages, color).1, RED);
+}
+
+/// These animations wait in one place, and then in another. In between, only a few numbers go to the
+/// part of the browser that draws.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn moving_boxes_are_drawn_where_they_are() {
+    let page = r#"<style>
+        body { margin: 0; background: lime }
+        div { position: absolute; width: 200px; height: 400px; top: 100px; background: red }
+        #moves { left: 600px; animation: move 60s }
+        #fades { left: 0; animation: fade 60s }
+        @keyframes move { 0%, 1% { transform: none } 2%, 100% { transform: translateX(-400px) } }
+        @keyframes fade { 0%, 3% { opacity: 0.01 } 4%, 100% { opacity: 1 } }
+        </style><div id="fades"></div><div id="moves"></div><script>SAY
+        document.getElementById("moves").onmousedown = ({ target }) => target.remove();
+        onload = () => setTimeout(() => say("end"), 500);</script>"#;
+    let pages = Vec::from([("/", "Content-Type: text/html", page)]).leak();
+    say_and_look("moving-boxes-drawn", pages, |browser| {
+        wait_for_color(browser, RED);
+        click(browser, 300, 300);
+        wait_for_color(browser, LIME);
+        std::thread::sleep(Duration::from_secs(3));
+        assert_eq!(color_at(browser, 100, 300), RED);
+    });
 }
 
 /// The circle is as wide as its box, which is twice as high.

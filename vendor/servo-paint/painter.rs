@@ -20,7 +20,9 @@ use gleam::gl::RENDERER;
 use image::RgbaImage;
 use log::{debug, error, info, warn};
 use media::WindowGLContext;
-use paint_api::display_list::{PaintDisplayListInfo, ScrollType};
+use paint_api::display_list::{
+    MovedBoxes, PaintDisplayListInfo, ScrollType, SpatialTreeNodeInfo, moving_key,
+};
 use paint_api::rendering_context::RenderingContext;
 use paint_api::viewport_description::ViewportDescription;
 use paint_api::{
@@ -610,7 +612,7 @@ impl Painter {
     fn add_dynamic_properties_to_transaction(&self, transaction: &mut Transaction) {
         transaction.reset_dynamic_properties();
         let colors = self.web_content_animator.values(&self.webview_renderers);
-        let transforms: Vec<_> = self
+        let mut transforms: Vec<_> = self
             .webview_renderers
             .values()
             .filter_map(|webview_renderer| {
@@ -623,9 +625,32 @@ impl Painter {
                 })
             })
             .collect();
+        let mut floats = Vec::new();
+        for webview_renderer in self.webview_renderers.values() {
+            if webview_renderer.hidden() {
+                continue;
+            }
+            webview_renderer.for_each_connected_pipeline(&mut |id, details| {
+                let page = id.into();
+                for (index, node) in details.scroll_tree.nodes.iter().enumerate() {
+                    if let SpatialTreeNodeInfo::ReferenceFrame(frame) = &node.info &&
+                        frame.is_moving &&
+                        let Some(key) = moving_key(page, index)
+                    {
+                        let value = *frame.transform.to_transform();
+                        transforms.push(PropertyValue { key, value });
+                    }
+                }
+                for (index, value) in &details.changed_opacities {
+                    if let Some(key) = moving_key(page, *index) {
+                        floats.push(PropertyValue { key, value: *value });
+                    }
+                }
+            });
+        }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
-            floats: Vec::new(),
+            floats,
             colors,
         });
     }
@@ -969,6 +994,25 @@ impl Painter {
         );
     }
 
+    /// The page asks for a frame afterwards.
+    pub(crate) fn move_boxes(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        boxes: MovedBoxes,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return warn!("Could not find WebView for moved boxes.");
+        };
+        // The page may have gone meanwhile.
+        let Some(details) = webview_renderer.pipelines.get_mut(&pipeline_id) else {
+            return;
+        };
+        details.scroll_tree.move_reference_frames(boxes.transforms);
+        details.changed_opacities = boxes.opacities;
+        self.waiting.has_new_properties = true;
+    }
+
     pub(crate) fn update_epoch(
         &mut self,
         webview_id: WebViewId,
@@ -1033,6 +1077,9 @@ impl Painter {
         if is_root_pipeline && old_scale != webview_renderer.device_pixels_per_page_pixel() {
             self.waiting.has_new_root = true;
         }
+
+        // The values of the last display list don't belong to this one.
+        self.waiting.has_new_properties = true;
 
         // The page asks for a frame when all of its display lists are here.
         let display_list = (epoch, built_display_list);

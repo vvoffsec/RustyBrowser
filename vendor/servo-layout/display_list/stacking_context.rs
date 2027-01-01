@@ -12,7 +12,7 @@ use euclid::{Point2D, Rect, SideOffsets2D, Size2D};
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
-    ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
+    ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction, moving_key,
 };
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
@@ -43,7 +43,8 @@ use super::ClipId;
 use super::clip::StackingContextTreeClipStore;
 use crate::display_list::conversions::ToWebRender;
 use crate::display_list::{
-    BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
+    BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, MovingBoxes,
+    offset_radii,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, ContainingBlockManager, CumulativeContentRectCalculation,
@@ -221,6 +222,9 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// The boxes that may move without a new tree.
+    pub moving_boxes: MovingBoxes,
 }
 
 impl StackingContextTree {
@@ -232,21 +236,10 @@ impl StackingContextTree {
         pipeline_id: wr::PipelineId,
         top_layer_contents: TopLayerContents<'_>,
         first_reflow: bool,
+        moving_boxes: MovingBoxes,
         debug: &DiagnosticsLogging,
     ) -> Self {
-        let scrollable_overflow = fragment_tree.scrollable_overflow();
-        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
-        let scroll_area = LayoutRect::from_origin_and_size(
-            Point2D::new(
-                scroll_area.origin.x.to_f32_px(),
-                scroll_area.origin.y.to_f32_px(),
-            ),
-            Size2D::new(
-                scroll_area.size.width.to_f32_px(),
-                scroll_area.size.height.to_f32_px(),
-            ),
-        );
-
+        let scroll_area = Self::scroll_area(fragment_tree);
         let viewport_size = viewport_details.layout_size();
         let paint_info = PaintDisplayListInfo::new(
             viewport_details,
@@ -294,6 +287,7 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            moving_boxes,
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -325,6 +319,22 @@ impl StackingContextTree {
         stacking_context_tree
     }
 
+    /// The place that the page can scroll in.
+    pub(super) fn scroll_area(fragment_tree: &FragmentTree) -> LayoutRect {
+        let scrollable_overflow = fragment_tree.scrollable_overflow();
+        let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
+        LayoutRect::from_origin_and_size(
+            Point2D::new(
+                scroll_area.origin.x.to_f32_px(),
+                scroll_area.origin.y.to_f32_px(),
+            ),
+            Size2D::new(
+                scroll_area.size.width.to_f32_px(),
+                scroll_area.size.height.to_f32_px(),
+            ),
+        )
+    }
+
     fn push_reference_frame(
         &mut self,
         origin: LayoutPoint,
@@ -333,7 +343,10 @@ impl StackingContextTree {
         transform_style: wr::TransformStyle,
         transform: LayoutTransform,
         kind: wr::ReferenceFrameKind,
+        may_move: bool,
     ) -> ScrollTreeNodeId {
+        let index = self.paint_info.scroll_tree.nodes.len();
+        let key = moving_key::<LayoutTransform>(self.paint_info.pipeline_id, index);
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
             SpatialTreeNodeInfo::ReferenceFrame(ReferenceFrameNodeInfo {
@@ -342,6 +355,7 @@ impl StackingContextTree {
                 transform_style,
                 transform: transform.into(),
                 kind,
+                is_moving: may_move && key.is_some(),
             }),
         )
     }
@@ -672,9 +686,9 @@ impl Fragment {
     }
 }
 
-struct ReferenceFrameData {
+pub(super) struct ReferenceFrameData {
     origin: PhysicalPoint<Au>,
-    transform: LayoutTransform,
+    pub(super) transform: LayoutTransform,
     kind: wr::ReferenceFrameKind,
 }
 struct ScrollFrameData {
@@ -742,6 +756,9 @@ impl BoxFragment {
             match self.transform_reference_frame_data_if_necessary(&containing_block.rect) {
                 Some(reference_frame_data) => reference_frame_data,
                 None => {
+                    stacking_context_tree
+                        .moving_boxes
+                        .add(self, containing_block.rect, false, None);
                     return self.build_stacking_context_tree_maybe_creating_stacking_context(
                         stacking_context_tree,
                         containing_block,
@@ -757,6 +774,9 @@ impl BoxFragment {
         // > If a transform function causes the current transformation matrix of an object
         // > to be non-invertible, the object and its content do not get displayed.
         if !reference_frame_data.transform.is_invertible() {
+            stacking_context_tree
+                .moving_boxes
+                .add(self, containing_block.rect, true, None);
             self.clear_stacking_context_tree_traversal_data_recursively();
             return;
         }
@@ -768,6 +788,7 @@ impl BoxFragment {
             )
             .origin
             .to_webrender();
+        let may_move = stacking_context_tree.moving_boxes.add_frame(self);
         let new_spatial_id = stacking_context_tree.push_reference_frame(
             reference_frame_data.origin.to_webrender(),
             frame_origin_for_query,
@@ -777,6 +798,13 @@ impl BoxFragment {
             style.used_transform_style(self.base.flags).to_webrender(),
             reference_frame_data.transform,
             reference_frame_data.kind,
+            may_move,
+        );
+        stacking_context_tree.moving_boxes.add(
+            self,
+            containing_block.rect,
+            true,
+            Some(new_spatial_id),
         );
 
         // WebRender reference frames establish a new coordinate system at their
@@ -1058,6 +1086,7 @@ impl BoxFragmentWithStyle<'_> {
             wr::ReferenceFrameKind::Perspective {
                 scrolling_relative_to,
             },
+            false,
         ))
     }
 
@@ -1093,6 +1122,11 @@ impl BoxFragmentWithStyle<'_> {
             parent_scroll_node_id,
             parent_clip_id,
         ))
+    }
+
+    /// The place that this box can scroll in.
+    pub(super) fn scroll_area(&self, offset: PhysicalVec<Au>) -> LayoutRect {
+        self.scrollable_overflow().translate(offset).to_webrender()
     }
 
     fn build_overflow_frame_if_necessary(
@@ -1170,10 +1204,8 @@ impl BoxFragmentWithStyle<'_> {
             .padding_rect()
             .translate(containing_block_rect.origin.to_vector())
             .to_webrender();
-        let scroll_frame_content_rect = self
-            .scrollable_overflow()
-            .translate(containing_block_rect.origin.to_vector())
-            .to_webrender();
+        let offset = containing_block_rect.origin.to_vector();
+        let scroll_frame_content_rect = self.scroll_area(offset);
 
         let clip_id = stacking_context_tree.clip_store.add(
             BuilderForBoxFragment::new(self, containing_block_rect.origin).border_radius(),
@@ -1220,6 +1252,10 @@ impl BoxFragmentWithStyle<'_> {
             sensitivity,
             touch_action,
         );
+
+        stacking_context_tree
+            .moving_boxes
+            .add_scroll_box(self, offset, scroll_tree_node_id);
 
         Some(OverflowFrameData {
             clip_id,
@@ -1396,7 +1432,7 @@ impl BoxFragment {
 
     /// Optionally returns the data for building a transform reference frame, without yet
     /// building it.
-    fn transform_reference_frame_data_if_necessary(
+    pub(super) fn transform_reference_frame_data_if_necessary(
         &self,
         containing_block_rect: &PhysicalRect<Au>,
     ) -> Option<ReferenceFrameData> {

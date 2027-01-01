@@ -86,7 +86,7 @@ impl WebContentAnimator {
 
         let mut anything_updated = false;
         for renderer in webview_renderers.values() {
-            renderer.for_each_connected_pipeline(&mut |pipeline_details| {
+            renderer.for_each_connected_pipeline(&mut |_, pipeline_details| {
                 anything_updated = pipeline_details.animations.update() || anything_updated;
             });
         }
@@ -112,7 +112,7 @@ impl WebContentAnimator {
     ) -> Vec<PropertyValue<ColorF>> {
         let mut colors = Vec::new();
         for renderer in webview_renderers.values() {
-            renderer.for_each_connected_pipeline(&mut |pipeline_details| {
+            renderer.for_each_connected_pipeline(&mut |_, pipeline_details| {
                 if let Some(property_value) =
                     pipeline_details.animations.values(self.caret_visible.get())
                 {

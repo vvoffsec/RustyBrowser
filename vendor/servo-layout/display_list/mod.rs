@@ -13,7 +13,7 @@ use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Ve
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
-use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
+use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo, moving_key};
 use script::finding::{Marks, found_in};
 use script::spelling::wrong_in;
 use script::printing::{is_printing, set_text};
@@ -85,6 +85,7 @@ mod conversions;
 mod gradient;
 mod hit_test;
 mod mask;
+mod moving_boxes;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
@@ -94,6 +95,7 @@ mod stacking_context;
 pub(crate) use caret::Caret;
 pub(crate) use hit_test::{ClosestFragmentSearch, HitTest};
 pub(crate) use mask::MaskTiles;
+pub(crate) use moving_boxes::{Moves, MovingBoxes};
 pub(crate) use paint_timing_handler::{
     ContainerTimingRootChain, ContainerTimingRoots, PaintTimingHandler,
 };
@@ -203,6 +205,10 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// The current time of the document's timeline, in seconds.
     now: f64,
+
+    /// The boxes that may move or fade, and how many of them have an opacity so far.
+    moving_boxes: &'a mut MovingBoxes,
+    moving_opacities: usize,
 
     /// Glyphs of the text fragment being built, reused across fragments to avoid
     /// an allocation per fragment.
@@ -328,11 +334,14 @@ impl DisplayListBuilder<'_> {
             last_caret: caret.take(),
             caret,
             now,
+            moving_boxes: &mut stacking_context_tree.moving_boxes,
+            moving_opacities: 0,
             glyph_buffer: Vec::new(),
         };
 
         // Clear any caret color from previous display list constructions.
         builder.paint_info.caret_property_binding = None;
+        builder.moving_boxes.forget_opacities();
 
         builder.add_all_spatial_nodes();
 
@@ -402,7 +411,7 @@ impl DisplayListBuilder<'_> {
         mapping.push(SpatialId::root_reference_frame(self.pipeline_id()));
         mapping.push(SpatialId::root_scroll_node(self.pipeline_id()));
 
-        for node in scroll_tree.nodes.iter().skip(2) {
+        for (index, node) in scroll_tree.nodes.iter().enumerate().skip(2) {
             let parent_scroll_node_id = node
                 .parent
                 .expect("Should have already added root reference frame");
@@ -412,11 +421,16 @@ impl DisplayListBuilder<'_> {
 
             mapping.push(match &node.info {
                 SpatialTreeNodeInfo::ReferenceFrame(info) => {
+                    let transform = *info.transform.to_transform();
+                    let binding = match moving_key(self.pipeline_id(), index) {
+                        Some(key) if info.is_moving => PropertyBinding::Binding(key, transform),
+                        _ => PropertyBinding::Value(transform),
+                    };
                     let spatial_id = self.wr().push_reference_frame(
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        binding,
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
@@ -614,10 +628,15 @@ impl DisplayListBuilder<'_> {
                     .map(|filter| FilterToWebRender::to_webrender(filter, &style))
                     .collect();
                 if effects.opacity != 1.0 {
-                    filters.push(wr::FilterOp::Opacity(
-                        effects.opacity.into(),
-                        effects.opacity,
-                    ));
+                    let (page, number) = (self.pipeline_id(), self.moving_opacities);
+                    let binding = match self.moving_boxes.number_opacity(fragment, page, number) {
+                        Some(key) => {
+                            self.moving_opacities += 1;
+                            PropertyBinding::Binding(key, effects.opacity)
+                        },
+                        None => effects.opacity.into(),
+                    };
+                    filters.push(wr::FilterOp::Opacity(binding, effects.opacity));
                 }
             },
             // WebRender only needs a stacking context at the root when the root stacking

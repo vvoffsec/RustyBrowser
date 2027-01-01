@@ -19,7 +19,9 @@ use servo_base::id::{ContainerTimingID, LCPCandidateID, ScrollTreeNodeId};
 use servo_base::print_tree::PrintTree;
 use servo_geometry::FastLayoutTransform;
 use style::values::specified::Overflow;
-use webrender_api::units::{LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D};
+use webrender_api::units::{
+    LayoutPixel, LayoutPoint, LayoutRect, LayoutSize, LayoutTransform, LayoutVector2D,
+};
 use webrender_api::{
     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
     SpatialId, StickyOffsetBounds, TransformStyle,
@@ -218,6 +220,33 @@ pub struct ReferenceFrameNodeInfo {
     pub transform_style: TransformStyle,
     pub transform: FastLayoutTransform,
     pub kind: ReferenceFrameKind,
+    /// Whether an animation may move this frame without a new display list, see [`MovedBoxes`].
+    pub is_moving: bool,
+}
+
+/// How many transforms, and how many opacities, of one display list may change without a new one.
+pub const MOST_MOVING: usize = 4096;
+
+/// Where the moving boxes of a display list are now. Only what the display list itself names as
+/// moving can be in here.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct MovedBoxes {
+    /// The [`Epoch`] of the display list.
+    pub epoch: Epoch,
+    pub transforms: Vec<(ScrollTreeNodeId, LayoutTransform)>,
+    /// By their number in the display list, see [`moving_key`].
+    pub opacities: Vec<(usize, f32)>,
+}
+
+/// The key of a moving transform, by its node in the [`ScrollTree`], or of a changing opacity, by
+/// its number in the display list. The browser itself uses small numbers as keys. There is none if
+/// the numbers are too large, and then nothing moves without a new display list.
+pub fn moving_key<T>(page: PipelineId, index: usize) -> Option<PropertyBindingKey<T>> {
+    let PipelineId(namespace, page) = page;
+    let index = u64::try_from(index).ok()?;
+    let fits = namespace < 1 << 20 && page < 1 << 20 && index < 1 << 23;
+    let key = 1 << 63 | u64::from(namespace) << 43 | u64::from(page) << 23 | index;
+    fits.then(|| PropertyBindingKey::new(key))
 }
 
 /// Data stored for nodes in the [ScrollTree] that actually scroll,
@@ -521,6 +550,29 @@ impl ScrollTree {
     /// Get a mutable reference to the node with the given index.
     pub fn get_node_mut(&mut self, id: ScrollTreeNodeId) -> &mut ScrollTreeNode {
         &mut self.nodes[id.index]
+    }
+
+    /// Moves reference frames that may move, and everything in them. Returns false if there are
+    /// other nodes among them, which stay where they are.
+    pub fn move_reference_frames(
+        &mut self,
+        moves: Vec<(ScrollTreeNodeId, LayoutTransform)>,
+    ) -> bool {
+        let mut all_moved = true;
+        for (id, to) in moves {
+            match self.nodes.get_mut(id.index) {
+                Some(ScrollTreeNode {
+                    info: SpatialTreeNodeInfo::ReferenceFrame(frame),
+                    ..
+                }) if frame.is_moving => frame.transform = to.into(),
+                _ => all_moved = false,
+            }
+        }
+        // Once for all of them, because they can be inside of each other.
+        for node in &self.nodes {
+            node.transformation_cache.set(None);
+        }
+        all_moved
     }
 
     /// Get an immutable reference to the node with the given index.
@@ -1090,6 +1142,7 @@ impl PaintDisplayListInfo {
                 transform_style: TransformStyle::Flat,
                 transform: FastLayoutTransform::identity(),
                 kind: ReferenceFrameKind::default(),
+                is_moving: false,
             }),
         );
         let root_scroll_node_id = scroll_tree.add_scroll_tree_node(
