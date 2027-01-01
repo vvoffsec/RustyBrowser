@@ -38,6 +38,7 @@ mod engine;
 mod event_loop;
 pub mod layout_dom;
 pub mod printing;
+pub mod spelling;
 pub(crate) mod messaging;
 pub(crate) mod mime;
 mod navigation;

@@ -53,6 +53,7 @@ use script::layout_dom::{
 };
 use script::finding::{Mark, PLACE_IN, forget};
 use script::printing::is_printing;
+use script::spelling;
 use script_traits::{DrawAPaintImageResult, PaintWorkletError, Painter, ScriptThreadMessage};
 use servo_arc::Arc as ServoArc;
 use servo_base::Epoch;
@@ -349,6 +350,7 @@ fn place_in(
 impl Drop for LayoutThread {
     fn drop(&mut self) {
         forget(self.id);
+        spelling::forget(self.id);
         let (keys, instance_keys) = self
             .font_context
             .collect_unused_webrender_resources(true /* all */);

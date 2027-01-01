@@ -16,6 +16,8 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_url::ServoUrl;
 use webrender_api::units::DevicePoint;
 
+use crate::spelling::Wrong;
+
 #[derive(Clone, Debug)]
 pub struct Asker {
     /// The main page of the tab. The asker is this page, or one of its frames.
@@ -25,6 +27,8 @@ pub struct Asker {
     /// Where in the tab the person pressed for the menu that the asker wants to show. The mouse can
     /// be over another page by now.
     pub press: Option<DevicePoint>,
+    /// The word under this menu that may be wrong.
+    pub wrong: Option<Wrong>,
 }
 
 /// What happens to a page that wants to be printed.
@@ -98,6 +102,7 @@ pub fn shown_page(tab: WebViewId) -> Option<Asker> {
         main_page,
         address: None,
         press: None,
+        wrong: None,
     })
 }
 
@@ -221,6 +226,7 @@ mod tests {
             main_page: TEST_PIPELINE_ID,
             address: None,
             press: None,
+            wrong: None,
         };
         assert_eq!(show(tab, Some(TEST_PIPELINE_ID)), None);
         for number in 0..2 {

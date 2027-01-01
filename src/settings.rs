@@ -98,6 +98,9 @@ pub struct Settings {
     pub openh264: bool,
     /// Whether to warn about websites that Google takes for dangerous.
     pub warns: bool,
+    pub checks_spelling: bool,
+    /// Those that are right although they're in no dictionary.
+    pub own_words: BTreeSet<String>,
     /// The websites that can show ads.
     pub with_ads: BTreeSet<String>,
     /// What the person has allowed, by the origin of the website, and what no website may ask again.
@@ -119,6 +122,8 @@ impl Default for Settings {
             not_at_start: BTreeSet::new(),
             openh264: true,
             warns: true,
+            checks_spelling: true,
+            own_words: BTreeSet::new(),
             with_ads: BTreeSet::new(),
             allowed: BTreeSet::new(),
             refused: BTreeSet::new(),
@@ -159,6 +164,8 @@ impl Settings {
             not_at_start,
             openh264,
             warns,
+            checks_spelling,
+            own_words,
             with_ads,
             allowed,
             refused,
@@ -188,6 +195,12 @@ impl Settings {
         );
         follow(openh264, &before.openh264, &after.openh264);
         follow(warns, &before.warns, &after.warns);
+        follow(
+            checks_spelling,
+            &before.checks_spelling,
+            &after.checks_spelling,
+        );
+        follow_all(own_words, &before.own_words, &after.own_words);
         follow_all(with_ads, &before.with_ads, &after.with_ads);
         follow_all(not_at_start, &before.not_at_start, &after.not_at_start);
         follow_all(allowed, &before.allowed, &after.allowed);

@@ -14550,6 +14550,106 @@ fn words_can_be_found_in_a_page() {
     assert_eq!(said, ["calls_"]);
 }
 
+/// Words that are written wrong get a line in red while the person writes, and the menu corrects them
+/// as if they had done it. The page only hears of the correction.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn wrong_words_are_underlined_and_corrected() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><style>
+        body { margin: 0; background: white }
+        body > * { box-sizing: border-box; display: block; width: 600px; height: 100px; margin: 0;
+            border: 0; padding: 0; outline: 0; font: 20px/40px sans-serif; caret-color: black }
+        </style><textarea></textarea><div contenteditable></div><textarea spellcheck="false"></textarea>
+        <input value="teh old cat" readonly>
+        <script>SAY
+        let number = 0;
+        for (const type of ["beforeinput", "input"]) addEventListener(type, event => {
+            if (event.data?.length == 1) return;
+            const { value = event.target.innerText } = event.target;
+            document.title = `${++number}: ${type} ${event.inputType} ${event.data} in ${value}`;
+        });
+        const [area, edited, plain] = document.body.children;
+        say(`checks_${area.spellcheck}_${plain.spellcheck}`);
+        onload = () => setTimeout(() => say("end"), 500);
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let (said, ()) = say_and_look("spelling", pages, |browser| {
+        const DOWN: u8 = 116;
+        const ENTER: u8 = 36;
+        /// Whether something in this field is red, which nothing else there is.
+        fn has_line(browser: &Browser, field: i16) -> bool {
+            let (display, root) = browser.1.connect();
+            let window = window_of(&display, root, browser.0.id()).unwrap();
+            let top = 84 + 100 * field;
+            let picture = display.get_image(ImageFormat::Z_PIXMAP, window, 0, top, 600, 100, !0);
+            let picture = picture.unwrap().reply().unwrap().data;
+            let is_red = |color: &[u8]| color[2] > 200 && color[0] < 80 && color[1] < 80;
+            picture.chunks(4).any(is_red)
+        }
+        let wait_for_line = |field, is_there| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while has_line(browser, field) != is_there {
+                assert!(Instant::now() < end, "field {field} should be {is_there}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        let rests = || std::thread::sleep(Duration::from_millis(700));
+        let titles = Titles::new(browser);
+        let next = |part: &str| {
+            let seen = titles.wait_for(|title| title.contains(part));
+            let is_there = seen.last().is_some_and(|title| title.contains(part));
+            assert!(is_there, "no {part} in {seen:?}");
+        };
+        let go_to = |field: i16| click_with(browser, 1, 500, 84 + 100 * field + 20);
+        let menu_at_start = |field: i16| {
+            click_with(browser, 3, 10, 84 + 100 * field + 20);
+            rests();
+        };
+
+        type_keys(browser, &[]);
+        go_to(0);
+        // It may still become another word.
+        write(browser, &[], "teh");
+        rests();
+        assert!(!has_line(browser, 0));
+        write(browser, &[], " cat");
+        wait_for_line(0, true);
+        menu_at_start(0);
+        type_keys(browser, &[DOWN, ENTER]);
+        next("input insertReplacementText the in the cat");
+        wait_for_line(0, false);
+
+        go_to(1);
+        write(browser, &[], "teh blorfo cat");
+        wait_for_line(1, true);
+        menu_at_start(1);
+        type_keys(browser, &[DOWN, ENTER]);
+        next("input insertText null in the blorfo cat");
+        rests();
+        assert!(has_line(browser, 1));
+        click_with(browser, 3, 60, 84 + 120);
+        rests();
+        write(browser, &[], "add");
+        type_keys(browser, &[ENTER]);
+        wait_for_line(1, false);
+
+        go_to(2);
+        write(browser, &[], "teh cat");
+        go_to(3);
+        rests();
+        assert!(!has_line(browser, 2) && !has_line(browser, 3));
+        // The word from before is right everywhere.
+        go_to(0);
+        write(browser, &[], " blorfo is");
+        rests();
+        assert!(!has_line(browser, 0));
+        write(browser, &[], " blorfu is");
+        wait_for_line(0, true);
+    });
+    assert_eq!(said, ["checks_true_false"]);
+}
+
 /// Also in frames, of the same and of other sites. The pages around them move there, too.
 #[test]
 #[ignore = "opens a browser window"]

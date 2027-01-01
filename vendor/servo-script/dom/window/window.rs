@@ -4650,6 +4650,11 @@ impl Window {
         self.devtools_wants_updates.set(value);
     }
 
+    /// Says whether what is laid out now still holds.
+    pub(crate) fn layout_marker(&self) -> Rc<Cell<bool>> {
+        self.layout_marker.borrow().clone()
+    }
+
     /// Create a new cached instance of the given value.
     pub(crate) fn cache_layout_value<T>(&self, value: T) -> LayoutValue<T>
     where

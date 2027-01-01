@@ -166,6 +166,7 @@ pub enum InputEventType {
     InsertText,
     InsertLineBreak,
     InsertFromPaste,
+    InsertReplacementText,
     InsertCompositionText,
     DeleteByCut,
     DeleteContentBackward,
@@ -178,6 +179,7 @@ impl InputEventType {
             Self::InsertText => "insertText",
             Self::InsertLineBreak => "insertLineBreak",
             Self::InsertFromPaste => "insertFromPaste",
+            Self::InsertReplacementText => "insertReplacementText",
             Self::InsertCompositionText => "insertCompositionText",
             Self::DeleteByCut => "deleteByCut",
             Self::DeleteContentBackward => "deleteContentBackward",
@@ -335,6 +337,12 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub(crate) fn has_uncollapsed_selection(&self) -> bool {
         self.selection_origin
             .is_some_and(|selection_origin| selection_origin != self.edit_point)
+    }
+
+    /// Where the person writes, unless they have selected something.
+    pub(crate) fn caret(&self) -> Option<Utf32CodeUnits> {
+        let caret = self.rope.index_to_character_offset(self.selection_end());
+        (!self.has_uncollapsed_selection()).then_some(caret)
     }
 
     /// Return the selection range as UTF-32 offsets from the start of the content.

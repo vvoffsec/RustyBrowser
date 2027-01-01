@@ -251,6 +251,7 @@ use crate::navigation::navigate;
 use crate::runtime::script_runtime::compute_size;
 use crate::scripting::script_execution::measure_compiled_scripts;
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
+use crate::spelling::Spelling;
 use crate::tasks::task_manager::TaskManager;
 use crate::tasks::task_source::TaskSourceName;
 use crate::xpath::parse_expression;
@@ -492,6 +493,8 @@ pub(crate) struct Document {
     overlay_handler: OnceCell<DocumentOverlayHandler>,
     /// A helper to handle showing and hiding user interface controls in the embedding layer.
     embedder_controls: DocumentEmbedderControls,
+    /// The field where the person writes.
+    spelling: Spelling,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -3624,6 +3627,7 @@ impl Document {
         self.mark_paint_timing();
 
         self.hide_ads_with_new_names(cx.no_gc());
+        self.check_spelling(cx);
 
         // Step 22: For each doc of docs, update the rendering or user interface of
         // doc and its node navigable to reflect the current state.
@@ -4608,6 +4612,7 @@ impl Document {
             focus_handler: DocumentFocusHandler::new(window, has_focus),
             overlay_handler: Default::default(),
             embedder_controls: DocumentEmbedderControls::new(window),
+            spelling: Default::default(),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
             // https://dom.spec.whatwg.org/#concept-document-encoding
@@ -4805,6 +4810,10 @@ impl Document {
     }
 
     /// Get the [`Document`]'s [`DocumentEmbedderControls`].
+    pub(crate) fn spelling(&self) -> &Spelling {
+        &self.spelling
+    }
+
     pub(crate) fn embedder_controls(&self) -> &DocumentEmbedderControls {
         &self.embedder_controls
     }

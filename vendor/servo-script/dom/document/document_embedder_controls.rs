@@ -4,7 +4,7 @@
 
 #![cfg_attr(crown, allow(crown::jscontext_first_arg))]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use app_units::Au;
 use embedder_traits::{
@@ -26,7 +26,9 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::{Dom, DomRoot};
 use servo_base::Epoch;
-use servo_base::generic_channel::GenericSend;
+use servo_base::generic_channel::{GenericCallback, GenericSend};
+use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_constellation_traits::spelling::WrongWord;
 use servo_url::ServoUrl;
 use style_traits::CSSPixel;
 
@@ -82,6 +84,10 @@ pub(crate) struct DocumentEmbedderControls {
     user_interface_element_index: Cell<Epoch>,
     /// A map of visible user interface elements.
     visible_elements: DomRefCell<FxHashMap<NoTrace<Epoch>, ControlElement>>,
+    /// The word under the next menu that may be wrong.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    wrong_word: RefCell<Option<(WrongWord, GenericCallback<usize>)>>,
 }
 
 impl DocumentEmbedderControls {
@@ -90,6 +96,7 @@ impl DocumentEmbedderControls {
             window: Dom::from_ref(window),
             user_interface_element_index: Default::default(),
             visible_elements: Default::default(),
+            wrong_word: Default::default(),
         }
     }
 
@@ -147,6 +154,15 @@ impl DocumentEmbedderControls {
         rect: PipelineRect,
     ) {
         match request {
+            EmbedderControlRequest::ContextMenu(menu) if self.wrong_word.borrow().is_some() => {
+                let Some((word, answer)) = self.wrong_word.take() else {
+                    return;
+                };
+                let message =
+                    ScriptToConstellationMessage::ShowWordMenu(id, rect, menu, word, answer);
+                let global = self.window.as_global_scope();
+                let _ = global.script_to_constellation_chan().send(message);
+            },
             EmbedderControlRequest::SelectElement(..) |
             EmbedderControlRequest::ColorPicker(..) |
             EmbedderControlRequest::InputMethod(..) |
@@ -292,6 +308,10 @@ impl DocumentEmbedderControls {
             });
         }
 
+        let document = self.window.Document();
+        let wrong_word = document.wrong_word_at(cx, hit_test_result.point_in_frame);
+        self.wrong_word.replace(wrong_word);
+
         let mut anchor_element = None;
         let mut image_element = None;
         for node in hit_test_result
@@ -356,7 +376,6 @@ impl DocumentEmbedderControls {
             ]);
         }
 
-        let document = self.window.Document();
         let editing_context = document.editing_context(cx.no_gc(), &hit_test_result.node);
 
         let has_selection = editing_context.has_uncollapsed_selection();

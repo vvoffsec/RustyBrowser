@@ -13,8 +13,9 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
-    AnimationState, FocusSequenceNumber, GeolocationResult, JSValue, JavaScriptEvaluationError,
-    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
+    AnimationState, ContextMenuRequest, EmbedderControlId, FocusSequenceNumber, GeolocationResult,
+    JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionEvent, PipelineRect,
+    ScriptToEmbedderChan, ViewportDetails, WakeLockType,
 };
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
@@ -51,6 +52,7 @@ use zeroize::Zeroize;
 
 use crate::calls::FromNetwork;
 use crate::icon::Icon;
+use crate::spelling::WrongWord;
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
     LogEntry, MessagePortMsg, PortMessageTask, PortTransferInfo, SessionHistoryTraversalRequest,
@@ -965,6 +967,18 @@ pub enum ScriptToConstellationMessage {
     GetPosition(bool, GenericCallback<GeolocationResult>),
     /// Tells the person something outside of the page.
     TellPerson(WebsiteNote),
+    /// Asks for the words that are right although they're in no dictionary. Nothing if the person
+    /// doesn't want their spelling checked.
+    GetOwnWords(GenericCallback<Option<BTreeSet<String>>>),
+    /// Shows the menu that the person has opened on a word that may be wrong. The number of
+    /// the suggestion that they pick comes back with the last one.
+    ShowWordMenu(
+        EmbedderControlId,
+        PipelineRect,
+        ContextMenuRequest,
+        WrongWord,
+        GenericCallback<usize>,
+    ),
 }
 
 /// What a website can only do once the person has allowed it.

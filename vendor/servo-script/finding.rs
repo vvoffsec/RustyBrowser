@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use app_units::Au;
 use euclid::{Box2D, Point2D, Rect};
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use layout_api::{BoxAreaType, QueryMsg, ScrollContainerQueryFlags, TrustedNodeAddress};
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
+use script_bindings::dom::UnrootedDom;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use servo_base::id::{BrowsingContextId, PipelineId};
@@ -36,14 +37,15 @@ use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
 const MARKED: usize = 1000;
 
 /// A part of a text node, counted in what is shown of it.
-type Part = Range<Utf32CodeUnits>;
+pub(crate) type Part = Range<Utf32CodeUnits>;
 
+#[derive(PartialEq)]
 pub struct Mark {
     pub part: Part,
     pub is_current: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub struct Marks {
     marks: HashMap<OpaqueNode, Vec<Mark>>,
     /// Where the current one starts.
@@ -63,6 +65,15 @@ fn in_view(place: Rect<Au, CSSPixel>) -> Place {
 impl Marks {
     pub fn marks_in(&self, node: OpaqueNode) -> &[Mark] {
         self.marks.get(&node).map_or(&[], Vec::as_slice)
+    }
+
+    /// The marks of a node have to come in the order of its text.
+    pub(crate) fn add(&mut self, node: OpaqueNode, mark: Mark) {
+        self.marks.entry(node).or_default().push(mark);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.marks.is_empty()
     }
 }
 
@@ -116,20 +127,23 @@ fn places(text: &[char], wanted: &[char]) -> Vec<usize> {
 }
 
 /// What a text node shows, as a part of the text of the page.
-struct Run<T> {
-    range: Range<usize>,
-    node: T,
+pub(crate) struct Run<T> {
+    pub(crate) range: Range<usize>,
+    pub(crate) node: T,
 }
 
 impl<T> Run<T> {
-    fn part(&self, range: &Range<usize>) -> Part {
+    pub(crate) fn part(&self, range: &Range<usize>) -> Part {
         let count = |at: usize| Utf32CodeUnits((at - self.range.start) as u32);
         count(range.start.max(self.range.start))..count(range.end.min(self.range.end))
     }
 }
 
 /// The nodes that a range of the page's text lies in.
-fn runs_of<'a, T>(runs: &'a [Run<T>], range: &Range<usize>) -> impl Iterator<Item = &'a Run<T>> {
+pub(crate) fn runs_of<'a, T>(
+    runs: &'a [Run<T>],
+    range: &Range<usize>,
+) -> impl Iterator<Item = &'a Run<T>> {
     let first = runs.partition_point(|run| run.range.end <= range.start);
     let end = range.end;
     runs[first..]
@@ -138,7 +152,7 @@ fn runs_of<'a, T>(runs: &'a [Run<T>], range: &Range<usize>) -> impl Iterator<Ite
 }
 
 /// An element around this text node, and where in it this part of the node is.
-fn place(node: &Node, part: &Part) -> Option<(DomRoot<Element>, Rect<Au, CSSPixel>)> {
+pub(crate) fn place(node: &Node, part: &Part) -> Option<(DomRoot<Element>, Rect<Au, CSSPixel>)> {
     let place_in = PLACE_IN.get()?;
     node.inclusive_ancestors(ShadowIncluding::Yes)
         .filter_map(DomRoot::downcast::<Element>)
@@ -147,6 +161,85 @@ fn place(node: &Node, part: &Part) -> Option<(DomRoot<Element>, Rect<Au, CSSPixe
             let place = place_in(address, node.to_opaque(), part)?;
             Some((element, place))
         })
+}
+
+/// The same place, as the page sees it.
+pub(crate) fn in_page(
+    cx: &mut JSContext,
+    element: &Element,
+    place: Rect<Au, CSSPixel>,
+) -> Rect<Au, CSSPixel> {
+    let node = element.upcast::<Node>();
+    let origin = node.content_box(cx).unwrap_or_default().origin.to_vector();
+    let own = element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive);
+    let own = own.filter(|own| !own.is_viewport() && own.node() == node);
+    let scrolled = own.map_or(LayoutVector2D::zero(), |own| own.scroll_position(cx));
+    place.translate(origin - scrolled.map(Au::from_f32_px).cast_unit())
+}
+
+/// What this node and everything in it show, with a new line around each block, and which parts of it
+/// belong to which text node. It ends after `longest` letters.
+pub(crate) fn shown_text<'a>(
+    root: &Node,
+    no_gc: &'a NoGC,
+    longest: usize,
+) -> (Vec<char>, Vec<Run<UnrootedDom<'a, Node>>>) {
+    let mut text = Vec::new();
+    let mut runs = Vec::new();
+    // Whether each element around the current node is a part of a line, and visible.
+    let mut around = vec![(false, true)];
+    let mut nodes = root.following_flat_tree_nodes_unrooted(no_gc);
+    let mut next = nodes.next();
+    while let Some(step) = next.filter(|_| text.len() <= longest) {
+        next = None;
+        match step {
+            PrePostIteration::Enter(node) => {
+                if let Some(element) = node.downcast::<Element>() {
+                    let style = element.style_without_reflow();
+                    let style = style.filter(|style| !style.get_box().display.is_none());
+                    let is_in_line = style
+                        .as_ref()
+                        .is_some_and(|style| style.get_box().display.is_line_participant());
+                    around.push((
+                        is_in_line,
+                        style.as_ref().is_some_and(|style| {
+                            style.get_inherited_box().visibility == Visibility::Visible
+                        }),
+                    ));
+                    if !is_in_line {
+                        text.push('\n');
+                    }
+                    if style.is_none() {
+                        next = nodes.next_skipping_subtree();
+                        continue;
+                    }
+                } else if around.last().is_some_and(|(_, is_visible)| *is_visible) &&
+                    let Some(shown) = node
+                        .downcast::<CharacterData>()
+                        .and_then(|data| data.rendered_text(RangeAny::new(None, None)))
+                {
+                    let start = text.len();
+                    text.extend(shown.chars());
+                    if text.len() > start {
+                        runs.push(Run {
+                            range: start..text.len(),
+                            node,
+                        });
+                    }
+                }
+            },
+            PrePostIteration::Leave(node) => {
+                if node.is::<Element>() && !around.pop().is_some_and(|(is_line, _)| is_line) {
+                    text.push('\n');
+                }
+                if *node == root {
+                    break;
+                }
+            },
+        }
+        next = nodes.next();
+    }
+    (text, runs)
 }
 
 /// Whether this is above the part of the page that can be seen.
@@ -191,60 +284,12 @@ impl Document {
         let hidden = frames.filter_map(|frame| frame.browsing_context_id()).collect();
 
         let (target, part, mut answer) = {
-            let mut text = Vec::new();
-            let mut runs = Vec::new();
-            // Whether each element around the current node is a part of a line, and visible.
-            let mut around = vec![(false, true)];
-            let mut nodes = self
-                .upcast::<Node>()
-                .following_flat_tree_nodes_unrooted(cx.no_gc());
-            let mut next = nodes.next();
-            while let Some(step) = next {
-                next = None;
-                match step {
-                    PrePostIteration::Enter(node) => {
-                        if let Some(element) = node.downcast::<Element>() {
-                            let style = element.style_without_reflow();
-                            let style = style.filter(|style| !style.get_box().display.is_none());
-                            let is_in_line = style
-                                .as_ref()
-                                .is_some_and(|style| style.get_box().display.is_line_participant());
-                            around.push((
-                                is_in_line,
-                                style.as_ref().is_some_and(|style| {
-                                    style.get_inherited_box().visibility == Visibility::Visible
-                                }),
-                            ));
-                            if !is_in_line {
-                                text.push('\n');
-                            }
-                            if style.is_none() {
-                                next = nodes.next_skipping_subtree();
-                                continue;
-                            }
-                        } else if around.last().is_some_and(|(_, is_visible)| *is_visible) &&
-                            let Some(shown) = node
-                                .downcast::<CharacterData>()
-                                .and_then(|data| data.rendered_text(RangeAny::new(None, None)))
-                        {
-                            let start = text.len();
-                            text.extend(shown.chars().map(fold));
-                            if text.len() > start {
-                                runs.push(Run {
-                                    range: start..text.len(),
-                                    node,
-                                });
-                            }
-                        }
-                    },
-                    PrePostIteration::Leave(node) => {
-                        if node.is::<Element>() && !around.pop().is_some_and(|(is_line, _)| is_line)
-                        {
-                            text.push('\n');
-                        }
-                    },
+            let (mut text, runs) = shown_text(self.upcast(), cx.no_gc(), usize::MAX);
+            // Nobody looks for the ends of blocks, which are in no node.
+            for run in &runs {
+                for letter in &mut text[run.range.clone()] {
+                    *letter = fold(*letter);
                 }
-                next = nodes.next();
             }
 
             let places = places(&text, &wanted);

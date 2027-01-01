@@ -7740,6 +7740,7 @@ dependencies = [
  "servo-xpath",
  "servo_arc",
  "smallvec",
+ "spellbook",
  "strum 0.28.0",
  "stylo",
  "stylo_atoms",
@@ -8345,6 +8346,16 @@ name = "speexdsp-resampler"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b72d540d5c565dbe1f891d7e21ceb21d2649508306782f1066989fccb0b363d3"
+
+[[package]]
+name = "spellbook"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0d204abcbdf8e88729306a8d0ca01a79d8a49969fe1f84696909d6dbc4321c1a"
+dependencies = [
+ "foldhash 0.1.5",
+ "hashbrown 0.15.5",
+]
 
 [[package]]
 name = "spki"

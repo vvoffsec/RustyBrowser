@@ -937,6 +937,35 @@ impl Choices {
             }
             look::divide(ui);
 
+            look::checkbox(
+                ui,
+                &mut now.checks_spelling,
+                "Underline words that are written wrong",
+            );
+            look::small(
+                ui,
+                "In English. This happens on your computer, and what you write isn't sent anywhere. A \
+                 right-click on such a word shows suggestions.",
+            );
+            if !now.own_words.is_empty() {
+                look::label(ui, "Your dictionary");
+                let mut removed = None;
+                for word in &now.own_words {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 20.0;
+                        look::plain(ui, word);
+                        let remove = ui.push_id(("word", word), |ui| look::link(ui, "Remove"));
+                        if remove.inner.clicked() {
+                            removed = Some(word.clone());
+                        }
+                    });
+                }
+                if let Some(word) = removed {
+                    now.own_words.remove(&word);
+                }
+            }
+            look::divide(ui);
+
             look::label(ui, "Websites that can show ads and trackers");
             if now.with_ads.is_empty() {
                 look::small(

@@ -84,6 +84,7 @@ use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::text::Text;
 use crate::dom::toggleevent::ToggleEvent;
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
+use crate::spelling::wants_checks;
 
 /// <https://html.spec.whatwg.org/multipage/#attr-popover>
 #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq)]
@@ -1695,6 +1696,18 @@ impl HTMLElementMethods<crate::DomTypeHolder> for HTMLElement {
                 false => DOMString::from_static("no"),
             },
         );
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-spellcheck>
+    fn Spellcheck(&self) -> bool {
+        wants_checks(self.as_element())
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-spellcheck>
+    fn SetSpellcheck(&self, cx: &mut JSContext, wish: bool) {
+        let wish = DOMString::from_static(if wish { "true" } else { "false" });
+        let element = self.as_element();
+        element.set_string_attribute(cx, &html5ever::local_name!("spellcheck"), wish);
     }
 
     // https://html.spec.whatwg.org/multipage/#dom-contenteditable

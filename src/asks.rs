@@ -4,6 +4,7 @@ use constellation::dates;
 use constellation::logins::Field as LoginField;
 use constellation::permissions::Asked;
 use constellation::questions::Asker;
+use constellation::spelling::Wrong;
 use egui::{Color32, Pos2, Rect, pos2};
 use rustybrowser_vault::protocol::{ItemId, Offer};
 use servo::{
@@ -12,6 +13,7 @@ use servo::{
     SelectElementOptionOrOptgroup, SimpleDialog, WebView,
 };
 use servo_constellation_traits::Permission;
+use servo_constellation_traits::spelling::WrongWord;
 use url::Url;
 
 use crate::bar::Order;
@@ -55,7 +57,7 @@ pub enum Closing {
 
 enum From {
     List(SelectElement),
-    Menu(ContextMenu),
+    Menu(ContextMenu, Option<Wrong>),
     Color(ColorPicker),
     Date(dates::Reply),
     Dialog(SimpleDialog),
@@ -110,6 +112,8 @@ pub enum Then {
     OpenAnyway(String),
     Leave,
     Close(Closing),
+    /// This word is right from now on.
+    KeepWord(String),
     KeepHistory(bool),
     /// Delete what this registrable domain has stored, or what all websites have.
     ForgetData(Option<String>),
@@ -174,9 +178,19 @@ impl Ask {
         }
     }
 
-    /// The menu is where the person pressed, wherever the page says that it belongs.
-    pub fn menu(number: u64, page: WebView, menu: ContextMenu, press: Pos2) -> Self {
-        let lines = menu_lines(&menu, page.can_go_back(), page.can_go_forward());
+    /// The menu is where the person pressed, wherever the page says that it belongs. `wrong` is the
+    /// word there, if it may be wrong.
+    pub fn menu(
+        number: u64,
+        page: WebView,
+        menu: ContextMenu,
+        press: Pos2,
+        wrong: Option<Wrong>,
+    ) -> Self {
+        let mut lines = wrong
+            .as_ref()
+            .map_or(vec![], |wrong| word_lines(&wrong.word));
+        lines.extend(menu_lines(&menu, page.can_go_back(), page.can_go_forward()));
         let beside = Rect::from_min_max(press, press);
         Self {
             number,
@@ -184,7 +198,7 @@ impl Ask {
             id: Some(menu.id()),
             asker: None,
             what: What::List(List::new(lines, Vec::new(), false, beside)),
-            from: From::Menu(menu),
+            from: From::Menu(menu, wrong),
         }
     }
 
@@ -669,7 +683,7 @@ impl Ask {
         matches!(
             self.from,
             From::List(_)
-                | From::Menu(_)
+                | From::Menu(..)
                 | From::Color(_)
                 | From::Date(_)
                 | From::Dialog(_)
@@ -731,13 +745,22 @@ impl Ask {
             }
             // As it was before.
             (From::List(list), ..) => list.submit(),
-            (From::Menu(menu), _, Answer::Picked(keys)) => {
-                let action = keys.first().and_then(|key| MENU.get(*key));
-                if let Some((action, _)) = action {
+            (From::Menu(menu, wrong), _, Answer::Picked(keys)) => {
+                let Some(key) = keys.first() else {
+                    return Then::Nothing;
+                };
+                if let Some((action, _)) = MENU.get(*key) {
                     return pick(menu, *action);
                 }
+                menu.dismiss();
+                if let Some(wrong) = wrong {
+                    if *key == KEEP_WORD {
+                        return Then::KeepWord(wrong.word.word);
+                    }
+                    wrong.correct(*key - MENU.len());
+                }
             }
-            (From::Menu(menu), ..) => menu.dismiss(),
+            (From::Menu(menu, _), ..) => menu.dismiss(),
             (
                 From::Browser(orders) | From::Tab(orders) | From::Marks(orders),
                 _,
@@ -915,6 +938,9 @@ const MENU: [(Action, &str); 17] = [
     (Action::Print, "Print"),
 ];
 
+/// The suggestions for a word have the keys between those of the menu and this one.
+const KEEP_WORD: usize = MENU.len() + WrongWord::MOST_SUGGESTIONS;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     /// Servo has these too.
@@ -925,6 +951,25 @@ enum Action {
     SaveImage,
     SavePage,
     Print,
+}
+
+fn word_lines(wrong: &WrongWord) -> Vec<Line> {
+    let line = |key, text: &str, is_enabled| Line::Choice {
+        key,
+        text: text.into(),
+        is_enabled,
+        is_inset: false,
+    };
+    let suggestions = wrong.suggestions.iter().zip(MENU.len()..);
+    let mut lines: Vec<Line> = suggestions
+        .map(|(word, key)| line(key, word, true))
+        .collect();
+    if lines.is_empty() {
+        lines.push(line(MENU.len(), "No suggestions", false));
+    }
+    lines.push(line(KEEP_WORD, "Add to dictionary", true));
+    lines.push(Line::Gap);
+    lines
 }
 
 fn menu_lines(menu: &ContextMenu, can_go_back: bool, can_go_forward: bool) -> Vec<Line> {

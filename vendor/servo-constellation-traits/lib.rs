@@ -12,6 +12,7 @@ pub mod calls;
 pub mod finding;
 mod from_script_message;
 mod icon;
+pub mod spelling;
 mod structured_data;
 
 use std::collections::VecDeque;

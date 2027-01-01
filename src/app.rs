@@ -22,7 +22,7 @@ use constellation::icons;
 use constellation::logins::{Field as LoginField, field_in, fill};
 use constellation::permissions::{self, Asked};
 use constellation::questions::{self, Asker, Print};
-use constellation::sounds;
+use constellation::{sounds, spelling};
 use euclid::{Point2D, Rect, Scale, Size2D};
 use http::HeaderValue;
 use net::sign_ins;
@@ -542,6 +542,7 @@ impl Common {
                 // For passkeys.
                 dom_credential_management_enabled: true,
                 dom_notification_enabled: true,
+                dom_exec_command_enabled: true,
                 dom_geolocation_enabled: position::IS_THERE,
                 dom_permissions_enabled: true,
                 dom_webrtc_enabled: true,
@@ -955,6 +956,7 @@ impl Browser {
         }
         permissions::choose(settings.permissions());
         BLOCKING.set_off(settings.with_ads);
+        spelling::choose(settings.checks_spelling.then_some(settings.own_words));
         #[cfg(target_os = "linux")]
         rustybrowser_media::openh264::switch(settings.openh264);
         self.is_changed.set(true);
@@ -3724,6 +3726,11 @@ impl Browser {
                 Then::PermitForNow(asked) => permissions::allow_for_now(asked),
                 Then::ForgetData(site) => self.forget_data(site),
                 Then::Close(closing) => self.end(closing),
+                Then::KeepWord(word) => {
+                    let mut settings = self.all.memory.borrow().settings.clone();
+                    settings.own_words.insert(word);
+                    self.set(settings);
+                }
                 Then::KeepHistory(is_wanted) => self.all.memory.borrow_mut().go_on_with(is_wanted),
             }
             self.update_over();
@@ -4870,7 +4877,7 @@ impl WebViewDelegate for Browser {
     fn show_embedder_control(&self, page: WebView, control: EmbedderControl) {
         let id = control.id();
         // It can arrive when the tab shows the next page already.
-        let Some(asker) = questions::take_asker(id) else {
+        let Some(mut asker) = questions::take_asker(id) else {
             return;
         };
         let bar = self.bar_height();
@@ -4882,7 +4889,7 @@ impl WebViewDelegate for Browser {
             EmbedderControl::ContextMenu(menu) => {
                 let Some(press) = asker.press else { return };
                 let press = egui::pos2(press.x, press.y + bar as f32) / scale;
-                Ask::menu(number, page, menu, press)
+                Ask::menu(number, page, menu, press, asker.wrong.take())
             }
             EmbedderControl::ColorPicker(picker) => Ask::color(number, page, picker, place),
             EmbedderControl::SimpleDialog(dialog) => {

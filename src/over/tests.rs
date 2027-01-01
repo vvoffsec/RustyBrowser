@@ -679,6 +679,7 @@ fn settings_are_changed_one_at_a_time() {
     let corner = pos2(990.0, 94.0);
     let mut stage = Stage::new(What::Settings(Choices {
         now: Settings {
+            own_words: ["blorf".into()].into(),
             with_ads: ["a.example".into(), "b.example".into()].into(),
             ..Settings::default()
         },
@@ -690,6 +691,7 @@ fn settings_are_changed_one_at_a_time() {
     }));
     assert!(ROOM.contains_rect(stage.place));
     let mut settings = Settings {
+        own_words: ["blorf".into()].into(),
         with_ads: ["a.example".into(), "b.example".into()].into(),
         ..Settings::default()
     };
@@ -709,14 +711,22 @@ fn settings_are_changed_one_at_a_time() {
         Some(Answer::Do(Order::ShowHistory))
     );
 
-    stage.pass(vec![Event::MouseWheel {
-        unit: egui::MouseWheelUnit::Point,
-        delta: egui::vec2(0.0, -1000.0),
-        phase: egui::TouchPhase::Move,
-        source: egui::MouseWheelSource::Wheel,
-        modifiers: Modifiers::NONE,
-    }]);
-    (0..20).for_each(|_| drop(stage.pass(vec![])));
+    let scroll = |stage: &mut Stage, by: f32| {
+        stage.pass(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -by),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }]);
+        (0..20).for_each(|_| drop(stage.pass(vec![])));
+    };
+    scroll(&mut stage, 300.0);
+    settings.checks_spelling = false;
+    assert_eq!(stage.click("Underline words"), set(&settings));
+    settings.own_words.clear();
+    assert_eq!(stage.click("Remove"), set(&settings));
+    scroll(&mut stage, 1000.0);
     assert_eq!(
         stage.click("Make RustyBrowser"),
         Some(Answer::Do(Order::BecomeDefault))

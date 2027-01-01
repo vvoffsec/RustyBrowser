@@ -12,10 +12,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Sender, unbounded};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg,
-    GeolocationError, GeolocationResult, JavaScriptEvaluationError, NewWebViewDetails, SimpleDialogRequest, Theme,
+    ContextMenuRequest, EmbedderControlId, EmbedderControlRequest, EmbedderControlResponse,
+    EmbedderMsg, GeolocationError, GeolocationResult, JavaScriptEvaluationError, NewWebViewDetails,
+    PipelineRect, SimpleDialogRequest, Theme,
 };
 use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
@@ -58,6 +59,7 @@ use crate::gate::{self, CrossSiteRedirect, GateMessage, RealChannels, SendAnswer
 use crate::dates;
 use crate::given_loads::GivenLoads;
 use crate::icons;
+use crate::spelling::Wrong;
 use crate::logins::{self, Field, Sent};
 use crate::passkeys;
 use crate::permissions;
@@ -406,9 +408,36 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// Tells the window who asks, before the question arrives there.
     fn note_asker(&mut self, id: EmbedderControlId) {
         let press = self.person_input.take_menu_place();
+        let wrong = self.wrong_word.take();
         if let Some((asker, _)) = self.asker(id.pipeline_id) {
-            questions::ask(id, Asker { press, ..asker });
+            questions::ask(
+                id,
+                Asker {
+                    press,
+                    wrong,
+                    ..asker
+                },
+            );
         }
+    }
+
+    /// The menu is checked like any other.
+    pub(super) fn handle_show_word_menu(
+        &mut self,
+        page: PipelineId,
+        (id, place, menu): (EmbedderControlId, PipelineRect, ContextMenuRequest),
+        wrong: Wrong,
+    ) {
+        let Some(process) = self.pipelines.get(&page).map(|page| page.event_loop.id()) else {
+            return;
+        };
+        self.wrong_word = wrong.word.is_fine().then_some(wrong);
+        let menu = EmbedderControlRequest::ContextMenu(menu);
+        let message = EmbedderMsg::ShowEmbedderControl(id, place, menu);
+        // Nobody waits for the answer to a menu.
+        let (nobody, _) = unbounded();
+        self.handle_embedder_message(process, message, nobody);
+        self.wrong_word = None;
     }
 
     /// A page wants to be printed.
@@ -449,6 +478,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             main_page,
             address,
             press: None,
+            wrong: None,
         };
         Some((asker, is_shown))
     }
@@ -893,6 +923,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::OpenCall(_)
             | ScriptToConstellationMessage::GetPosition(..)
             | ScriptToConstellationMessage::TellPerson(_)
+            | ScriptToConstellationMessage::ShowWordMenu(..)
             | ScriptToConstellationMessage::AskForDate(..) => Some(source),
             ScriptToConstellationMessage::PostMessage { source, .. } => Some(*source),
             _ => None,

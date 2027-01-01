@@ -213,6 +213,7 @@ use crate::session_history::{
 };
 use crate::site::{Site, is_blank_or_srcdoc, registered_domain_name};
 use crate::sounds;
+use crate::spelling::{self, Wrong};
 
 #[path = "page_messages.rs"]
 mod page_messages;
@@ -390,6 +391,9 @@ pub struct Constellation<STF, SWF> {
 
     /// Messages to the window from pages that aren't shown yet.
     early_messages: Vec<EarlyMessage>,
+
+    /// What the menu that is being shown now was opened on.
+    wrong_word: Option<Wrong>,
 
     /// The processes that were asked to run a script for the embedder and haven't answered yet.
     evaluations: FxHashMap<JavaScriptEvaluationId, ScriptEventLoopId>,
@@ -803,6 +807,7 @@ where
                     waiting_requests: Arc::default(),
                     person_input: Default::default(),
                     early_messages: Default::default(),
+                    wrong_word: None,
                     evaluations: Default::default(),
                     searches: Default::default(),
                     calls: Vec::new(),
@@ -2429,6 +2434,15 @@ where
             ScriptToConstellationMessage::GetPosition(is_exact, answer) => {
                 self.handle_get_position(source_pipeline_id, is_exact, answer);
             },
+            ScriptToConstellationMessage::GetOwnWords(answer) => {
+                if self.pipelines.contains_key(&source_pipeline_id) {
+                    spelling::tell(source_pipeline_id, answer);
+                }
+            },
+            ScriptToConstellationMessage::ShowWordMenu(id, place, menu, word, page) => {
+                let wrong = Wrong { word, page };
+                self.handle_show_word_menu(source_pipeline_id, (id, place, menu), wrong);
+            },
             ScriptToConstellationMessage::TellPerson(note) => {
                 self.handle_tell_person(source_pipeline_id, note);
             },
@@ -3572,6 +3586,7 @@ where
             self.page_found(pipeline.webview_id, search, pipeline_id, what, None);
         }
         logins::forget_page(pipeline_id);
+        spelling::forget_page(pipeline_id);
         pipeline.event_loop.given_loads().forget(pipeline_id);
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
 

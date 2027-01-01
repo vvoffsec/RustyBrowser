@@ -56,6 +56,7 @@ mod session_history;
 pub mod sounds;
 mod site;
 pub mod slot;
+pub mod spelling;
 
 /// When the window runs this in a tab, the page that is on its way there stops too.
 pub const STOP: &str = "window.stop()";

@@ -15,6 +15,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Several windows. The menu of a link can open it in a new one, and the menu of a tab can move the tab there, where its page loads again. After a restart, all windows come back. The first one is as large as the last one was, and on Windows and macOS it's in the same place.
 - Private windows, which forget the pages, cookies and sign-ins once they close. They start without those of your other windows, and have no saved passwords, passkeys or bookmarks. Downloaded files stay, and what you copy stays in the clipboard. Websites and your network can still see what you do.
 - Finding words in a page, and opening closed tabs again, also those from the last time the browser was open
+- Words in English that are written wrong get a red line while you type. A right click on one shows suggestions, and can add it to your dictionary. Your text stays in the page. The settings switch it off
 - Downloads, with a list of them behind a button next to the address bar
 - Searching the open tabs, and muting a tab: click the speaker on it, or use its menu. Tabs that opened each other can only be muted together.
 - Notifications and your location, for websites that you allow it. The settings show what you have answered. Notifications come through your system while a page of the website is open. On macOS, the browser's window shows them, and websites can't ask for the location yet.

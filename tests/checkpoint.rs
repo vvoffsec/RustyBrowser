@@ -66,6 +66,10 @@ mod site;
 mod slot;
 #[path = "../vendor/servo-constellation/sounds.rs"]
 mod sounds;
+#[path = "../vendor/servo-constellation/spelling.rs"]
+mod spelling;
+#[path = "../vendor/servo-constellation-traits/spelling.rs"]
+mod wrong_words;
 
 /// The original needs the rest of the crate. The history only passes it on.
 mod browsingcontext {

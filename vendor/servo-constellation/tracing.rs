@@ -210,6 +210,8 @@ mod from_script {
                 Self::OpenCall(..) => target!("OpenCall"),
                 Self::GetPosition(..) => target!("GetPosition"),
                 Self::TellPerson(..) => target!("TellPerson"),
+                Self::GetOwnWords(..) => target!("GetOwnWords"),
+                Self::ShowWordMenu(..) => target!("ShowWordMenu"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),
                 Self::ReportMemory(..) => target!("ReportMemory"),
                 Self::FinishJavaScriptEvaluation(..) => target!("FinishJavaScriptEvaluation"),

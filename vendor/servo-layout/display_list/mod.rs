@@ -15,6 +15,7 @@ use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use script::finding::{Marks, found_in};
+use script::spelling::wrong_in;
 use script::printing::{is_printing, set_text};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -189,6 +190,9 @@ pub(crate) struct DisplayListBuilder<'a> {
     /// The words that the person looks for.
     found: Option<Arc<Marks>>,
 
+    /// The words that are written wrong.
+    wrong: Option<Arc<Marks>>,
+
     /// Only if the page is printed.
     printed_text: Option<PrintedText>,
     clips: &'a StackingContextTreeClipStore,
@@ -289,6 +293,7 @@ impl DisplayListBuilder<'_> {
         // Marks don't belong on paper.
         let page = pipeline_id.into();
         let found = found_in(page).filter(|_| !is_printing(page));
+        let wrong = wrong_in(page).filter(|_| !is_printing(page));
 
         let window = paint_info.viewport_details.layout_size();
         let distance = distance_drawn(window);
@@ -317,6 +322,7 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             found,
+            wrong,
             printed_text: is_printing(page).then(PrintedText::default),
             clips: &stacking_context_tree.clip_store,
             last_caret: caret.take(),
@@ -1420,6 +1426,7 @@ impl Fragment {
         }
 
         Self::build_display_list_for_found_words(fragment, builder, state, line_box_rect);
+        Self::build_display_list_for_wrong_words(fragment, builder, state);
     }
 
     /// Covers the words that the person looks for with a color, and draws them on it once more, in
@@ -1459,6 +1466,40 @@ impl Fragment {
                 font_key,
                 wr::ColorF::BLACK,
                 None,
+            );
+        }
+    }
+
+    /// Underlines the words that are written wrong, as `text-decoration: spelling-error` does.
+    fn build_display_list_for_wrong_words(
+        fragment: &TextFragment,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+    ) {
+        let (Some(wrong), Some(tag)) = (builder.wrong.clone(), fragment.base.tag) else {
+            return;
+        };
+        let origin = fragment.base.rect().origin + state.origin.to_vector();
+        let metrics = &fragment.font_metrics;
+        let y = origin.y + metrics.ascent - metrics.underline_offset;
+        let pixel = Au::from_f32_px(1.0 / builder.device_pixel_ratio.get());
+        let height = metrics.underline_size.max(pixel);
+        for place in fragment.places_of(wrong.marks_in(tag.node)) {
+            let rect = Rect::new(
+                Point2D::new(origin.x + place.start, y),
+                Size2D::new(place.end - place.start, height),
+            )
+            .to_webrender();
+            let thickness = rect.height().ceil();
+            let rect = rect.inflate(0.0, thickness);
+            let common = builder.common_properties(state, rect, &fragment.style());
+            builder.wr().push_line(
+                &common,
+                &rect,
+                thickness,
+                wr::LineOrientation::Horizontal,
+                &wr::ColorF::new(1.0, 0.0, 0.0, 1.0),
+                wr::LineStyle::Wavy,
             );
         }
     }
