@@ -303,6 +303,7 @@ impl Document {
         let (old, new) = (changed(host), changed(content));
         if old.is_empty() && new.is_empty() {
             // Such as a word from an input method that the person gave up.
+            forget_content(cx.no_gc(), content);
             return self.undo(cx, host, selection, again);
         }
         let behind = host.children().nth(first + old.len());

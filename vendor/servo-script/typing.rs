@@ -145,11 +145,12 @@ impl Selection {
         is_it
     }
 
-    /// Otherwise, what gets typed would end up beside a paragraph instead of in it.
+    /// Otherwise, what gets typed would end up beside a paragraph instead of in it, or nowhere if the
+    /// caret is in a part that can't be edited.
     fn move_into_text(&self, cx: &mut JSContext, root: &Node) {
         if self.collapsed() &&
             let Some(focus) = self.focus(cx) &&
-            !focus.container.is::<Text>()
+            !(focus.container.is::<Text>() && focus.container.is_editable_or_editing_host())
         {
             let place = place_in_text(cx, root, focus);
             self.collapse_to_dom_position(cx, &place);

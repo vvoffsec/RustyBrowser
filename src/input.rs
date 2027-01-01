@@ -116,6 +116,8 @@ pub struct Composer {
     shown: Option<String>,
     /// winit takes that away just before the final text, but also if the person gives up.
     is_taken_away: bool,
+    /// What the page has already kept, which the system may still call the final text.
+    left: Option<String>,
 }
 
 impl Composer {
@@ -127,12 +129,14 @@ impl Composer {
             }
             Ime::Preedit(text, _) => {
                 self.is_taken_away = false;
+                self.left = None;
                 let is_new = self.shown.replace(text.clone()).is_none();
                 let start = is_new.then(|| compose(CompositionState::Start, ""));
                 let update = compose(CompositionState::Update, text);
                 start.into_iter().chain([update]).collect()
             }
             Ime::Commit(text) if self.shown.is_some() => self.end(text),
+            Ime::Commit(text) if self.left.take().as_ref() == Some(text) => vec![],
             Ime::Commit(text) => vec![ImeEvent::Commit(text.clone())],
             Ime::Disabled => {
                 let rest = self.rest();
@@ -145,8 +149,14 @@ impl Composer {
         }
     }
 
-    pub fn is_composing(&self) -> bool {
-        self.shown.is_some()
+    /// The page ends the word with what it shows. Says if there is one.
+    pub fn leave(&mut self) -> bool {
+        self.is_taken_away = false;
+        let Some(shown) = self.shown.take() else {
+            return false;
+        };
+        self.left = Some(shown);
+        true
     }
 
     /// Nothing more comes for now, so the person has given up if nothing is there anymore.
@@ -256,5 +266,18 @@ mod tests {
         );
         // They go somewhere else.
         check(&[show("か"), Some(Ime::Disabled), None], "abか", "( か ) ");
+        // The page has ended the word, and the system does it once more.
+        let mut composer = Composer::default();
+        composer.hear(&Ime::Preedit("か".into(), None));
+        assert!(composer.leave() && !composer.leave());
+        composer.hear(&Ime::Preedit("か".into(), None));
+        assert!(composer.leave());
+        let late = [show(""), commit("か"), Some(Ime::Disabled), None];
+        assert_eq!(write(&mut composer, &late), ("ab".into(), "".into()));
+        let pieces = [commit("か"), None];
+        assert_eq!(
+            write(&mut composer, &pieces),
+            ("abか".into(), "+か ".into())
+        );
     }
 }

@@ -1090,7 +1090,8 @@ impl Browser {
     /// The page ends a word where the person clicks. The system must not go on with it then.
     fn end_word(&self) {
         self.rest_composer();
-        if self.composer.take().is_composing() {
+        let is_left = self.composer.borrow_mut().leave();
+        if is_left {
             self.window.set_ime_allowed(false);
             self.writes.set(Writes::Nobody);
             self.follow_field();
@@ -3596,7 +3597,7 @@ impl Browser {
             self.window
                 .set_ime_cursor_area(PhysicalPosition::new(place.min.x, top), size);
         } else {
-            self.composer.take();
+            self.composer.borrow_mut().leave();
         }
     }
 
@@ -4921,7 +4922,7 @@ impl WebViewDelegate for Browser {
             EmbedderControl::FilePicker(picker) => return self.pick_files(page, picker, asker),
             EmbedderControl::InputMethod(field) => {
                 // It can be one of another website, which must not get a word that was begun before.
-                self.composer.take();
+                self.composer.borrow_mut().leave();
                 self.field.replace(Some(Field {
                     id,
                     asker,

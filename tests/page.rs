@@ -15000,6 +15000,11 @@ fn typing_copes_with_what_pages_do() {
                 main.firstChild.focus();
                 getSelection().collapse(main.querySelector("p").firstChild, 1);
             },
+            () => {
+                main.innerHTML = `<div contenteditable>Hi <i contenteditable="false">@name</i></div>`;
+                main.firstChild.focus();
+                getSelection().collapse(main.querySelector("i").firstChild, 2);
+            },
             () => {},
         ];
         let number = 0;
@@ -15038,6 +15043,8 @@ fn typing_copes_with_what_pages_do() {
             (&[(CONTROL, "cx")], "5:one:"),
             // The oldest steps are gone.
             (&[(&[], "a b c d"), (CONTROL, "zzzz")], "6:-a b:"),
+            // The caret was in the name.
+            (&[(&[], "x")], "7:Hi @namex:"),
         ];
         for (number, (keys, expected)) in steps.iter().enumerate() {
             titles.wait_for(|seen| seen.contains(&format!("part{}", number + 1)));
