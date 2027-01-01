@@ -38,13 +38,12 @@ impl ExactTimer {
 struct Timer {
     timer: HANDLE,
     wait: HANDLE,
-    /// `wait` has its address.
-    _thread: Box<Thread>,
+    /// From a box, for `wait`.
+    thread: *mut Thread,
 }
 
 impl Timer {
     fn new() -> Option<Self> {
-        let thread = Box::new(thread::current());
         let mut wait = null_mut();
         // SAFETY: `drop` ends the wait before the thread's handle goes away.
         unsafe {
@@ -53,18 +52,20 @@ impl Timer {
             if timer.is_null() {
                 return None;
             }
-            let context = (&raw const *thread).cast();
+            let thread = Box::into_raw(Box::new(thread::current()));
+            let context = thread.cast();
             let flags = WT_EXECUTEINWAITTHREAD;
             if RegisterWaitForSingleObject(&mut wait, timer, Some(unpark), context, INFINITE, flags) ==
                 0
             {
+                drop(Box::from_raw(thread));
                 CloseHandle(timer);
                 return None;
             }
             Some(Self {
                 timer,
                 wait,
-                _thread: thread,
+                thread,
             })
         }
     }
@@ -83,6 +84,7 @@ impl Drop for Timer {
         unsafe {
             UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE);
             CloseHandle(self.timer);
+            drop(Box::from_raw(self.thread));
         }
     }
 }

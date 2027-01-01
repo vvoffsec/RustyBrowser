@@ -6010,7 +6010,10 @@ fn boxes_over_the_limit_still_fade_and_move() {
         #[cfg(target_os = "linux")]
         for x in [100, 500] {
             let [blue, green, red] = color_at(_browser, x, 300);
-            assert!(red > 240 && green < 15 && blue < 15, "{red} {green} {blue} at {x}");
+            assert!(
+                red > 240 && green < 15 && blue < 15,
+                "{red} {green} {blue} at {x}"
+            );
         }
     });
     assert_eq!(said, ["400"]);
@@ -6056,7 +6059,9 @@ fn elements_outside_of_their_parents_are_found() {
             <section style="top: 1500px"><div><div id="animated" style="animation: away 20s linear">
                 <p id="inside" style="margin: 0 0 0 60px"></p></div></div></section>
             <section style="top: 1600px"><div id="spacer"></div><div>
-                <p id="pushed" style="margin: 0"></p></div></section><script>SAY
+                <p id="pushed" style="margin: 0"></p></div></section>
+            <section style="top: 2000px; height: 900px"><div style="position: sticky; top: 50px">
+                <p id="sticky" style="margin: 0 0 0 150px"></p></div></section><script>SAY
             const found = id => {
                 const element = document.getElementById(id);
                 const { left, top, width, height } = element.getBoundingClientRect();
@@ -6064,7 +6069,8 @@ fn elements_outside_of_their_parents_are_found() {
             };
             onload = async () => {
                 const ids = ["left", "above", "float", "inline", "block", "relative", "moved", "cut",
-                    "absolute", "fixed", "turned", "deep", "inside", "pushed"];
+                    "absolute", "fixed", "turned", "deep", "inside", "pushed",
+                    "sticky"];
                 document.getElementById("scrolled").parentNode.scrollTop = 900;
                 const all = () => [...ids, "scrolled"].filter(id => {
                     scrollTo(0, document.getElementById(id).getBoundingClientRect().top + scrollY - 200);
@@ -8512,6 +8518,23 @@ fn what_was_left_out_comes_back() {
         before
     });
     assert_eq!(before, [255; 3]);
+}
+
+/// Nothing in the page changes, so there's no other reason to draw.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_still_page_fills_a_window_that_grows() {
+    const PAGE: &str =
+        r#"<html style="background: lime"><script>onload = () => say("end");SAY</script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    let (_, colors) = say_and_look("grows", pages, |browser| {
+        wait_for_color(browser, LIME);
+        make_taller(browser);
+        std::thread::sleep(Duration::from_secs(2));
+        [300, 850].map(|y| color_at(browser, 300, y))
+    });
+    assert_eq!(colors, [LIME; 2]);
 }
 
 /// Together they are larger than what the page keeps without a use for it.
@@ -15365,7 +15388,7 @@ fn copied_text_keeps_its_formatting() {
         const long = `<b>${"ä&amp;ö€".repeat(5000)}</b>`;
         cases.push([long, "~x|", long]);
         cases.push([`<b>Hello</b> <i>world</i>`, `~<b>Hello</b><span> </span><i>world|</i>`]);
-        cases.push([`<pre>\na</pre><div>x y</div>`, `<pre>\n~\na</pre><math><mi>x</mi></math> y|`]);
+        cases.push([`<pre>\na</pre><div>x y</div>`, `<pre>\n~\na</pre><svg><desc>no</desc><text>x</text></svg> y|`]);
         let number = -1, html = "", ran = 0;
         globalThis.ran = () => ran++;
         addEventListener("copy", event => {

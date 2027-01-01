@@ -558,6 +558,9 @@ impl ScrollTree {
         &mut self,
         moves: Vec<(ScrollTreeNodeId, LayoutTransform)>,
     ) -> bool {
+        if moves.is_empty() {
+            return true;
+        }
         let mut all_moved = true;
         for (id, to) in moves {
             match self.nodes.get_mut(id.index) {

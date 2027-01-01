@@ -428,7 +428,9 @@ impl Document {
         let deleted = match change.deletes {
             Some((direction, motion)) if selection.collapsed() => selection
                 .focus(cx)
-                .and_then(|from| moved(cx, &host, &from, direction, motion, &mut None)),
+                .and_then(|from| {
+                    moved(cx, &host, &from, direction, motion, &mut selection.wished_x())
+                }),
             _ => None,
         };
         if !self.tell_about(cx, &host, "beforeinput", &change, deleted.as_ref()) {

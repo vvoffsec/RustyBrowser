@@ -177,9 +177,9 @@ bitflags! {
         /// We're performing the single repaint in headless mode.
         const ReadyForScreenshot = 1 << 0;
         /// A new WebRender frame has arrived.
-        const NewWebRenderFrame = 1 << 2;
+        const NewWebRenderFrame = 1 << 1;
         /// The window has been resized and will need to be synchronously repainted.
-        const Resize = 1 << 3;
+        const Resize = 1 << 2;
     }
 }
 

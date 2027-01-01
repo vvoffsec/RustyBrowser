@@ -76,6 +76,8 @@ const MESSAGES_PER_BATCH: usize = 256;
 /// when the window is busy with other sites, so that must not happen to one that sends little.
 const MOST_UNHANDLED_BATCHES: usize = 16;
 const MOST_UNHANDLED_BYTES: usize = 16 << 20;
+/// Going through a node takes about as long as handling this much of a display list.
+const BYTES_FOR_EACH_NODE: usize = 64;
 /// New images have many bytes, but they are quickly handled.
 const IMAGE_BYTES_PER_COUNTED_BYTE: usize = 8;
 /// After so many bytes of changes to images, only the newest change of each image is kept until the
@@ -131,6 +133,8 @@ struct Shown {
     depth: Depth,
     /// What the browser keeps of the display list.
     bytes: u64,
+    /// How many nodes its scroll tree has.
+    nodes: usize,
     epoch: Epoch,
     moving: Moving,
 }
@@ -606,7 +610,8 @@ impl Rules {
             PaintMessage::MoveBoxes(tab, page, ref boxes) => {
                 self.own_page(process, tab, page)?;
                 let shows = self.pages.get(&page).map(|page| &page.shows);
-                // These are for a display list that was refused, or never came.
+                // These are for a display list that was refused, or never came. shortcut: nobody
+                // asks the page for a new one once there's room again.
                 let Some(shows) = shows.filter(|shows| shows.epoch == boxes.epoch) else {
                     return Ok(Vec::new());
                 };
@@ -833,6 +838,7 @@ impl Rules {
                 fonts,
                 depth,
                 bytes,
+                nodes: info.scroll_tree.nodes.len(),
                 epoch: info.epoch,
                 moving: drawing.moving,
             },
@@ -1512,12 +1518,17 @@ impl Checkpoint {
                 self.add_font(painter, key, &data, index)
             }
             message => {
-                if let PaintMessage::MoveBoxes(_, _, boxes) = &message {
-                    self.unhandled_bytes += size_of_val(boxes.transforms.as_slice())
-                        + size_of_val(boxes.opacities.as_slice());
-                }
                 let rules = self.rules.clone();
                 let mut rules = rules.lock();
+                // The window goes through the whole scroll tree for these.
+                let page = match &message {
+                    PaintMessage::MoveBoxes(_, page, _) => Some(*page),
+                    PaintMessage::ScrollNodeByDelta(_, page, ..) => page_id(*page),
+                    _ => None,
+                };
+                if let Some(page) = page.and_then(|page| rules.pages.get(&page)) {
+                    self.unhandled_bytes += page.shows.nodes * BYTES_FOR_EACH_NODE;
+                }
                 for message in rules.check(self.process, message)? {
                     match message {
                         // The window would tell the page later while it's busy with other sites.

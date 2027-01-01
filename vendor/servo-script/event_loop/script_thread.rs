@@ -435,7 +435,7 @@ pub struct ScriptThread {
     /// Whether a page can show its first picture, see [`ScriptThread::draw_soon`].
     draws_soon: Cell<bool>,
 
-    /// When that happened last.
+    /// When that happened last. Other drawings don't count, because the style sheets weren't there.
     last_early_picture: Cell<Option<Instant>>,
 
     #[cfg(feature = "devtools")]

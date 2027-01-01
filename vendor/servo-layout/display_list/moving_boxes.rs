@@ -82,9 +82,28 @@ pub(crate) struct MovingBox {
     fragment: Arc<BoxFragment>,
     containing_block: PhysicalRect<Au>,
     place: Place,
-    is_faded: bool,
+    fade: Fade,
     /// The number of its opacity in the display list, if it's drawn there.
     pub opacity: Option<usize>,
+}
+
+/// Only boxes that aren't wholly opaque have a number in the display list, and a page has painted
+/// something once it isn't wholly transparent.
+#[derive(MallocSizeOf, PartialEq)]
+enum Fade {
+    Opaque,
+    Partly,
+    Transparent,
+}
+
+impl Fade {
+    fn of(fragment: &BoxFragment) -> Self {
+        match fragment.style().get_effects().opacity {
+            1.0 => Self::Opaque,
+            0.0 => Self::Transparent,
+            _ => Self::Partly,
+        }
+    }
 }
 
 #[derive(MallocSizeOf)]
@@ -224,7 +243,7 @@ impl MovingBoxes {
             (true, None) => Place::Hidden,
         };
         let moving_box = MovingBox {
-            is_faded: fragment.style().get_effects().opacity != 1.0,
+            fade: Fade::of(fragment),
             fragment: fragment.clone(),
             containing_block,
             place,
@@ -254,7 +273,7 @@ impl StackingContextTree {
                 return false;
             };
             let fragment = &moving_box.fragment;
-            if (fragment.style().get_effects().opacity != 1.0) != moving_box.is_faded {
+            if Fade::of(fragment) != moving_box.fade {
                 return false;
             }
             let transform = fragment

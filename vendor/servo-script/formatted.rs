@@ -6,7 +6,6 @@
 //! tables, pictures, headings, and letters that are bold and so on. Nothing else gets through, such as
 //! scripts, forms, frames, colors or what's hidden.
 
-use html5ever::ns;
 use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::inheritance::Castable;
@@ -21,7 +20,6 @@ use style::values::specified::text::TextDecorationLine;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
-use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::iterators::{PrePostIteration, ShadowIncluding};
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::UsedUserSelect;
@@ -112,14 +110,15 @@ fn tag_for(element: &Element, is_block: bool) -> Option<&'static str> {
 
 /// These have no text in them, or none that belongs to the one around them.
 fn is_left_out(element: &Element) -> bool {
-    const NAMES: [&str; 29] = [
-        "annotation", "annotation-xml", "audio", "button", "canvas", "datalist", "dialog", "embed",
-        "frame", "frameset", "head", "iframe", "input", "map", "meter", "noembed", "noframes",
-        "noscript", "object", "option", "progress", "script", "select", "style", "template",
+    const NAMES: [&str; 33] = [
+        "annotation", "annotation-xml", "audio", "button", "canvas", "datalist", "defs", "desc",
+        "dialog", "embed",
+        "frame", "frameset", "head", "iframe", "input", "map", "metadata", "meter", "noembed", "noframes",
+        "noscript", "object", "option", "progress", "script", "select", "style", "symbol", "template",
         "textarea", "title", "video", "xmp",
     ];
-    // Of a formula, only the letters stay.
-    !element.is::<HTMLElement>() && *element.namespace() != ns!(mathml) || has_name(element, &NAMES)
+    // Of drawings and formulas, only the letters stay.
+    has_name(element, &NAMES)
 }
 
 fn escape(text: &str, into: &mut String) {

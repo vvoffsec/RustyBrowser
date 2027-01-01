@@ -1539,17 +1539,12 @@ impl Painter {
 
     pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
         if repaint_needed {
-            self.refresh_cursor()
-        }
-
-        if repaint_needed {
+            self.refresh_cursor();
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
-        }
-
-        // If we received a new frame and a repaint isn't necessary, it may be that this
-        // is the last frame that was pending. In that case, trigger a manual repaint so
-        // that the screenshot can be taken at the end of the repaint procedure.
-        if !repaint_needed {
+        } else {
+            // If we received a new frame and a repaint isn't necessary, it may be that this
+            // is the last frame that was pending. In that case, trigger a manual repaint so
+            // that the screenshot can be taken at the end of the repaint procedure.
             self.screenshot_taker
                 .maybe_trigger_paint_for_screenshot(self);
 
@@ -1608,7 +1603,7 @@ struct Waiting {
 
 impl Waiting {
     fn has_content(&self) -> bool {
-        !self.display_lists.is_empty() || !self.images.is_empty()
+        !self.display_lists.is_empty() || !self.images.is_empty() || self.has_new_properties
     }
 }
 
