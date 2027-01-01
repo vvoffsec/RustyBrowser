@@ -8635,6 +8635,64 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
     });
 }
 
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_records_the_sound_that_it_makes() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>html { height: 100% }</style><script>SAY
+        const pause = time => new Promise(done => setTimeout(done, time));
+        onclick = async () => {
+            onclick = null;
+            const context = new AudioContext();
+            const end = context.createMediaStreamDestination();
+            const tone = new OscillatorNode(context, { frequency: 500 });
+            tone.connect(end);
+            tone.start();
+            const recorder = new MediaRecorder(end.stream);
+            const heard = [], parts = [];
+            const over = new Promise(done => recorder.addEventListener("stop", done));
+            for (const name of ["start", "pause", "resume", "dataavailable", "stop"]) {
+                recorder.addEventListener(name, event => {
+                    heard.push(name.slice(0, 2));
+                    if (event.data) parts.push(event.data);
+                });
+            }
+            recorder.start();
+            heard.push(recorder.state.slice(0, 2));
+            await pause(600);
+            recorder.requestData();
+            await pause(200);
+            recorder.pause();
+            heard.push(recorder.state.slice(0, 2));
+            await pause(200);
+            recorder.resume();
+            await pause(600);
+            recorder.stop();
+            heard.push(recorder.state.slice(0, 2));
+            await over;
+            const file = new Blob(parts, { type: recorder.mimeType });
+            const sound = await context.decodeAudioData(await file.arrayBuffer());
+            // How often it goes up in a tenth of a second.
+            const samples = sound.getChannelData(0).slice(sound.sampleRate * 0.3, sound.sampleRate * 0.4);
+            const ups = samples.filter((value, at) => at && samples[at - 1] < 0 && value >= 0).length;
+            const is_long = sound.duration > 1 && sound.duration < 3;
+            document.title = [...heard, file.type, is_long, Math.abs(ups - 50) < 3].join();
+        };
+        onload = () => say("end");</script>"#,
+    )];
+    say_and_look("recorder", pages, |browser| {
+        let titles = Titles::new(browser);
+        click(browser, 100, 500);
+        let expected = "re,st,da,pa,pa,re,in,da,st,audio/webm;codecs=opus,true,true ";
+        let seen = titles.wait_for(|seen| seen.contains(expected));
+        let is_there = seen.last().is_some_and(|seen| seen.contains(expected));
+        assert!(is_there, "{seen:?}");
+    });
+}
+
 /// It wouldn't be there after an update if it was only in a file of the app.
 #[test]
 #[cfg(target_os = "macos")]

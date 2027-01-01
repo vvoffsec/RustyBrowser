@@ -207,7 +207,7 @@ impl Track {
     }
 
     /// Goes on for as long as the listener is there.
-    fn lead_to(&self, listener: Weak<dyn Listener>) {
+    pub fn lead_to(&self, listener: Weak<dyn Listener>) {
         lock(&self.listeners).push(listener);
     }
 

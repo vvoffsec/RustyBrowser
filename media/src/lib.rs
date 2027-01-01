@@ -17,6 +17,7 @@ pub mod mp4;
 pub mod openh264;
 pub mod pictures;
 pub mod player;
+pub mod recorder;
 pub mod sound;
 pub mod sounds;
 mod speakers;

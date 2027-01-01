@@ -90,7 +90,7 @@ impl MediaStreamTrack {
         self.track.kind()
     }
 
-    pub(crate) fn track(&self) -> &Track {
+    pub(crate) fn track(&self) -> &Arc<Track> {
         &self.track
     }
 }

@@ -2,8 +2,8 @@
 
 use servo_media::SupportsMediaType;
 
-/// Answers for a type such as `video/webm; codecs="vp9, opus"`.
-pub fn support(kind: &str) -> SupportsMediaType {
+/// The two parts of a type such as `video/webm; codecs="vp9, opus"`.
+pub fn parts(kind: &str) -> (String, Option<&str>) {
     let (container, parameters) = kind.split_once(';').unwrap_or((kind, ""));
     let codecs = parameters.split(';').find_map(|parameter| {
         // The value itself can't have a semicolon.
@@ -12,7 +12,13 @@ pub fn support(kind: &str) -> SupportsMediaType {
             .eq_ignore_ascii_case("codecs")
             .then(|| value.trim().trim_matches('"'))
     });
-    let can_play: fn(&str) -> bool = match container.trim().to_ascii_lowercase().as_str() {
+    (container.trim().to_ascii_lowercase(), codecs)
+}
+
+/// Answers for such a type.
+pub fn support(kind: &str) -> SupportsMediaType {
+    let (container, codecs) = parts(kind);
+    let can_play: fn(&str) -> bool = match container.as_str() {
         "video/webm" => |codec| is_webm_video(codec) || is_webm_sound(codec),
         "audio/webm" => is_webm_sound,
         "video/mp4" | "video/x-m4v" => |codec| is_mp4_video(codec) || is_mp4_sound(codec),
