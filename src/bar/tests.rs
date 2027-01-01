@@ -1200,3 +1200,26 @@ fn a_tab_with_sound_can_be_muted() {
     let orders = stage.click(pos2(28.0, 22.0), PointerButton::Primary);
     assert!(!orders.contains(&Order::MuteTab(1, false)));
 }
+
+#[test]
+fn the_bar_makes_room_until_the_person_types_there() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.settle();
+    assert_eq!(stage.view.hidden(), 0.0);
+    stage.shown.is_away = true;
+    stage.input(Vec::new());
+    stage.input(Vec::new());
+    assert!((0.0..HEIGHT / 2.0).contains(&stage.view.hidden()));
+    stage.settle();
+    assert_eq!(stage.view.hidden(), HEIGHT);
+    stage.view.edit("example.com");
+    stage.settle();
+    assert_eq!(stage.view.hidden(), 0.0);
+    stage.view.leave();
+    stage.settle();
+    assert_eq!(stage.view.hidden(), HEIGHT);
+    // The words to look for are there as long as their places in the page.
+    stage.view.search();
+    stage.settle();
+    assert_eq!(stage.view.hidden(), 0.0);
+}

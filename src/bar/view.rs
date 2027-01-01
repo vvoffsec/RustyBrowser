@@ -189,6 +189,8 @@ pub struct Shown {
     pub has_vault: bool,
     /// This window keeps nothing.
     pub is_private: bool,
+    /// The page has the room of the bar, unless the person types there.
+    pub is_away: bool,
     /// A newer version is ready to start.
     pub has_update: bool,
     /// The tabs come back when the browser starts again.
@@ -347,6 +349,8 @@ pub struct View {
     drawer_height: f32,
     /// How far down the bar can be seen, with the drawer.
     reach: f32,
+    away: Tween,
+    hidden: f32,
     /// Where the button for logins was the last time.
     pub login_button: Rect,
     /// The pages in the list below the address, and which one the arrow keys are at.
@@ -399,6 +403,8 @@ impl View {
             drawer: Tween::resting(0.0),
             drawer_height: 0.0,
             reach: HEIGHT,
+            away: Tween::resting(0.0),
+            hidden: 0.0,
             login_button: Rect::ZERO,
             suggested: Vec::new(),
             at: None,
@@ -469,6 +475,11 @@ impl View {
         [self.height() + self.drawer_height, self.reach]
     }
 
+    /// How much of the bar is above the window.
+    pub fn hidden(&self) -> f32 {
+        self.hidden
+    }
+
     /// Lets the person type an address, with `text` selected, so that it's replaced.
     pub fn edit(&mut self, text: &str) {
         // Half an address would lead somewhere else.
@@ -529,6 +540,9 @@ impl View {
             let all = all.with_max_y(self.height());
             self.show_drawer(ui, all, shown, &mut orders);
             self.show_list(ui, all);
+            let is_away = shown.is_away && !self.has_keyboard() && self.search.is_none();
+            let away = self.away.follow(ui, f32::from(is_away), motion::CHANGE);
+            self.hidden = self.reach * away;
         });
         self.front = shown.front;
         self.width = width;

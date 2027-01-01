@@ -112,6 +112,7 @@ impl Memory {
         // A website could know the person by these.
         settings.allowed.clear();
         settings.refused.clear();
+        settings.zooms.clear();
         Self {
             settings,
             disk: Disk::Private,
@@ -356,12 +357,13 @@ impl Memory {
         self.has_news = true;
     }
 
-    /// The websites that aren't on the start page tell where the person was, too. So only those stay
-    /// that are still in the history.
+    /// The websites that aren't on the start page or have their own zoom tell where the person was, too.
+    /// So only those stay that are still in the history.
     pub fn forget_sites(&mut self) {
         let sites = self.history.sites();
-        let left_out = &mut self.settings.not_at_start;
-        left_out.retain(|site| sites.contains(site));
+        let settings = &mut self.settings;
+        settings.not_at_start.retain(|site| sites.contains(site));
+        settings.zooms.retain(|site, _| sites.contains(site));
     }
 
     /// Writes what is new, if it's time for that. Returns when it's time next.
@@ -653,21 +655,23 @@ mod tests {
         visit(&mut memory, "http://a.test:8080/");
         change(&mut memory, |settings| {
             let sites = ["http://a.test:8080/", "https://gone.test/"].map(places::site);
-            settings.not_at_start.extend(sites);
+            settings.not_at_start.extend(sites.clone());
+            settings.zooms.extend(sites.map(|site| (site, 150)));
         });
         memory.forget_since(now() + 9);
         assert_eq!(memory.settings.not_at_start, ["a.test".into()].into());
+        assert_eq!(memory.settings.zooms, [("a.test".into(), 150)].into());
         memory.finish(false);
 
         // Before the disk has been read.
         let (mut memory, read) = start(folder.path());
         memory.forget_since(0);
         read(&mut memory);
-        assert!(memory.settings.not_at_start.is_empty());
+        assert_eq!(memory.settings, Settings::default());
         memory.finish(false);
         let (mut memory, read) = start(folder.path());
         read(&mut memory);
-        assert!(memory.settings.not_at_start.is_empty());
+        assert_eq!(memory.settings, Settings::default());
     }
 
     #[test]

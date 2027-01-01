@@ -12239,6 +12239,44 @@ fn a_window_comes_back_with_a_tab_that_still_loads() {
     });
 }
 
+/// A page of another website starts in the usual size.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_website_keeps_its_zoom() {
+    const PAGE: &str = r#"<a href="FAR/far" style="position: fixed; inset: 0"></a><script>SAY
+        const show = () => document.title = `first ${devicePixelRatio.toFixed(2)}`;
+        show(); onresize = show; onload = () => say("end");</script>"#;
+    const FAR: &str = r#"<script>
+        const show = () => document.title = `far ${devicePixelRatio.toFixed(2)}`;
+        show(); onresize = show;</script>"#;
+    let pages = &[
+        ("/", "Content-Type: text/html", PAGE),
+        ("/far", "Content-Type: text/html", FAR),
+    ];
+    say_and_look("zoom", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |wanted: &str| {
+            let seen = titles.wait_for(|title| title.contains(wanted));
+            let is_there = seen.iter().any(|title| title.contains(wanted));
+            assert!(is_there, "no {wanted} in {seen:?}");
+            rest(browser);
+        };
+        type_keys(browser, &[]);
+        next("first 1.00");
+        write(browser, CONTROL, "-");
+        next("first 0.90");
+        click(browser, 300, 300);
+        next("far 1.00");
+        write(browser, CONTROL, "-");
+        write(browser, CONTROL, "-");
+        next("far 0.80");
+        // Alt.
+        write(browser, &[64], "←");
+        next("first 0.90");
+    });
+}
+
 /// The window closes while its box for a new bookmark is open.
 #[test]
 #[ignore = "opens a browser window"]

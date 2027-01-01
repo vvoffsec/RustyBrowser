@@ -245,6 +245,7 @@ const PRIVATE_LIST: &str = "This window is private. It doesn't show what your ot
 const NOT_WRITTEN: &str = "RustyBrowser can't change its files at the moment. What you add to your \
      history, bookmarks and settings may not last, and what you remove may come back. Is the disk \
      full, or another RustyBrowser open? This one keeps trying.";
+const FULL_WINDOW: &str = "Press F11 to leave the full screen. Your tabs are at the top edge.";
 /// How long the mouse has to be over something before its tooltip comes.
 const HOVER: Duration = Duration::from_millis(600);
 
@@ -414,6 +415,8 @@ struct Browser {
     asked_to: RefCell<Option<(InputEventId, Order)>>,
     /// A page has the whole screen.
     is_page_full: Cell<bool>,
+    /// The mouse has the bar out while the window is as large as the screen.
+    is_bar_out: Cell<bool>,
     /// The window had the whole screen before the page took it.
     was_full: Cell<bool>,
     /// The window has to leave the full screen, but some systems give it the keyboard then. So it
@@ -786,6 +789,7 @@ impl Browser {
             answered: Cell::new(None),
             asked_to: RefCell::default(),
             is_page_full: Cell::new(false),
+            is_bar_out: Cell::new(false),
             was_full: Cell::new(false),
             gets_small: Cell::new(false),
             turned: Cell::new(0.0),
@@ -910,11 +914,12 @@ impl Browser {
             self.all.vault.set_theme(is_dark);
             self.change_theme();
         }
-        if settings.zoom != before.zoom {
-            for tab in self.tabs.borrow().iter() {
-                if let Some(page) = &tab.page {
-                    page.set_page_zoom(settings.zoom());
-                }
+        for tab in self.tabs.borrow().iter() {
+            if let Some(page) = &tab.page
+                && let Some(url) = page.url()
+                && settings.zoom_at(&url) != before.zoom_at(&url)
+            {
+                page.set_page_zoom(settings.zoom_at(&url));
             }
         }
         permissions::choose(settings.permissions());
@@ -1657,9 +1662,13 @@ impl Browser {
 
     fn zoom(&self, change: impl FnOnce(f32) -> f32) {
         let page = self.page().filter(|_| self.printing.borrow().is_none());
-        let Some(page) = page else { return };
+        let Some((page, url)) = page.and_then(|page| Some((page.clone(), page.url()?))) else {
+            return;
+        };
         let zoom = change(page.page_zoom());
-        page.set_page_zoom(zoom);
+        let mut settings = self.all.memory.borrow().settings.clone();
+        settings.set_zoom_at(&url, zoom);
+        self.set(settings);
         self.close_lists();
         self.tell(format!("{}%", (zoom * 100.0).round()), SHORT);
     }
@@ -1788,6 +1797,22 @@ impl Browser {
         let is_small = self.window.fullscreen().is_none();
         self.window
             .set_fullscreen(is_small.then_some(Fullscreen::Borderless(None)));
+        self.is_bar_out.set(false);
+        self.notice.replace(None);
+        if is_small && !cfg!(target_os = "macos") {
+            self.tell(FULL_WINDOW.into(), LONG);
+        }
+        self.is_changed.set(true);
+        self.draw_soon();
+    }
+
+    /// Whether the bar lies over the page, and only while the person needs it. On macOS, it stays as in
+    /// other programs there.
+    fn is_bar_over_page(&self) -> bool {
+        !cfg!(target_os = "macos")
+            && !self.is_page_full.get()
+            && self.window.fullscreen().is_some()
+            && self.page().is_some()
     }
 
     fn next_ask(&self) -> u64 {
@@ -3460,12 +3485,18 @@ impl Browser {
         self.draw_soon();
     }
 
-    /// Where the page is, in points of the window.
+    /// What the bar leaves free, in points of the window.
     fn room(&self) -> egui::Rect {
         let scale = self.window.scale_factor() as f32;
         let size = self.window.inner_size();
+        let top = if self.is_bar_over_page() {
+            let bar = self.bar.borrow();
+            bar.height().min(bar.end())
+        } else {
+            self.bar_height()
+        };
         egui::Rect::from_min_max(
-            egui::pos2(0.0, self.bar_height() as f32 / scale),
+            egui::pos2(0.0, top as f32 / scale),
             egui::pos2(size.width as f32 / scale, size.height as f32 / scale),
         )
     }
@@ -3512,9 +3543,9 @@ impl Browser {
         }
     }
 
-    /// In pixels. Zero while a page has the whole screen.
+    /// In pixels. Zero while a page has the whole window.
     fn bar_height(&self) -> u32 {
-        if self.is_page_full.get() {
+        if self.is_page_full.get() || self.is_bar_over_page() {
             0
         } else {
             self.bar.borrow().height()
@@ -3989,6 +4020,10 @@ impl Browser {
             has_files: downloads.iter().next().is_some(),
             arriving: downloads.part(),
             found: self.found.get(),
+            is_away: self.is_bar_over_page()
+                && !self.is_bar_out.get()
+                && self.open_list().is_none()
+                && !self.shown_question(),
             is_marked: page
                 .and_then(WebView::url)
                 .filter(|_| !self.is_private())
@@ -4006,6 +4041,9 @@ impl Browser {
         self.pointer.set(to);
         let last = self.part.get();
         if self.buttons_down.get() == 0 {
+            let edge = (2.0 * self.window.scale_factor()) as u32;
+            let edge = edge.max(self.bar.borrow().end());
+            self.let_bar_out(self.is_bar_over_page() && to.y < edge as f32);
             self.part.set(self.part_under_pointer());
         }
         let part = self.part.get();
@@ -4037,6 +4075,13 @@ impl Browser {
                     self.page_input(InputEvent::MouseMove(event));
                 }
             }
+        }
+    }
+
+    fn let_bar_out(&self, is_out: bool) {
+        if self.is_bar_out.replace(is_out) != is_out {
+            self.is_changed.set(true);
+            self.draw_soon();
         }
     }
 
@@ -4475,8 +4520,14 @@ impl WebViewDelegate for Browser {
     }
 
     /// This also comes if an address had nothing to show, such as a file to download.
-    fn notify_url_changed(&self, page: WebView, _: Url) {
+    fn notify_url_changed(&self, page: WebView, url: Url) {
         self.drop_old_asks(&page);
+        let zoom = self.all.memory.borrow().settings.zoom_at(&url);
+        // One that is printed gets its zoom back at the end.
+        let is_printed = self.printing.borrow().is_some() && self.page().as_ref() == Some(&page);
+        if (page.page_zoom() - zoom).abs() > 0.01 && !is_printed {
+            page.set_page_zoom(zoom);
+        }
         if let Some(tab) = self.tabs.borrow_mut().of(&page) {
             tab.is_waiting = false;
         }
@@ -4908,6 +4959,9 @@ impl ApplicationHandler<Wake> for App {
                 {
                     let left = MouseLeftViewportEvent::default();
                     browser.page_input(InputEvent::MouseLeftViewport(left));
+                }
+                if matches!(event, WindowEvent::CursorLeft { .. }) {
+                    browser.let_bar_out(false);
                 }
                 browser.over.borrow_mut().hear(&event);
                 browser.start.borrow_mut().hear(&event);

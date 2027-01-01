@@ -83,7 +83,7 @@ impl Bar {
     /// Where the bar ends now, which can be further down, over the page.
     pub fn end(&self) -> u32 {
         let [_, end] = self.view.heights();
-        self.pixels(end)
+        self.pixels(end - self.view.hidden())
     }
 
     fn pixels(&self, points: f32) -> u32 {
@@ -162,8 +162,10 @@ impl Bar {
     /// Draws the bar over the page, or the empty page too if `is_empty`. The window has to be ready
     /// for that.
     pub fn draw(&mut self, window: PhysicalSize<u32>, is_empty: bool) {
-        let [height, _] = self.view.heights();
-        let height = self.pixels(height).min(window.height);
+        let [height, end] = self
+            .view
+            .heights()
+            .map(|it| self.pixels(it).min(window.height));
         let size = PhysicalSize::new(window.width, height);
         if self.size != size {
             self.size = size;
@@ -184,7 +186,9 @@ impl Bar {
         }
         self.changed = Rangef::NOTHING;
         let rest = is_empty.then(|| look::Look::when(self.view.is_dark).page);
-        self.picture.draw(window, self.end().min(height), rest);
+        let end = end.min(height);
+        let start = self.pixels(self.view.hidden()).min(end);
+        self.picture.draw(window, start..end, rest);
     }
 }
 

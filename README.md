@@ -23,7 +23,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Links from other programs, which open in the window that you used last. On Windows and Linux, the settings have a button that makes RustyBrowser your default browser. Not on macOS yet.
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
 - Printing pages and PDFs, in the system's own window for it
-- A menu on the right mouse button, links that open in new tabs, full screen, and zoom for each tab
+- A menu on the right mouse button, links that open in new tabs, full screen, and a zoom that stays for each website
 - Ads and trackers are blocked on every site, with the lists of [EasyList](https://easylist.to/). Click the shield in the address bar to see how many, or to turn it off for a site if something is missing there.
 - Video and sound, also in pages that add the data piece by piece, and sound that pages make themselves. A site can only make sounds after you used it. For MP4 videos, the browser uses the decoder of Windows or macOS. On Linux, it downloads Cisco's OpenH264 the first time that a page needs it, under [Cisco's license](media/openh264-license.txt). You can turn that off in the settings.
 - [Staying signed in](#staying-signed-in) after you close the browser, with the vault
@@ -58,7 +58,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+P | Print the page or the PDF |
 | Ctrl+U | Show the source of the page, as the server sends it when it's asked again |
 | F9 | Show only the article of the page, without all that is around it, or the whole page again |
-| F11 | Full screen |
+| F11 | Full screen. On Windows and Linux, the tabs and the address come when the mouse is at the top edge |
 | Ctrl+click or middle click on a link | Open it in a new tab |
 | Alt+Left, Alt+Right | Back and forward |
 | Ctrl+Shift+L | Show the vault's window |

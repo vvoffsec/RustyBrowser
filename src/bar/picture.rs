@@ -108,9 +108,9 @@ impl Picture {
         }
     }
 
-    /// Copies the rows above `end` to the top of the window, which has to be ready for drawing. If
-    /// there is a color, that fills the rest.
-    pub fn draw(&self, window: PhysicalSize<u32>, end: u32, rest: Option<Color32>) {
+    /// Copies these rows to the top of the window, which has to be ready for drawing. If there is a
+    /// color, that fills the rest.
+    pub fn draw(&self, window: PhysicalSize<u32>, rows: Range<u32>, rest: Option<Color32>) {
         // SAFETY: as in `new`.
         unsafe {
             self.gl.disable(glow::SCISSOR_TEST);
@@ -120,7 +120,7 @@ impl Picture {
                 self.gl.clear(glow::COLOR_BUFFER_BIT);
             }
         }
-        self.copy(window, 0..end, [0, 0], 0);
+        self.copy(window, rows, [0, 0], 0);
     }
 
     /// Copies these rows over what is in the window, so that their first pixel is at `place`. It

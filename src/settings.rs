@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use servo::Theme;
 use servo_constellation_traits::Permission;
+use url::Url;
+
+use crate::places;
 
 /// The sizes of pages that the person can choose from, in percent.
 pub const ZOOMS: [(u16, &str); 6] = [
@@ -78,8 +81,10 @@ impl Search {
 pub struct Settings {
     pub colors: Colors,
     pub search: Search,
-    /// How large pages are at first, in percent.
+    /// How large pages are, in percent.
     pub zoom: u16,
+    /// The websites that the person wants in another size.
+    pub zooms: BTreeMap<String, u16>,
     /// Whether the tabs from last time come back at the start.
     pub brings_tabs_back: bool,
     pub keeps_history: bool,
@@ -106,6 +111,7 @@ impl Default for Settings {
             colors: Colors::default(),
             search: Search::default(),
             zoom: 100,
+            zooms: BTreeMap::new(),
             brings_tabs_back: false,
             keeps_history: true,
             shows_bookmarks: false,
@@ -145,6 +151,7 @@ impl Settings {
             colors,
             search,
             zoom,
+            zooms,
             brings_tabs_back,
             keeps_history,
             shows_bookmarks,
@@ -159,6 +166,10 @@ impl Settings {
         follow(colors, &before.colors, &after.colors);
         follow(search, &before.search, &after.search);
         follow(zoom, &before.zoom, &after.zoom);
+        zooms.retain(|site, _| !before.zooms.contains_key(site) || after.zooms.contains_key(site));
+        let new = after.zooms.iter();
+        let new = new.filter(|(site, zoom)| before.zooms.get(*site) != Some(zoom));
+        zooms.extend(new.map(|(site, zoom)| (site.clone(), *zoom)));
         follow(
             brings_tabs_back,
             &before.brings_tabs_back,
@@ -210,6 +221,25 @@ impl Settings {
     pub fn zoom(&self) -> f32 {
         f32::from(self.zoom.clamp(50, 300)) / 100.0
     }
+
+    /// For the page at this address.
+    pub fn zoom_at(&self, address: &Url) -> f32 {
+        let zoom = self.zooms.get(&places::site(address.as_str()));
+        zoom.map_or(self.zoom(), |zoom| {
+            f32::from(*zoom.clamp(&25, &500)) / 100.0
+        })
+    }
+
+    /// The person wants this page and all others of its website in this size.
+    pub fn set_zoom_at(&mut self, address: &Url, zoom: f32) {
+        let site = places::site(address.as_str());
+        let percent = (zoom * 100.0).round() as u16;
+        if percent == self.zoom {
+            self.zooms.remove(&site);
+        } else {
+            self.zooms.insert(site, percent);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -242,6 +272,39 @@ mod tests {
         now.change(&before, &of(Colors::Light, true, &["c.example"]));
         let expected = of(Colors::Light, false, &["b.example", "c.example"]);
         assert_eq!(now, expected);
+    }
+
+    #[test]
+    fn a_website_has_its_own_zoom() {
+        let of = |address: &str| Url::parse(address).unwrap();
+        let [one, same, other] = [
+            "https://a.example/1",
+            "http://www.a.example:8080/",
+            "https://b.example/",
+        ]
+        .map(of);
+        let usual = Settings {
+            zoom: 110,
+            ..Settings::default()
+        };
+        let mut settings = usual.clone();
+        settings.set_zoom_at(&one, 0.67);
+        assert_eq!(
+            [&one, &same, &other].map(|it| settings.zoom_at(it)),
+            [0.67, 0.67, 1.1]
+        );
+        assert_eq!(Settings::read(&settings.write()).as_ref(), Some(&settings));
+
+        // Something else was changed before the disk was read.
+        let mut now = usual.clone();
+        now.set_zoom_at(&other, 2.0);
+        now.change(&usual, &settings);
+        assert_eq!([&one, &other].map(|it| now.zoom_at(it)), [0.67, 2.0]);
+        // The usual size isn't worth remembering.
+        let before = now.clone();
+        now.set_zoom_at(&same, 1.1);
+        settings.change(&before, &now);
+        assert_eq!(settings, usual);
     }
 
     #[test]
