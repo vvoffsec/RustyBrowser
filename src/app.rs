@@ -2240,9 +2240,12 @@ impl Browser {
         let can_move = address.as_ref().is_some_and(policy::may_open);
         let can_close = |only_after| !tabs.others(number, only_after).is_empty();
         let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
+        // Also while the page doesn't use them, or it could stop whenever the person wants to do that.
         let capture = (tab.page.as_ref()).and_then(|page| {
             let used = captures::of(page.id());
-            capture(&(&used | &permissions::captures_for_now(page.id())))
+            let origin = page.url().map(|url| url.origin().ascii_serialization());
+            let allowed = origin.map(|it| permissions::allowed_captures(page.id(), &it));
+            capture(&(&used | &allowed.unwrap_or_default()))
         });
         let capture = capture.map(|capture| format!("Turn off {}", capture.name()));
         let is_muted = tab.is_muted;

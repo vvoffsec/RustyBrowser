@@ -207,17 +207,12 @@ pub fn allow_for_now(asked: Asked) {
     }
 }
 
-/// Which of the camera and the microphone the page in this tab may use until it goes, whether it does
-/// that or not.
-pub fn captures_for_now(tab: WebViewId) -> BTreeSet<Permission> {
-    let Some(page) = questions::shown_page(tab) else {
-        return BTreeSet::new();
-    };
-    let answers = answers();
-    let now = answers.for_now.iter();
-    let now = now
-        .filter(|(asker, _, permission)| *asker == page.main_page && CAPTURES.contains(permission));
-    now.map(|(.., permission)| *permission).collect()
+/// Which of the camera and the microphone the page in this tab may use, whether it does that or not.
+pub fn allowed_captures(tab: WebViewId, origin: &str) -> BTreeSet<Permission> {
+    let allowed = CAPTURES.into_iter();
+    allowed
+        .filter(|permission| of(tab, origin, *permission) == Some(true))
+        .collect()
 }
 
 /// Ends all use of the camera and the microphone in this tab, which shows a page with this origin. The
