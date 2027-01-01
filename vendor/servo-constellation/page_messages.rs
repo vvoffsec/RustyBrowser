@@ -70,9 +70,6 @@ use crate::posted_data;
 use crate::questions::{self, Asker, Print};
 use crate::site::{Site, is_blank_or_srcdoc, site_of_origin};
 
-/// How many calls the pages of a tab can have at once.
-const MOST_CALLS: usize = 32;
-
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
 
@@ -1384,17 +1381,14 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         let Some((tab, origin)) = self.origin_for_permission(page) else {
             return refuse();
         };
-        if self.get_activity(page) != DocumentActivity::FullyActive
-            || self.calls.iter().filter(|call| call.tab == tab).count() >= MOST_CALLS
-        {
+        if self.get_activity(page) != DocumentActivity::FullyActive {
             return refuse();
         }
         let site = (self.pipelines.get(&page))
             .and_then(|page| site_of_origin(&origin_of_page(page)))
             .map_or_else(|| origin.clone(), |site| site.to_string());
-        let mut devices = [Permission::Camera, Permission::Microphone].into_iter();
         let caller = Caller {
-            is_trusted: devices.any(|it| permissions::of(tab, &origin, it) == Some(true)),
+            is_trusted: may_be_seen_or_heard(tab, &origin),
             has_proxy: !pref!(network_http_proxy_uri).is_empty()
                 || !pref!(network_https_proxy_uri).is_empty(),
             site,
@@ -1411,10 +1405,12 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     }
 
     /// Ends those whose page has left, or has others around it now. They go on if the person turns
-    /// the camera and the microphone off, to see and hear the other side.
+    /// the camera and the microphone off, to see and hear the other side, but reach nobody new that
+    /// needs the permission.
     pub(super) fn look_at_calls(&mut self) {
         let mut calls = std::mem::take(&mut self.calls);
         calls.retain(|call| {
+            (call.sockets).trust(may_be_seen_or_heard(call.tab, &call.origin));
             !call.sockets.is_over()
                 && self.get_activity(call.page) == DocumentActivity::FullyActive
                 && (self.origin_for_permission(call.page))
@@ -1799,6 +1795,11 @@ fn origin_of_page(page: &Pipeline) -> ImmutableOrigin {
     } else {
         origin_of_source(page)
     }
+}
+
+fn may_be_seen_or_heard(tab: WebViewId, origin: &str) -> bool {
+    let mut devices = [Permission::Camera, Permission::Microphone].into_iter();
+    devices.any(|it| permissions::of(tab, origin, it) == Some(true))
 }
 
 /// The way to the network that a page has for a call.

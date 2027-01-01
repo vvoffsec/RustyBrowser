@@ -5,9 +5,12 @@
 //!   has to answer a request as the other side of a call does, and again at least every 30 seconds.
 //! - A page that can't use the camera or the microphone never learns the address of this computer in
 //!   its own network, and reaches nothing there. If there is a proxy, it reaches nothing at all, because
-//!   calls would go past it and show where the person is.
-//! - Two pages of this browser always find each other, with addresses that only the browser knows. What
-//!   they send stays in this process.
+//!   calls would go past it and show where the person is. Once the person says no, only those who have
+//!   agreed before can still be reached.
+//! - No page reaches this computer itself.
+//! - Two pages of the same website always find each other, with addresses that only the browser knows.
+//!   What they send stays in this process. Pages of different websites can't tell that way that they
+//!   are open in the same browser, unless both may use the camera or the microphone.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
@@ -32,16 +35,21 @@ const MOST_REQUESTS: u32 = 200;
 /// How many requests can wait for an answer, and how many addresses can have agreed.
 const MOST_ASKED: usize = 2000;
 const MOST_AGREED: usize = 500;
-const MOST_SEARCHES: usize = 20;
-/// For all tabs together.
-const MOST_CALLS: usize = 200;
+/// For a website, and for all together. Calls that have just ended still count for a moment, and each
+/// one looks for the addresses of a few servers.
+const MOST_CALLS: [usize; 2] = [64, 200];
+const MOST_SEARCHES: [usize; 2] = [128, 256];
 /// <https://www.rfc-editor.org/rfc/rfc7675#section-5.1>
 const AGREED: Duration = Duration::from_secs(30);
+/// The number of WSAENETRESET on Windows.
+const NET_RESET: i32 = 10052;
 /// How often it looks at least whether the page is still there.
 const PATIENCE: Duration = Duration::from_secs(1);
 
 /// The calls of this browser, with the addresses that pages see.
 static OWN: Mutex<Vec<(SocketAddr, Weak<Shared>)>> = Mutex::new(vec![]);
+/// The websites that look for an address, once for each search.
+static SEARCHES: Mutex<Vec<String>> = Mutex::new(vec![]);
 /// For each website, when its last second has begun, and how many requests there were in it.
 static REQUESTS: Mutex<Option<HashMap<String, (Instant, u32)>>> = Mutex::new(None);
 
@@ -58,6 +66,39 @@ fn may_ask(site: &str) -> bool {
     let (_, count) = requests.entry(site.to_owned()).or_insert((now, 0));
     *count += 1;
     *count <= MOST_REQUESTS
+}
+
+/// Whether there can be one more for this website.
+fn has_room<'a>(all: impl Iterator<Item = &'a str>, site: &str, most: [usize; 2]) -> bool {
+    let (mut own, mut count) = (0, 0);
+    for it in all {
+        own += usize::from(it == site);
+        count += 1;
+    }
+    own < most[0] && count < most[1]
+}
+
+/// The search of a website for an address, until it's dropped.
+struct Search(String);
+
+impl Search {
+    fn begin(site: &str) -> Option<Self> {
+        let mut searches = lock(&SEARCHES);
+        if !has_room(searches.iter().map(String::as_str), site, MOST_SEARCHES) {
+            return None;
+        }
+        searches.push(site.to_owned());
+        Some(Self(site.to_owned()))
+    }
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        let mut searches = lock(&SEARCHES);
+        if let Some(at) = searches.iter().position(|site| *site == self.0) {
+            searches.swap_remove(at);
+        }
+    }
 }
 
 /// Nobody in the world uses the addresses from 240.0.0.0 on.
@@ -113,6 +154,26 @@ fn is_public(address: IpAddr) -> bool {
     }
 }
 
+/// Whether it's this computer, or may be in the person's own network although it's public, as all
+/// addresses of version 6 are. Providers often give a customer all with the same first 56 bits. This
+/// sends nothing.
+fn is_near(address: IpAddr, may_be_local: bool) -> bool {
+    // Only an own address can be used for a socket.
+    if !UdpSocket::bind((address, 0))
+        .is_err_and(|error| error.kind() == ErrorKind::AddrNotAvailable)
+    {
+        return true;
+    }
+    let IpAddr::V6(address) = address else {
+        return false;
+    };
+    if may_be_local {
+        return false;
+    }
+    let own = main_address("[::]:0", (address, 9).into());
+    matches!(own, Some(IpAddr::V6(own)) if own.octets()[..7] == address.octets()[..7])
+}
+
 /// A piece of STUN with its number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Stun {
@@ -164,7 +225,9 @@ fn stun(data: &[u8], is_from_page: bool) -> Option<Stun> {
 
 /// Who may get what.
 struct Ways {
-    may_be_local: bool,
+    /// Whether the person lets the page see or hear them now.
+    is_trusted: bool,
+    has_proxy: bool,
     /// The requests of the page and of the others that have no answer yet.
     asked: VecDeque<(SocketAddr, [u8; 12])>,
     heard: VecDeque<(SocketAddr, [u8; 12])>,
@@ -190,17 +253,23 @@ fn take(
 }
 
 impl Ways {
-    fn new(may_be_local: bool) -> Self {
+    fn new(is_trusted: bool, has_proxy: bool) -> Self {
         Self {
-            may_be_local,
+            is_trusted,
+            has_proxy,
             asked: VecDeque::new(),
             heard: VecDeque::new(),
             agreed: HashMap::new(),
         }
     }
 
+    /// Whether the page can reach it if it hasn't agreed yet.
     fn is_fit(&self, address: IpAddr) -> bool {
-        is_public(address) || (self.may_be_local && is_local(address))
+        if self.is_trusted {
+            is_public(address) || is_local(address)
+        } else {
+            is_public(address) && !self.has_proxy
+        }
     }
 
     fn has_agreed(&self, address: SocketAddr, now: Instant) -> bool {
@@ -227,7 +296,11 @@ impl Ways {
                 }
                 may_send
             }
-            Some(Stun::Answer { number, .. }) => take(&mut self.heard, to, number) || has_agreed,
+            // Who asks may have written somebody else's address on it.
+            Some(Stun::Answer { number, .. }) => {
+                let was_asked = take(&mut self.heard, to, number);
+                has_agreed || (was_asked && may_ask())
+            }
             None => has_agreed,
         }
     }
@@ -265,14 +338,13 @@ pub struct Caller {
 
 struct Shared {
     site: String,
-    /// None if the page may not reach the network.
+    /// None if the page could not reach the network at the start.
     v4: Option<UdpSocket>,
     v6: Option<UdpSocket>,
     made_up: SocketAddr,
     ways: Mutex<Ways>,
     to_page: GenericSender<FromNetwork>,
     waiting: AtomicUsize,
-    searches: AtomicUsize,
     is_over: AtomicBool,
 }
 
@@ -289,11 +361,15 @@ impl Sockets {
     pub fn is_over(&self) -> bool {
         self.0.is_over()
     }
+
+    /// Whether the person lets the page see or hear them now.
+    pub fn trust(&self, is_trusted: bool) {
+        lock(&self.0.ways).is_trusted = is_trusted;
+    }
 }
 
-/// The address that this computer uses for the rest of the world, also if that is the one of a VPN. This
-/// sends nothing.
-fn main_address(socket: &str, somebody: &str) -> Option<IpAddr> {
+/// The address that this computer uses for somebody, also if that is the one of a VPN. This sends nothing.
+fn main_address(socket: &str, somebody: SocketAddr) -> Option<IpAddr> {
     let socket = UdpSocket::bind(socket).ok()?;
     socket.connect(somebody).ok()?;
     Some(socket.local_addr().ok()?.ip())
@@ -319,7 +395,7 @@ pub fn open(caller: Caller, to_page: GenericSender<FromNetwork>) -> Option<Socke
         ];
         addresses.extend(ways.into_iter().filter_map(|(socket, any, somebody)| {
             let port = socket.as_ref()?.local_addr().ok()?.port();
-            let address = main_address(any, somebody)?;
+            let address = main_address(any, somebody.parse().ok()?)?;
             (is_public(address) || is_local(address)).then(|| SocketAddr::new(address, port))
         }));
     }
@@ -328,16 +404,16 @@ pub fn open(caller: Caller, to_page: GenericSender<FromNetwork>) -> Option<Socke
         v4,
         v6,
         made_up,
-        ways: Mutex::new(Ways::new(caller.is_trusted)),
+        ways: Mutex::new(Ways::new(caller.is_trusted, caller.has_proxy)),
         to_page,
         waiting: AtomicUsize::new(0),
-        searches: AtomicUsize::new(0),
         is_over: AtomicBool::new(false),
     });
     {
         let mut own = lock(&OWN);
         own.retain(|(_, call)| call.strong_count() > 0);
-        if own.len() >= MOST_CALLS {
+        let calls: Vec<_> = own.iter().filter_map(|(_, call)| call.upgrade()).collect();
+        if !has_room(calls.iter().map(|it| &*it.site), &shared.site, MOST_CALLS) {
             return None;
         }
         own.push((made_up, Arc::downgrade(&shared)));
@@ -371,7 +447,12 @@ impl Shared {
     /// Does what the page's process wants, until that is gone.
     fn obey(self: &Arc<Self>, from_page: &GenericReceiver<ToNetwork>) {
         while !self.is_over() {
-            match from_page.try_recv_timeout(PATIENCE) {
+            let message = from_page.try_recv_timeout(PATIENCE);
+            // That can have changed while it waited.
+            if self.is_over() {
+                break;
+            }
+            match message {
                 Ok(ToNetwork::Send { to, data }) => self.send(to, &data),
                 Ok(ToNetwork::Find { host, port }) => self.find(host, port),
                 Ok(ToNetwork::Taken(count)) => {
@@ -385,26 +466,45 @@ impl Shared {
         self.end();
     }
 
+    fn is_trusted(&self) -> bool {
+        lock(&self.ways).is_trusted
+    }
+
+    /// Whether `is_allowed` and the page can reach it. Looking whether it's near comes last, as it
+    /// costs the most.
+    fn is_fit(&self, address: SocketAddr, is_allowed: impl FnOnce(&mut Ways) -> bool) -> bool {
+        let mut ways = lock(&self.ways);
+        let has_agreed = ways.has_agreed(address, Instant::now());
+        let is_fit = (has_agreed || ways.is_fit(address.ip())) && is_allowed(&mut ways);
+        let is_trusted = ways.is_trusted;
+        drop(ways);
+        is_fit && (has_agreed || !is_near(address.ip(), is_trusted))
+    }
+
     fn send(&self, to: SocketAddr, data: &[u8]) {
         // Without a part that says which network of this computer is meant.
         let to = SocketAddr::new(to.ip(), to.port());
-        let may_send = || {
-            let now = Instant::now();
-            lock(&self.ways).may_send(to, data, now, || may_ask(&self.site))
-        };
+        let may_send =
+            |ways: &mut Ways| ways.may_send(to, data, Instant::now(), || may_ask(&self.site));
         if is_made_up(to.ip()) {
             let own = lock(&OWN).iter().find(|own| own.0 == to).cloned();
-            if let Some(other) = own.and_then(|(_, call)| call.upgrade())
-                && may_send()
-            {
+            let Some(other) = own.and_then(|(_, call)| call.upgrade()) else {
+                return;
+            };
+            let is_other_trusted = other.is_trusted();
+            let mut ways = lock(&self.ways);
+            let may_meet = other.site == self.site
+                || (ways.is_trusted && is_other_trusted)
+                || ways.has_agreed(to, Instant::now());
+            if may_meet && may_send(&mut ways) {
+                drop(ways);
                 other.pass_on(self.made_up, data);
             }
             return;
         }
         let socket = if to.is_ipv4() { &self.v4 } else { &self.v6 };
         if let Some(socket) = socket
-            && lock(&self.ways).is_fit(to.ip())
-            && may_send()
+            && self.is_fit(to, may_send)
         {
             // If it gets lost, the page's process notices that itself.
             let _ = socket.send_to(data, to);
@@ -426,23 +526,25 @@ impl Shared {
     }
 
     fn hear(&self, socket: &UdpSocket) {
-        let mut buffer = [0; LONGEST];
+        // The longest that there is. On Windows, a longer piece than the buffer would be a failure.
+        let mut buffer = vec![0; 1 << 16];
         let mut failures = 0;
         while !self.is_over() {
             match socket.recv_from(&mut buffer) {
                 Ok((length, from)) => {
                     failures = 0;
-                    if lock(&self.ways).is_fit(from.ip()) {
-                        let from = SocketAddr::new(from.ip(), from.port());
+                    let from = SocketAddr::new(from.ip(), from.port());
+                    if length <= LONGEST && self.is_fit(from, |_| true) {
                         self.pass_on(from, &buffer[..length]);
                     }
                 }
                 Err(error) => match error.kind() {
-                    // On Windows, the last one tells that nobody took what was sent to an address.
+                    // On Windows, the last two tell that something that was sent hasn't arrived.
                     ErrorKind::WouldBlock
                     | ErrorKind::TimedOut
                     | ErrorKind::Interrupted
                     | ErrorKind::ConnectionReset => {}
+                    _ if cfg!(windows) && error.raw_os_error() == Some(NET_RESET) => {}
                     _ => {
                         failures += 1;
                         thread::sleep(Duration::from_millis(100));
@@ -460,11 +562,13 @@ impl Shared {
     /// Only for names on the internet, not for those that other devices in the same network have.
     fn find(self: &Arc<Self>, host: String, port: u16) {
         let name = host.trim_end_matches('.').to_ascii_lowercase();
-        let is_fit = name.len() < 254 && name.contains(['.', ':']) && !name.ends_with(".local");
-        if self.v4.is_none()
-            || !is_fit
-            || self.searches.fetch_add(1, Ordering::Relaxed) >= MOST_SEARCHES
-        {
+        // Windows would read some other letters as a dot.
+        let is_fit = name.is_ascii()
+            && name.len() < 254
+            && name.contains(['.', ':'])
+            && !name.ends_with(".local");
+        let search = (self.v4.is_some() && is_fit).then(|| Search::begin(&self.site));
+        let Some(search) = search.flatten() else {
             // So that the page doesn't wait for it.
             let _ = self.to_page.send(FromNetwork::Found {
                 host,
@@ -472,11 +576,17 @@ impl Shared {
                 addresses: vec![],
             });
             return;
-        }
-        let shared = self.clone();
+        };
+        // The call can end before that.
+        let shared = Arc::downgrade(self);
         spawn(move || {
             let found = (name.as_str(), port).to_socket_addrs();
             let found: HashSet<_> = found.into_iter().flatten().collect();
+            drop(search);
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            // It doesn't say if one is near, because the page would learn from that where the person is.
             let addresses = {
                 let ways = lock(&shared.ways);
                 let found = found.into_iter().filter(|it| ways.is_fit(it.ip()));
@@ -513,7 +623,7 @@ mod tests {
     #[test]
     fn only_those_who_agree_get_more() {
         let (one, other) = ("1.2.3.4:5".parse().unwrap(), "1.2.3.4:6".parse().unwrap());
-        let mut ways = Ways::new(false);
+        let mut ways = Ways::new(false, false);
         let now = Instant::now();
         let voice = [0x80; 100];
         let send = |ways: &mut Ways, to, data: &[u8]| ways.may_send(to, data, now, || true);
@@ -536,7 +646,7 @@ mod tests {
     #[test]
     fn a_server_that_tells_an_address_has_not_agreed() {
         let server = "1.2.3.4:5".parse().unwrap();
-        let mut ways = Ways::new(false);
+        let mut ways = Ways::new(false, false);
         let now = Instant::now();
         for (number, (kind, parts)) in [(0x101, &[0x20][..]), (0x111, &SIGNED)].iter().enumerate() {
             let number = number as u8;
@@ -549,13 +659,16 @@ mod tests {
     #[test]
     fn answers_only_go_to_those_who_ask() {
         let one = "1.2.3.4:5".parse().unwrap();
-        let mut ways = Ways::new(false);
+        let mut ways = Ways::new(false, false);
         let now = Instant::now();
         let answer = message(0x101, 7, &SIGNED);
         assert!(!ways.may_send(one, &answer, now, || true));
         assert!(ways.may_hear(one, &message(1, 7, &SIGNED), now));
         assert!(ways.may_send(one, &answer, now, || true));
         assert!(!ways.may_send(one, &answer, now, || true));
+        // The limit counts for answers, too.
+        assert!(ways.may_hear(one, &message(1, 7, &SIGNED), now));
+        assert!(!ways.may_send(one, &answer, now, || false));
     }
 
     #[test]
@@ -605,7 +718,7 @@ mod tests {
             "2002:7f00:1::",
             "2001::1",
         ];
-        let (page, person) = (Ways::new(false), Ways::new(true));
+        let (page, person) = (Ways::new(false, false), Ways::new(true, true));
         let is_fit = |ways: &Ways, address: &str| ways.is_fit(address.parse().unwrap());
         for address in public {
             assert!(
@@ -628,27 +741,130 @@ mod tests {
     }
 
     #[test]
+    fn a_no_counts_for_calls_that_run() {
+        let mut ways = Ways::new(true, true);
+        let (local, public) = ("10.1.2.3:4", "8.8.8.8:5");
+        let (local, public): (SocketAddr, SocketAddr) =
+            (local.parse().unwrap(), public.parse().unwrap());
+        assert!(ways.is_fit(local.ip()) && ways.is_fit(public.ip()));
+        ways.is_trusted = false;
+        assert!(!ways.is_fit(local.ip()) && !ways.is_fit(public.ip()));
+        ways.has_proxy = false;
+        assert!(!ways.is_fit(local.ip()) && ways.is_fit(public.ip()));
+    }
+
+    #[test]
+    fn who_has_agreed_stays_after_a_no() {
+        let (side, _, _, _) = open("https://stays.example", true);
+        let local = "10.1.2.3:4".parse().unwrap();
+        lock(&side.0.ways).agreed.insert(local, Instant::now());
+        side.trust(false);
+        assert!(side.0.is_fit(local, |_| true));
+        assert!(!side.0.is_fit("10.1.2.3:5".parse().unwrap(), |_| true));
+    }
+
+    #[test]
+    fn this_computer_is_near() {
+        assert!(is_near("127.0.0.1".parse().unwrap(), true));
+        assert!(!is_near("8.8.8.8".parse().unwrap(), false));
+        // Only if there is a network.
+        for (socket, somebody) in [("0.0.0.0:0", "192.0.2.1:9"), ("[::]:0", "[2001:db8::1]:9")] {
+            if let Some(own) = main_address(socket, somebody.parse().unwrap()) {
+                assert!(is_near(own, true), "{own}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_page_does_not_hear_that_an_address_is_near() {
+        let own = main_address("0.0.0.0:0", "192.0.2.1:9".parse().unwrap());
+        let Some(own) = own.filter(|own| is_local(*own)) else {
+            return;
+        };
+        let (side, sender, receiver, _) = open("https://near.example", true);
+        assert!(!side.0.is_fit((own, 5).into(), |_| true));
+        let host = own.to_string();
+        sender.send(ToNetwork::Find { host, port: 5 }).unwrap();
+        let found = receiver.try_recv_timeout(Duration::from_secs(5));
+        let Ok(FromNetwork::Found { addresses, .. }) = found else {
+            panic!("there was no answer")
+        };
+        assert_eq!(addresses, [(own, 5).into()]);
+    }
+
+    #[test]
+    fn one_website_cannot_take_all_places() {
+        let site = "https://full.example";
+        let calls: Vec<_> = (0..MOST_CALLS[0]).map(|_| open(site, false)).collect();
+        let (sender, _receiver) = generic_channel::channel().unwrap();
+        assert!(super::open(caller(site, false), sender).is_none());
+        drop(open("https://room.example", false));
+        drop(calls);
+
+        let searches: Vec<_> = (0..MOST_SEARCHES[0])
+            .map(|_| Search::begin(site).unwrap())
+            .collect();
+        assert!(Search::begin(site).is_none());
+        assert!(Search::begin("https://room.example").is_some());
+        drop(searches);
+        assert!(Search::begin(site).is_some());
+    }
+
+    fn caller(site: &str, is_trusted: bool) -> Caller {
+        Caller {
+            site: site.into(),
+            is_trusted,
+            has_proxy: true,
+        }
+    }
+
+    type Side = (
+        Sockets,
+        GenericSender<ToNetwork>,
+        GenericReceiver<FromNetwork>,
+        SocketAddr,
+    );
+
+    fn open(site: &str, is_trusted: bool) -> Side {
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let sockets = super::open(caller(site, is_trusted), sender).unwrap();
+        let Ok(FromNetwork::Open { sender, addresses }) = receiver.recv() else {
+            panic!("nothing was opened")
+        };
+        assert!(is_trusted || addresses.len() == 1);
+        assert!(is_made_up(addresses[0].ip()));
+        (sockets, sender, receiver, addresses[0])
+    }
+
+    fn send(sender: &GenericSender<ToNetwork>, to: SocketAddr, data: &[u8]) {
+        let data = data.to_vec();
+        sender.send(ToNetwork::Send { to, data }).unwrap();
+    }
+
+    #[test]
+    fn different_websites_cannot_find_each_other() {
+        let request = message(1, 3, &[]);
+        for is_trusted in [false, true] {
+            let one = open("https://one.example", is_trusted);
+            let other = open("https://another.example", is_trusted);
+            send(&one.1, other.3, &request);
+            let heard = other.2.try_recv_timeout(Duration::from_secs(1));
+            assert_eq!(heard.is_ok(), is_trusted);
+            if is_trusted {
+                // Once they know each other, they go on after a no.
+                lock(&one.0.0.ways).agreed.insert(other.3, Instant::now());
+                one.0.trust(false);
+                send(&one.1, other.3, &request);
+                let heard = other.2.try_recv_timeout(Duration::from_secs(5));
+                assert!(heard.is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn two_calls_in_this_browser_find_each_other() {
-        let open = || {
-            let (sender, receiver) = generic_channel::channel().unwrap();
-            let caller = Caller {
-                site: "https://two.example".into(),
-                is_trusted: false,
-                has_proxy: true,
-            };
-            let sockets = super::open(caller, sender).unwrap();
-            let Ok(FromNetwork::Open { sender, addresses }) = receiver.recv() else {
-                panic!("nothing was opened")
-            };
-            assert_eq!(addresses.len(), 1);
-            assert!(is_made_up(addresses[0].ip()));
-            (sockets, sender, receiver, addresses[0])
-        };
-        let (one, other) = (open(), open());
-        let send = |sender: &GenericSender<ToNetwork>, to, data: &[u8]| {
-            let data = data.to_vec();
-            sender.send(ToNetwork::Send { to, data }).unwrap();
-        };
+        let site = "https://two.example";
+        let (one, other) = (open(site, false), open(site, false));
         send(&one.1, other.3, b"hello");
         send(&one.1, other.3, &message(1, 3, &[]));
         let patience = Duration::from_secs(5);
