@@ -29,6 +29,9 @@ const NOT_MAIN_PAGE: Refused = "only the main page of the tab may send it";
 const OTHER_PAGE: Refused = "it's about a page in another process";
 const NOT_ASKED: Refused = "the person didn't press the keys for it";
 
+/// In bytes. The window reads the address of the link under the mouse each time that it draws.
+const LONGEST_LINK: usize = 10_000;
+
 /// How long a page may use the clipboard after the person pressed the keys for it.
 const CLIPBOARD_TIME: Duration = Duration::from_secs(5);
 
@@ -374,9 +377,13 @@ pub(crate) fn check(
     let main_page_of = |id: &EmbedderControlId| pages.main_page_of(id.pipeline_id).ok_or(NOT_SHOWN);
 
     match message {
-        EmbedderMsg::Status(tab, _)
-        | EmbedderMsg::SetCursor(tab, _)
-        | EmbedderMsg::NotifyFullscreenStateChanged(tab, false) => shows_page_in(*tab)?,
+        EmbedderMsg::Status(tab, link) => {
+            shows_page_in(*tab)?;
+            link.take_if(|link| link.len() > LONGEST_LINK);
+        }
+        EmbedderMsg::SetCursor(tab, _) | EmbedderMsg::NotifyFullscreenStateChanged(tab, false) => {
+            shows_page_in(*tab)?
+        }
         EmbedderMsg::NotifyFullscreenStateChanged(tab, true) => {
             shows_page_in(*tab)?;
             if !input.take_press(from, now) {
@@ -672,6 +679,24 @@ mod tests {
     fn read_clipboard(tab: WebViewId) -> (EmbedderMsg, GenericReceiver<Text>) {
         let (answer, text) = GenericCallback::new_blocking().unwrap();
         (EmbedderMsg::GetClipboardText(tab, answer), text)
+    }
+
+    #[test]
+    fn the_window_gets_no_endless_link() {
+        for (length, is_shown) in [(LONGEST_LINK, true), (LONGEST_LINK + 1, false)] {
+            let link = Some("a".repeat(length));
+            let mut message = EmbedderMsg::Status(TEST_WEBVIEW_ID, link);
+            let input = &mut PersonInput::default();
+            check(
+                ScriptEventLoopId::new(),
+                &mut message,
+                &MAIN,
+                input,
+                Instant::now(),
+            )
+            .unwrap();
+            assert!(matches!(message, EmbedderMsg::Status(_, link) if link.is_some() == is_shown));
+        }
     }
 
     #[test]

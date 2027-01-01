@@ -166,7 +166,7 @@ use servo_constellation_traits::{
     BroadcastChannelMsg,
     ConstellationInterest, EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo,
     IFrameLoadInfoWithData, IFrameSizeMsg, LoadData, LoadOrigin, LogEntry, MessagePortMsg,
-    NavigationHistoryBehavior, PaintMetricEvent, PortMessageTask, PortTransferInfo,
+    NavigationHistoryBehavior, PortMessageTask, PortTransferInfo,
     RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
     ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
@@ -1742,9 +1742,6 @@ where
             },
             EmbedderToConstellationMessage::SetScrollStates(pipeline_id, scroll_states) => {
                 self.handle_set_scroll_states(pipeline_id, scroll_states)
-            },
-            EmbedderToConstellationMessage::PaintMetric(pipeline_id, paint_metric_event) => {
-                self.handle_paint_metric(pipeline_id, paint_metric_event);
             },
             EmbedderToConstellationMessage::EvaluateJavaScript(
                 webview_id,
@@ -7592,20 +7589,6 @@ where
             ))
         {
             warn!("Could not send scroll offsets to pipeline: {pipeline_id:?}: {error:?}");
-        }
-    }
-
-    #[servo_tracing::instrument(skip_all)]
-    fn handle_paint_metric(&mut self, pipeline_id: PipelineId, event: PaintMetricEvent) {
-        let Some(pipeline) = self.pipelines.get(&pipeline_id) else {
-            warn!("Discarding paint metric event for unknown pipeline");
-            return;
-        };
-        if let Err(error) = pipeline
-            .event_loop
-            .send(ScriptThreadMessage::PaintMetric(pipeline_id, event))
-        {
-            warn!("Could not send paint metric event to pipeline: {pipeline_id:?}: {error:?}");
         }
     }
 
