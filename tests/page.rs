@@ -14907,6 +14907,46 @@ fn kept_modules_run_like_new_ones() {
     assert_eq!(say_in_order("kept-modules", pages), [ran, ran, "kept"]);
 }
 
+/// A page that has its style sheets is drawn before more scripts run.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_is_drawn_as_soon_as_it_has_its_style_sheets() {
+    const LOADS: usize = 5;
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let mut pages = vec![];
+    for load in 0..LOADS {
+        let next = match load + 1 {
+            LOADS => "say('end')".to_owned(),
+            next => format!("location = '/{next}'"),
+        };
+        let page = format!(
+            r#"<!DOCTYPE html><script>SAY
+            let tasks = 0, before, drawn = false;
+            const {{ port1, port2 }} = new MessageChannel();
+            port1.onmessage = () => {{
+                tasks++;
+                const start = performance.now();
+                while (performance.now() < start + 1);
+                if (!drawn) port2.postMessage("");
+            }};
+            port2.postMessage("");
+            requestAnimationFrame(async () => {{
+                drawn = true;
+                await say(tasks - (before ?? tasks) < 4 ? "at-once" : "late");
+                {next};
+            }});
+            </script><link rel="stylesheet" href="/slow{load}.css" onload="before = tasks"><p>Text"#
+        );
+        let path = leak(format!("/{load}"));
+        let path = if load == 0 { "/" } else { path };
+        pages.push((path, "Content-Type: text/html", leak(page)));
+        let sheet = leak(format!("/slow{load}.css"));
+        pages.push((sheet, "Content-Type: text/css", "p { color: green }"));
+    }
+    let said = say_in_order("drawn-at-once", pages.leak());
+    assert_eq!(said, ["at-once"; LOADS]);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {

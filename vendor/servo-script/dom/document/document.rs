@@ -2067,6 +2067,11 @@ impl Document {
         let count_cell = &self.render_blocking_element_count;
         assert!(count_cell.get() > 0);
         count_cell.set(count_cell.get() - 1);
+
+        // Otherwise the first drawing waits for the next frame, and for scripts that come before it.
+        if count_cell.get() == 0 && self.GetBody().is_some() {
+            ScriptThread::draw_soon();
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#allows-adding-render-blocking-elements>

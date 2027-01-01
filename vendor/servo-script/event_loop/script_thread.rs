@@ -644,6 +644,11 @@ impl ScriptThread {
         self.needs_rendering_update.store(true, Ordering::Relaxed);
     }
 
+    /// Draws at the end of this iteration of the event loop.
+    pub(crate) fn draw_soon() {
+        with_script_thread(|script_thread| script_thread.set_needs_rendering_update());
+    }
+
     /// <https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url>
     pub(crate) fn can_navigate_to_javascript_url(
         cx: &mut JSContext,
