@@ -94,6 +94,8 @@ struct Answers {
     /// What the person has turned off although the website may always use it. Otherwise a page would only
     /// have to load itself again.
     stopped: BTreeSet<(WebViewId, String, Permission)>,
+    /// The same for a page that is still there while the next one loads.
+    stopped_pages: BTreeSet<(PipelineId, String, Permission)>,
 }
 
 static ANSWERS: Mutex<Answers> = Mutex::new(Answers::new());
@@ -110,6 +112,7 @@ impl Answers {
             chosen: BTreeMap::new(),
             for_now: BTreeSet::new(),
             stopped: BTreeSet::new(),
+            stopped_pages: BTreeSet::new(),
         }
     }
 
@@ -119,14 +122,20 @@ impl Answers {
         self.for_now.retain(|(_, origin, permission)| {
             chosen.get(&(origin.clone(), *permission)) != Some(&false)
         });
-        self.stopped.retain(|(_, origin, permission)| {
-            let key = (origin.clone(), *permission);
+        let is_as_before = |origin: &str, permission| {
+            let key = (origin.to_owned(), permission);
             chosen.get(&key) == last.get(&key)
-        });
+        };
+        self.stopped
+            .retain(|(_, origin, permission)| is_as_before(origin, *permission));
+        self.stopped_pages
+            .retain(|(_, origin, permission)| is_as_before(origin, *permission));
     }
 
     fn allow(&mut self, tab: WebViewId, page: PipelineId, origin: &str, permission: Permission) {
         self.stopped.remove(&(tab, origin.to_owned(), permission));
+        self.stopped_pages
+            .remove(&(page, origin.to_owned(), permission));
         self.for_now.insert((page, origin.to_owned(), permission));
     }
 
@@ -144,6 +153,19 @@ impl Answers {
         }
     }
 
+    /// The next page in the tab may use again what was stopped. `page` is the one that it still shows.
+    fn start_over(&mut self, tab: WebViewId, page: Option<PipelineId>) {
+        let stopped = self.stopped.extract_if(.., |(stopped, ..)| *stopped == tab);
+        let stopped =
+            stopped.filter_map(|(_, origin, permission)| Some((page?, origin, permission)));
+        self.stopped_pages.extend(stopped);
+    }
+
+    fn forget_page(&mut self, page: PipelineId) {
+        self.for_now.retain(|(asker, ..)| *asker != page);
+        self.stopped_pages.retain(|(stopped, ..)| *stopped != page);
+    }
+
     fn of(
         &self,
         tab: WebViewId,
@@ -155,7 +177,9 @@ impl Answers {
         if self.for_now.contains(&(page, origin(), permission)) {
             return Some(true);
         }
-        if self.stopped.contains(&(tab, origin(), permission)) {
+        if self.stopped.contains(&(tab, origin(), permission))
+            || self.stopped_pages.contains(&(page, origin(), permission))
+        {
             return Some(false);
         }
         self.chosen.get(&(origin(), permission)).copied()
@@ -209,15 +233,16 @@ pub fn stop_captures(tab: WebViewId, origin: Option<String>) {
     captures::keep(|capture| capture.tab != tab);
 }
 
-/// The person loads a page in this tab, so what they turned off there can be used again. Or the tab is
+/// The person loads a page in this tab, which can use again what they turned off there. Or the tab is
 /// gone.
 pub fn start_over(tab: WebViewId) {
-    answers().stopped.retain(|(stopped, ..)| *stopped != tab);
+    let page = questions::shown_page(tab).map(|page| page.main_page);
+    answers().start_over(tab, page);
 }
 
 /// The tab has left this page.
 pub(crate) fn forget_page(main_page: PipelineId) {
-    answers().for_now.retain(|(page, ..)| *page != main_page);
+    answers().forget_page(main_page);
 }
 
 /// What the person has answered. Nothing if that's still open.
@@ -323,6 +348,15 @@ mod tests {
         }
         assert_eq!(answers.of(tab, next, FRAME, HEAR), Some(true));
         assert_eq!(answers.of(other_tab, next, HERE, HEAR), Some(true));
+        // A page can stay for long after the person has typed another address.
+        let mut later = Answers::new();
+        later.choose(chosen(&[(HERE, HEAR, true)]));
+        later.stop(tab, page, [HERE.to_owned()].into());
+        later.start_over(tab, Some(page));
+        assert_eq!(later.of(tab, page, HERE, HEAR), Some(false));
+        assert_eq!(later.of(tab, next, HERE, HEAR), Some(true));
+        later.forget_page(page);
+        assert!(later.stopped_pages.is_empty());
         // A new answer counts.
         answers.allow(tab, next, HERE, LOOK);
         assert_eq!(answers.of(tab, next, HERE, LOOK), Some(true));

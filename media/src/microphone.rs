@@ -3,7 +3,7 @@
 use std::mem;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Data, ErrorKind, InputCallbackInfo, SampleFormat, Stream};
@@ -34,6 +34,9 @@ const MOST_WAITING: usize = 20;
 
 /// How long it waits before it opens the microphone again. Some systems change several things at once.
 const PAUSE: Duration = Duration::from_millis(100);
+/// It gives up if the microphone changes that often in a row, each time within `SHORT`.
+const MOST_TRIES: usize = 5;
+const SHORT: Duration = Duration::from_secs(2);
 
 /// Runs `end` when it's dropped, so also if a thread can't start or panics.
 pub(crate) struct Ending<F: FnOnce(Option<Failure>)> {
@@ -71,7 +74,8 @@ impl<F: FnOnce(Option<Failure>)> Drop for Ending<F> {
 /// What the microphone's thread waits for.
 enum Change {
     Stop,
-    /// The system has another usual microphone now, or this one works in another way.
+    /// The system has another usual microphone now, such as after this one was pulled out. Or this one
+    /// works in another way.
     Device,
 }
 
@@ -124,8 +128,17 @@ pub fn listen(
             return;
         }
         ending.is_fine();
+        let (mut tries, mut start) = (0, Instant::now());
         while let Ok(Change::Device) = changes.recv() {
             drop(stream);
+            tries = if start.elapsed() < SHORT {
+                tries + 1
+            } else {
+                0
+            };
+            if tries > MOST_TRIES {
+                return warn!("The microphone never stays the same");
+            }
             if !rest(&changes) {
                 return;
             }
@@ -134,6 +147,7 @@ pub fn listen(
                 Ok(None) => return,
                 Err(error) => return warn!("The microphone has stopped: {error}"),
             };
+            start = Instant::now();
         }
     };
     if let Err(error) = thread::Builder::new()
@@ -208,7 +222,7 @@ fn open(
         },
         move |error| match error.kind() {
             ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => {}
-            ErrorKind::StreamInvalidated => {
+            ErrorKind::StreamInvalidated | ErrorKind::DeviceNotAvailable => {
                 let _ = changes.send(Change::Device);
             }
             _ => {
