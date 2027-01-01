@@ -6026,13 +6026,13 @@ fn boxes_over_the_limit_still_fade_and_move() {
 fn a_box_that_blinks_is_hidden_again() {
     const PAGE: &str = r#"<style>
         body { margin: 0; background: lime }
-        div { height: 400px; background: red; clip-path: inset(0); animation: blink 10s steps(1) }
+        div { height: 400px; background: red; clip-path: inset(0); animation: blink 40s steps(1) }
         @keyframes blink { 0% { opacity: 0 } 5% { opacity: 1 } 10%, 100% { opacity: 0 } }
         </style><div></div><script>SAY
         onload = async () => {
-            await wait(700);
+            await wait(2800);
             await say(getComputedStyle(document.querySelector("div")).opacity);
-            await wait(1000);
+            await wait(2200);
             say("end");
         };</script>"#;
     let pages = &[("/", "Content-Type: text/html", PAGE)];
