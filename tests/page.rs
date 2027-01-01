@@ -9237,7 +9237,7 @@ fn two_sides_of_a_call_hear_each_other() {
         let titles = Titles::new(browser);
         wait_for_color(browser, RED);
         click(browser, 100, 500);
-        let seen = titles.wait_for(|seen| seen.contains(" end") || seen.contains("Error"));
+        let seen = titles.wait_for(|seen| seen.contains(" end ") || seen.contains("Error"));
         let expected =
             "true,true,audio sendrecv,1 true,true 111111 true true,true,live,0 ended,0 0 end";
         let is_right = seen.last().is_some_and(|seen| seen.contains(expected));
@@ -9313,7 +9313,7 @@ fn a_media_element_plays_tracks_that_come_later() {
         let titles = Titles::new(browser);
         wait_for_color(browser, RED);
         click(browser, 100, 500);
-        let seen = titles.wait_for(|seen| seen.contains(" end"));
+        let seen = titles.wait_for(|seen| seen.contains(" end "));
         let expected = "00 11 0 10 11 01 100 11 100 10 end";
         let is_right = (seen.last()).is_some_and(|seen| seen.contains(expected));
         assert!(is_right, "{seen:?}");
