@@ -205,8 +205,10 @@ impl MovingBoxes {
         binding
     }
 
+    /// For a new display list, which can come without a new tree.
     pub(crate) fn forget_opacities(&mut self) {
         for moving_box in self.boxes.values_mut() {
+            moving_box.fade = Fade::of(&moving_box.fragment);
             moving_box.opacity = None;
         }
     }

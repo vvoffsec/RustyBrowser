@@ -1538,8 +1538,8 @@ impl Painter {
     }
 
     pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
+        self.refresh_cursor();
         if repaint_needed {
-            self.refresh_cursor();
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
         } else {
             // If we received a new frame and a repaint isn't necessary, it may be that this
