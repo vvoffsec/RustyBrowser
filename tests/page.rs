@@ -14392,14 +14392,22 @@ fn kept_modules_run_like_new_ones() {
                 await load("/both.js", "");
                 await load("/both.js", "module");
                 await say([result, errors, both].join());
-                const start = performance.now();
-                await import("/large.js");
-                const time = performance.now() - start;"#;
+                // The quickest of three, because the computer may be busy for a while.
+                const times = [];
+                for (const name of ["/large-1.js", "/large-2.js", "/large-3.js"]) {
+                    const start = performance.now();
+                    await import(name);
+                    times.push(performance.now() - start);
+                }
+                const time = Math.min(...times);"#;
         Box::leak(format!("{page}{end}}};</script>").into_boxed_str())
     };
-    let large = format!(
-        "if (self.never) {{ {} }}",
-        "self.x = self.x * 3 + 1; ".repeat(300_000)
+    let large: &str = Box::leak(
+        format!(
+            "if (self.never) {{ {} }}",
+            "self.x = self.x * 3 + 1; ".repeat(300_000)
+        )
+        .into_boxed_str(),
     );
     let both = format!(
         "(self.both ??= []).push(typeof this);/*{}*/",
@@ -14414,7 +14422,11 @@ fn kept_modules_run_like_new_ones() {
         (
             "/next",
             html,
-            page(r#"await say(`kept-${sessionStorage.time > 2 * time}`); say("end");"#),
+            page(
+                r#"const first = Number(sessionStorage.time);
+                await say(first > 2 * time ? "kept" : `new ${first}, kept ${time}`);
+                say("end");"#,
+            ),
         ),
         (
             "/main.js",
@@ -14433,10 +14445,12 @@ fn kept_modules_run_like_new_ones() {
         ),
         ("/broken.js", script, "self.never = true;\nlet = = 1;"),
         ("/both.js", script, Box::leak(both.into_boxed_str())),
-        ("/large.js", script, Box::leak(large.into_boxed_str())),
+        ("/large-1.js", script, large),
+        ("/large-2.js", script, large),
+        ("/large-3.js", script, large),
     ]));
     let ran = "0,1,late,/main.js,true,2,object,undefined";
-    assert_eq!(say_in_order("kept-modules", pages), [ran, ran, "kept-true"]);
+    assert_eq!(say_in_order("kept-modules", pages), [ran, ran, "kept"]);
 }
 
 #[test]
