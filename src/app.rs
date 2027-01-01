@@ -1056,12 +1056,9 @@ impl Browser {
             self.leave_full_screen();
         }
         if self.gets_small.get() && self.has_keyboard() {
-            // On Wayland, it takes until the desktop has answered.
-            if self.window.fullscreen().is_some() {
-                self.window.set_fullscreen(None);
-            } else {
-                self.gets_small.set(false);
-            }
+            // On Wayland, the window only knows later how large it is, also if it has just become full.
+            self.window.set_fullscreen(None);
+            self.gets_small.set(self.window.fullscreen().is_some());
         }
         let ends = [
             self.follow_files(),
@@ -1858,7 +1855,7 @@ impl Browser {
         }
         let Some(site) = site else {
             if !self.is_page_full.get() {
-                (self.notice.borrow_mut()).take_if(|(text, _)| text.contains(FILLS));
+                (self.notice.borrow_mut()).take_if(|(text, _)| text.contains("Press F11"));
             }
             return;
         };
