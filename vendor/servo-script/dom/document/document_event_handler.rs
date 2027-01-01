@@ -2026,12 +2026,29 @@ impl DocumentEventHandler {
         }
     }
 
+    /// The person goes somewhere else before the text was final.
+    pub(crate) fn end_composition(&self, cx: &mut JSContext) {
+        let composed = self.window.Document().composed().borrow().clone();
+        if let Some(data) = composed {
+            let state = CompositionState::End;
+            self.handle_ime_composition(cx, keyboard_types::CompositionEvent { state, data });
+        }
+    }
+
     fn handle_ime_composition(
         &self,
         cx: &mut JSContext,
         composition_event: keyboard_types::CompositionEvent,
     ) -> InputEventResult {
         let document = self.window.Document();
+        let composed = document.composed();
+        match composition_event.state {
+            CompositionState::Start => *composed.borrow_mut() = Some(String::new()),
+            // It belongs to a field that the person has left.
+            _ if composed.borrow().is_none() => return Default::default(),
+            CompositionState::Update => {},
+            CompositionState::End => *composed.borrow_mut() = None,
+        }
         // spec: https://w3c.github.io/uievents/#compositionstart
         // spec: https://w3c.github.io/uievents/#compositionupdate
         // spec: https://w3c.github.io/uievents/#compositionend
@@ -2065,9 +2082,18 @@ impl DocumentEventHandler {
             return composition_event_result;
         }
 
+        let is_update = composition_event.state == CompositionState::Update;
+        if is_update && composed.borrow().is_none() {
+            // The page has taken the focus away.
+            return composition_event_result;
+        }
         let editing_action = editing_action_from_composition_event(&composition_event);
         let editing_host = document.editing_context(cx.no_gc(), focused_element.upcast());
-        if editing_host.perform_editing_action(cx, editing_action) {
+        let was_consumed = editing_host.perform_editing_action(cx, editing_action);
+        if is_update && let Some(composed) = &mut *composed.borrow_mut() {
+            *composed = composition_event.data;
+        }
+        if was_consumed {
             return composition_event_result | InputEventResult::Consumed;
         }
 

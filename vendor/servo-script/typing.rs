@@ -194,10 +194,15 @@ impl Selection {
 }
 
 impl Document {
+    /// The element that the person writes in.
+    fn edited_host(&self) -> Option<DomRoot<Node>> {
+        let target = self.event_handler().target_for_events_following_focus();
+        target.downcast::<Node>()?.editing_host_of()
+    }
+
     /// The element that the person writes in, and the selection in it.
     pub(crate) fn edited(&self, cx: &mut JSContext) -> Option<(DomRoot<Node>, DomRoot<Selection>)> {
-        let target = self.event_handler().target_for_events_following_focus();
-        let host = target.downcast::<Node>()?.editing_host_of()?;
+        let host = self.edited_host()?;
         let selection = self.GetSelection(cx)?;
         let is_inside = |place: (DomRoot<Node>, u32)| host.is_inclusive_ancestor_of(&place.0);
         let has_range = selection.RangeCount() > 0;
@@ -217,6 +222,16 @@ impl Document {
 
     /// Returns whether anything was done with it.
     pub(crate) fn perform_editing_action(&self, cx: &mut JSContext, action: &EditingAction) -> bool {
+        if let EditingAction::EndComposition(text) = action {
+            // The selection can be in the next element already, so it isn't touched.
+            let Some(host) = self.edited_host() else {
+                return false;
+            };
+            // Pages take this for Firefox, and some editors only finish at this event then.
+            let change = Change::writing("insertCompositionText", text);
+            self.tell_about(cx, &host, "input", &change, None);
+            return true;
+        }
         let Some((host, selection)) = self.edited(cx) else {
             // The page's own text can be selected with the keyboard, but not changed.
             if let EditingAction::MoveCursor(direction, motion, ModifySelection::Yes) = action &&
@@ -237,23 +252,13 @@ impl Document {
                 }
                 return true;
             },
-            EditingAction::SelectAll | EditingAction::Clipboard(_) => {
-                return false;
-            },
-            EditingAction::StartComposition => {
-                self.composed().borrow_mut().clear();
-                return true;
-            },
+            EditingAction::SelectAll |
+            EditingAction::Clipboard(_) |
+            EditingAction::EndComposition(_) => return false,
+            EditingAction::StartComposition => return true,
             EditingAction::InsertCompositionText(text) => {
                 selection.move_into_text(cx, &host);
                 self.compose(cx, &selection, text);
-                return true;
-            },
-            EditingAction::EndComposition(text) => {
-                self.composed().borrow_mut().clear();
-                // Pages take this for Firefox, and some editors only finish at this event then.
-                let change = Change::writing("insertCompositionText", text);
-                self.tell_about(cx, &host, "input", &change, None);
                 return true;
             },
             EditingAction::InsertText(text) => {
@@ -293,7 +298,7 @@ impl Document {
 
     /// Puts what an input method shows now in the place of what it showed before.
     fn compose(&self, cx: &mut JSContext, selection: &Selection, text: &str) {
-        let last = self.composed().borrow().clone();
+        let last = self.composed_text();
         // If the page has changed it in the meantime, it stays as the page wants it.
         if text == last || !selection.select_before(cx, &last) {
             return;
@@ -306,7 +311,10 @@ impl Document {
         self.change(cx, change, |document, cx| {
             document.take_action_for_command(cx, command, text.into())
         });
-        *self.composed().borrow_mut() = text.into();
+    }
+
+    pub(crate) fn composed_text(&self) -> String {
+        self.composed().borrow().clone().unwrap_or_default()
     }
 
     pub(crate) fn perform_more_actions(&self, cx: &mut JSContext, action: MoreActions) -> bool {

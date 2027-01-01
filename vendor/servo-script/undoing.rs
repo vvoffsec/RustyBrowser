@@ -140,7 +140,7 @@ impl Document {
                 let can_go_on = kind == "insertText" || kind.starts_with("deleteContent");
                 // The same word with more letters.
                 let is_composing =
-                    kind == "insertCompositionText" && !self.composed().borrow().is_empty();
+                    kind == "insertCompositionText" && !self.composed_text().is_empty();
                 if (is_composing || can_go_on && is_word && is_same) && !steps.undo.is_empty() {
                     return;
                 }

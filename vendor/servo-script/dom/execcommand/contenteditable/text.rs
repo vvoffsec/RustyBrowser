@@ -13,6 +13,7 @@ use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::characterdata::CharacterData;
+use crate::dom::comment::Comment;
 use crate::dom::element::Element;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
@@ -88,24 +89,28 @@ impl Text {
 
     /// Whether only whitespace that isn't shown is between the start of a line and this offset.
     pub(crate) fn begins_line_at(&self, cx: &mut JSContext, offset: u32) -> bool {
-        let sibling = self.upcast::<Node>().GetPreviousSibling();
+        let siblings = self.upcast::<Node>().preceding_siblings();
         // Whitespace has one code unit for each byte.
         let is_hidden = (self.data().get(..offset as usize))
             .is_some_and(|before| self.is_whitespace(cx, before));
-        is_hidden && self.is_at_edge(cx, sibling)
+        is_hidden && self.is_at_edge(cx, siblings)
     }
 
     /// The same for the end of a line.
     pub(crate) fn ends_line_at(&self, cx: &mut JSContext, offset: u32) -> bool {
-        let sibling = self.upcast::<Node>().GetNextSibling();
+        let siblings = self.upcast::<Node>().following_siblings();
         let after = self.data().encode_utf16().skip(offset as usize).collect::<Vec<_>>();
         let is_hidden =
             String::from_utf16(&after).is_ok_and(|after| self.is_whitespace(cx, &after));
-        is_hidden && self.is_at_edge(cx, sibling)
+        is_hidden && self.is_at_edge(cx, siblings)
     }
 
-    fn is_at_edge(&self, cx: &mut JSContext, sibling: Option<DomRoot<Node>>) -> bool {
-        match sibling {
+    fn is_at_edge(
+        &self,
+        cx: &mut JSContext,
+        mut siblings: impl Iterator<Item = DomRoot<Node>>,
+    ) -> bool {
+        match siblings.find(|sibling| !sibling.is::<Comment>()) {
             Some(sibling) => sibling.is::<HTMLBRElement>(),
             None => (self.upcast::<Node>().GetParentNode())
                 .is_some_and(|parent| parent.is_block_node(cx)),

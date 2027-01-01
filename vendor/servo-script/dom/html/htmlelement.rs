@@ -2408,6 +2408,21 @@ impl VirtualMethods for HTMLElement {
                 {
                     selection.set_visible_selection_dirty();
                 }
+                let document = self.owner_document();
+                let focus = document.focus_handler();
+                let is_focused = focus.has_focus() && focus.focused_area().element() == Some(element);
+                if is_focused && !self.is::<HTMLInputElement>() && !self.is::<HTMLTextAreaElement>() {
+                    let this = Trusted::new(element);
+                    let global = self.owner_global();
+                    global.task_manager().dom_manipulation_task_source().queue(task!(follow_editing_host: move |cx| {
+                        let element = this.root();
+                        let document = element.owner_document();
+                        let is_focused = document.focus_handler().focused_area().element() == Some(&*element);
+                        if is_focused {
+                            document.embedder_controls().follow_editing_host(cx, &element);
+                        }
+                    }));
+                }
             },
             (&local_name!("disabled"), _) => {
                 element.invalidate_disabled_state(cx);

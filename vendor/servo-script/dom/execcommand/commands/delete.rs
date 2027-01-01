@@ -83,6 +83,10 @@ pub(crate) fn execute_delete_command(
         }
         // Step 4.3. Otherwise, if offset is zero and node is an inline node, or if node is an invisible node,
         // set offset to the index of node, then set node to its parent.
+        // Note: What's around the editing host can't be edited.
+        if node.is_editing_host() && offset == 0 {
+            break;
+        }
         if (offset == 0 && node.is_inline_node(cx)) || node.is_invisible(cx) {
             offset = node.index();
             node = node.GetParentNode().expect("Must always have a parent");
@@ -102,14 +106,16 @@ pub(crate) fn execute_delete_command(
                 }
                 // What has no text of its own, or can't be edited, such as the name of somebody, goes
                 // as a whole. The specification would put the caret into it.
-                if child.shows_something() &&
-                    !child.is::<HTMLBRElement>() &&
-                    node.is_editable_or_editing_host()
-                {
+                if child.goes_as_a_whole(cx) {
                     child.remove_and_keep_line(cx, document);
                     let _ = selection.Collapse(cx, Some(&node), offset - 1);
                     node.canonicalize_whitespace(cx, offset - 1, false);
                     return true;
+                }
+                // What is hidden and can't be edited stays.
+                if child.shows_something() && !child.is::<HTMLBRElement>() {
+                    offset -= 1;
+                    continue;
                 }
                 // Step 4.5. Otherwise, if node has a child with index offset − 1 and that child is not a block node or a br or an img,
                 // set node to that child, then set offset to the length of node.
@@ -129,9 +135,9 @@ pub(crate) fn execute_delete_command(
 
     // Step 5. If node is a Text node and offset is not zero, or if node is
     // a block node that has a child with index offset − 1 and that child is a br or hr or img:
+    // Note: Inline nodes, too, or a line break in bold text would stay.
     if (node.is::<Text>() && offset != 0) ||
         (offset > 0 &&
-            node.is_block_node(cx) &&
             node.children_unrooted(cx.no_gc())
                 .nth(offset as usize - 1)
                 .is_some_and(|child| {
@@ -330,6 +336,16 @@ pub(crate) fn execute_delete_command(
         let Some(child) = child else {
             break;
         };
+        // Something that can't be edited goes as a whole, too, if it's a block. Otherwise, this block
+        // comes into its line.
+        if child.goes_as_a_whole(cx) {
+            if child.is_inline_node(cx) {
+                break;
+            }
+            child.remove_and_keep_line(cx, document);
+            let _ = selection.Collapse(cx, Some(&node), offset);
+            return true;
+        }
         // Step 16.1. If start node's child with index start offset minus one
         // is editable and invisible, remove it from start node, then subtract one from start offset.
         if child.is_editable(cx) && child.is_invisible(cx) {

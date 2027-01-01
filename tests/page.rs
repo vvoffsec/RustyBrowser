@@ -15145,6 +15145,24 @@ fn editing_commands_keep_the_text() {
                 [`one<input>`, `one<br>|<input>`, "delete"],
                 ["one", `one<input>|`, "delete"],
                 ["one", `|<input>one`, "forwardDelete"],
+                // Also in bold text, next to a picture, and with a comment.
+                ["<b>one<br></b>", "<b>one<br>|<br></b>", "delete"],
+                ["<b>onetwo</b>", "<b>one<br>|two</b>", "delete"],
+                ["<b>onetwo</b>", "<b>one|<br>two</b>", "forwardDelete"],
+                ["a <img>x b", "a <img>| b", "insertText", "x"],
+                ["a x<img> b", "a |<img> b", "insertText", "x"],
+                ["one<br><!--c--><br>", "one<br><!--c-->t|", "delete"],
+                ["one<br><!--c--><br>", "one<br><!--c--> t|", "delete"],
+                // Hidden parts aren't in the way, and blocks that can't be edited go as a whole.
+                [`on<i contenteditable="false" hidden="">2</i>`,
+                    `one<i contenteditable="false" hidden>2</i>|`, "delete"],
+                [`<i contenteditable="false" hidden="">2</i>ne`,
+                    `|<i contenteditable="false" hidden>2</i>one`, "forwardDelete"],
+                ["on", "one<wbr>|", "delete"],
+                ["<p>one</p><p>two</p>",
+                    `<p>one</p><div contenteditable="false">@name</div><p>|two</p>`, "delete"],
+                ["<p>one</p><p>two</p>",
+                    `<p>one|</p><div contenteditable="false">@name</div><p>two</p>`, "forwardDelete"],
                 // Sizes stay.
                 [`<b><font size="5">one</font></b>`, `<font size="5">~one|</font>`, "bold"],
                 [`<font size="5"><font color="${red}">one</font></font>`,
@@ -15191,6 +15209,7 @@ fn editing_commands_keep_the_text() {
             host.innerHTML = "<span contenteditable>one</span><br>";
             getSelection().collapse(host.firstChild.firstChild, 3);
             document.execCommand("forwardDelete");
+            document.execCommand("insertText", false, "x");
             say(host.textContent);
             // The caret starts before a wide space, which is shown.
             host.innerHTML = "<p contenteditable>\n \u3000one</p>";
@@ -15208,7 +15227,7 @@ fn editing_commands_keep_the_text() {
     let said = say_and_look("editing", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
     assert_eq!(
         said,
-        ["onwo", "onetwo", "true_on", "false_on", "one", "2", "two"]
+        ["onwo", "onetwo", "true_on", "false_on", "onex", "2", "two"]
     );
 }
 

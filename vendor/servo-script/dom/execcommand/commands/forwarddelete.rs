@@ -72,6 +72,10 @@ pub(crate) fn execute_forward_delete_command(
 
         // Step 4.3. Otherwise, if offset is the length of node and node is an inline node, or if node is invisible,
         //           set offset to one plus the index of node, then set node to its parent.
+        // Note: What's around the editing host can't be edited.
+        if node.is_editing_host() && offset == node.len() {
+            break;
+        }
         if (offset == node.len() && node.is_inline_node(cx)) || node.is_invisible(cx) {
             offset = 1 + node.index();
             node = node
@@ -83,9 +87,12 @@ pub(crate) fn execute_forward_delete_command(
         // As for the delete command.
         if let Some(child) = node.children().nth(offset as usize) &&
             child.shows_something() &&
-            !child.is::<HTMLBRElement>() &&
-            node.is_editable_or_editing_host()
+            !child.is::<HTMLBRElement>()
         {
+            if child.is_invisible(cx) {
+                offset += 1;
+                continue;
+            }
             child.remove_and_keep_line(cx, document);
             let _ = selection.Collapse(cx, Some(&node), offset);
             node.canonicalize_whitespace(cx, offset, false);
@@ -143,11 +150,6 @@ pub(crate) fn execute_forward_delete_command(
         return true;
     }
 
-    // Step 6. If node is an inline node, return true.
-    if node.is_inline_node(cx) {
-        return true;
-    }
-
     // Step 7. If node has a child with index offset and that child is a br or hr or img, but is not a collapsed block prop:
     if let Some(child) = node.children().nth(offset as usize) &&
         (child.is::<HTMLBRElement>() ||
@@ -175,6 +177,12 @@ pub(crate) fn execute_forward_delete_command(
         );
 
         // Step 7.4. Return true.
+        return true;
+    }
+
+    // Step 6. If node is an inline node, return true.
+    // Note: After step 7, or a line break in bold text would stay.
+    if node.is_inline_node(cx) {
         return true;
     }
 
@@ -278,6 +286,16 @@ pub(crate) fn execute_forward_delete_command(
 
     // Step 14. While end node has a child with index end offset:
     while let Some(child) = end_node.children().nth(end_offset as usize) {
+        // As for the delete command.
+        if child.goes_as_a_whole(cx) {
+            if child.is_inline_node(cx) {
+                break;
+            }
+            child.remove_and_keep_line(cx, document);
+            let _ = selection.Collapse(cx, Some(&node), offset);
+            return true;
+        }
+
         // Step 14.1. If end node's child with index end offset is editable and invisible, remove it from end node.
         if child.is_editable(cx) && child.is_invisible(cx) {
             child.remove_self(cx);

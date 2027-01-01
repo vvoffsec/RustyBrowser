@@ -167,6 +167,19 @@ impl DocumentEmbedderControls {
         );
     }
 
+    /// An element that has the focus can begin or cease to be an editing host.
+    pub(crate) fn follow_editing_host(&self, cx: &mut JSContext, element: &Element) {
+        let is_host = element.upcast::<Node>().is_editing_host();
+        let is_shown = self.visible_elements.borrow().values().any(|control| {
+            matches!(control, ControlElement::Ime(_)) && control.node() == element.upcast()
+        });
+        if is_host && !is_shown {
+            self.show_input_method_for_host(cx, element);
+        } else if is_shown && !is_host {
+            self.hide_embedder_control_for_element(element);
+        }
+    }
+
     fn send_embedder_control_request(
         &self,
         request: EmbedderControlRequest,

@@ -975,13 +975,19 @@ impl Node {
     /// what isn't editable, so it counts, too.
     pub(crate) fn shows_something(&self) -> bool {
         self.downcast::<Element>().is_some_and(|element| {
-            element.is_void() ||
+            let name = &**element.local_name();
+            element.is_void() && name != "wbr" ||
                 !self.is_editable_or_editing_host() ||
                 matches!(
-                    &**element.local_name(),
+                    name,
                     "audio" | "button" | "canvas" | "iframe" | "object" | "select" | "svg" | "textarea" | "video"
                 )
         })
+    }
+
+    /// Whether the caret can only be before or after this, and one key deletes it.
+    pub(crate) fn goes_as_a_whole(&self, cx: &mut JSContext) -> bool {
+        self.shows_something() && !self.is::<HTMLBRElement>() && self.is_visible(cx)
     }
 
     /// Removes this from its parent, and returns that. If nothing is left in its line, the line gets a
@@ -996,6 +1002,7 @@ impl Node {
         let block = parent.block_node_of(cx);
         let is_shown = |cx: &mut JSContext, node: &Node| {
             !node.is_ancestor_of(self) &&
+                (node.is::<HTMLBRElement>() || node.is_visible(cx)) &&
                 node.downcast::<Text>()
                     .is_none_or(|text| !text.is_whitespace_node(cx))
         };
@@ -2073,6 +2080,8 @@ impl Node {
         if !self.is_editable_or_editing_host() {
             return;
         }
+        // The spaces before and after a picture have nothing to do with each other.
+        let can_enter = |node: &Node| !node.shows_something() || node.is::<HTMLBRElement>();
         // Step 2. Let start node equal node and let start offset equal offset.
         let mut start_node = DomRoot::from_ref(self);
         let mut start_offset = offset;
@@ -2083,7 +2092,8 @@ impl Node {
             if start_offset > 0 {
                 let child = start_node.children().nth(start_offset as usize - 1);
                 if let Some(child) = child &&
-                    start_node.same_editing_host(&child)
+                    start_node.same_editing_host(&child) &&
+                    can_enter(&child)
                 {
                     start_node = child;
                     start_offset = start_node.len();
@@ -2133,7 +2143,8 @@ impl Node {
             // Step 7.1. If end node has a child in the same editing host with index end offset,
             // set end node to that child, then set end offset to zero.
             if let Some(child) = end_node.children().nth(end_offset as usize) &&
-                child.same_editing_host(&end_node)
+                child.same_editing_host(&end_node) &&
+                can_enter(&child)
             {
                 end_node = child;
                 end_offset = 0;

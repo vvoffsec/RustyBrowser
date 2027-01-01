@@ -498,8 +498,8 @@ pub(crate) struct Document {
     spelling: Spelling,
     /// What the person can take back in the parts of the page that they can edit.
     undo_steps: DomRefCell<Vec<Steps>>,
-    /// What an input method shows there until the person has chosen the final text.
-    composed: DomRefCell<String>,
+    /// What an input method shows in the focused element until the person has chosen the final text.
+    composed: DomRefCell<Option<String>>,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -1228,7 +1228,7 @@ impl Document {
         &self.undo_steps
     }
 
-    pub(crate) fn composed(&self) -> &DomRefCell<String> {
+    pub(crate) fn composed(&self) -> &DomRefCell<Option<String>> {
         &self.composed
     }
 

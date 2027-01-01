@@ -534,6 +534,9 @@ impl DocumentFocusHandler {
             },
         }
 
+        // The word that an input method shows stays in the field.
+        self.window.Document().event_handler().end_composition(cx);
+
         // Although the "focusing steps" in the HTML specification say to wait until after firing
         // the "blur" event to change the currently focused area of the Document, browsers tend
         // to set it to the viewport before firing the "blur" event.
