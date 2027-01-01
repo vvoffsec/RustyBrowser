@@ -106,6 +106,7 @@ const copy = node => {
             made.setAttribute(attribute, absolute(address, node) || address);
         }
     }
+    if (name === "canvas") fixCanvas(node, made);
     const styles = made.getAttribute("style");
     if (styles && /url\(|image-set\(/i.test(styles)) {
         made.setAttribute("style", part(sheet(styles, node.baseURI)));
@@ -126,7 +127,6 @@ const copy = node => {
             }
         }
     }
-    if (name === "canvas") fixCanvas(node, made);
     if (node.shadowRoot) {
         const inside = other.createElement("template");
         inside.setAttribute("shadowrootmode", "open");

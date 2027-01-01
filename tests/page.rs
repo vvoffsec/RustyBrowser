@@ -9454,7 +9454,7 @@ fn a_saved_page_has_everything_in_one_file() {
             <style id="filled"></style><p id="host"></p><p style="mask: url(/own.svg)">kept</p>
             <picture><source srcset="/wide.svg 2x"><img src="/narrow.svg"></picture>
             <a href="next">next</a><a href="#here">here</a><input type="password" value="typed">
-            <canvas width="2" height="2"></canvas><img src="/missing.svg">
+            <canvas width="2" height="2" style="mask: url(/own.svg)"></canvas><img src="/missing.svg">
             <script>SAY
             filled.sheet.insertRule("p { color: rgb(1, 2, 3) }");
             host.attachShadow({ mode: "open" }).innerHTML = "<b>inside</b>";
@@ -9495,7 +9495,10 @@ fn a_saved_page_has_everything_in_one_file() {
         has("<template shadowrootmode=\"open\"><b>inside</b></template>");
         has("i { top: 1px }");
         has("/next\">next</a><a href=\"#here\">");
-        has("background: url(&quot;data:image/png;base64,");
+        has(&format!(
+            "<canvas width=\"2\" height=\"2\" style=\"mask:&#32;url(&#34;{svg}&#34;)"
+        ));
+        has("background:&#32;url(&#34;data:image/png;base64,");
         has("/missing.svg\">");
         has("/unused.woff2");
         ["<script", "<source", "typed"].into_iter().for_each(lacks);
@@ -9512,38 +9515,56 @@ fn a_saved_page_has_everything_in_one_file() {
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
 fn a_page_cannot_choose_where_saved_parts_stand() {
-    let pages = &[
-        (
-            "/",
-            "Content-Type: text/html",
-            r#"<!DOCTYPE html><title>Notes</title><img src="FAR/picture.svg"><script>SAY
-            const { stringify } = JSON;
-            JSON.stringify = it => stringify(it).replace('<img src=', '<img alt=');
-            onload = () => say("end");</script>"#,
-        ),
-        (
-            "/picture.svg",
-            "Content-Type: image/svg+xml",
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#,
-        ),
-    ];
-    say_and_look("save-moved", pages, |browser| {
-        let folder = browser.2.join("downloads");
-        Titles::new(browser).wait_for(|title| title.contains("Notes"));
-        type_keys(browser, &[]);
-        press_with_control(browser, KEY_S);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let saved = loop {
-            let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
-            let texts = files.filter_map(|file| std::fs::read_to_string(file.path()).ok());
-            if let Some(text) = { texts }.find(|text| text.contains("onload")) {
-                break text;
-            }
-            assert!(Instant::now() < deadline, "nothing was saved");
-            std::thread::sleep(Duration::from_millis(100));
+    macro_rules! pages_with {
+        ($change:literal) => {
+            &[
+                (
+                    "/",
+                    "Content-Type: text/html",
+                    concat!(
+                        r#"<!DOCTYPE html><title>Notes</title><img src="FAR/picture.svg">
+                        <p style="mask: url(FAR/picture.svg)"></p><script>SAY
+                        const { stringify } = JSON;
+                        JSON.stringify = it => stringify(it)"#,
+                        $change,
+                        r#"; onload = () => say("end");</script>"#,
+                    ),
+                ),
+                (
+                    "/picture.svg",
+                    "Content-Type: image/svg+xml",
+                    r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#,
+                ),
+            ]
         };
-        assert!(!saved.contains("base64"), "{saved}");
-    });
+    }
+    let all: [&'static [(&str, &str, &str)]; 4] = [
+        pages_with!(".replace('<img src=', '<img alt=')"),
+        // Of the wrong kind.
+        pages_with!(".replace('<p style=', '<video src=')"),
+        pages_with!(".replace('<img src=', '<img style=')"),
+        // Not read by all browsers in the same way.
+        pages_with!(".replace('<p ', '<select><svg></svg></select><p ')"),
+    ];
+    for pages in all {
+        say_and_look("save-moved", pages, |browser| {
+            let folder = browser.2.join("downloads");
+            Titles::new(browser).wait_for(|title| title.contains("Notes"));
+            type_keys(browser, &[]);
+            press_with_control(browser, KEY_S);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let saved = loop {
+                let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+                let texts = files.filter_map(|file| std::fs::read_to_string(file.path()).ok());
+                if let Some(text) = { texts }.find(|text| text.contains("onload")) {
+                    break text;
+                }
+                assert!(Instant::now() < deadline, "nothing was saved");
+                std::thread::sleep(Duration::from_millis(100));
+            };
+            assert!(!saved.contains("base64"), "{saved}");
+        });
+    }
 }
 
 #[test]

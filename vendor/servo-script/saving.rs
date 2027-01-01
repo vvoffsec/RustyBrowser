@@ -56,9 +56,14 @@ const MOST_BYTES: usize = 100 << 20;
 const DEEPEST: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// Some browsers leave these out of a `<select>`, and read what's in them as if it was outside.
+const ODD_IN_SELECT: [&str; 9] = [
+    "iframe", "math", "noembed", "noframes", "plaintext", "style", "svg", "title", "xmp",
+];
+
 /// Comes first in each file, whatever the page says. The text around what belongs to other sites is
 /// the page's own, and may not send any of it away when the file is opened. Frames and videos are still
-/// loaded, because their addresses can't have such a part in them. See `place_of`.
+/// loaded, because their addresses can only have a whole picture in them. See `place_of`.
 const RULES: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; \
     font-src data:; media-src data: http: https:; frame-src http: https:; base-uri 'none'";
 
@@ -242,24 +247,33 @@ fn find_places(
             let Some(element) = node.downcast::<Element>() else {
                 continue;
             };
-            // It can be read in two ways.
-            if &**element.local_name() == "noscript" {
+            // Browsers don't agree on how to read these.
+            let name = &**element.local_name();
+            let is_in_select = || {
+                let mut around = node.ancestors().filter_map(DomRoot::downcast::<Element>);
+                around.any(|element| &**element.local_name() == "select")
+            };
+            if name == "noscript" || ODD_IN_SELECT.contains(&name) && is_in_select() {
                 return None;
             }
             for attribute in element.attrs().borrow().iter() {
                 let value = &**attribute.value();
                 if let Some(index) = value.strip_prefix(&*mark) {
-                    let index = place_of(attribute.local_name(), index)?;
+                    let index = place_of(attribute.local_name(), index, parts)?;
                     places.insert(index, Place::Attribute);
                 }
             }
-            if &**element.local_name() == "style" {
+            if name == "style" {
                 let text = node.child_text_content();
                 let text = text.str();
                 if let Some(index) = text.strip_prefix(&*mark) {
                     let is_html = *element.namespace() == ns!(html);
                     let place = if is_html { Place::Style } else { Place::Foreign };
-                    places.insert(number(index)?, place);
+                    let index = number(index)?;
+                    if !matches!(parts.get(index)?, Part::Link { .. } | Part::Rules { .. }) {
+                        return None;
+                    }
+                    places.insert(index, place);
                 }
             }
         }
@@ -267,17 +281,27 @@ fn find_places(
     (places.len() == missing).then_some(places)
 }
 
-/// The number of the part that an attribute has, without the mark before it. None if that isn't all.
-fn place_of(name: &str, rest: &str) -> Option<usize> {
-    match name {
-        "background" | "href" | "poster" | "src" | "style" | "xlink:href" => number(rest),
+/// The number of the part that an attribute has, without the mark before it. None if that isn't all, or
+/// if such a part doesn't belong there. The page chooses the text around the addresses in a sheet, so
+/// that mustn't become an address itself.
+fn place_of(name: &str, rest: &str, parts: &[Part]) -> Option<usize> {
+    let index = match name {
         "srcset" => {
             let (index, density) = rest.split_once(' ')?;
             let is_density = |letter: char| letter.is_ascii_alphanumeric() || ".+-".contains(letter);
-            number(index).filter(|_| density.chars().all(is_density))
+            number(index).filter(|_| density.chars().all(is_density))?
         },
-        _ => None,
-    }
+        _ => number(rest)?,
+    };
+    let fits = match parts.get(index)? {
+        Part::Image { .. } => {
+            let addresses = ["background", "href", "poster", "src", "srcset", "xlink:href"];
+            addresses.contains(&name)
+        },
+        Part::Rules { .. } => name == "style",
+        Part::Link { .. } | Part::Text(_) => false,
+    };
+    fits.then_some(index)
 }
 
 fn number(rest: &str) -> Option<usize> {
