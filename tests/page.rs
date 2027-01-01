@@ -8569,6 +8569,7 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
             heard.push("on");
         };
         onclick = () => listen().catch(error => heard.push(error.name));
+        onkeydown = event => event.key === "f" && document.documentElement.requestFullscreen();
         setInterval(async () => {
             state = (await navigator.permissions.query({ name: "microphone" })).state;
             const [device] = await navigator.mediaDevices.enumerateDevices();
@@ -8611,6 +8612,13 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
         answer(&[23, 23, 65]);
         wait_for("granted|Microphone|NotAllowedError,on|loud|plays|");
         assert!(is_on.load(Ordering::Relaxed));
+        // The bar is away while the page fills the window, but the sign is there.
+        // F.
+        type_keys(browser, &[41]);
+        wait_until("the full screen", &|| color_at(browser, 400, 75) == RED);
+        wait_until("a sign", &|| color_at(browser, 764, 15) != RED);
+        type_keys(browser, &[9]);
+        wait_until("the bar", &|| color_at(browser, 400, 75) != RED);
         // The sign in the tab. The website has to ask again after that.
         click(browser, 190, 22);
         wait_for("prompt||NotAllowedError,on,ended false|silent|");
@@ -8625,6 +8633,18 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
         click(browser, 100, 500);
         wait_for("granted|Microphone|on|loud|");
     });
+}
+
+/// It wouldn't be there after an update if it was only in a file of the app.
+#[test]
+#[cfg(target_os = "macos")]
+fn the_program_says_why_it_needs_the_camera_and_the_microphone() {
+    let program = std::fs::read(env!("CARGO_BIN_EXE_rustybrowser")).unwrap();
+    for name in ["NSCameraUsageDescription", "NSMicrophoneUsageDescription"] {
+        let wanted = format!("<key>{name}</key><string>Websites can");
+        let mut parts = program.windows(wanted.len());
+        assert!(parts.any(|part| part == wanted.as_bytes()), "{name}");
+    }
 }
 
 /// A page doesn't learn it from the question, or from the list of devices.

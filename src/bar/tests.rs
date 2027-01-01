@@ -1220,6 +1220,23 @@ fn a_tab_that_listens_can_be_stopped() {
 }
 
 #[test]
+fn a_folded_group_shows_what_its_tabs_use() {
+    use super::Capture::{self, Both, Camera, Microphone};
+    let mut stage = with_group("Trip", 2..=3);
+    let next_to_group = |stage: &mut Stage| find(&stage.settle(), "Four").rect.left();
+    stage.shown.tabs[1].capture = Some(Camera);
+    stage.shown.tabs[2].capture = Some(Microphone);
+    stage.shown.groups[0].is_folded = true;
+    let with_sign = next_to_group(&mut stage);
+    for tab in &mut stage.shown.tabs {
+        tab.capture = None;
+    }
+    assert!(next_to_group(&mut stage) < with_sign);
+    assert_eq!(Capture::all([Camera, Microphone, Camera]), Some(Both));
+    assert_eq!(Capture::all([Camera, Camera]), Some(Camera));
+}
+
+#[test]
 fn the_bar_makes_room_until_the_person_types_there() {
     let mut stage = Stage::new("https://example.com/");
     stage.settle();

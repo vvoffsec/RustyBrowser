@@ -14,8 +14,20 @@ use mozangle as _;
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     prepare_lists();
+    if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
+        put_in_information();
+    }
     #[cfg(windows)]
     windows::copy_drawing_libraries();
+}
+
+/// macOS ends a program that uses the camera without saying why. After an update, the program is no
+/// longer in the app, which has this in a file.
+fn put_in_information() {
+    println!("cargo::rerun-if-changed=src/Info.plist");
+    let file = std::path::absolute("src/Info.plist").unwrap();
+    let section = format!("-Wl,-sectcreate,__TEXT,__info_plist,{}", file.display());
+    println!("cargo::rustc-link-arg-bin=rustybrowser={section}");
 }
 
 /// Reading the lists takes a tenth of a second, and what comes out of it only a few milliseconds.

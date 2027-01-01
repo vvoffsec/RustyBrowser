@@ -121,25 +121,19 @@ pub fn allow_for_now(asked: Asked) {
 /// Ends all use of the camera and the microphone in this tab. Its page can't begin again without a
 /// question, or at all if it may always use them.
 pub fn stop_captures(tab: WebViewId) {
-    let mut ended = BTreeSet::new();
-    captures::keep(|capture| {
-        if capture.tab == tab {
-            ended.insert((capture.origin.clone(), capture.permission));
-        }
-        capture.tab != tab
-    });
-    let Some(page) = questions::shown_page(tab) else {
-        return;
-    };
-    for (origin, permission) in ended {
-        let is_always = of_website(&origin, permission).is_some();
-        let key = (page.main_page, origin, permission);
-        if is_always {
-            for_now().insert(key, false);
-        } else {
-            for_now().remove(&key);
+    if let Some(page) = questions::shown_page(tab) {
+        // Before they end, so that none can begin in between.
+        for (origin, permission) in captures::by_website(tab) {
+            let is_always = of_website(&origin, permission).is_some();
+            let key = (page.main_page, origin, permission);
+            if is_always {
+                for_now().insert(key, false);
+            } else {
+                for_now().remove(&key);
+            }
         }
     }
+    captures::keep(|capture| capture.tab != tab);
 }
 
 /// The tab has left this page.

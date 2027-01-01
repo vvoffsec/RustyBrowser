@@ -13,7 +13,7 @@ use servo_constellation_traits::Permission;
 use super::calendar::Calendar;
 use crate::bar::look::{self, Icon, Kind, Look};
 use crate::bar::motion::{self, IsStill, Ready};
-use crate::bar::{GROUP_COLORS, Order, group_color};
+use crate::bar::{Capture, GROUP_COLORS, Order, group_color};
 use crate::dangers;
 use crate::folders;
 use crate::settings::{Colors, Search, Settings, ZOOMS};
@@ -1647,6 +1647,8 @@ pub enum Spot {
     Corner,
     /// Next to the pointer.
     At(Pos2),
+    /// Above on the right, with this sign in place of a text.
+    Sign(Capture),
 }
 
 /// Works out the picture of a note once. Returns where it is, in points of the window.
@@ -1664,7 +1666,7 @@ pub fn show_note(
         let (font, width): (_, f32) = match spot {
             Spot::Top => (FontId::proportional(15.0), 600.0),
             Spot::Corner => (FontId::proportional(13.0), 700.0),
-            Spot::At(_) => (FontId::proportional(13.0), 340.0),
+            Spot::At(_) | Spot::Sign(_) => (FontId::proportional(13.0), 340.0),
         };
         let around = if spot == Spot::Top {
             vec2(18.0, 11.0)
@@ -1684,8 +1686,14 @@ pub fn show_note(
             job.wrap.break_anywhere = true;
         }
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        let size = (galley.size() + 2.0 * around).ceil();
+        let size = match spot {
+            Spot::Sign(_) => vec2(30.0, 30.0),
+            _ => (galley.size() + 2.0 * around).ceil(),
+        };
         place = match spot {
+            Spot::Sign(_) => {
+                Rect::from_min_size(pos2(room.right() - size.x - 10.0, room.top() + 10.0), size)
+            }
             Spot::Top => {
                 let left = room.center().x - size.x / 2.0;
                 Rect::from_min_size(pos2(left, room.top() + 14.0), size)
@@ -1701,6 +1709,9 @@ pub fn show_note(
         let edge = Stroke::new(1.0, look.line);
         ui.painter()
             .rect(place, ROUND, look.card, edge, StrokeKind::Inside);
+        if let Spot::Sign(capture) = spot {
+            capture.sign(ui.painter(), place.center(), look.danger);
+        }
         ui.painter().galley(place.min + around, galley, look.text);
     });
     (output, place)

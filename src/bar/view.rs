@@ -291,6 +291,12 @@ pub enum Capture {
 }
 
 impl Capture {
+    /// What all of them use together.
+    pub fn all(captures: impl IntoIterator<Item = Self>) -> Option<Self> {
+        let both = |one, other| if one == other { one } else { Self::Both };
+        captures.into_iter().reduce(both)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Microphone => "microphone",
@@ -299,7 +305,7 @@ impl Capture {
         }
     }
 
-    fn sign(self, painter: &Painter, center: Pos2, ink: Color32) {
+    pub fn sign(self, painter: &Painter, center: Pos2, ink: Color32) {
         if self == Self::Microphone {
             microphone(painter, center, ink);
         } else {
@@ -597,7 +603,7 @@ impl View {
         let others = shown.tabs[pinned..].iter();
         let others = others.filter(|tab| !is_folded(tab)).count();
         let signs: Vec<_> = (shown.groups.iter())
-            .map(|group| group_width(ui, group))
+            .map(|group| group_width(ui, group, hidden_capture(group, shown)))
             .collect();
         let all_signs: f32 = signs.iter().sum();
         // Even many pinned ones leave some room.
@@ -1901,14 +1907,24 @@ fn group_name(ui: &Ui, group: &Group) -> Arc<Galley> {
     (ui.painter()).layout_no_wrap(name, look::strong(12.5), Look::of(ui).page)
 }
 
+/// What the tabs of a folded group use, because nobody sees their own signs.
+fn hidden_capture(group: &Group, shown: &Shown) -> Option<Capture> {
+    let tabs = (shown.tabs.iter()).filter(|tab| group.is_folded && tab.group == Some(group.number));
+    Capture::all(tabs.filter_map(|tab| tab.capture))
+}
+
 /// How much room the sign takes.
-fn group_width(ui: &Ui, group: &Group) -> f32 {
-    if group.name.is_empty() {
+fn group_width(ui: &Ui, group: &Group, capture: Option<Capture>) -> f32 {
+    let name = if group.name.is_empty() {
         28.0
     } else {
         group_name(ui, group).size().x.min(LONGEST_GROUP) + 24.0
-    }
+    };
+    name + capture.map_or(0.0, |_| CAPTURE_SIGN)
 }
+
+/// The room for what a folded group uses.
+const CAPTURE_SIGN: f32 = 22.0;
 
 /// Shows the sign of a group, and a line below its tabs up to `end`.
 fn show_group(
@@ -1921,12 +1937,19 @@ fn show_group(
 ) {
     let look = Look::of(ui);
     let color = group_color(ui, group.color);
+    let capture = hidden_capture(group, shown);
+    let whole = rect;
+    let rect = rect.with_max_x(rect.right() - capture.map_or(0.0, |_| CAPTURE_SIGN));
     let response = ui.interact(
-        rect.with_min_y(0.0),
+        whole.with_min_y(0.0),
         tab_id(group.number),
         Sense::click_and_drag(),
     );
     let middle = rect.center().y;
+    if let Some(capture) = capture {
+        let place = pos2(rect.right() + CAPTURE_SIGN / 2.0 - 3.0, middle);
+        capture.sign(ui.painter(), place, look.danger);
+    }
     if end > rect.right() + 1.0 {
         let line = Rect::from_min_max(
             pos2(rect.left() + 4.0, rect.bottom() - 2.0),
@@ -1961,7 +1984,10 @@ fn show_group(
     look::focus_ring(ui, plate.expand(2.0), &response, 9);
     let count = shown.tabs.iter();
     let count = count.filter(|tab| tab.group == Some(group.number)).count();
-    let name = format!("Group {}: {count} tabs", group.name);
+    let mut name = format!("Group {}: {count} tabs", group.name);
+    if let Some(capture) = capture {
+        name += &format!(", uses the {}", capture.name());
+    }
     response.widget_info(|| WidgetInfo::selected(Role::Button, true, !group.is_folded, &name));
     if response.clicked() {
         orders.push(Order::FoldGroup(group.number, !group.is_folded));

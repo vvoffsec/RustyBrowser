@@ -12,7 +12,7 @@ use super::view::{
 use jiff::civil::date;
 use servo_constellation_traits::{DateKind, DateRequest};
 
-use crate::bar::Order;
+use crate::bar::{Capture, Order};
 use crate::settings::{Colors, Settings};
 
 const ROOM: Rect = Rect::from_min_max(pos2(0.0, 90.0), pos2(1000.0, 700.0));
@@ -452,7 +452,8 @@ fn a_question_takes_text() {
 #[test]
 fn a_note_stays_inside_the_page() {
     let context = view::new_context(true);
-    let spots = [Spot::Top, Spot::Corner, Spot::At(pos2(995.0, 695.0))];
+    let sign = Spot::Sign(Capture::Both);
+    let spots = [Spot::Top, Spot::Corner, Spot::At(pos2(995.0, 695.0)), sign];
     for spot in spots {
         for text in ["https://example.com/", &"long ".repeat(300)] {
             let input = RawInput {

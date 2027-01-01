@@ -30,20 +30,11 @@ if [ "$RUNNER_OS" = Windows ]; then
   cp "$runtime/vcruntime140.dll" "$programs"
 fi
 if [ "$RUNNER_OS" = macOS ]; then
-  cat > "$folder/Contents/Info.plist" <<END
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-<key>CFBundleExecutable</key><string>RustyBrowser</string>
-<key>CFBundleIdentifier</key><string>io.github.vvoffsec.RustyBrowser</string>
-<key>CFBundleName</key><string>RustyBrowser</string>
-<key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>$version</string>
-<key>NSCameraUsageDescription</key><string>Websites can see you if you allow it.</string>
-<key>NSHighResolutionCapable</key><true/>
-<key>NSMicrophoneUsageDescription</key><string>Websites can hear you if you allow it.</string>
-</dict></plist>
-END
+  about=$folder/Contents/Info.plist
+  cp src/Info.plist "$about"
+  plutil -insert CFBundleExecutable -string RustyBrowser "$about"
+  plutil -insert CFBundlePackageType -string APPL "$about"
+  plutil -insert CFBundleShortVersionString -string "$version" "$about"
   # Without Apple's paid account, this only says that the files belong together.
   codesign --force --sign - "$programs/files/rustybrowser"
   # With the Hardened Runtime, which the vault insists on: see vault/docs/vault.md.

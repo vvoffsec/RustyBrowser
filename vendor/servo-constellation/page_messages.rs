@@ -1346,12 +1346,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         device: Device,
         sender: GenericSender<Captured>,
     ) {
-        if let Some((tab, origin)) = self.origin_for_permission(page)
+        if self.get_activity(page) == DocumentActivity::FullyActive
+            && let Some((tab, origin)) = self.origin_for_permission(page)
             && permissions::of(tab, &origin, device.permission()) == Some(true)
         {
             captures::begin(tab, page, origin, device, sender);
         } else {
-            captures::fail(sender, CaptureError::NotAllowed);
+            captures::fail(&sender, CaptureError::NotAllowed);
         }
     }
 

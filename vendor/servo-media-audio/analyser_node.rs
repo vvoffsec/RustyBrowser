@@ -19,6 +19,8 @@ use crate::block::{Block, Chunk, FRAMES_PER_BLOCK_USIZE};
 pub(crate) struct AnalyserNode {
     channel_info: ChannelInfo,
     callback: Arc<OnceLock<GenericCallback<Block>>>,
+    /// How many blocks without a sound came one after the other.
+    silent_blocks: usize,
 }
 
 impl AnalyserNode {
@@ -26,6 +28,7 @@ impl AnalyserNode {
         Self {
             callback,
             channel_info,
+            silent_blocks: 0,
         }
     }
 }
@@ -38,10 +41,18 @@ impl AudioNodeEngine for AnalyserNode {
     fn process(&mut self, inputs: Chunk, _: &BlockInfo) -> Chunk {
         debug_assert!(inputs.len() == 1);
 
-        let mut push = inputs.blocks[0].clone();
-        push.mix(1, ChannelInterpretation::Speakers);
+        if inputs.blocks[0].is_silence() {
+            self.silent_blocks = self.silent_blocks.saturating_add(1);
+        } else {
+            self.silent_blocks = 0;
+        }
 
-        if let Some(callback) = self.callback.get() {
+        // After that many, the other side has only silence too.
+        if self.silent_blocks <= MAX_BLOCK_COUNT &&
+            let Some(callback) = self.callback.get()
+        {
+            let mut push = inputs.blocks[0].clone();
+            push.mix(1, ChannelInterpretation::Speakers);
             let _ = callback.send(push);
         }
 

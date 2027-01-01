@@ -21,7 +21,7 @@ use objc2_core_video::{
     CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVPixelBufferPixelFormatTypeKey,
     kCVPixelFormatType_32BGRA,
 };
-use objc2_foundation::{NSDictionary, NSNumber, NSString};
+use objc2_foundation::{NSBundle, NSDictionary, NSNumber, NSString, ns_string};
 
 use super::{MOMENT, Picture, Trouble};
 use crate::microphone::Failure;
@@ -30,13 +30,22 @@ use crate::microphone::Failure;
 /// this waits for that.
 pub fn may_hear() -> bool {
     // SAFETY: the system sets it before the program starts.
-    is_allowed(unsafe { AVMediaTypeAudio })
+    is_allowed(
+        unsafe { AVMediaTypeAudio },
+        ns_string!("NSMicrophoneUsageDescription"),
+    )
 }
 
-fn is_allowed(kind: Option<&AVMediaType>) -> bool {
+/// `reason` is where the program says why. Without one, the system would end the whole browser.
+fn is_allowed(kind: Option<&AVMediaType>, reason: &NSString) -> bool {
     let Some(kind) = kind else {
         return false;
     };
+    let about = NSBundle::mainBundle();
+    if about.objectForInfoDictionaryKey(reason).is_none() {
+        log::warn!("This program doesn't say why it needs the camera or the microphone");
+        return false;
+    }
     // SAFETY: both only take the kinds for sound and video, and this is one of them.
     match unsafe { AVCaptureDevice::authorizationStatusForMediaType(kind) } {
         AVAuthorizationStatus::Authorized => true,
@@ -136,7 +145,7 @@ impl Camera {
         // SAFETY: this is the kind for video.
         let device = unsafe { AVCaptureDevice::defaultDeviceWithMediaType(kind) };
         let device = device.ok_or(Failure::Missing)?;
-        if !is_allowed(Some(kind)) {
+        if !is_allowed(Some(kind), ns_string!("NSCameraUsageDescription")) {
             return Err(Failure::Busy);
         }
         let (sender, pictures) = mpsc::sync_channel(1);

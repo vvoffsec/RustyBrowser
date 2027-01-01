@@ -360,13 +360,7 @@ impl Ask {
 
     /// A website wants to do something that the person has to allow. A no only counts for now, unless
     /// they want to hear no more of it. For the camera and the microphone, a yes is the same.
-    pub fn permission(
-        number: u64,
-        page: WebView,
-        asked: Asked,
-        site: &str,
-        is_private: bool,
-    ) -> Self {
+    pub fn permission(number: u64, page: WebView, asked: Asked, site: &str) -> Self {
         let is_capture = is_capture(&asked);
         let (title, text) = match asked.permissions.iter().collect::<Vec<_>>()[..] {
             [Permission::Camera] => (
@@ -399,8 +393,7 @@ impl Ask {
             text: text.into(),
             yes: "Allow",
             no: Some("Not now"),
-            // Nothing of a private window is kept.
-            is_last: (!is_capture || !is_private).then_some(false),
+            is_last: Some(false),
             box_name: is_capture.then_some("Remember this for this website"),
             is_risky: true,
             ..Question::default()

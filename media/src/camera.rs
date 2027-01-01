@@ -130,24 +130,30 @@ pub fn watch(
 
 /// Goes on until nobody looks any more.
 fn look(size: (u32, u32)) {
-    let mut camera = match Camera::open(size) {
-        Ok(camera) => camera,
-        Err(failure) => {
-            let mut watchers = watchers();
+    loop {
+        // It's off when this returns. Nobody has to wait for that.
+        let result = use_camera(size);
+        let mut watchers = watchers();
+        if let Err(failure) = result {
             watchers.tell(&Err(failure));
             watchers.all.clear();
+        }
+        // Somebody can have come while it was turned off.
+        if watchers.all.is_empty() {
             watchers.is_on = false;
             return;
         }
-    };
+    }
+}
+
+fn use_camera(size: (u32, u32)) -> Result<(), Failure> {
+    let mut camera = Camera::open(size)?;
     let mut broken = 0;
-    loop {
-        let next = camera.next();
-        let mut watchers = watchers();
-        match next {
+    while !watchers().all.is_empty() {
+        match camera.next() {
             Ok(picture) => {
                 broken = 0;
-                watchers.tell(&Ok(Arc::new(picture)));
+                watchers().tell(&Ok(Arc::new(picture)));
             }
             Err(Trouble::Broken) if broken < MOST_BROKEN => broken += 1,
             Err(trouble) => {
@@ -155,15 +161,9 @@ fn look(size: (u32, u32)) {
                     warn!("The camera has stopped: {reason}");
                 }
                 // Only those hear it who have seen nothing so far.
-                watchers.tell(&Err(Failure::Busy));
-                watchers.all.clear();
+                return Err(Failure::Busy);
             }
         }
-        if watchers.all.is_empty() {
-            // It's off before the next one can begin.
-            drop(camera);
-            watchers.is_on = false;
-            return;
-        }
     }
+    Ok(())
 }

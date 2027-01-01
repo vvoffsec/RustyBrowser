@@ -45,9 +45,16 @@ fn captures() -> MutexGuard<'static, Vec<Capture>> {
 
 /// What the pages in this tab use now.
 pub fn of(tab: WebViewId) -> BTreeSet<Permission> {
+    let used = by_website(tab).into_iter();
+    used.map(|(_, permission)| permission).collect()
+}
+
+/// The same with the origins of these pages.
+pub(crate) fn by_website(tab: WebViewId) -> BTreeSet<(String, Permission)> {
     let captures = captures();
     let captures = captures.iter().filter(|capture| capture.tab == tab);
-    captures.map(|capture| capture.permission).collect()
+    let captures = captures.map(|capture| (capture.origin.clone(), capture.permission));
+    captures.collect()
 }
 
 /// Ends all that don't fit any more. The page hears that it has ended, but not why.
@@ -71,9 +78,7 @@ pub(crate) fn begin(
     {
         let mut captures = captures();
         if captures.iter().filter(|capture| capture.tab == tab).count() >= MOST {
-            // The page can take its time to read it.
-            drop(captures);
-            return fail(sender, CaptureError::Busy);
+            return fail(&sender, CaptureError::Busy);
         }
         captures.push(Capture {
             number,
@@ -89,8 +94,8 @@ pub(crate) fn begin(
     let end = move |failure| {
         keep(|capture| capture.number != number);
         match failure {
-            Some(Failure::Missing) => fail(sender, CaptureError::Missing),
-            Some(Failure::Busy) => fail(sender, CaptureError::Busy),
+            Some(Failure::Missing) => fail(&sender, CaptureError::Missing),
+            Some(Failure::Busy) => fail(&sender, CaptureError::Busy),
             None => {},
         }
     };
@@ -134,7 +139,6 @@ pub(crate) fn begin(
     }
 }
 
-/// The browser process doesn't wait until the page reads it.
-pub(crate) fn fail(sender: GenericSender<Captured>, error: CaptureError) {
-    let _ = std::thread::Builder::new().spawn(move || sender.send(Captured::Failed(error)));
+pub(crate) fn fail(sender: &GenericSender<Captured>, error: CaptureError) {
+    let _ = sender.send(Captured::Failed(error));
 }

@@ -380,6 +380,8 @@ struct Browser {
     over: RefCell<Over>,
     start: RefCell<StartPage>,
     note: RefCell<Note>,
+    /// Says that a website uses the camera or the microphone, while the bar with its tab is away.
+    capture_sign: RefCell<Note>,
     /// What the browser says for a while.
     notice: RefCell<Option<(String, Instant)>>,
     tooltip: RefCell<Option<Tooltip>>,
@@ -761,7 +763,10 @@ impl Browser {
         let over = Over::new(window.clone(), &window_context).expect("could not set up lists");
         let start_page =
             StartPage::new(window.clone(), &window_context).expect("could not set up empty tabs");
-        let note = Note::new(window.clone(), &window_context).expect("could not set up notes");
+        let [note, capture_sign] = [(); 2].map(|()| {
+            let note = Note::new(window.clone(), &window_context);
+            RefCell::new(note.expect("could not set up notes"))
+        });
         let page_size = page_size(window.inner_size(), bar.height());
         let page_context = Rc::new(window_context.offscreen_context(page_size));
 
@@ -782,7 +787,8 @@ impl Browser {
             shown_ask: Cell::new(None),
             over: RefCell::new(over),
             start: RefCell::new(start_page),
-            note: RefCell::new(note),
+            note,
+            capture_sign,
             notice: RefCell::default(),
             tooltip: RefCell::default(),
             picking: RefCell::default(),
@@ -912,6 +918,7 @@ impl Browser {
         self.over.borrow_mut().hear(&event);
         self.start.borrow_mut().hear(&event);
         self.note.borrow_mut().hear(&event);
+        self.capture_sign.borrow_mut().hear(&event);
         self.bar.borrow_mut().hear(&event);
         self.is_changed.set(true);
         self.draw_soon();
@@ -3329,7 +3336,7 @@ impl Browser {
                 && !self.shown_question()
                 && let Some(site) = website(&asked.origin)
             {
-                let ask = Ask::permission(self.next_ask(), page, asked, &site, self.is_private());
+                let ask = Ask::permission(self.next_ask(), page, asked, &site);
                 self.ask(ask);
             }
         }
@@ -3703,6 +3710,20 @@ impl Browser {
             egui::pos2(0.0, top as f32 / scale),
             egui::pos2(size.width as f32 / scale, size.height as f32 / scale),
         )
+    }
+
+    /// What websites use while nobody sees the signs in the tabs. This window can also cover others.
+    fn hidden_capture(&self) -> Option<Capture> {
+        if self.bar_height() > 0 || self.is_bar_out.get() {
+            return None;
+        }
+        let windows = self.all.windows();
+        Capture::all(windows.iter().flat_map(|window| {
+            let tabs = window.tabs.borrow();
+            let pages = tabs.iter().filter_map(|tab| tab.page.as_ref());
+            let captures = pages.filter_map(|page| capture_in(page.id()));
+            captures.collect::<Vec<_>>()
+        }))
     }
 
     /// The note that matters most now.
@@ -4452,6 +4473,9 @@ impl Browser {
         self.note
             .borrow_mut()
             .show(self.current_note(), self.room());
+        let capture = self.hidden_capture().map(Spot::Sign);
+        let capture = capture.map(|sign| (String::new(), sign));
+        self.capture_sign.borrow_mut().show(capture, self.room());
         let page = self.page().filter(|_| self.printing.borrow().is_none());
         let copy = page.and_then(|_| self.page_context.render_to_parent_callback());
         let window = &self.window_context;
@@ -4482,6 +4506,7 @@ impl Browser {
         let over = self.look_at_ask(|ask| self.over.borrow_mut().draw(size, &ask.what));
         moves |= over.unwrap_or(false);
         moves |= is_note_last && self.note.borrow_mut().draw(size);
+        moves |= self.capture_sign.borrow_mut().draw(size);
         window.present();
         if moves {
             self.go_on();
@@ -5087,6 +5112,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.over.borrow_mut().hear(&event);
                 browser.start.borrow_mut().hear(&event);
                 browser.note.borrow_mut().hear(&event);
+                browser.capture_sign.borrow_mut().hear(&event);
                 browser.close_lists();
                 browser.resize();
             }
@@ -5180,6 +5206,7 @@ impl ApplicationHandler<Wake> for App {
                 browser.over.borrow_mut().hear(&event);
                 browser.start.borrow_mut().hear(&event);
                 browser.note.borrow_mut().hear(&event);
+                browser.capture_sign.borrow_mut().hear(&event);
                 browser.hear_bar(&event);
             }
             WindowEvent::Ime(ime) => browser.hear_input_method(&event, ime),
