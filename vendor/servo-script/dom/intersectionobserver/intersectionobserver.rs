@@ -1035,6 +1035,13 @@ fn compute_the_intersection(
     // > 1. Let intersectionRect be the result of getting the bounding box for target.
     // We had delegated the computation of this to the caller of the function.
 
+    // The steps below only make the rectangle smaller, so an element outside of the view stays there.
+    if let ElementOrDocument::Document(document) = root &&
+        *document == target.owner_document()
+    {
+        intersect_rectangle(&intersection_rect, &root_bounds)?;
+    }
+
     // > 2. Let container be the containing block of target.
     let mut container = match target
         .upcast::<Node>()

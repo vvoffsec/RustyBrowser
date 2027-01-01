@@ -7248,6 +7248,83 @@ fn a_frame_only_learns_whether_it_can_be_seen() {
     assert_eq!(said, expected);
 }
 
+/// A page with many lazy pictures checks all of them for each frame.
+#[test]
+#[ignore = "opens a browser window"]
+fn elements_outside_of_the_view_are_quick_to_check() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style>
+        body { margin: 0 } .box { position: relative } .at { position: absolute; width: 9px; height: 9px }
+        #root, #scrolled { position: absolute; top: 20px; width: 100px; height: 100px; overflow: scroll }
+        #up, #down, #small { position: absolute; top: 0; left: 200px; width: 50px }
+        #up { transform: translateY(-5000px) } #down { transform: translateY(5000px) }
+        #small { transform: scale(0.01); transform-origin: 0 0 }
+        #sticky { position: sticky; top: 0; height: 9px }
+        </style><body><div id="root"></div><div id="scrolled"><div id="sticky"></div></div><div id="up"></div><div id="down"></div>
+        <div id="small"></div><div id="flat"></div><div id="deep"></div><script>SAY
+        const put = (parent, top) => {
+            const element = parent.appendChild(document.createElement("div"));
+            element.className = "at";
+            element.style.top = top;
+            return element;
+        };
+        const sees = (target, options) => new Promise(done => {
+            new IntersectionObserver(([it]) => {
+                const [told, asked] = [it.boundingClientRect, target.getBoundingClientRect()];
+                const same = JSON.stringify(told) === JSON.stringify(asked);
+                done(same ? it.isIntersecting : "moved");
+            }, options).observe(target);
+        });
+        // The time between the callbacks of a frame and the next task, the quickest of ten.
+        const frame = async () => {
+            const times = [];
+            for (let i = 0; i < 10; i++) await new Promise(done => requestAnimationFrame(() => {
+                const start = performance.now(), { port1, port2 } = new MessageChannel();
+                port1.onmessage = () => done(times.push(performance.now() - start));
+                port2.postMessage("");
+            }));
+            return Math.min(...times);
+        };
+        const check = async parent => {
+            const observer = new IntersectionObserver(() => {});
+            for (let i = 0; i < 500; i++) observer.observe(put(parent, "3000px"));
+            await frame();
+            const time = await frame();
+            observer.disconnect();
+            return time;
+        };
+        onload = async () => {
+            const edge = [["100vh"], ["calc(100vh + 1px)"], ["calc(100vh + 1px)", { rootMargin: "2px" }]];
+            const seen = edge.map(([top, options]) => sees(put(document.body, top), options));
+            for (const top of ["50px", "300px"]) seen.push(sees(put(root, top), { root }));
+            await say((await Promise.all(seen)).join("-"));
+            const inside = [put(up, "5050px"), put(down, "50px"), put(small, "5000px"), sticky];
+            inside.push(put(scrolled, "3000px"), put(scrolled, "50px"));
+            scrolled.scrollTop = 2950;
+            await say((await Promise.all(inside.map(target => sees(target)))).join("-"));
+            let inner = deep;
+            for (let i = 0; i < 100; i++) {
+                inner = inner.appendChild(document.createElement("div"));
+                inner.className = "box";
+            }
+            const [few, many] = [await check(flat), await check(inner)];
+            await say(many < 5 * few ? "quick" : `${few} and ${many} ms`);
+            say("end");
+        };
+        </script>"#,
+    )];
+    assert_eq!(
+        say_in_order("outside-of-view", pages),
+        [
+            "true-false-true-true-false",
+            "true-false-true-true-true-false",
+            "quick"
+        ]
+    );
+}
+
 /// <https://webidl.spec.whatwg.org/#interface-prototype-object>
 #[test]
 #[ignore = "opens a browser window"]
