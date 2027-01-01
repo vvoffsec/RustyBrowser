@@ -1476,6 +1476,10 @@ impl Browser {
             self.found.set(None);
             return;
         };
+        if step == 0 {
+            // The count of the last words says nothing about these, and a busy page answers late.
+            self.found.set(None);
+        }
         let step = match step {
             0 => Step::Here,
             1.. => Step::Next,

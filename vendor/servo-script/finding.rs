@@ -182,7 +182,10 @@ impl Document {
         let is_hidden = |frame: &DomRoot<HTMLIFrameElement>| {
             let area = BoxAreaType::Content;
             let place = window.box_area_query_without_reflow(frame.upcast(), area, false);
-            place.is_none_or(|place| place.is_empty())
+            let style = frame.upcast::<Element>().style_without_reflow();
+            let is_seen =
+                style.is_some_and(|it| it.get_inherited_box().visibility == Visibility::Visible);
+            !is_seen || place.is_none_or(|place| place.is_empty())
         };
         let frames = self.iframes().iter().filter(is_hidden);
         let hidden = frames.filter_map(|frame| frame.browsing_context_id()).collect();
