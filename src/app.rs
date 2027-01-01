@@ -35,7 +35,8 @@ use servo::{
     ServoBuilder, SiteData, StorageType, Theme, UrlRequest, WebView, WebViewBuilder,
     WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
 };
-use servo_constellation_traits::{FIND, Permission, SAVE_ALL};
+use servo_constellation_traits::finding::{Find, Found, Step};
+use servo_constellation_traits::{Permission, SAVE_ALL};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -1456,7 +1457,8 @@ impl Browser {
     fn find(&self, page: Option<WebView>, words: &str, step: i32) {
         let last = self.searched.take();
         if let Some(last) = last.filter(|last| words.is_empty() || Some(last) != page.as_ref()) {
-            last.evaluate_javascript(format!("{FIND}0:"), |_| {});
+            let nothing = Find::Words(String::new(), Step::Stay);
+            last.evaluate_javascript(nothing.script(), |_| {});
         }
         // Paper shows no marks.
         let is_free = !words.is_empty() && self.printing.borrow().is_none();
@@ -1464,7 +1466,12 @@ impl Browser {
             self.found.set(None);
             return;
         };
-        let script = format!("{FIND}{step}:{words}");
+        let step = match step {
+            0 => Step::Here,
+            1.. => Step::Next,
+            _ => Step::Back,
+        };
+        let script = Find::Words(words.to_owned(), step).script();
         let this = self.this.clone();
         let asked = page.id();
         self.searched.replace(Some(page.clone()));
@@ -1474,9 +1481,13 @@ impl Browser {
             if this.searched.borrow().as_ref().map(WebView::id) != Some(asked) {
                 return;
             }
-            this.found.set(answer.ok().and_then(found));
-            this.is_changed.set(true);
-            this.all.waker.wake();
+            // Otherwise a newer question is on its way.
+            if let Ok(JSValue::String(text)) = answer {
+                let found = Found::read(&text);
+                this.found.set(found.map(|it| [it.number, it.count]));
+                this.is_changed.set(true);
+                this.all.waker.wake();
+            }
         });
     }
 
@@ -4562,14 +4573,6 @@ fn connection(tab: &Tab<WebView>) -> Option<Connection> {
 }
 
 /// What a page says about the words that the person looks for, such as "1/4".
-fn found(answer: JSValue) -> Option<[u32; 2]> {
-    let JSValue::String(answer) = answer else {
-        return None;
-    };
-    let (number, count) = answer.split_once('/')?;
-    Some([number.parse().ok()?, count.parse().ok()?])
-}
-
 fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
     let title = tab.page.as_ref().and_then(WebView::page_title);
     let title = shown_text::clean(&title.unwrap_or_default(), 100);

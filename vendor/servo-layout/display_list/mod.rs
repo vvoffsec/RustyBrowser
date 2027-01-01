@@ -14,7 +14,7 @@ use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
-use script::finding::{Found, found_in};
+use script::finding::{Marks, found_in};
 use script::printing::is_printing;
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
@@ -184,7 +184,7 @@ pub(crate) struct DisplayListBuilder<'a> {
     frame_focused: bool,
 
     /// The words that the person looks for.
-    found: Option<Arc<Found>>,
+    found: Option<Arc<Marks>>,
 
     /// The text caret in the display list before this one, and in this one.
     last_caret: Option<Caret>,

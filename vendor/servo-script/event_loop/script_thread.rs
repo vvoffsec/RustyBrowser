@@ -100,11 +100,12 @@ use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
 #[cfg(feature = "devtools")]
+use servo_constellation_traits::finding::{Find, Found};
 use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
 use servo_constellation_traits::{
-    FIND, LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation, SAVE_ALL,
+    LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation, SAVE_ALL,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
     WindowSizeType,
@@ -4771,14 +4772,16 @@ impl ScriptThread {
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();
 
-        // This isn't a script, because the scripts of the page could see what one does.
-        if let Some((step, words)) = script
-            .strip_prefix(FIND)
-            .and_then(|rest| rest.split_once(':'))
-        {
-            let step = step.parse().unwrap_or(0);
-            let [number, count] = window.Document().find_text(cx, words, step);
-            let answer = Ok(JSValue::String(format!("{number}/{count}")));
+        if let Some(find) = Find::read(&script) {
+            let document = window.Document();
+            let found = match find {
+                Find::Words(words, step) => document.find_text(cx, &words, step),
+                Find::Frame(frame, place) => Found {
+                    place: document.show_in_frame(cx, frame, place),
+                    ..Found::default()
+                },
+            };
+            let answer = Ok(JSValue::String(found.text()));
             let _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
                 pipeline_id,

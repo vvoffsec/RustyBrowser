@@ -8,6 +8,7 @@
 //! embedding/rendering layer all the way to script, thus it should have very minimal dependencies
 //! on other parts of Servo.
 
+pub mod finding;
 mod from_script_message;
 mod icon;
 mod structured_data;
@@ -44,10 +45,6 @@ pub use structured_data::*;
 use strum::IntoStaticStr;
 use webrender_api::units::LayoutVector2D;
 use webrender_api::{ExternalScrollId, ImageKey};
-
-/// What the window sends in place of a script to look for words in the page, followed by the step, a
-/// colon and the words. The answer is a text such as "1/4".
-pub const FIND: &str = "find:";
 
 /// What the window puts before a script that says what there is in the page, to get the page with all
 /// that it shows as one text. See `saving.rs` in `servo-script`.

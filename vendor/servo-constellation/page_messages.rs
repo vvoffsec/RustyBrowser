@@ -1119,7 +1119,8 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 ensure(page.is_some() && *pipeline_id == source, OTHER_PAGE)
             },
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(id, _) => ensure(
-                self.evaluations.get(id) == Some(&event_loop_id),
+                self.evaluations.get(id) == Some(&event_loop_id)
+                    || self.searches.waits_for(*id, source),
                 "nobody asked the process to run this script",
             ),
 

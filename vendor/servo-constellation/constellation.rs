@@ -162,6 +162,7 @@ use servo_canvas::canvas_paint_thread::CanvasPaintThread;
 use servo_canvas_traits::ConstellationCanvasMsg;
 use servo_canvas_traits::canvas::{CanvasId, CanvasMsg};
 use servo_config::{opts, pref};
+use servo_constellation_traits::finding::{Find, Found, Step};
 use servo_constellation_traits::{
     BroadcastChannelMsg,
     ConstellationInterest, EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo,
@@ -184,6 +185,7 @@ use webgpu::canvas_context::WebGpuExternalImageMap;
 use webgpu_traits::{WebGPU, WebGPURequest};
 
 use super::embedder::ConstellationToEmbedderMsg;
+use crate::finding::Searches;
 use crate::broadcastchannel::BroadcastChannels;
 use crate::browsingcontext::{
     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
@@ -391,6 +393,9 @@ pub struct Constellation<STF, SWF> {
 
     /// The processes that were asked to run a script for the embedder and haven't answered yet.
     evaluations: FxHashMap<JavaScriptEvaluationId, ScriptEventLoopId>,
+
+    /// The words that the person looks for in pages.
+    searches: Searches,
 
     /// The tab of pages that are gone. It's never open, and has nothing in it.
     closed_tab: WebViewId,
@@ -797,6 +802,7 @@ where
                     person_input: Default::default(),
                     early_messages: Default::default(),
                     evaluations: Default::default(),
+                    searches: Default::default(),
                     // No window gets this painter.
                     closed_tab: WebViewId::new(PainterId::next()),
                     event_loops: Default::default(),
@@ -1938,6 +1944,9 @@ where
         evaluation_id: JavaScriptEvaluationId,
         script: String,
     ) {
+        if let Some(Find::Words(words, step)) = Find::read(&script) {
+            return self.find(webview_id, evaluation_id, words, step);
+        }
         let browsing_context_id = BrowsingContextId::from(webview_id);
         if script == crate::STOP {
             let arriving = self.webviews.get(&webview_id).and_then(|webview| {
@@ -2420,7 +2429,14 @@ where
                     .send(mem::ProfilerMsg::Report(sender));
             },
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                self.handle_finish_javascript_evaluation(evaluation_id, result)
+                if !self.searches.waits_for(evaluation_id, source_pipeline_id) {
+                    return self.handle_finish_javascript_evaluation(evaluation_id, result);
+                }
+                let found = match result {
+                    Ok(JSValue::String(text)) => Found::read(&text),
+                    _ => None,
+                };
+                self.page_found(webview_id, evaluation_id, source_pipeline_id, found);
             },
             ScriptToConstellationMessage::ForwardKeyboardScroll(pipeline_id, scroll) => {
                 if let Some(pipeline) = self.pipelines.get(&pipeline_id) &&
@@ -3530,6 +3546,9 @@ where
         // Hacked processes can say this about a page that wasn't closed.
         self.pages_changed = true;
 
+        for search in self.searches.waiting_for(pipeline_id) {
+            self.page_found(pipeline.webview_id, search, pipeline_id, None);
+        }
         logins::forget_page(pipeline_id);
         pipeline.event_loop.given_loads().forget(pipeline_id);
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
@@ -4183,6 +4202,7 @@ where
         icons::show(webview_id, None);
 
         // Step 5. Remove traversable from the user agent's top-level traversable set.
+        self.searches.forget_tab(webview_id);
         if let Some(mut webview) = self.webviews.remove(&webview_id) {
             // Any queued history traversal requests are never going to finish at this point,
             // so notify the embedder that they are now finished.
@@ -4215,6 +4235,77 @@ where
     }
 
     #[servo_tracing::instrument(skip_all)]
+    fn find(
+        &mut self,
+        webview_id: WebViewId,
+        id: JavaScriptEvaluationId,
+        words: String,
+        step: Step,
+    ) {
+        let mut pages = Vec::new();
+        let mut contexts = vec![BrowsingContextId::from(webview_id)];
+        while let Some(context) = contexts.pop() {
+            let context = self.browsing_contexts.get(&context);
+            let page = context.and_then(|context| self.pipelines.get(&context.pipeline_id));
+            if let Some(page) = page {
+                pages.push(page.id);
+                contexts.extend(page.children.iter().rev());
+            }
+        }
+        let gone = || Err(JavaScriptEvaluationError::WebViewNotReady);
+        if pages.is_empty() {
+            return self.handle_finish_javascript_evaluation(id, gone());
+        }
+        let (asks, last) = self.searches.begin(webview_id, id, words, step, pages);
+        if let Some(last) = last {
+            // Only the newest answer counts.
+            self.handle_finish_javascript_evaluation(last, gone());
+        }
+        for (page, find) in asks {
+            self.ask_page(webview_id, id, page, find);
+        }
+    }
+
+    fn ask_page(
+        &mut self,
+        webview_id: WebViewId,
+        id: JavaScriptEvaluationId,
+        page: PipelineId,
+        find: Find,
+    ) {
+        self.searches.has_asked(id, page);
+        let message = ScriptThreadMessage::EvaluateJavaScript(webview_id, page, id, find.script());
+        let pipeline = self.pipelines.get(&page);
+        if pipeline.is_none_or(|pipeline| pipeline.event_loop.send(message).is_err()) {
+            self.page_found(webview_id, id, page, None);
+        }
+    }
+
+    /// A page has answered, or it's gone.
+    fn page_found(
+        &mut self,
+        webview_id: WebViewId,
+        id: JavaScriptEvaluationId,
+        page: PipelineId,
+        found: Option<Found>,
+    ) {
+        let found = found.unwrap_or_default();
+        let then = self.searches.answer(webview_id, id, page, found);
+        if let Some((page, find)) = then.ask {
+            self.ask_page(webview_id, id, page, find);
+        }
+        if let Some(found) = then.tell {
+            self.handle_finish_javascript_evaluation(id, Ok(JSValue::String(found.text())));
+        }
+        if let Some((page, place)) = then.show &&
+            let Some(frame) = self.pipelines.get(&page).map(|page| page.browsing_context_id) &&
+            let Some(context) = self.browsing_contexts.get(&frame) &&
+            let Some(around) = context.parent_pipeline_id
+        {
+            self.ask_page(webview_id, id, around, Find::Frame(frame, place));
+        }
+    }
+
     fn handle_finish_javascript_evaluation(
         &mut self,
         evaluation_id: JavaScriptEvaluationId,

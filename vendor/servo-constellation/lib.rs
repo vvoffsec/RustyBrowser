@@ -26,6 +26,7 @@ mod embedder_messages;
 mod event_loop;
 mod font_messages;
 pub mod dates;
+mod finding;
 mod gate;
 mod given_loads;
 pub mod icons;

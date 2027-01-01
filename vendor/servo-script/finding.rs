@@ -9,15 +9,16 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use app_units::Au;
-use euclid::Rect;
+use euclid::{Box2D, Point2D, Rect};
 use js::context::JSContext;
 use layout_api::{BoxAreaType, QueryMsg, ScrollContainerQueryFlags, TrustedNodeAddress};
 use script_bindings::codegen::GenericBindings::ElementBinding::ScrollLogicalPosition;
 use script_bindings::codegen::GenericBindings::WindowBinding::ScrollBehavior;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
-use servo_base::id::PipelineId;
+use servo_base::id::{BrowsingContextId, PipelineId};
 use servo_base::text::{RangeAny, Utf32CodeUnits};
+use servo_constellation_traits::finding::{Found, Place, Step};
 use style::computed_values::visibility::T as Visibility;
 use style::dom::OpaqueNode;
 use style_traits::CSSPixel;
@@ -42,21 +43,31 @@ pub struct Mark {
 }
 
 #[derive(Default)]
-pub struct Found {
+pub struct Marks {
     marks: HashMap<OpaqueNode, Vec<Mark>>,
     /// Where the current one starts.
     current: Option<(OpaqueNode, Utf32CodeUnits)>,
 }
 
-impl Found {
+/// Only if it can't be seen yet.
+const TO_THE_MIDDLE: ScrollAxisState = ScrollAxisState {
+    position: ScrollLogicalPosition::Center,
+    requirement: ScrollRequirement::IfNotVisible,
+};
+
+fn in_view(place: Rect<Au, CSSPixel>) -> Place {
+    [place.min_x(), place.min_y(), place.max_x(), place.max_y()].map(|it| it.to_f32_px())
+}
+
+impl Marks {
     pub fn marks_in(&self, node: OpaqueNode) -> &[Mark] {
         self.marks.get(&node).map_or(&[], Vec::as_slice)
     }
 }
 
-static FOUND: Mutex<BTreeMap<PipelineId, Arc<Found>>> = Mutex::new(BTreeMap::new());
+static FOUND: Mutex<BTreeMap<PipelineId, Arc<Marks>>> = Mutex::new(BTreeMap::new());
 
-pub fn found_in(page: PipelineId) -> Option<Arc<Found>> {
+pub fn found_in(page: PipelineId) -> Option<Arc<Marks>> {
     let found = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
     found.get(&page).cloned()
 }
@@ -155,22 +166,21 @@ fn is_above(node: &Node, part: &Part) -> bool {
 }
 
 impl Document {
-    /// Marks this text everywhere in the page and moves to one of the places: with a `step` of 0 to
-    /// the first from the current one or from what is in view, otherwise to the next or the last
-    /// one. Returns the number of the current one, from 1, and how many there are.
-    pub(crate) fn find_text(&self, cx: &mut JSContext, text: &str, step: i32) -> [u32; 2] {
+    /// Marks this text everywhere in the page and moves to one of the places.
+    pub(crate) fn find_text(&self, cx: &mut JSContext, text: &str, step: Step) -> Found {
         let window = self.window();
         let page = window.pipeline_id();
         let last = found_in(page).and_then(|found| found.current);
         forget(page);
         window.layout().set_needs_new_display_list();
         let wanted: Vec<char> = text.chars().map(fold).collect();
-        if wanted.is_empty() {
-            return [0, 0];
+        // A frame can be there without being shown.
+        if wanted.is_empty() || window.viewport_details().size.is_empty() {
+            return Found::default();
         }
         window.layout_reflow(cx, QueryMsg::BoxAreas);
 
-        let (target, part, answer) = {
+        let (target, part, mut answer) = {
             let mut text = Vec::new();
             let mut runs = Vec::new();
             // Whether each element around the current node is a part of a line, and visible.
@@ -236,50 +246,55 @@ impl Document {
             let count = places.len();
             let last = last.and_then(start_of);
             let from_last = last.map(|last| places.partition_point(|place| *place < last));
-            let index = match from_last {
-                Some(index) if step < 0 => index.checked_sub(1).unwrap_or(count.saturating_sub(1)),
-                Some(index) if step > 0 && places.get(index).copied() == last => index + 1,
-                Some(index) => index,
-                None => places.partition_point(|at| {
+            let in_view = || {
+                places.partition_point(|at| {
                     let run = runs_of(&runs, &range(*at)).next();
                     run.is_some_and(|run| is_above(&run.node, &run.part(&range(*at))))
-                }),
+                })
             };
-            let index = if index < count { index } else { 0 };
-            let Some(current) = places.get(index).copied() else {
-                return [0, 0];
+            let index = match (step, from_last) {
+                (Step::Stay, _) => None,
+                (Step::First, _) => Some(0),
+                (Step::Last, _) => count.checked_sub(1),
+                (Step::Back, Some(index)) => index.checked_sub(1),
+                (Step::Next, Some(index)) if places.get(index).copied() == last => Some(index + 1),
+                (_, Some(index)) => Some(index),
+                (_, None) => Some(in_view()),
             };
+            let current = index.and_then(|index| places.get(index).copied());
 
-            let mut found = Found::default();
+            let mut found = Marks::default();
+            let index = index.unwrap_or(0).min(count);
             let marked = index.saturating_sub(MARKED)..count.min(index + MARKED);
             for at in &places[marked] {
                 for run in runs_of(&runs, &range(*at)) {
                     let marks = found.marks.entry(run.node.to_opaque()).or_default();
                     marks.push(Mark {
                         part: run.part(&range(*at)),
-                        is_current: *at == current,
+                        is_current: Some(*at) == current,
                     });
                 }
             }
-            let Some(run) = runs_of(&runs, &range(current)).next() else {
-                return [0, 0];
-            };
-            let part = run.part(&range(current));
-            found.current = Some((run.node.to_opaque(), part.start));
+            let run = current.and_then(|at| Some((runs_of(&runs, &range(at)).next()?, range(at))));
+            let target = run.map(|(run, range)| (run.node.as_rooted(), run.part(&range)));
+            if let Some((node, part)) = &target {
+                found.current = Some((node.to_opaque(), part.start));
+            }
             let mut all = FOUND.lock().unwrap_or_else(PoisonError::into_inner);
             all.insert(page, Arc::new(found));
-            (
-                run.node.as_rooted(),
-                part,
-                [index as u32 + 1, count as u32],
-            )
+            let mut answer = Found {
+                count: count as u32,
+                ..Found::default()
+            };
+            let Some((target, part)) = target else {
+                return answer;
+            };
+            answer.number = index as u32 + 1;
+            (target, part, answer)
         };
 
         if let Some((element, mut place)) = place(&target, &part) {
-            let axis = ScrollAxisState {
-                position: ScrollLogicalPosition::Center,
-                requirement: ScrollRequirement::IfNotVisible,
-            };
+            let axis = TO_THE_MIDDLE;
             // What the element scrolls itself moves in it, and the standard only knows its edges.
             let own = element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive);
             let node = element.upcast::<Node>();
@@ -299,7 +314,37 @@ impl Document {
                 None,
                 Some(place),
             );
+            let origin = node.content_box(cx).unwrap_or_default().origin.to_vector();
+            answer.place = Some(in_view(place.translate(origin)));
         }
         answer
+    }
+
+    /// Moves to a place in this frame, as the page there sees it. Returns where that is then.
+    pub(crate) fn show_in_frame(
+        &self,
+        cx: &mut JSContext,
+        frame: BrowsingContextId,
+        place: Place,
+    ) -> Option<Place> {
+        let frame = self.iframes().element(frame)?;
+        let element = frame.upcast::<Element>();
+        let size = element.upcast::<Node>().content_box(cx)?.size;
+        let [left, top, right, bottom] = place.map(Au::from_f32_px);
+        let corner = |x: Au, y: Au| {
+            let zero = Au(0);
+            Point2D::new(x.min(size.width).max(zero), y.min(size.height).max(zero))
+        };
+        let place = Box2D::new(corner(left, top), corner(right, bottom)).to_rect();
+        element.scroll_into_view_with_options(
+            cx,
+            ScrollBehavior::Instant,
+            TO_THE_MIDDLE,
+            TO_THE_MIDDLE,
+            None,
+            Some(place),
+        );
+        let origin = element.upcast::<Node>().content_box(cx)?.origin;
+        Some(in_view(place.translate(origin.to_vector())))
     }
 }

@@ -13598,6 +13598,71 @@ fn words_can_be_found_in_a_page() {
     assert_eq!(said, ["calls_"]);
 }
 
+/// Also in frames, of the same and of other sites. The pages around them move there, too.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn words_can_be_found_in_frames() {
+    const HTML: &str = "Content-Type: text/html";
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
+        <style>body { margin: 0 } div { height: 3000px } iframe { display: block; height: 200px }</style>
+        <p>A word</p><iframe src="/last" style="display: none"></iframe><div></div>
+        <iframe id="far" src="FAR/far"></iframe><div></div><iframe id="last" src="/last"></iframe>
+        <script>SAY
+        let number = 0;
+        const show = text => { document.title = `${++number}: ${text}`; };
+        const is_in_view = it => {
+            const { top, bottom } = it.getBoundingClientRect();
+            return top >= 0 && bottom <= innerHeight;
+        };
+        onmessage = ({ data }) => show(`inside ${data}`);
+        onresize = () => show(`size ${innerHeight}`);
+        onload = () => setTimeout(() => {
+            onscroll = () => show(
+                `at ${scrollY == 0 ? "top" : is_in_view(far) ? "far" : is_in_view(last)}`);
+            say("end");
+        }, 500);
+        </script>"#;
+    let pages = &[
+        ("/", HTML, PAGE),
+        (
+            "/far",
+            HTML,
+            r#"<p>word</p><div style="height: 2000px"></div><p>word</p>
+            <script>onscroll = () => parent.postMessage(scrollY > 0, "*")</script>"#,
+        ),
+        ("/last", HTML, "<p>The last word</p>"),
+    ];
+    say_and_look("found-in-frames", pages, |browser| {
+        let titles = Titles::new(browser);
+        let next = |part: &str| {
+            let seen = titles.wait_for(|title| title.contains(part));
+            let last = seen.last().filter(|title| title.contains(part));
+            last.unwrap_or_else(|| panic!("no {part} in {seen:?}"));
+            rest(browser);
+        };
+        type_keys(browser, &[]);
+        write(browser, CONTROL, "f");
+        next("size");
+        write(browser, &[], "word");
+        rest(browser);
+        // Only one page moves each time.
+        for (held, place) in [
+            (&[][..], "2: at far"),
+            (&[], "3: inside true"),
+            (&[], "4: at true"),
+            (&[], "5: at top"),
+            (SHIFT, "6: at true"),
+            (SHIFT, "7: at far"),
+            (SHIFT, "8: inside false"),
+            (SHIFT, "9: at top"),
+        ] {
+            write(browser, held, "\n");
+            next(place);
+        }
+    });
+}
+
 /// The person finds a page again in the history, among the bookmarks and below the address, and can
 /// open a tab again after closing it. The page counts how often it was opened.
 #[test]
