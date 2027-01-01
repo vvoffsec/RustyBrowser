@@ -59,7 +59,7 @@ use crate::dom::imagebitmaprenderingcontext::ImageBitmapRenderingContext;
 use crate::dom::mediastream::MediaStream;
 use crate::dom::mediastreamtrack::MediaStreamTrack;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{Node, NodeDamage, NodeTraits};
+use crate::dom::node::{BindContext, Node, NodeDamage, NodeTraits};
 use crate::dom::offscreencanvas::OffscreenCanvas;
 use crate::dom::values::UNSIGNED_LONG_MAX;
 #[cfg(feature = "webgl")]
@@ -91,6 +91,8 @@ pub(crate) struct HTMLCanvasElement {
     /// itself which will take care of cleaning it up.
     #[no_trace]
     image_key: Cell<Option<ImageKey>>,
+    /// Something was drawn on it while it wasn't in the page.
+    was_drawn_outside: Cell<bool>,
 }
 
 impl HTMLCanvasElement {
@@ -105,6 +107,7 @@ impl HTMLCanvasElement {
             callback_id: Cell::new(0),
             blob_callbacks: DomRefCell::new(FxHashMap::default()),
             image_key: Default::default(),
+            was_drawn_outside: Default::default(),
         }
     }
 
@@ -421,6 +424,10 @@ impl HTMLCanvasElement {
     }
 
     pub(crate) fn update_rendering(&self, epoch: Epoch) -> Option<ImageKey> {
+        if !self.upcast::<Node>().is_connected() {
+            self.was_drawn_outside.set(true);
+            return None;
+        }
         let context = self.context()?;
         let image_key = self.image_key.get()?;
         let pending = match &*context {
@@ -705,6 +712,13 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
 impl VirtualMethods for HTMLCanvasElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
+    }
+
+    fn bind_to_tree(&self, cx: &mut js::context::JSContext, context: &BindContext) {
+        self.super_type().unwrap().bind_to_tree(cx, context);
+        if context.tree_connected && self.was_drawn_outside.take() {
+            self.mark_as_dirty();
+        }
     }
 
     fn attribute_mutated(
