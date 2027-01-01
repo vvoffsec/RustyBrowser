@@ -6,7 +6,7 @@
 //! happens in the page's process, and the page doesn't learn about it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -87,9 +87,11 @@ pub(crate) struct Spelling {
     /// Nothing until they're here, or if the person doesn't want any checks.
     #[ignore_malloc_size_of = "Small"]
     own_words: RefCell<Option<Rc<BTreeSet<String>>>>,
-    /// The layout and the caret of the last look.
-    #[ignore_malloc_size_of = "Small"]
-    seen: RefCell<Option<(Rc<Cell<bool>>, Option<Caret>)>>,
+    /// Whether the person has done something since the last look. Otherwise, a page could find out
+    /// their own words by the time that it takes to check what it writes itself.
+    is_due: Cell<bool>,
+    /// The version of the text at the last look.
+    seen: Cell<u64>,
     #[no_trace]
     #[ignore_malloc_size_of = "Small"]
     chosen: RefCell<Option<Chosen>>,
@@ -108,10 +110,26 @@ impl Wrong {
     }
 }
 
+impl Spelling {
+    pub(crate) fn person_did_something(&self) {
+        self.is_due.set(true);
+    }
+}
+
+/// The own words come last, so that a page can't find out by the time which ones of the dictionary
+/// are among them.
 fn is_right(word: &str, own_words: &BTreeSet<String>) -> bool {
-    own_words.contains(word) ||
-        own_words.contains(&word.to_lowercase()) ||
-        ENGLISH.as_ref().is_none_or(|english| english.check(word))
+    ENGLISH.as_ref().is_none_or(|english| english.check(word)) ||
+        own_words.contains(word) ||
+        own_words.contains(&word.to_lowercase())
+}
+
+/// Changes with the text of a field.
+fn version(field: &Element) -> u64 {
+    match as_control(field) {
+        Some(control) => control.text_input().version(),
+        None => field.upcast::<Node>().inclusive_descendants_version(),
+    }
 }
 
 /// The field around this element, if its text can be checked.
@@ -154,17 +172,12 @@ impl Document {
     /// Marks the wrong words in the field where the person writes. Has to be called before the page is
     /// drawn, so that the marks fit to what they have just typed.
     pub(crate) fn check_spelling(&self, cx: &mut JSContext) {
-        // Nobody has typed anything before that.
-        if !self.window().has_sticky_activation() {
-            return;
-        }
-        let focused = self.focus_handler().focused_area().element().and_then(field_of);
         let spelling = self.spelling();
-        if let Some(field) = focused &&
-            spelling.field.get().as_ref() != Some(&field)
+        let is_due = spelling.is_due.take();
+        if is_due &&
+            let Some(field) = self.focus_handler().focused_area().element().and_then(field_of)
         {
             spelling.field.set(Some(&field));
-            spelling.seen.take();
             if !spelling.hears_of_words.replace(true) {
                 self.ask_for_own_words();
             }
@@ -172,21 +185,22 @@ impl Document {
         let Some(field) = spelling.field.get() else {
             return;
         };
-        let caret = self.caret_in(cx, &field);
-        let is_same = |(layout, last): &(Rc<Cell<bool>>, _)| layout.get() && *last == caret;
-        if spelling.seen.borrow().as_ref().is_some_and(is_same) {
+        let version = version(&field);
+        let mut marks = Marks::default();
+        if is_due {
+            let caret = self.caret_in(cx, &field);
+            for wrong in self.wrong_words(cx, &field, caret) {
+                for (node, part) in wrong.parts {
+                    let is_current = false;
+                    marks.add(node.to_opaque(), Mark { part, is_current });
+                }
+            }
+        } else if spelling.seen.get() == version {
             return;
         }
-        let mut marks = Marks::default();
-        for wrong in self.wrong_words(cx, &field, caret) {
-            for (node, part) in wrong.parts {
-                let is_current = false;
-                marks.add(node.to_opaque(), Mark { part, is_current });
-            }
-        }
+        // The page has changed the text itself, so the marks may not fit it anymore.
+        spelling.seen.set(version);
         let window = self.window();
-        let seen = (window.layout_marker(), caret);
-        spelling.seen.replace(Some(seen));
         let mut all = WRONG.lock().unwrap_or_else(PoisonError::into_inner);
         let page = window.pipeline_id();
         let is_same = all.get(&page).map_or(marks.is_empty(), |last| **last == marks);
@@ -212,7 +226,7 @@ impl Document {
                 };
                 let spelling = this.spelling();
                 spelling.own_words.replace(words.map(Rc::new));
-                spelling.seen.take();
+                spelling.person_did_something();
                 this.window().layout().set_needs_new_display_list();
             }));
         });
@@ -269,11 +283,20 @@ impl Document {
         });
         let words = words_in(&text);
         let count = words.len();
+        let mut known = HashMap::new();
         let wrong: Vec<(String, Range<usize>)> = words
             .into_iter()
             .filter(|word| word.len() <= WrongWord::LONGEST)
             .map(|word| (text[word.clone()].iter().collect::<String>(), word))
-            .filter(|(word, _)| !is_right(word, &own_words))
+            .filter(|(word, _)| {
+                // Each one only once. Repeated words would make the time easier to measure.
+                let is_known = known.get(word).copied();
+                !is_known.unwrap_or_else(|| {
+                    let is_right = is_right(word, &own_words);
+                    known.insert(word.clone(), is_right);
+                    is_right
+                })
+            })
             .collect();
         if count >= ENOUGH_WORDS && wrong.len() * 2 > count {
             return Vec::new();
@@ -349,6 +372,7 @@ impl Document {
     /// Puts this suggestion in the place of the word that the menu was opened on.
     fn correct_word(&self, cx: &mut JSContext, number: usize) {
         let spelling = self.spelling();
+        spelling.person_did_something();
         let (Some(chosen), Some(field)) = (spelling.chosen.take(), spelling.field.get()) else {
             return;
         };

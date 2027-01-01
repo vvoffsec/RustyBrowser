@@ -99,7 +99,10 @@ pub(crate) fn execute_fontsize_command(
         (value.into(), ParsingMode::Absolute)
     };
     // Step 6. Apply the rules for parsing non-negative integers to value, and let number be the result.
-    let number = parse_integer(value.chars()).expect("Already validated floating number before");
+    // It fails for ".5", and for numbers that are too large.
+    let Ok(number) = parse_integer(value.chars()) else {
+        return false;
+    };
     let number = match mode {
         // Step 7. If mode is "relative-plus", add three to number.
         ParsingMode::RelativePlus => number + 3,

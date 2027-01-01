@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use log::warn;
 use std::collections::VecDeque;
 
 use html5ever::local_name;
@@ -55,7 +56,7 @@ pub(crate) fn execute_insert_paragraph_command(
         let Some(text_node) = node.downcast::<Text>() &&
         text_node.SplitText(cx, offset).is_err()
     {
-        unreachable!("Must always be able to split");
+        warn!("Must always be able to split");
     }
     // Step 5. If node is a Text node and offset is its length,
     // set offset to one plus the index of node, then set node to its parent.
@@ -159,13 +160,14 @@ pub(crate) fn execute_insert_paragraph_command(
                 .InsertNode(cx, container)
                 .is_err()
             {
-                unreachable!("Must always be able to insert");
+                warn!("Must always be able to insert");
+                return true;
             }
             // Step 11.5.4. Call createElement("br") on the context object,
             // and append the result as the last child of container.
             let br = document.create_element(cx, "br");
             if container.AppendChild(cx, br.upcast()).is_err() {
-                unreachable!("Must always be able to append");
+                warn!("Must always be able to append");
             }
             // Step 11.5.5. Call collapse(container, 0) on the context object's selection.
             let _ = selection.Collapse(cx, Some(container), 0);
@@ -190,13 +192,17 @@ pub(crate) fn execute_insert_paragraph_command(
         // Step 11.7. Wrap node list, with sibling criteria returning false
         // and new parent instructions returning the result of calling createElement(tag) on the context object.
         // Set container to the result.
-        container = wrap_node_list(
+        let wrapped = wrap_node_list(
             cx,
             node_list,
             |_cx, _| false,
             |cx| Some(DomRoot::upcast(document.create_element(cx, tag.str()))),
-        )
-        .expect("Must always be able to wrap");
+        );
+        // There is none if nothing in the list can be seen, such as white space between two blocks.
+        let Some(wrapped) = wrapped else {
+            return execute_insert_line_break_command(cx, document, selection);
+        };
+        container = wrapped;
     }
     // Step 12. If container's local name is "address", "listing", or "pre":
     if node_matches_local_name!(
@@ -211,7 +217,8 @@ pub(crate) fn execute_insert_paragraph_command(
             .InsertNode(cx, br.upcast())
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
+            return true;
         }
         // Step 12.3. Call collapse(node, offset + 1) on the context object's selection.
         let _ = selection.Collapse(cx, Some(&node), offset + 1);
@@ -229,7 +236,8 @@ pub(crate) fn execute_insert_paragraph_command(
                 .InsertNode(cx, br.upcast())
                 .is_err()
             {
-                unreachable!("Must always be able to insert");
+                warn!("Must always be able to insert");
+                return true;
             }
         }
         // Step 12.5. Return true.
@@ -255,7 +263,7 @@ pub(crate) fn execute_insert_paragraph_command(
         if container.children_count() == 0 {
             let br = document.create_element(cx, "br");
             if container.AppendChild(cx, br.upcast()).is_err() {
-                unreachable!("Must always be able to append");
+                warn!("Must always be able to append");
             }
         }
         // Step 13.3. If container is a dd or dt,
@@ -370,7 +378,7 @@ pub(crate) fn execute_insert_paragraph_command(
         )
         .is_err()
     {
-        unreachable!("Must always be able to insert");
+        warn!("Must always be able to insert");
     }
     // Step 26. Let contained nodes be all nodes contained in new line range.
     let contained_nodes: Vec<DomRoot<Node>> = new_line_range
@@ -393,7 +401,7 @@ pub(crate) fn execute_insert_paragraph_command(
     }
     // Step 29. Call appendChild(frag) on new container.
     if new_container_node.AppendChild(cx, frag_as_node).is_err() {
-        unreachable!("Must always be able to append");
+        warn!("Must always be able to append");
     }
     // Step 30. While container's lastChild is a prohibited paragraph child,
     // set container to its lastChild.
@@ -424,7 +432,7 @@ pub(crate) fn execute_insert_paragraph_command(
     if container.children().all(|child| child.is_invisible(cx)) {
         let br = document.create_element(cx, "br");
         if container.AppendChild(cx, br.upcast()).is_err() {
-            unreachable!("Must always be able to append");
+            warn!("Must always be able to append");
         }
     }
     // Step 33. If new container has no visible children,
@@ -436,7 +444,7 @@ pub(crate) fn execute_insert_paragraph_command(
     {
         let br = document.create_element(cx, "br");
         if new_container_node.AppendChild(cx, br.upcast()).is_err() {
-            unreachable!("Must always be able to append");
+            warn!("Must always be able to append");
         }
     }
     // Step 34. Call collapse(new container, 0) on the context object's selection.

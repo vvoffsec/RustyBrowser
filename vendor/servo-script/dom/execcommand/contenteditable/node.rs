@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use log::warn;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -183,10 +184,12 @@ where
     let should_adjust_end = !node.is_inclusive_ancestor_of(&end_container);
 
     if move_(cx).is_err() {
-        unreachable!("Must always be able to move");
+        warn!("Must always be able to move");
     }
 
-    let new_parent = node.GetParentNode().expect("Must always have a new parent");
+    let Some(new_parent) = node.GetParentNode() else {
+        return;
+    };
     let new_index = node.index();
 
     let adjust_boundary_point = |mut container, mut offset, should_adjust: bool| {
@@ -403,9 +406,17 @@ pub(crate) fn is_allowed_child(child: NodeOrString, parent: NodeOrString) -> boo
     true
 }
 
+/// Returns whether the nodes have left their parent. Otherwise, repeating it would never end, such as
+/// when the parent isn't editable.
+pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]) -> bool {
+    let parent = || node_list.first().and_then(|first| first.GetParentNode());
+    let before = parent();
+    split_the_parent_once(cx, node_list);
+    parent() != before
+}
+
 /// <https://w3c.github.io/editing/docs/execCommand/#split-the-parent>
-pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]) {
-    assert!(!node_list.is_empty());
+fn split_the_parent_once<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]) {
     // Step 1. Let original parent be the parent of the first member of node list.
     let Some(original_parent) = node_list.first().and_then(|first| first.GetParentNode()) else {
         return;
@@ -446,8 +457,8 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
     if !first_child_is_in_node_list && last_child_is_in_node_list {
         // Step 6.1. For each node in node list, in reverse order,
         // insert node into the parent of original parent immediately after original parent, preserving ranges.
-        let next_of_original_parent = original_parent.GetNextSibling();
         for node in node_list.iter().rev() {
+            let next_of_original_parent = original_parent.GetNextSibling();
             move_preserving_ranges(cx, node, |cx| {
                 parent_of_original_parent.InsertBefore(cx, node, next_of_original_parent.as_deref())
             });
@@ -465,7 +476,7 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
                 .InsertBefore(cx, br.upcast(), last.GetNextSibling().as_deref())
                 .is_err()
             {
-                unreachable!("Must always be able to append");
+                warn!("Must always be able to append");
             }
         }
         // Step 6.3. Remove extraneous line breaks at the end of original parent.
@@ -488,7 +499,7 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
             .InsertBefore(cx, &cloned_parent, Some(&original_parent))
             .is_err()
         {
-            unreachable!("Must always have a parent");
+            warn!("Must always have a parent");
         }
         // Step 7.4. While the previousSibling of the first member of node list is not null,
         // append the first child of original parent as the last child of cloned parent, preserving ranges.
@@ -526,7 +537,7 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
             .InsertBefore(cx, br.upcast(), Some(first))
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
         }
     }
     // Step 10. If the last member of node list is an inline node other than a br,
@@ -560,7 +571,7 @@ pub(crate) fn split_the_parent<'a>(cx: &mut JSContext, node_list: &'a [&'a Node]
                 .InsertBefore(cx, br.upcast(), last.GetNextSibling().as_deref())
                 .is_err()
             {
-                unreachable!("Must always be able to insert");
+                warn!("Must always be able to insert");
             }
         }
     } else {
@@ -664,7 +675,7 @@ where
             .InsertBefore(cx, &new_parent, Some(first_in_node_list))
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
         }
         // Step 10.2. If any range has a boundary point with node equal
         // to the parent of new parent and offset equal to the index of new parent,
@@ -713,7 +724,7 @@ where
         {
             let new_br_element = new_parent.owner_document().create_element(cx, "br");
             if new_parent.AppendChild(cx, new_br_element.upcast()).is_err() {
-                unreachable!("Must always be able to append");
+                warn!("Must always be able to append");
             }
         }
         // Step 12.2. For each node in node list, append node as the last child of new parent, preserving ranges.
@@ -750,7 +761,7 @@ where
                 )
                 .is_err()
             {
-                unreachable!("Must always be able to append");
+                warn!("Must always be able to append");
             }
         }
         // Step 13.2. For each node in node list, in reverse order,
@@ -791,7 +802,7 @@ where
             {
                 let new_br_element = new_parent.owner_document().create_element(cx, "br");
                 if new_parent.AppendChild(cx, new_br_element.upcast()).is_err() {
-                    unreachable!("Must always be able to append");
+                    warn!("Must always be able to append");
                 }
             }
         }
@@ -1141,7 +1152,7 @@ impl Node {
             .InsertBefore(cx, &candidate, self.GetNextSibling().as_deref())
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
         }
         // Step 6. Append the node as the last child of candidate, preserving ranges.
         move_preserving_ranges(cx, self, |cx| candidate.AppendChild(cx, self));
@@ -1391,7 +1402,7 @@ impl Node {
             .InsertBefore(cx, new_parent.upcast(), Some(self))
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
         }
         // Step 17. If the effective command value of command for new parent is not loosely equivalent to new value,
         // and the relevant CSS property for command is not null,
@@ -1755,7 +1766,9 @@ impl Node {
             ) {
                 break;
             }
-            split_the_parent(cx, &[self]);
+            if !split_the_parent(cx, &[self]) {
+                break;
+            }
         }
         // Step 5. Restore the values from values.
         restore_the_values(cx, values);
@@ -1813,10 +1826,11 @@ impl Node {
             //             let new item be the result of calling createElement("li") on the ownerDocument of item,
             //             then insert new item into the parent of item immediately after item.
             if new_item.is_none() {
-                new_item = Some(self.owner_document().create_element(cx, "li"));
+                let item = self.owner_document().create_element(cx, "li");
                 item_element
-                    .insert_adjacent(cx, AdjacentPosition::AfterEnd, &child)
+                    .insert_adjacent(cx, AdjacentPosition::AfterEnd, item.upcast())
                     .expect("Insertion should always work here.");
+                new_item = Some(item);
             }
 
             // Step 3.3.2. Insert child into new item as its first child, preserving ranges.
@@ -2080,28 +2094,20 @@ impl Node {
                 // Step 7.3.1. If fix collapsed space is true, and collapse spaces is true,
                 // and the end offsetth code unit of end node's data is a space (0x0020):
                 // call deleteData(end offset, 1) on end node, then continue this loop from the beginning.
-                let has_space_at_offset = text
-                    .data()
-                    .chars()
-                    .nth(end_offset as usize)
-                    .is_some_and(|c| c == '\u{0020}');
+                let has_space_at_offset = text.code_unit(end_offset) == Some(' ');
                 if fix_collapsed_space && collapse_spaces && has_space_at_offset {
                     if text
                         .upcast::<CharacterData>()
                         .DeleteData(cx, end_offset, 1)
                         .is_err()
                     {
-                        unreachable!("Invalid deletion for character at end offset");
+                        warn!("Invalid deletion for character at end offset");
                     }
                     continue;
                 }
                 // Step 7.3.2. Set collapse spaces to true if the end offsetth code unit of
                 // end node's data is a space (0x0020), false otherwise.
-                collapse_spaces = text
-                    .data()
-                    .chars()
-                    .nth(end_offset as usize)
-                    .is_some_and(|c| c == '\u{0020}');
+                collapse_spaces = text.code_unit(end_offset) == Some(' ');
                 // Step 7.3.3. Add one to end offset.
                 end_offset += 1;
                 // Step 7.3.4. Add one to length.
@@ -2142,9 +2148,11 @@ impl Node {
                 // and end offset is end node's length and the last code unit of end node's data
                 // is a space (0x0020) and end node precedes a line break:
                 if let Some(text) = end_node.downcast::<Text>() &&
+                    end_offset > 0 &&
+                    end_offset == end_node.len() &&
                     text.has_whitespace_and_has_parent_with_whitespace_preserve(
                         cx,
-                        text.data().len() as u32,
+                        end_offset - 1,
                         &[&'\u{0020}'],
                     ) &&
                     end_node.precedes_a_line_break(cx)
@@ -2159,7 +2167,7 @@ impl Node {
                         .DeleteData(cx, end_offset, 1)
                         .is_err()
                     {
-                        unreachable!("Invalid deletion for character at end offset");
+                        warn!("Invalid deletion for character at end offset");
                     }
                     continue;
                 }
@@ -2202,18 +2210,18 @@ impl Node {
             // Step 10.3.1. Remove the first code unit from replacement whitespace, and let element be that code unit.
             if let Some(element) = replacement_whitespace_chars.next() {
                 // Step 10.3.2. If element is not the same as the start offsetth code unit of start node's data:
-                if start_node_as_text.data().chars().nth(start_offset as usize) != Some(element) {
+                if start_node_as_text.code_unit(start_offset) != Some(element) {
                     let character_data = start_node_as_text.upcast::<CharacterData>();
                     // Step 10.3.2.1. Call insertData(start offset, element) on start node.
                     if character_data
                         .InsertData(cx, start_offset, element.to_string().into())
                         .is_err()
                     {
-                        unreachable!("Invalid insertion for character at start offset");
+                        warn!("Invalid insertion for character at start offset");
                     }
                     // Step 10.3.2.2. Call deleteData(start offset + 1, 1) on start node.
                     if character_data.DeleteData(cx, start_offset + 1, 1).is_err() {
-                        unreachable!("Invalid deletion for character at start offset + 1");
+                        warn!("Invalid deletion for character at start offset + 1");
                     }
                 }
             }

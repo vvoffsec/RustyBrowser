@@ -14570,6 +14570,9 @@ fn wrong_words_are_underlined_and_corrected() {
             document.title = `${++number}: ${type} ${event.inputType} ${event.data} in ${value}`;
         });
         const [area, edited, plain] = document.body.children;
+        addEventListener("keydown", event => {
+            if (event.key == "F2") setTimeout(() => { area.value = "teh cat"; say("set"); }, 300);
+        });
         say(`checks_${area.spellcheck}_${plain.spellcheck}`);
         onload = () => setTimeout(() => say("end"), 500);
         </script>"#;
@@ -14577,6 +14580,7 @@ fn wrong_words_are_underlined_and_corrected() {
     let (said, ()) = say_and_look("spelling", pages, |browser| {
         const DOWN: u8 = 116;
         const ENTER: u8 = 36;
+        const F2: u8 = 68;
         /// Whether something in this field is red, which nothing else there is.
         fn has_line(browser: &Browser, field: i16) -> bool {
             let (display, root) = browser.1.connect();
@@ -14646,8 +14650,66 @@ fn wrong_words_are_underlined_and_corrected() {
         assert!(!has_line(browser, 0));
         write(browser, &[], " blorfu is");
         wait_for_line(0, true);
+        // What the page writes itself is only checked once the person goes on.
+        type_keys(browser, &[F2]);
+        wait_for_line(0, false);
+        rests();
+        assert!(!has_line(browser, 0));
+        go_to(0);
+        wait_for_line(0, true);
     });
     assert_eq!(said, ["checks_true_false"]);
+}
+
+/// Each line has what the command makes of it. The caret is at the bar.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn editing_commands_keep_the_text() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><div contenteditable></div>
+        <script>SAY
+        const host = document.querySelector("div");
+        const edit = (html, command, value) => {
+            host.innerHTML = html;
+            const texts = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+            while (texts.nextNode()) {
+                const at = texts.currentNode.data.indexOf("|");
+                if (at < 0) continue;
+                texts.currentNode.deleteData(at, 1);
+                getSelection().collapse(texts.currentNode, at);
+                break;
+            }
+            document.execCommand(command, false, value);
+            return host.innerHTML.replaceAll("&nbsp;", "_");
+        };
+        onload = () => {
+            const list = "<ul><li>one</li><li>two</li></ul>";
+            for (const [expected, ...rest] of [
+                ["😀hix there", "😀hi|&nbsp;there", "insertText", "x"],
+                ["😀h there", "😀hi|&nbsp;there", "delete"],
+                ["aone two_ threeb", "a|b", "insertText", "one two  three"],
+                ["ab", "a😀|b", "delete"],
+                ["ab", "a|👩‍👧b", "forwardDelete"],
+                ["a", "a😀|", "delete"],
+                [`<ul>${list}<li>three</li></ul>`,
+                    "<ul><li>on|e<ul><li>two</li></ul>three</li></ul>", "indent"],
+                ["<ul><li>one</li><li>two</li><li>three</li></ul>",
+                    "<ul><li>one<ul><li>|two</li></ul>three</li></ul>", "delete"],
+                ["a", "|a", "fontSize", ".5"],
+                ["a", "|a", "fontSize", "3000000000"],
+            ]) {
+                const edited = edit(...rest);
+                if (edited != expected) say(`${rest} makes ${edited}`);
+            }
+            host.innerHTML = "<div>one</div>\n<div>two</div>";
+            getSelection().collapse(host, 1);
+            document.execCommand("insertParagraph");
+            say(host.textContent.replaceAll("\n", ""));
+            say("end");
+        };
+        </script>"#;
+    let said = say_and_look("editing", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
+    assert_eq!(said, ["onetwo"]);
 }
 
 /// Also in frames, of the same and of other sites. The pages around them move there, too.

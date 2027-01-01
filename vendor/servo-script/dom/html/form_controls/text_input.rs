@@ -154,6 +154,9 @@ pub struct TextInput<T: ClipboardProvider> {
     /// Was last change made by set_content?
     was_last_change_by_set_content: bool,
 
+    /// Counts the changes.
+    version: u64,
+
     #[no_trace]
     pub(crate) previous_selection_range: Range<RopeIndex>,
     #[no_trace]
@@ -219,6 +222,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             min_length: Default::default(),
             selection_direction: SelectionDirection::None,
             was_last_change_by_set_content: true,
+            version: 0,
             previous_selection_range: Default::default(),
             selection_for_layout: None,
         }
@@ -253,6 +257,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Was last edit made by set_content?
     pub(crate) fn was_last_change_by_set_content(&self) -> bool {
         self.was_last_change_by_set_content
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version
     }
 
     pub(crate) fn clone_content_from(&mut self, other: &Self) {
@@ -434,6 +442,7 @@ impl<T: ClipboardProvider> TextInput<T> {
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
 
         self.was_last_change_by_set_content = false;
+        self.version += 1;
         self.clear_selection();
         self.edit_point = end_index_of_insertion;
     }
@@ -726,6 +735,7 @@ impl<T: ClipboardProvider> TextInput<T> {
     pub fn set_content(&mut self, content: DOMString) {
         self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
         self.was_last_change_by_set_content = true;
+        self.version += 1;
 
         self.edit_point = self.rope.normalize_index(self.edit_point());
         self.selection_origin = self

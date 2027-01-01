@@ -84,6 +84,8 @@ pub(crate) struct PersonInput {
     menu_place: Option<DevicePoint>,
     /// Processes where the person pressed something since they last showed a dialog.
     may_ask: HashSet<ScriptEventLoopId>,
+    /// Processes where the person pressed something since they last left a page of it.
+    used: HashSet<ScriptEventLoopId>,
     /// The main pages that have already shown a dialog.
     asked: HashMap<PipelineId, ScriptEventLoopId>,
 }
@@ -103,6 +105,9 @@ impl PersonInput {
         if is_press(&event.event) {
             self.presses.insert(to, (now, place_of(&event.event)));
             self.may_ask.insert(to);
+        }
+        if is_press(&event.event) || opens_menu(&event.event) {
+            self.used.insert(to);
         }
         if opens_menu(&event.event) {
             self.menu_presses.insert(to, (now, place_of(&event.event)));
@@ -130,6 +135,7 @@ impl PersonInput {
         self.menu_presses
             .retain(|process, _| running.contains(process));
         self.may_ask.retain(|process| running.contains(process));
+        self.used.retain(|process| running.contains(process));
         self.asked.retain(|_, process| running.contains(process));
     }
 
@@ -159,6 +165,12 @@ impl PersonInput {
         self.presses.remove(&process);
         self.menu_presses.remove(&process);
         self.may_ask.remove(&process);
+        self.used.remove(&process);
+    }
+
+    /// However long ago that was, and whatever was opened because of it.
+    pub(crate) fn is_used(&self, process: ScriptEventLoopId) -> bool {
+        self.used.contains(&process)
     }
 
     /// Each press is good for opening one thing over the page or beside it: a list, a window for
@@ -1040,6 +1052,23 @@ mod tests {
         let time = Duration::from_millis(pref!(dom_transient_activation_duration_ms) as u64);
         assert!(chosen_by(click(), start + time / 2));
         assert!(!chosen_by(click(), start + time));
+    }
+
+    #[test]
+    fn a_process_is_used_until_the_person_leaves_its_page() {
+        let process = ScriptEventLoopId::new();
+        let mut input = PersonInput::default();
+        input.sent(
+            process,
+            TEST_WEBVIEW_ID,
+            &press("a", Modifiers::empty()),
+            Instant::now(),
+        );
+        // Something may have been opened because of it.
+        input.take_press(process, Instant::now());
+        assert!(input.is_used(process) && !input.is_used(ScriptEventLoopId::new()));
+        input.left(process);
+        assert!(!input.is_used(process));
     }
 
     #[test]

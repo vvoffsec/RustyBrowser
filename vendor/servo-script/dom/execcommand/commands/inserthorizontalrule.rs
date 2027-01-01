@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use js::context::JSContext;
+use log::warn;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
@@ -52,12 +53,12 @@ pub(crate) fn execute_insert_horizontal_rule_command(
         .Collapse(cx, Some(&start_node), start_offset)
         .is_err()
     {
-        unreachable!("Should always be able to collapse the selection.");
+        warn!("Should always be able to collapse the selection.");
     }
 
     // Step 5. Call extend(end node, end offset) on the context object's selection.
     if selection.Extend(cx, &end_node, end_offset).is_err() {
-        unreachable!("Should always be able to extend the selection.");
+        warn!("Should always be able to extend the selection.");
     }
 
     // Step 6. Delete the selection, with block merging false.
@@ -90,7 +91,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
             )
             .is_err()
         {
-            unreachable!("Should always be able to collapse the selection.");
+            warn!("Should always be able to collapse the selection.");
         }
         active_range = selection
             .active_range(cx)
@@ -111,7 +112,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
             )
             .is_err()
         {
-            unreachable!("Should always be able to collapse the selection.");
+            warn!("Should always be able to collapse the selection.");
         }
         active_range = selection
             .active_range(cx)
@@ -124,7 +125,8 @@ pub(crate) fn execute_insert_horizontal_rule_command(
     // Step 11. Run insertNode(hr) on the active range.
     let hr_node = DomRoot::upcast(hr);
     if active_range.InsertNode(cx, &hr_node).is_err() {
-        unreachable!("The node should always be insertable.");
+        warn!("The node should always be insertable.");
+        return true;
     }
 
     // Step 12. Fix disallowed ancestors of hr.
@@ -135,7 +137,7 @@ pub(crate) fn execute_insert_horizontal_rule_command(
         .Collapse(cx, hr_node.GetParentNode().as_deref(), 1 + hr_node.index())
         .is_err()
     {
-        unreachable!("Should always be able to collapse the selection.");
+        warn!("Should always be able to collapse the selection.");
     }
 
     // Step 14.

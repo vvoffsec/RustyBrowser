@@ -113,6 +113,7 @@ impl Memory {
         settings.allowed.clear();
         settings.refused.clear();
         settings.zooms.clear();
+        settings.own_words.clear();
         Self {
             settings,
             disk: Disk::Private,
@@ -476,6 +477,16 @@ mod tests {
     use super::*;
     use crate::keep::FORGOTTEN;
     use crate::places::Cause;
+
+    #[test]
+    fn private_windows_dont_know_the_words_of_the_person() {
+        let own_words = ["blorfo".to_owned()].into();
+        let settings = Settings {
+            own_words,
+            ..Settings::default()
+        };
+        assert!(Memory::private(settings).settings.own_words.is_empty());
+    }
 
     /// What the browser remembers in this folder. The disk is only read once `now` is called.
     fn start(folder: &Path) -> (Memory, impl FnOnce(&mut Memory) + use<>) {

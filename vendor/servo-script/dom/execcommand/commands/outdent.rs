@@ -288,6 +288,7 @@ pub(crate) fn execute_outdent_command(
             node.is_editable(cx) &&
             (!node
                 .traverse_preorder(ShadowIncluding::No)
+                .skip(1)
                 .any(|node| node.is_editable(cx)) ||
                 node.is::<HTMLOListElement>() ||
                 node.is::<HTMLUListElement>() ||

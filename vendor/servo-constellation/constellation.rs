@@ -2435,7 +2435,8 @@ where
                 self.handle_get_position(source_pipeline_id, is_exact, answer);
             },
             ScriptToConstellationMessage::GetOwnWords(answer) => {
-                if self.pipelines.contains_key(&source_pipeline_id) {
+                let pipeline = self.pipelines.get(&source_pipeline_id);
+                if pipeline.is_some_and(|it| self.person_input.is_used(it.event_loop.id())) {
                     spelling::tell(source_pipeline_id, answer);
                 }
             },

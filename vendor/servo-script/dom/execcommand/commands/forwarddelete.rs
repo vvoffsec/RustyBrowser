@@ -2,7 +2,9 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use embedder_traits::EditingDirection;
 use js::context::JSContext;
+use log::warn;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::inheritance::Castable;
@@ -96,23 +98,24 @@ pub(crate) fn execute_forward_delete_command(
     }
 
     // Step 5. If node is a Text node and offset is not node's length:
-    if node.is::<Text>() && offset != node.len() {
+    if let Some(text) = node.downcast::<Text>() &&
+        offset != node.len()
+    {
         // Step 5.1. Let end offset be offset plus one.
-        let end_offset = offset + 1;
 
         // Step 5.2. While end offset is not node's length and the end offsetth code unit of node's data has
         //           general category M when interpreted as a Unicode code point, add one to end offset.
-        // TODO: Do the whole thing about diacritics here.
-        //       Also figure out if the spec note on this is right and we should defer to "grapheme cluster boundaries, using UAX#29 or something".
+        // Note: This would leave a half of an emoji, so the whole letter gets deleted.
+        let end_offset = text.end_of_letter(offset, EditingDirection::Forward);
 
         // Step 5.3. Call collapse(node, offset) on the context object's selection.
         if selection.Collapse(cx, Some(&node), offset).is_err() {
-            unreachable!("Must always be able to collapse the selection");
+            warn!("Must always be able to collapse the selection");
         }
 
         // Step 5.4. Call extend(node, end offset) on the context object's selection.
         if selection.Extend(cx, &node, end_offset).is_err() {
-            unreachable!("Must always be able to extend the selection");
+            warn!("Must always be able to extend the selection");
         }
 
         // Step 5.5. Delete the selection.
@@ -142,12 +145,12 @@ pub(crate) fn execute_forward_delete_command(
     {
         // Step 7.1. Call collapse(node, offset) on the context object's selection.
         if selection.Collapse(cx, Some(&node), offset).is_err() {
-            unreachable!("Must always be able to collapse the selection");
+            warn!("Must always be able to collapse the selection");
         }
 
         // Step 7.2. Call extend(node, offset + 1) on the context object's selection.
         if selection.Extend(cx, &node, offset + 1).is_err() {
-            unreachable!("Must always be able to extend the selection");
+            warn!("Must always be able to extend the selection");
         }
 
         // Step 7.3. Delete the selection.
@@ -216,12 +219,12 @@ pub(crate) fn execute_forward_delete_command(
     {
         // Step 12.1. Call collapse(end node, end offset) on the context object's selection.
         if selection.Collapse(cx, Some(&end_node), end_offset).is_err() {
-            unreachable!("Must always be able to collapse the selection");
+            warn!("Must always be able to collapse the selection");
         }
 
         // Step 12.2. Call extend(end node, end offset + 1) on the context object's selection.
         if selection.Extend(cx, &end_node, end_offset + 1).is_err() {
-            unreachable!("Must always be able to extend the selection");
+            warn!("Must always be able to extend the selection");
         }
 
         // Step 12.3. Return true.
@@ -235,12 +238,12 @@ pub(crate) fn execute_forward_delete_command(
     {
         // Step 13.1. Call collapse(end node, end offset) on the context object's selection.
         if selection.Collapse(cx, Some(&end_node), end_offset).is_err() {
-            unreachable!("Must always be able to collapse the selection");
+            warn!("Must always be able to collapse the selection");
         }
 
         // Step 13.2. Call extend(end node, end offset + 1) on the context object's selection.
         if selection.Extend(cx, &end_node, end_offset + 1).is_err() {
-            unreachable!("Must always be able to extend the selection");
+            warn!("Must always be able to extend the selection");
         }
 
         // Step 13.3. Delete the selection.
@@ -254,7 +257,7 @@ pub(crate) fn execute_forward_delete_command(
 
         // Step 13.4. Call collapse(node, offset) on the selection.
         if selection.Collapse(cx, Some(&node), offset).is_err() {
-            unreachable!("Must always be able to collapse the selection");
+            warn!("Must always be able to collapse the selection");
         }
 
         // Step 13.5. Return true.
@@ -276,12 +279,12 @@ pub(crate) fn execute_forward_delete_command(
 
     // Step 15. Call collapse(node, offset) on the context object's selection.
     if selection.Collapse(cx, Some(&node), offset).is_err() {
-        unreachable!("Must always be able to collapse the selection");
+        warn!("Must always be able to collapse the selection");
     }
 
     // Step 16. Call extend(end node, end offset) on the context object's selection.
     if selection.Extend(cx, &end_node, end_offset).is_err() {
-        unreachable!("Must always be able to extend the selection");
+        warn!("Must always be able to extend the selection");
     }
 
     // Step 17. Delete the selection.

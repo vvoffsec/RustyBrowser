@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use js::context::JSContext;
+use log::warn;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::inheritance::Castable;
@@ -72,7 +73,8 @@ pub(crate) fn execute_insert_image_command(
     // Step 8. Run insertNode(img) on range.
     let img_node = DomRoot::upcast(img);
     if range.InsertNode(cx, &img_node).is_err() {
-        unreachable!("The image should always be insertable.");
+        warn!("The image should always be insertable.");
+        return true;
     }
 
     // Step 9. Let selection be the result of calling getSelection() on the context object.
@@ -85,7 +87,7 @@ pub(crate) fn execute_insert_image_command(
         )
         .is_err()
     {
-        unreachable!("The selection should always be collapsible.");
+        warn!("The selection should always be collapsible.");
     }
 
     // Step 11. Return true.

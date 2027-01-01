@@ -4,6 +4,7 @@
 
 use html5ever::local_name;
 use js::context::JSContext;
+use log::warn;
 use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::inheritance::Castable;
 
@@ -118,7 +119,7 @@ pub(crate) fn execute_removeformat_command(
         let Some(end_text) = end_node.downcast::<Text>() &&
         end_text.SplitText(cx, end_offset).is_err()
     {
-        unreachable!("Must always be able to split");
+        warn!("Must always be able to split");
     };
     // Step 5. Let node list consist of all editable nodes effectively contained in the active range.
     let mut node_list = vec![];
@@ -138,7 +139,9 @@ pub(crate) fn execute_removeformat_command(
             if !node.same_editing_host(parent.upcast()) {
                 break;
             }
-            split_the_parent(cx, &[&node]);
+            if !split_the_parent(cx, &[&node]) {
+                break;
+            }
         }
     }
     // Step 7. For each of the entries in the following list,

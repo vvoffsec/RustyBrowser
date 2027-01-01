@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use log::warn;
 use std::cmp::Ordering;
 
 use js::context::JSContext;
@@ -317,7 +318,7 @@ impl Selection {
                 .DeleteData(cx, start_offset, end_offset - start_offset)
                 .is_err()
             {
-                unreachable!("Must always be able to delete");
+                warn!("Must always be able to delete");
             }
             // Step 21.2. Canonicalize whitespace at (start node, start offset), with fix collapsed space false.
             start_node.canonicalize_whitespace(cx, start_offset, false);
@@ -349,7 +350,7 @@ impl Selection {
                 .DeleteData(cx, start_offset, start_node.len() - start_offset)
                 .is_err()
         {
-            unreachable!("Must always be able to delete");
+            warn!("Must always be able to delete");
         }
 
         // Step 23. Let node list be a list of nodes, initially empty.
@@ -398,7 +399,7 @@ impl Selection {
             {
                 let br = context_object.create_element(cx, "br");
                 if parent.AppendChild(cx, br.upcast()).is_err() {
-                    unreachable!("Must always be able to append");
+                    warn!("Must always be able to append");
                 }
             }
             // Step 25.4. If strip wrappers is true or parent is not an inclusive ancestor of start node,
@@ -430,7 +431,7 @@ impl Selection {
                 .DeleteData(cx, 0, end_offset)
                 .is_err()
         {
-            unreachable!("Must always be able to delete");
+            warn!("Must always be able to delete");
         }
 
         // Step 27. Canonicalize whitespace at the active range's start, with fix collapsed space false.
@@ -543,7 +544,7 @@ impl Selection {
                         .InsertBefore(cx, br.upcast(), Some(&next_of_end_block))
                         .is_err()
                     {
-                        unreachable!("Must always be able to insert into parent");
+                        warn!("Must always be able to insert into parent");
                     }
                 }
                 // Step 32.4.3. If end block is editable, remove it from its parent.
@@ -603,17 +604,12 @@ impl Selection {
 
             // Step 32.10. While children's first member's parent is not start block,
             // split the parent of children.
-            loop {
-                if children
-                    .first()
-                    .and_then(|child| child.GetParentNode())
-                    .is_some_and(|parent_of_child| parent_of_child != start_block)
-                {
-                    split_the_parent(cx, children.as_ref_slice());
-                    continue;
-                }
-                break;
-            }
+            while children
+                .first()
+                .and_then(|child| child.GetParentNode())
+                .is_some_and(|parent_of_child| parent_of_child != start_block) &&
+                split_the_parent(cx, children.as_ref_slice())
+            {}
             // Step 32.11. If children's first member's previousSibling is an editable br,
             // remove that br from its parent.
             if let Some(first) = children.first() &&
@@ -757,7 +753,7 @@ impl Selection {
         if start_block.children_count() == 0 {
             let br = context_object.create_element(cx, "br");
             if start_block.AppendChild(cx, br.upcast()).is_err() {
-                unreachable!("Must always be able to append");
+                warn!("Must always be able to append");
             }
         }
 
@@ -840,7 +836,7 @@ impl Selection {
             let Some(end_text) = end_node.downcast::<Text>() &&
             end_text.SplitText(cx, end_offset).is_err()
         {
-            unreachable!("Must always be able to split");
+            warn!("Must always be able to split");
         };
         // Step 5. Let element list be all editable Elements effectively contained in the active range.
         // Step 6. For each element in element list, clear the value of element.

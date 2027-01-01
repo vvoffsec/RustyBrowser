@@ -3,8 +3,11 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use atomic_refcell::AtomicRef;
+use embedder_traits::EditingDirection;
 use js::context::JSContext;
 use script_bindings::inheritance::Castable;
+use servo_base::text::Utf16CodeUnits;
+use servo_base::{Rope, RopeMovement};
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
@@ -17,6 +20,26 @@ use crate::dom::node::Node;
 use crate::dom::text::Text;
 
 impl Text {
+    /// The code unit at this offset, unless it's half a letter.
+    pub(crate) fn code_unit(&self, offset: u32) -> Option<char> {
+        let unit = self.data().encode_utf16().nth(offset as usize)?;
+        char::from_u32(unit.into())
+    }
+
+    /// Where the letter before or after this offset starts or ends, as the person sees letters. An
+    /// emoji can be several characters.
+    pub(crate) fn end_of_letter(&self, offset: u32, direction: EditingDirection) -> u32 {
+        let text = Rope::new(String::from(&**self.data()));
+        let start = text.utf16_offset_to_utf8_offset(Utf16CodeUnits(offset));
+        let amount = match direction {
+            EditingDirection::Forward => 1,
+            EditingDirection::Backward => -1,
+        };
+        let start = text.utf8_offset_to_rope_index(start);
+        let end = text.move_by(start, RopeMovement::Grapheme, amount);
+        text.index_to_utf16_offset(end).0
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-cd-data>
     pub(crate) fn data(&self) -> AtomicRef<'_, String> {
         self.upcast::<CharacterData>().data()
@@ -155,9 +178,7 @@ impl Text {
                 style.get_inherited_text().white_space_collapse != WhiteSpaceCollapse::Preserve
             });
         let has_space_character = self
-            .data()
-            .chars()
-            .nth(offset as usize)
+            .code_unit(offset)
             .is_some_and(|c| space_characters.contains(&&c));
         has_preserve_space && has_space_character
     }

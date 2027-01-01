@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use embedder_traits::EditingDirection;
 use html5ever::local_name;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::inheritance::Castable;
@@ -131,7 +132,10 @@ pub(crate) fn execute_delete_command(
         // Step 5.1. Call collapse(node, offset) on the context object's selection.
         let _ = selection.Collapse(cx, Some(&node), offset);
         // Step 5.2. Call extend(node, offset − 1) on the context object's selection.
-        let _ = selection.Extend(cx, &node, offset - 1);
+        // Note: This would leave a half of an emoji, so the whole letter gets deleted.
+        let text = node.downcast::<Text>();
+        let start = text.map_or(offset - 1, |it| it.end_of_letter(offset, EditingDirection::Backward));
+        let _ = selection.Extend(cx, &node, start);
         // Step 5.3. Delete the selection.
         selection.delete_the_selection(
             cx,

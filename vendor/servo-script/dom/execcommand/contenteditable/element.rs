@@ -4,6 +4,7 @@
 
 use html5ever::{LocalName, local_name, ns};
 use js::context::JSContext;
+use log::warn;
 use script_bindings::inheritance::Castable;
 use style::attr::AttrValue;
 use style::properties::{LonghandId, PropertyDeclaration, PropertyDeclarationId, ShorthandId};
@@ -478,7 +479,7 @@ impl Element {
             .InsertBefore(cx, replacement_node, Some(node))
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
         }
         // Step 5. Copy all attributes of element to replacement element, in order.
         self.copy_all_attributes_to_other_element(cx, &replacement);

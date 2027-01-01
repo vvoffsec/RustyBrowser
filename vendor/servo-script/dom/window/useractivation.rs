@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::codegen::GenericBindings::UserActivationBinding::UserActivationMethods;
+use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::cross_process_instant::CrossProcessInstant;
 use time::Duration;
@@ -77,6 +78,7 @@ impl UserActivation {
             // Step 5.1.
             // > Set window's last activation timestamp to the current high resolution time.
             SITE_WAS_USED.store(true, Ordering::Relaxed);
+            window.Document().spelling().person_did_something();
             window.set_last_activation_timestamp(UserActivationTimestamp::TimeStamp(
                 current_timestamp,
             ));

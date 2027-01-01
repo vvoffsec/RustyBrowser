@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use js::context::JSContext;
+use log::warn;
 use script_bindings::codegen::GenericBindings::CharacterDataBinding::CharacterDataMethods;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
@@ -44,15 +45,22 @@ pub(crate) fn execute_insert_text_command(
     }
 
     // Step 3. If value's length is greater than one:
-    // NOTE: In theory, the 'spec' wants us to do insertText for every UTF-16 code unit. We do it for every UTF-8
-    //       character instead, as that lets us avoid having to deal with inbetween states where we should have
-    //       inserted one half of a surrogate pair, which would temporarily make the text in the node invalid UTF-8.
-    //       This shouldn't cause any issues since none of the per-character handling cares about half a surrogate pair
-    //       and the events that a MutationObserver sees aren't per-character in other browsers.
-    if value.str().chars().nth(1).is_some() {
+    // NOTE: In theory, the 'spec' wants us to do insertText for every UTF-16 code unit. Only white space gets
+    //       special handling, so we insert everything between it in one go, which is much faster.
+    //       This shouldn't cause any issues since the events that a MutationObserver sees aren't per-character
+    //       in other browsers.
+    let is_special = |el: char| matches!(el, ' ' | '\u{A0}' | '\n');
+    if value.str().contains(is_special) && value.str().chars().nth(1).is_some() {
         // Step 3.1. For each code unit el in value, take the action for the insertText command, with value equal to el.
-        for el in value.str().chars() {
-            execute_insert_text_command(cx, document, selection, DOMString::from(el.to_string()));
+        let value = String::from(value);
+        for part in value.split_inclusive(is_special) {
+            let (word, special) = match part.chars().next_back() {
+                Some(last) if is_special(last) => part.split_at(part.len() - last.len_utf8()),
+                _ => (part, ""),
+            };
+            for el in [word, special].into_iter().filter(|el| !el.is_empty()) {
+                execute_insert_text_command(cx, document, selection, DOMString::from(el));
+            }
         }
 
         // Step 3.2. Return true.
@@ -96,7 +104,7 @@ pub(crate) fn execute_insert_text_command(
 
     // Step 10. Call collapse(node, offset) on the context object's selection.
     if selection.Collapse(cx, Some(&node), offset).is_err() {
-        unreachable!("Must always be able to collapse the selection");
+        warn!("Must always be able to collapse the selection");
     }
 
     // Step 11. Canonicalize whitespace at (node, offset).
@@ -117,21 +125,21 @@ pub(crate) fn execute_insert_text_command(
             .InsertData(cx, offset, value.clone())
             .is_err()
         {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
         }
 
         // Step 13.2. Call collapse(node, offset) on the context object's selection.
         if selection.Collapse(cx, Some(&node), offset).is_err() {
-            unreachable!("Must always be able to collapse the selection.");
+            warn!("Must always be able to collapse the selection.");
         }
 
         // Step 13.3. Call extend(node, offset + 1) on the context object's selection.
-        // Note: We're doing this per UTF-8 character instead of per UTF-16 code unit.
+        // Note: The value can be a whole word here.
         if selection
             .Extend(cx, &node, offset + value.len_utf16().0)
             .is_err()
         {
-            unreachable!("Must always be able to extend the selection");
+            warn!("Must always be able to extend the selection");
         }
 
         active_range = selection
@@ -154,18 +162,19 @@ pub(crate) fn execute_insert_text_command(
 
         // Step 14.3. Call insertNode(text) on the active range.
         if active_range.InsertNode(cx, text).is_err() {
-            unreachable!("Must always be able to insert");
+            warn!("Must always be able to insert");
+            return true;
         }
 
         // Step 14.4. Call collapse(text, 0) on the context object's selection.
         if selection.Collapse(cx, Some(text), 0).is_err() {
-            unreachable!("Must always be able to collapse the selection");
+            warn!("Must always be able to collapse the selection");
         }
 
         // Step 14.5. Call extend(text, 1) on the context object's selection.
-        // Note: We're doing this per UTF-8 character instead of per UTF-16 code unit.
+        // Note: The value can be a whole word here.
         if selection.Extend(cx, text, value.len_utf16().0).is_err() {
-            unreachable!("Must always be able to extend the selection");
+            warn!("Must always be able to extend the selection");
         }
 
         active_range = selection
@@ -193,7 +202,7 @@ pub(crate) fn execute_insert_text_command(
 
     // Step 19. Call collapseToEnd() on the context object's selection.
     if selection.CollapseToEnd(cx).is_err() {
-        unreachable!("Must always be able to CollapseToEnd here.");
+        warn!("Must always be able to CollapseToEnd here.");
     }
 
     // Step 20. Return true.

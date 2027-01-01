@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use js::context::JSContext;
+use log::warn;
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
@@ -87,7 +88,7 @@ pub(crate) fn execute_insert_line_break_command(
             )
             .is_err()
         {
-            unreachable!("Should always be able to collapse the selection.");
+            warn!("Should always be able to collapse the selection.");
         }
         active_range = selection
             .active_range(cx)
@@ -109,7 +110,7 @@ pub(crate) fn execute_insert_line_break_command(
             )
             .is_err()
         {
-            unreachable!("Should always be able to collapse the selection.");
+            warn!("Should always be able to collapse the selection.");
         }
         active_range = selection
             .active_range(cx)
@@ -142,7 +143,8 @@ pub(crate) fn execute_insert_line_break_command(
 
     // Step 8. Call insertNode(br) on the active range.
     if active_range.InsertNode(cx, &newline_node).is_err() {
-        unreachable!("The node should always be insertable.");
+        warn!("The node should always be insertable.");
+        return true;
     }
 
     // Step 9. Call collapse() on the context object's selection, with br's parent as the first
@@ -155,7 +157,7 @@ pub(crate) fn execute_insert_line_break_command(
         )
         .is_err()
     {
-        unreachable!("Should always be able to collapse the selection.");
+        warn!("Should always be able to collapse the selection.");
     }
 
     active_range = selection
