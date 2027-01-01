@@ -31,6 +31,8 @@ if [ "$RUNNER_OS" = Windows ]; then
     echo "libGLESv2.dll has $size bytes, so it wasn't optimized." >&2
     exit 1
   fi
+  echo "libGLESv2.dll has $size bytes. All copies:" >&2
+  find "$built/build" -name libGLESv2.dll -exec ls -l {} + >&2
   # Not every computer has Microsoft's C++ runtime. Microsoft allows to pass these files on.
   runtime=$(ls -d "/c/Program Files/Microsoft Visual Studio"/*/*/VC/Redist/MSVC/14*/x64/Microsoft.VC*.CRT | sort -V | tail -1)
   cp "$runtime/msvcp140.dll" "$runtime/vcruntime140.dll" "$runtime/vcruntime140_1.dll" "$programs/files"

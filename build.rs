@@ -17,6 +17,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() == "macos" {
         put_in_information();
     }
+    if std::env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc" {
+        // As much room for the first thread as the others have. Windows only gives it 1 MB otherwise.
+        println!("cargo::rustc-link-arg-bin=rustybrowser=/STACK:16777216");
+    }
     #[cfg(windows)]
     windows::copy_drawing_libraries();
 }

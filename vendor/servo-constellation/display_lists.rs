@@ -98,6 +98,17 @@ pub(crate) fn check(
         if checker.spaces.len() != info.scroll_tree.nodes.len() {
             return Err(BAD_SCROLL_TREE);
         }
+        // Both describe the same nodes.
+        let is_as_deep = info
+            .scroll_tree
+            .nodes
+            .iter()
+            .zip(&checker.spaces)
+            .all(|(node, depth)| {
+                let parent = node.parent.map_or(0, |parent| checker.spaces[parent.index]);
+                *depth == parent + 1
+            });
+        ensure(is_as_deep, BAD_SCROLL_TREE)?;
         checker.items(list)?;
         Ok(checker.drawing)
     }))
@@ -185,7 +196,9 @@ fn check_kind(kind: &ReferenceFrameKind, page: PipelineId) -> Result<(), Refused
         ReferenceFrameKind::Perspective {
             scrolling_relative_to: Some(ExternalScrollId(_, owner)),
         } => ensure(*owner == page, UNKNOWN_SPACE),
-        _ => Ok(()),
+        ReferenceFrameKind::Perspective { .. } => Ok(()),
+        // Layout makes no promises about what it does.
+        kind => ensure(*kind == ReferenceFrameKind::default(), NOT_FROM_LAYOUT),
     }
 }
 
@@ -1140,6 +1153,13 @@ pub(crate) mod tests {
         refused(|info| info.scroll_tree.nodes[0].parent = Some(ScrollTreeNodeId { index: 1 }));
         refused(|info| info.scroll_tree.nodes[2].parent = Some(ScrollTreeNodeId { index: 99 }));
         refused(|info| info.scroll_tree.nodes[2].webrender_id = None);
+        // Another tree than in the display list.
+        refused(|info| {
+            let nodes = &mut info.scroll_tree.nodes;
+            nodes[1].children.pop();
+            nodes[2].children.push(ScrollTreeNodeId { index: 3 });
+            nodes[3].parent = Some(ScrollTreeNodeId { index: 2 });
+        });
         refused(|info| {
             let nodes = &mut info.scroll_tree.nodes;
             nodes[1].children.push(ScrollTreeNodeId { index: 2 });
@@ -1160,6 +1180,16 @@ pub(crate) mod tests {
             let place = (ScrollTreeNodeId { index: 99 }, rect());
             info.iframes.insert(OTHER, place);
         });
+
+        // What the browser's own frames can do.
+        for (is_2d_scale_translation, should_snap) in [(true, false), (false, true)] {
+            let kind = ReferenceFrameKind::Transform {
+                is_2d_scale_translation,
+                should_snap,
+                paired_with_perspective: false,
+            };
+            assert_eq!(check_kind(&kind, PAGE), Err(NOT_FROM_LAYOUT));
+        }
 
         // A scroll position of another page.
         let mut info = info(PAGE);
