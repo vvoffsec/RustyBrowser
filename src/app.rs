@@ -68,7 +68,7 @@ use crate::pace::{Pace, Timer};
 use crate::passkeys::Passkeys;
 use crate::places::{self, Cause, Place, now};
 use crate::position::{self, Finder};
-use crate::printing::{self, Document, Job};
+use crate::printing::{self, Document, Job, Writing};
 use crate::private;
 use crate::settings::{Search, Settings};
 use crate::shown_text::{self, Address};
@@ -220,6 +220,9 @@ const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
+/// A page itself stops waiting for its pictures after 20 seconds.
+const PATIENCE_TO_SAVE: Duration = Duration::from_secs(30);
+const NOT_SAVED: &str = "The page couldn't be saved.";
 /// In the notes that say who fills the screen.
 const FILLS: &str = "fills the whole screen";
 /// Finds the article of a page, and shows only that. The page can have a `module` of its own.
@@ -388,6 +391,9 @@ struct Browser {
     unwanted: RefCell<Option<PathBuf>>,
     /// The page that is being printed.
     printing: RefCell<Option<Job>>,
+    /// Pages that say what is in them, so that they can be saved, and until when. Their tabs may be closed
+    /// already. Nothing else keeps a page for that, because one that never answers would run on.
+    saving: RefCell<Vec<(WebView, Instant)>>,
     /// What to print, once the window has the keyboard.
     document: RefCell<Option<Document>>,
     /// The page where the words are marked that the person looks for, and what it says about them.
@@ -780,6 +786,7 @@ impl Browser {
             drag: RefCell::default(),
             unwanted: RefCell::default(),
             printing: RefCell::default(),
+            saving: RefCell::default(),
             document: RefCell::default(),
             searched: RefCell::default(),
             found: Cell::default(),
@@ -1046,7 +1053,8 @@ impl Browser {
     /// The pages and the window refer to each other, so neither would ever end.
     fn release(&self) {
         drop(self.tabs.replace(Tabs::new()));
-        drop((self.searched.take(), self.printing.take(), self.drag.take()));
+        drop((self.searched.take(), self.printing.take()));
+        drop((self.saving.take(), self.drag.take()));
     }
 
     /// Returns when this window has something to do again.
@@ -1065,6 +1073,7 @@ impl Browser {
         }
         let ends = [
             self.follow_files(),
+            self.end_saving(),
             self.end_notice(),
             self.end_offers(),
             self.remember(),
@@ -1603,7 +1612,9 @@ impl Browser {
                     return;
                 };
                 let (sender, waker) = (self.printed.0.clone(), self.all.waker.clone());
+                let writing = is_file.then(Writing::begin);
                 thread::spawn(move || {
+                    let _writing = writing;
                     let Some(document) = sheets.finish() else {
                         return;
                     };
@@ -1668,13 +1679,29 @@ impl Browser {
         } else {
             title.replace(['/', '\\'], "_")
         };
+        if self.saving.borrow().iter().any(|(it, _)| it == page) {
+            return;
+        }
         self.tell("Saving the page…".into(), LONG);
-        let (this, tab) = (self.this.clone(), page.clone());
+        let end = Instant::now() + PATIENCE_TO_SAVE;
+        self.saving.borrow_mut().push((page.clone(), end));
+        let (this, tab) = (self.this.clone(), page.id());
         let script = format!("{SAVE_ALL}{SAVE_PAGE}");
         page.evaluate_javascript(script, move |answer| {
             let Some(this) = this.upgrade() else { return };
+            let mut saving = this.saving.borrow_mut();
+            let page = saving.iter().position(|(page, _)| page.id() == tab);
+            let page = page.map(|index| saving.remove(index).0);
+            drop(saving);
+            // Otherwise it's too late.
+            let Some(page) = page else { return };
+            let page = this.all.window_of(tab).is_some().then_some(page);
             let Ok(JSValue::String(text)) = answer else {
-                return this.fetch(&tab, by_person(url));
+                // The server would answer a tab that is closed.
+                return match page {
+                    Some(page) => this.fetch(&page, by_person(url)),
+                    None => this.tell(NOT_SAVED.into(), LONG),
+                };
             };
             let (feed, parts, stop) = constellation::downloads::channel();
             let size = text.len() as u64;
@@ -1685,14 +1712,31 @@ impl Browser {
                 name: Some(format!("{title}.html")),
                 size: Some(size),
                 kind: Some("text/html".into()),
-                tab: Some(tab.id()),
+                tab: Some(tab),
                 was_chosen: true,
                 url: url.into(),
                 parts,
                 stop,
             };
-            this.save_file(file, Some(tab), true);
+            this.save_file(file, page, true);
         });
+    }
+
+    /// Gives up on pages that don't say what is in them. Returns when to look again.
+    fn end_saving(&self) -> Option<Instant> {
+        let now = Instant::now();
+        let count = self.saving.borrow().len();
+        self.saving.borrow_mut().retain(|(_, end)| now < *end);
+        if self.saving.borrow().len() < count {
+            self.tell(NOT_SAVED.into(), LONG);
+        }
+        self.saving.borrow().iter().map(|(_, end)| *end).min()
+    }
+
+    /// Whether something gets lost if the window closes now.
+    fn is_saving(&self) -> bool {
+        let printing = self.printing.borrow();
+        !self.saving.borrow().is_empty() || printing.as_ref().is_some_and(|job| job.is_file)
     }
 
     /// Gets the file at this address for the person. Its server doesn't hear which page it was on.
@@ -2992,10 +3036,15 @@ impl Browser {
         // Others may close in the same moment.
         let windows = self.all.windows();
         let is_last = updates || windows.iter().filter(|it| !it.is_over.get()).count() == 1;
-        if was_asked || !is_last || !self.all.downloads.borrow().are_arriving() {
+        let is_busy = if is_last {
+            self.all.downloads.borrow().are_arriving() || windows.iter().any(|it| it.is_saving())
+        } else {
+            self.is_saving()
+        };
+        if was_asked || !is_busy {
             self.end(updates);
         } else {
-            self.ask(Ask::close(self.next_ask(), updates));
+            self.ask(Ask::close(self.next_ask(), updates, is_last));
         }
     }
 

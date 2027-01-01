@@ -17,7 +17,7 @@ const BELOW: f32 = 0.2;
 /// Keeps the words on this sheet, which begins after `seen` rows of its picture. Before, their places are
 /// in pixels of CSS, and then in points from its corner.
 pub fn place(words: &mut Vec<PrintedWord>, scale: f32, seen: usize, width: usize, height: usize) {
-    words.retain_mut(|(_, place)| {
+    words.retain_mut(|(word, place)| {
         let [left, top, right, bottom] = place.map(|it| it * scale);
         let (top, bottom) = (top - seen as f32, bottom - seen as f32);
         let is_inside = |start: f32, end: f32, size: usize| {
@@ -26,7 +26,7 @@ pub fn place(words: &mut Vec<PrintedWord>, scale: f32, seen: usize, width: usize
             (0.01..1e5).contains(&(end - start)) && (0.0..size as f32).contains(&middle)
         };
         *place = [left, top, right, bottom].map(|it| it * POINTS / DENSITY);
-        is_inside(left, right, width) && is_inside(top, bottom, height)
+        !word.is_empty() && is_inside(left, right, width) && is_inside(top, bottom, height)
     });
 }
 
@@ -139,6 +139,7 @@ mod tests {
         let mut words = vec![
             word("above", [0.0, 0.0, 10.0, 10.0]),
             word("here", [0.0, 10.0, 10.0, 20.0]),
+            word("", [0.0, 10.0, 10.0, 20.0]),
             word("below", [0.0, 30.0, 10.0, 40.0]),
             word("beside", [90.0, 10.0, 130.0, 20.0]),
             word("nowhere", [0.0, f32::NAN, 10.0, 20.0]),

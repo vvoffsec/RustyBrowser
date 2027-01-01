@@ -11,7 +11,7 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::Window;
 use zbus::{Connection, Fd, OwnedVariant, Proxy, Variant};
 
-use super::{Document, Paper};
+use super::{Document, Paper, Writing};
 use crate::downloads;
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
@@ -47,12 +47,14 @@ pub fn print(window: &Window, mut document: Document, tell: impl FnOnce(String) 
         // On Wayland, only the window itself could say more.
         _ => String::new(),
     };
+    let mut writing = Some(Writing::begin());
     thread::spawn(move || {
         let pdf = document.pdf();
-        let asked = zbus::block_on(ask(&parent, &document.title, &pdf));
+        let asked = zbus::block_on(ask(&parent, &document.title, &pdf, &mut writing));
         if asked.is_ok_and(|is_done| is_done) {
             return;
         }
+        writing.get_or_insert_with(Writing::begin);
         // A desktop without such a window still has programs that can print a PDF.
         tell(match downloads::keep(&document.title, "pdf", &pdf) {
             Ok(name) => format!(
@@ -63,8 +65,14 @@ pub fn print(window: &Window, mut document: Document, tell: impl FnOnce(String) 
     });
 }
 
-/// Returns false if there was no window. It's not an error if the person didn't want to print.
-async fn ask(parent: &str, title: &str, pdf: &[u8]) -> zbus::Result<bool> {
+/// Returns false if there was no window. It's not an error if the person didn't want to print. The browser
+/// can close while the window is open.
+async fn ask(
+    parent: &str,
+    title: &str,
+    pdf: &[u8],
+    writing: &mut Option<Writing>,
+) -> zbus::Result<bool> {
     let bus = Connection::session().await?;
     let name = bus.unique_name().map(|name| name.as_str());
     let name = name.unwrap_or_default().trim_start_matches(':');
@@ -89,6 +97,7 @@ async fn ask(parent: &str, title: &str, pdf: &[u8]) -> zbus::Result<bool> {
     portal
         .call_method("Print", &(parent, title, Fd::from(&file), options))
         .await?;
+    *writing = None;
     let Some(answer) = answers.next().await else {
         return Ok(false);
     };

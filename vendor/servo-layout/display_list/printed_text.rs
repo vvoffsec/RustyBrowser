@@ -37,7 +37,8 @@ impl PrintedText {
         info: &PaintDisplayListInfo,
         clips: &StackingContextTreeClipStore,
     ) {
-        if state.accumulated_opacity == 0.0 {
+        let alpha = fragment.style().get_inherited_text().color.alpha;
+        if state.accumulated_opacity == 0.0 || alpha == 0.0 {
             return;
         }
         let in_view = |rect: LayoutRect, node: ScrollTreeNodeId| {

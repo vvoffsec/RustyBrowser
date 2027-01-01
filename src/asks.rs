@@ -551,15 +551,16 @@ impl Ask {
     }
 
     /// The person closes the browser while files arrive, or starts it again for an update.
-    pub fn close(number: u64, updates: bool) -> Self {
-        let (title, yes) = if updates {
-            ("Update RustyBrowser now?", "Update")
-        } else {
-            ("Close RustyBrowser?", "Close")
+    /// `is_last` says whether the browser ends with this window.
+    pub fn close(number: u64, updates: bool, is_last: bool) -> Self {
+        let (title, yes) = match (updates, is_last) {
+            (true, _) => ("Update RustyBrowser now?", "Update"),
+            (false, true) => ("Close RustyBrowser?", "Close"),
+            (false, false) => ("Close this window?", "Close"),
         };
         let question = Question {
             title: title.into(),
-            text: "Some files haven't arrived yet, and closing ends their download.".into(),
+            text: "Some files aren't saved yet, and closing loses them.".into(),
             yes,
             no: Some("Go back"),
             ..Question::default()
@@ -1016,8 +1017,8 @@ mod tests {
     #[test]
     fn closing_for_an_update_is_asked_like_any_other() {
         for updates in [true, false] {
-            let ask = |answer| Ask::close(1, updates).answer(answer);
-            assert!(Ask::close(1, updates).is_about_closing());
+            let ask = |answer| Ask::close(1, updates, true).answer(answer);
+            assert!(Ask::close(1, updates, true).is_about_closing());
             assert!(matches!(ask(Answer::Yes), Then::Close { updates: it } if it == updates));
             assert!(matches!(ask(Answer::No), Then::Nothing));
         }

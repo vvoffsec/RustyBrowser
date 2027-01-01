@@ -21,7 +21,8 @@ use encoding_rs::{Encoding, UTF_8};
 use html5ever::ns;
 use js::context::JSContext;
 use net_traits::request::{CorsSettings, Destination, RequestId};
-use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
+use net_traits::{FetchMetadata, LoadContext, Metadata, NetworkError, ResourceFetchTiming};
+use pixels::CorsStatus;
 use script_bindings::inheritance::Castable;
 use serde::Deserialize;
 use servo_base::generic_channel::GenericSender;
@@ -32,12 +33,15 @@ use timers::TimerEventRequest;
 use uuid::Uuid;
 
 use self::addresses::Kind;
+use crate::css::stylesheet_loader::is_css;
 use crate::dom::bindings::codegen::Bindings::DOMParserBinding::{DOMParserMethods, SupportedType};
 use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::Violation;
+use crate::dom::document::Document;
 use crate::dom::domparser::DOMParser;
 use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
@@ -347,9 +351,9 @@ fn load(global: &GlobalScope, saving: &Arc<Mutex<Saving>>, wanted: Vec<Key>) {
         let arriving = Arriving {
             saving: saving.clone(),
             key,
-            kind: String::new(),
-            charset: None,
-            bytes: None,
+            metadata: None,
+            origin_clean: false,
+            bytes: Some(Vec::new()),
         };
         let task_source = global.task_manager().networking_task_source().into();
         global.fetch(request, arriving, task_source);
@@ -464,10 +468,38 @@ impl Sheet {
 struct Arriving {
     saving: Arc<Mutex<Saving>>,
     key: Key,
-    kind: String,
-    charset: Option<String>,
-    /// None if the server doesn't have it, or if it's too large.
+    /// None if the server doesn't have it.
+    metadata: Option<Metadata>,
+    /// The scripts of the page may read it, too.
+    origin_clean: bool,
+    /// None if it's too large.
     bytes: Option<Vec<u8>>,
+}
+
+impl Arriving {
+    /// None if it isn't what the page uses it as. It could be something that only the person may see.
+    fn file(&mut self, document: &Document) -> Option<File> {
+        let (metadata, bytes) = (self.metadata.take()?, self.bytes.take()?);
+        let context = match self.key.1 {
+            Kind::Style => {
+                return is_css(document, &metadata, self.origin_clean, &bytes).then(|| {
+                    File::Sheet(Sheet {
+                        text: decode(&bytes, metadata.charset.as_deref()),
+                        base: metadata.final_url,
+                        places: Vec::new(),
+                    })
+                });
+            },
+            Kind::Image => LoadContext::Image,
+            Kind::Font => LoadContext::Font,
+        };
+        let kind = metadata.resource_content_type_metadata(context, &bytes);
+        // Servers often have the wrong type for a font, but the page may read those anyway.
+        (self.key.1 == Kind::Font || kind.type_() == mime::IMAGE).then(|| File::Data {
+            kind: kind.essence_str().to_owned(),
+            bytes,
+        })
+    }
 }
 
 impl FetchResponseListener for Arriving {
@@ -481,20 +513,9 @@ impl FetchResponseListener for Arriving {
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
         let Ok(metadata) = metadata else { return };
-        let metadata = metadata.metadata();
-        if !metadata.status.is_success() {
-            return;
-        }
-        let kind = metadata.content_type.as_ref();
-        let kind = kind.map_or_else(String::new, |kind| kind.0.to_string());
-        let kind = kind.split(';').next().unwrap_or_default().trim();
-        let is_usual =
-            |letter: char| letter.is_ascii_alphanumeric() || matches!(letter, '/' | '+' | '-' | '.');
-        if kind.chars().all(is_usual) {
-            self.kind = kind.to_owned();
-        }
-        self.charset.clone_from(&metadata.charset);
-        self.bytes = Some(Vec::new());
+        self.origin_clean = metadata.cors_status() != CorsStatus::Unsafe;
+        let metadata = Metadata::from(metadata);
+        self.metadata = Some(metadata).filter(|it| it.status.is_success());
     }
 
     fn process_response_chunk(
@@ -516,13 +537,15 @@ impl FetchResponseListener for Arriving {
     }
 
     fn process_response_eof(
-        self,
+        mut self,
         _: &mut JSContext,
         global: &GlobalScope,
         _: RequestId,
         response: Result<(), NetworkError>,
         _: ResourceFetchTiming,
     ) {
+        let document = global.as_window().Document();
+        let mut file = self.file(&document).filter(|_| response.is_ok());
         let mut wanted = Vec::new();
         {
             let mut saving = lock(&self.saving);
@@ -530,21 +553,9 @@ impl FetchResponseListener for Arriving {
             if saving.answer.is_none() {
                 return;
             }
-            let file = self.bytes.filter(|_| response.is_ok()).map(|bytes| {
-                if self.key.1 != Kind::Style {
-                    return File::Data {
-                        kind: self.kind,
-                        bytes,
-                    };
-                }
-                let mut sheet = Sheet {
-                    text: decode(&bytes, self.charset.as_deref()),
-                    base: self.key.0.clone(),
-                    places: Vec::new(),
-                };
+            if let Some(File::Sheet(sheet)) = &mut file {
                 wanted = sheet.read(&saving.letters);
-                File::Sheet(sheet)
-            });
+            }
             saving.files.insert(self.key, file);
         }
         load(global, &self.saving, wanted);

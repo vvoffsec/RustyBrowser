@@ -9298,8 +9298,9 @@ fn a_page_saved_as_a_pdf_has_its_text() {
         "/",
         "Content-Type: text/html; charset=utf-8",
         r#"<title>text</title><style>div { height: 0; overflow: hidden }</style>
-        <p>ab ä</p><div>x</div><p style="opacity: 0">y</p><p style="margin-top: 150vh">cb</p>
-        <script>SAY onload = () => say("end");</script>"#,
+        <p style="position: sticky; top: 0">ab ä</p><div>x</div><p style="opacity: 0">y</p>
+        <p style="color: transparent">z</p><p style="margin-top: 150vh">cb</p>
+        <script>SAY onload = () => { scrollTo(0, 9999); say("end"); };</script>"#,
     )];
     say_and_look("save-pdf", pages, |browser| {
         let folder = browser.2.join("downloads");
@@ -9332,6 +9333,38 @@ fn a_page_saved_as_a_pdf_has_its_text() {
         let wanted =
             "5 beginbfchar\n<00> <0020>\n<01> <0061>\n<02> <0062>\n<03> <0063>\n<04> <00E4>\n";
         assert!(letters.contains(wanted), "{letters}");
+    });
+}
+
+/// Otherwise the PDF would have a picture of the viewer.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_pdf_that_does_not_open_is_saved_as_it_is() {
+    const UP: u8 = 111;
+    const ENTER: u8 = 36;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<body style="height: 100vh"><script>SAY
+            onload = () => say("end");
+            onclick = () => { location = "/broken.pdf"; };</script>"#,
+        ),
+        ("/broken.pdf", "Content-Type: application/pdf", "%PDF-1.4"),
+    ];
+    say_and_look("broken-pdf", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        std::thread::sleep(Duration::from_secs(4));
+        type_keys(browser, &[]);
+        click(browser, 776, 61);
+        std::thread::sleep(Duration::from_millis(500));
+        type_keys(browser, &[UP, UP, UP, ENTER]);
+        wait_for_files(&folder, &["broken.pdf"]);
+        let saved = std::fs::read(folder.join("broken.pdf")).unwrap();
+        assert_eq!(saved, b"%PDF-1.4");
     });
 }
 
@@ -9446,11 +9479,15 @@ fn the_person_can_save_pages_and_pictures() {
 #[cfg(target_os = "linux")]
 fn a_saved_page_has_everything_in_one_file() {
     const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#;
+    // The page can't read it, so the file doesn't get it either.
+    const SECRET: &str = r#"["i { top: 2px }"]"#;
     let pages = &[
         (
             "/",
             "Content-Type: text/html",
             r##"<!DOCTYPE html><title>Notes 1/2</title><link rel="stylesheet" href="FAR/all.css">
+            <link rel="stylesheet" href="http://"><link rel="stylesheet" href="/moved">
+            <link rel="stylesheet" href="FAR/secret"><img src="FAR/secret">
             <style id="filled"></style><p id="host"></p><p style="mask: url(/own.svg)">kept</p>
             <picture><source srcset="/wide.svg 2x"><img src="/narrow.svg"></picture>
             <a href="next">next</a><a href="#here">here</a><input type="password" value="typed">
@@ -9471,6 +9508,8 @@ fn a_saved_page_has_everything_in_one_file() {
             "Content-Type: text/css",
             "u { background: url(far.svg#part) }",
         ),
+        ("/moved", "Location: /deep/more.css", ""),
+        ("/secret", "Content-Type: application/json", SECRET),
         ("/deep/far.svg", "Content-Type: image/svg+xml", SVG),
         ("/own.svg", "Content-Type: image/svg+xml", SVG),
         ("/unused.woff2", "Content-Type: font/woff2", "font"),
@@ -9501,11 +9540,90 @@ fn a_saved_page_has_everything_in_one_file() {
         has("background:&#32;url(&#34;data:image/png;base64,");
         has("/missing.svg\">");
         has("/unused.woff2");
-        ["<script", "<source", "typed"].into_iter().for_each(lacks);
+        ["<script", "<source", "typed", "top: 2px"]
+            .into_iter()
+            .for_each(lacks);
+        lacks(&BASE64_STANDARD.encode(SECRET));
+        has(&format!("<style>u {{ background: url(\"{svg}#part\") }}"));
         let import = saved.split("@import url(\"data:text/css;charset=utf-8;base64,");
         let import = import.last().unwrap().split('"').next().unwrap();
         let import = String::from_utf8(BASE64_STANDARD.decode(import).unwrap()).unwrap();
         assert_eq!(import, format!("u {{ background: url(\"{svg}#part\") }}"));
+    });
+}
+
+/// A page that never says what is in it doesn't run on for that, also if its tab is closed. Until then,
+/// the browser asks before it ends.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_that_hangs_is_not_saved_for_ever() {
+    const KEY_W: u8 = 25;
+    const ESCAPE: u8 = 9;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<body style="margin: 0"><a href="FAR/hangs" target="_blank" rel="noopener"
+            style="display: block; height: 100vh">open</a><script>SAY
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/hangs",
+            "Content-Type: text/html",
+            "<title>hangs</title><script>JSON.stringify = () => { for (;;); }</script>",
+        ),
+    ];
+    say_and_look("save-hangs", pages, |browser| {
+        let id = browser.0.id().to_string();
+        // What comes after the name: the state, the parent, and much later the time.
+        let status = |id: &str| {
+            let text = std::fs::read_to_string(format!("/proc/{id}/stat")).ok()?;
+            let rest = text.rsplit_once(") ")?.1;
+            Some(rest.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        };
+        let times = || {
+            let all = std::fs::read_dir("/proc").unwrap();
+            let all = all.filter_map(|entry| entry.unwrap().file_name().into_string().ok());
+            let times = all.filter_map(|child| {
+                let status = status(&child).filter(|status| status[1] == id)?;
+                Some((child, status[11].parse::<u64>().unwrap()))
+            });
+            times.collect::<BTreeMap<_, _>>()
+        };
+        // Linux counts in hundredths of a second.
+        let is_busy = || {
+            let before = times();
+            std::thread::sleep(Duration::from_secs(1));
+            let after = times();
+            let mut after = after.iter();
+            after.any(|(child, time)| before.get(child).is_some_and(|before| time - before > 50))
+        };
+        let titles = Titles::new(browser);
+        std::thread::sleep(Duration::from_secs(1));
+        click(browser, 300, 300);
+        titles.wait_for(|title| title.contains("hangs"));
+        std::thread::sleep(Duration::from_secs(1));
+        type_keys(browser, &[]);
+        press_with_control(browser, KEY_S);
+        std::thread::sleep(Duration::from_secs(1));
+        press_with_control(browser, KEY_W);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(is_busy());
+        close_window(browser);
+        std::thread::sleep(Duration::from_secs(2));
+        assert_ne!(status(&id).unwrap()[0], "Z");
+        type_keys(browser, &[ESCAPE]);
+        let end = Instant::now() + Duration::from_secs(60);
+        while is_busy() {
+            assert!(Instant::now() < end);
+        }
+        close_window(browser);
+        while status(&id).is_some_and(|status| status[0] != "Z") {
+            assert!(Instant::now() < end + Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(!browser.2.join("downloads").exists());
     });
 }
 
@@ -13743,7 +13861,8 @@ fn words_can_be_found_in_frames() {
     const PAGE: &str = r#"<!DOCTYPE html><title>page</title>
         <style>body { margin: 0 } div { height: 3000px } iframe { display: block; height: 200px }</style>
         <p>A word</p><iframe src="/last" style="display: none"></iframe><div></div>
-        <iframe id="far" src="FAR/far"></iframe><div></div><iframe id="last" src="/last"></iframe>
+        <iframe id="far" src="FAR/far"></iframe><div></div><iframe id="gone" src="/last"></iframe>
+        <iframe src="/last" style="height: 0; border: 0"></iframe><iframe id="last" src="/last"></iframe>
         <script>SAY
         let number = 0;
         const show = text => { document.title = `${++number}: ${text}`; };
@@ -13754,6 +13873,8 @@ fn words_can_be_found_in_frames() {
         onmessage = ({ data }) => show(`inside ${data}`);
         onresize = () => show(`size ${innerHeight}`);
         onload = () => setTimeout(() => {
+            // It keeps its size.
+            gone.style.display = "none";
             onscroll = () => show(
                 `at ${scrollY == 0 ? "top" : is_in_view(far) ? "far" : is_in_view(last)}`);
             say("end");

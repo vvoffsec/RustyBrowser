@@ -88,6 +88,29 @@ pub(crate) enum StylesheetContextSource {
     Import(Arc<Locked<ImportRule>>),
 }
 
+/// Whether the document may use this as a style sheet.
+pub(crate) fn is_css(
+    document: &Document,
+    metadata: &Metadata,
+    origin_clean: bool,
+    data: &[u8],
+) -> bool {
+    let is_own = document.origin().immutable().clone() == metadata.final_url.origin();
+    if document.quirks_mode() == QuirksMode::Quirks && is_own {
+        // From <https://html.spec.whatwg.org/multipage/#link-type-stylesheet>:
+        // > Quirk: If the document has been set to quirks mode, has the same origin as
+        // > the URL of the external resource, and the Content-Type metadata of the
+        // > external resource is not a supported style sheet type, the user agent must
+        // > instead assume it to be text/css.
+        true
+    } else if !origin_clean && metadata.content_type.is_none() {
+        // Without a type it could be anything, so another site has to name or share it.
+        data.is_empty()
+    } else {
+        MimeClassifier::is_css(&metadata.resource_content_type_metadata(LoadContext::Style, data))
+    }
+}
+
 /// The context required for asynchronously loading an external stylesheet.
 struct StylesheetContext {
     /// The id associated with this [`StylesheetContext`]. This is used to uniquely identify
@@ -388,24 +411,7 @@ impl FetchResponseListener for StylesheetContext {
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:process-the-linked-resource
         // Step 1. If the resource's Content-Type metadata is not text/css, then set success to false.
         // An imported sheet is held to the same rule.
-        let is_own = document.origin().immutable().clone() == metadata.final_url.origin();
-        let is_css = if document.quirks_mode() == QuirksMode::Quirks && is_own {
-            // From <https://html.spec.whatwg.org/multipage/#link-type-stylesheet>:
-            // > Quirk: If the document has been set to quirks mode, has the same origin as
-            // > the URL of the external resource, and the Content-Type metadata of the
-            // > external resource is not a supported style sheet type, the user agent must
-            // > instead assume it to be text/css.
-            true
-        } else if !self.origin_clean && metadata.content_type.is_none() {
-            // Without a type it could be anything, so another site has to name or share it.
-            self.data.is_empty()
-        } else {
-            MimeClassifier::is_css(
-                &metadata.resource_content_type_metadata(LoadContext::Style, &self.data),
-            )
-        };
-
-        if !is_css {
+        if !is_css(&document, metadata, self.origin_clean, &self.data) {
             let empty_stylesheet = self.empty_stylesheet(&document);
             self.do_post_parse_tasks(false, empty_stylesheet, cx);
             return;

@@ -48,8 +48,10 @@ const copyLink = node => {
         return made;
     }
     const isShown = node.relList.contains("stylesheet") && !node.relList.contains("alternate");
-    if (!isShown || !node.href || node.disabled || node.sheet?.disabled) return null;
-    return style({ link: node.href }, node.media);
+    // `href` is what the page wrote if that isn't an address.
+    const address = absolute(node.href, node);
+    if (!isShown || !node.href || !address || node.disabled || node.sheet?.disabled) return null;
+    return style({ link: address }, node.media);
 };
 
 const copyStyle = node => {

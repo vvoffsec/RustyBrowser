@@ -11,7 +11,7 @@ use std::io::Write;
 use std::mem;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -42,14 +42,38 @@ pub fn save(mut document: Document) -> String {
     }
 }
 
-/// Held while the system gets the sheets from the browser itself, as on Windows.
-static SENDING: RwLock<()> = RwLock::new(());
+/// How many threads write something that the person wants to have.
+static WRITERS: Mutex<usize> = Mutex::new(0);
+static HAS_WRITTEN: Condvar = Condvar::new();
 
-/// Call this when the browser closes. It waits until the system has all sheets, or a part of them
-/// would be missing on the paper.
-pub fn finish() {
-    drop(SENDING.write());
+/// Exists while a PDF is made and written, or while the system gets the sheets from the browser itself,
+/// as on Windows.
+pub struct Writing(());
+
+impl Writing {
+    /// Call it before the thread starts.
+    pub fn begin() -> Self {
+        *WRITERS.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Self(())
+    }
 }
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        *WRITERS.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        HAS_WRITTEN.notify_all();
+    }
+}
+
+/// Call this when the browser closes. It waits until everything is written, or a part would be missing in
+/// the file or on the paper.
+pub fn finish() {
+    let writers = WRITERS.lock().unwrap_or_else(PoisonError::into_inner);
+    let _ = HAS_WRITTEN.wait_timeout_while(writers, LONGEST_WRITE, |writers| *writers > 0);
+}
+
+/// Nothing keeps the browser for longer, such as a disk that has hung.
+const LONGEST_WRITE: Duration = Duration::from_secs(300);
 
 /// In dots per inch.
 const DENSITY: f32 = 300.0;
@@ -76,11 +100,13 @@ const GAP: usize = 4;
 
 /// Tells the page that the person has decided, and how to look like on the screen again.
 pub const DONE: &str = "document.servoSetPrinting(false)";
-/// The viewer for PDFs says how many sheets it has, and draws them itself.
+/// The viewer for PDFs says how many sheets it has, and draws them itself. It has none as long as the PDF
+/// isn't open. On paper, nothing sticks to the edge of the window.
 const BEGIN: &str = "(() => {
     const at = [scrollX, scrollY];
+    scrollTo({ left: 0, top: 0, behavior: 'instant' });
     const isPdf = document.servoSetPrinting(true);
-    return [...at, isPdf ? self.pdfForPrint?.count ?? 0 : 0];
+    return [...at, isPdf ? 1 : 0, isPdf ? self.pdfForPrint?.count ?? 0 : 0];
 })()";
 
 /// The size of a sheet, in points.
@@ -269,14 +295,17 @@ impl Job {
         };
         match (mem::replace(&mut self.step, Step::Draw), news) {
             (Step::Begin, News::Numbers(numbers)) => {
-                let [left, top, pdf_sheets] = numbers[..] else {
+                let [left, top, is_pdf, pdf_sheets] = numbers[..] else {
                     return State::Failed(NO_ANSWER);
                 };
                 self.scrolled = (left, top);
                 self.pdf_sheets = pdf_sheets.clamp(0.0, MOST_SHEETS as f64) as usize;
-                if self.pdf_sheets > 0 {
+                if is_pdf > 0.0 {
                     if self.is_file {
                         return State::IsPdf;
+                    }
+                    if self.pdf_sheets == 0 {
+                        return State::Failed("This PDF isn't open yet.");
                     }
                     // PDFs have margins of their own.
                     self.margin = 0.0;
@@ -661,6 +690,20 @@ mod tests {
 
     fn cut_of(rows: &str) -> usize {
         cut(&picture(rows), 8, rows.len())
+    }
+
+    #[test]
+    fn the_end_waits_for_what_is_written() {
+        let writing = Writing::begin();
+        let has_written = Arc::new(Mutex::new(false));
+        let other = has_written.clone();
+        thread::spawn(move || {
+            let _writing = writing;
+            thread::sleep(Duration::from_millis(200));
+            *other.lock().unwrap() = true;
+        });
+        finish();
+        assert!(*has_written.lock().unwrap());
     }
 
     #[test]
