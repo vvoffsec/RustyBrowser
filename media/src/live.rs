@@ -139,7 +139,9 @@ static TRACKS: LazyLock<Mutex<HashMap<MediaStreamId, Weak<Track>>>> = LazyLock::
 
 impl Track {
     pub fn new(source: &Arc<Source>) -> Arc<Self> {
-        let has_ended = source.has_ended();
+        // So that the source can't end before it knows this track.
+        let on_end = lock(&source.on_end);
+        let has_ended = on_end.is_none();
         let track = Arc::new(Self {
             id: MediaStreamId::new(),
             kind: source.kind,
@@ -148,6 +150,7 @@ impl Track {
             listeners: Mutex::default(),
         });
         lock(&source.tracks).push(Arc::downgrade(&track));
+        drop(on_end);
         let mut tracks = lock(&TRACKS);
         tracks.retain(|_, track| track.strong_count() > 0);
         tracks.insert(track.id, Arc::downgrade(&track));
@@ -206,9 +209,18 @@ impl Track {
         lock(&self.source).is_none()
     }
 
-    /// Goes on for as long as the listener is there.
+    /// Goes on for as long as the listener is there, which always hears of the end.
     pub fn lead_to(&self, listener: Weak<dyn Listener>) {
-        lock(&self.listeners).push(listener);
+        // Who stops this looks for the listeners after that, and can't get in between.
+        let source = lock(&self.source);
+        if source.is_some() {
+            lock(&self.listeners).push(listener);
+            return;
+        }
+        drop(source);
+        if let Some(listener) = listener.upgrade() {
+            listener.end();
+        }
     }
 
     fn for_listeners(&self, action: impl Fn(&dyn Listener)) {
@@ -300,8 +312,13 @@ impl AudioStreamReader for Ear {
     fn stop(&self) {}
 }
 
-/// Takes what a page's own graph makes for a track.
-pub struct Socket(pub Arc<Track>);
+/// Takes what a page's own graph makes for the tracks of a source. The first one may have stopped while
+/// its copies go on.
+pub struct Socket {
+    pub source: Arc<Source>,
+    /// Only so that the page can find it.
+    pub first: Arc<Track>,
+}
 
 impl MediaSocket for Socket {
     fn as_any(&self) -> &dyn std::any::Any {
@@ -760,6 +777,17 @@ mod tests {
         assert!(other.fork().has_stopped());
         source.end();
         assert!(one.has_stopped());
+        // Who comes too late still hears that it's over.
+        struct Ended(AtomicBool);
+        impl Listener for Ended {
+            fn end(&self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let late = Arc::new(Ended(AtomicBool::new(false)));
+        let listener: Weak<Ended> = Arc::downgrade(&late);
+        one.lead_to(listener);
+        assert!(late.0.load(Ordering::Relaxed));
         assert!(Track::new(&source).has_stopped());
     }
 

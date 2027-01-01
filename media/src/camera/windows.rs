@@ -3,18 +3,21 @@
 use std::ptr::{null_mut, slice_from_raw_parts_mut};
 use std::slice::from_raw_parts;
 use std::sync::LazyLock;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 
 use windows::Win32::Media::MediaFoundation::{
-    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaSource, IMFMediaType,
-    IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+    IMF2DBuffer, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaEvent, IMFMediaSource,
+    IMFMediaType, IMFSample, IMFSourceReader, IMFSourceReaderCallback,
+    IMFSourceReaderCallback_Impl, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
     MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE,
-    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MFMediaType_Video, MFVideoFormat_RGB32,
+    MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READER_ASYNC_CALLBACK,
+    MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MFMediaType_Video, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::core::{Error, HRESULT, Interface, Result, s, w};
+use windows::core::{Error, HRESULT, Interface, Ref, Result, implement, s, w};
 
-use super::{Picture, Trouble};
+use super::{MOMENT, Picture, Trouble, is_possible};
 use crate::microphone::Failure;
 use crate::system::windows::{Com, MEDIA_FOUNDATION, function, library};
 
@@ -87,12 +90,19 @@ impl Functions {
         }
     }
 
-    fn reader(&self, source: &IMFMediaSource, size: (u32, u32)) -> Result<IMFSourceReader> {
+    fn reader(
+        &self,
+        source: &IMFMediaSource,
+        size: (u32, u32),
+        reads: SyncSender<Read>,
+    ) -> Result<IMFSourceReader> {
         let media_foundation = MEDIA_FOUNDATION.as_ref().ok_or_else(Error::empty)?;
         let options = self.attributes()?;
+        let callback = IMFSourceReaderCallback::from(Callback(reads));
         let mut reader = None;
-        // SAFETY: the pointers are to local variables, and all of this is used on one thread.
+        // SAFETY: the pointers are to local variables. The callback keeps what it needs itself.
         unsafe {
+            options.SetUnknown(&MF_SOURCE_READER_ASYNC_CALLBACK, &callback)?;
             options.SetUINT32(&MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)?;
             (self.create_reader)(Some(source), Some(&options), &mut reader).ok()?;
             let reader = reader.ok_or_else(Error::empty)?;
@@ -133,9 +143,45 @@ fn closest_type(reader: &IMFSourceReader, (width, height): (u32, u32)) -> Option
     })
 }
 
+/// What the system has read: how that went, what `MF_SOURCE_READER_FLAG` says, and the picture.
+struct Read(HRESULT, u32, Option<IMFSample>);
+
+// SAFETY: the system hands it out on threads of its own, and its samples can go to any other.
+unsafe impl Send for Read {}
+
+/// Reading could wait for a broken camera without an end, so the system calls this instead.
+#[implement(IMFSourceReaderCallback)]
+struct Callback(SyncSender<Read>);
+
+impl IMFSourceReaderCallback_Impl for Callback_Impl {
+    fn OnReadSample(
+        &self,
+        status: HRESULT,
+        _: u32,
+        flags: u32,
+        _: i64,
+        sample: Ref<IMFSample>,
+    ) -> Result<()> {
+        // There's place, because only one is asked for at once.
+        let _ = self.0.try_send(Read(status, flags, sample.cloned()));
+        Ok(())
+    }
+
+    fn OnFlush(&self, _: u32) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnEvent(&self, _: u32, _: Ref<IMFMediaEvent>) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// It stays on the thread that opened it.
 pub struct Camera {
     reader: IMFSourceReader,
+    reads: Receiver<Read>,
+    /// Whether the next picture was asked for.
+    is_reading: bool,
     source: IMFMediaSource,
     /// Has to go last.
     _com: Com,
@@ -163,7 +209,8 @@ impl Camera {
         let first = first.ok_or(Failure::Missing)?;
         // SAFETY: it was just found.
         let source: IMFMediaSource = unsafe { first.ActivateObject() }.map_err(busy)?;
-        let reader = match functions.reader(&source, size) {
+        let (sender, reads) = mpsc::sync_channel(1);
+        let reader = match functions.reader(&source, size, sender) {
             Ok(reader) => reader,
             Err(error) => {
                 // SAFETY: nobody else has it.
@@ -173,19 +220,32 @@ impl Camera {
         };
         Ok(Self {
             reader,
+            reads,
+            is_reading: false,
             source,
             _com: com,
         })
     }
 
-    /// Waits for it.
     pub fn next(&mut self) -> std::result::Result<Picture, Trouble> {
         let over = |error: Error| Trouble::Over(error.to_string());
-        let mut sample = None;
-        // SAFETY: the pointer is to a local variable, which can hold the interface.
-        let read =
-            unsafe { (self.reader).ReadSample(STREAM, 0, None, None, None, Some(&mut sample)) };
-        read.map_err(over)?;
+        if !self.is_reading {
+            // SAFETY: with a callback, there are no places for the results.
+            let read = unsafe { (self.reader).ReadSample(STREAM, 0, None, None, None, None) };
+            read.map_err(over)?;
+            self.is_reading = true;
+        }
+        let Read(status, flags, sample) =
+            (self.reads.recv_timeout(MOMENT)).map_err(|error| match error {
+                RecvTimeoutError::Timeout => Trouble::Broken,
+                RecvTimeoutError::Disconnected => Trouble::Over(error.to_string()),
+            })?;
+        self.is_reading = false;
+        status.ok().map_err(over)?;
+        if flags & (MF_SOURCE_READERF_ERROR.0 | MF_SOURCE_READERF_ENDOFSTREAM.0) as u32 != 0 {
+            return Err(Trouble::Over("nothing more comes".to_owned()));
+        }
+        // There's none if only the format has changed, which is looked up for each picture.
         let sample = sample.ok_or(Trouble::Broken)?;
         // SAFETY: it stays on this thread.
         let (buffer, kind) = unsafe {
@@ -201,8 +261,11 @@ impl Camera {
 fn picture(buffer: &IMFMediaBuffer, kind: &IMFMediaType) -> Option<Picture> {
     // SAFETY: this only reads.
     let (width, height) = halves(unsafe { kind.GetUINT64(&MF_MT_FRAME_SIZE) }.ok()?);
+    if !is_possible((width, height)) {
+        return None;
+    }
     let row = width as usize * 4;
-    let mut pixels = Vec::with_capacity(row.checked_mul(height as usize)?);
+    let mut pixels = Vec::with_capacity(row * height as usize);
     // SAFETY: what is locked belongs to us until it's unlocked. `Lock2D` says where the upper row is
     // and how far it is to the next one, which may be a step back, and all rows are there. `Lock` says
     // how long the memory is.

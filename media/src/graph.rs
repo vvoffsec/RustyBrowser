@@ -23,7 +23,7 @@ use servo_media::streams::registry::MediaStreamId;
 
 use crate::demux::{Event, Step, seconds};
 use crate::files;
-use crate::live::{Ear, Socket, Track};
+use crate::live::{Ear, Socket, Source};
 use crate::loading::Loading;
 use crate::sound::{self, Converter, Samples};
 use crate::sounds;
@@ -79,7 +79,7 @@ pub struct Output(RefCell<End>);
 enum End {
     Nowhere,
     Speakers(Box<Speaking>),
-    Track(Arc<Track>, Converter, u32),
+    Live(Arc<Source>, Converter, u32),
 }
 
 impl Output {
@@ -209,10 +209,10 @@ impl AudioSink for Output {
         rate: f32,
         socket: Box<dyn MediaSocket>,
     ) -> Result<(), AudioSinkError> {
-        if let Some(Socket(track)) = socket.as_any().downcast_ref() {
+        if let Some(Socket { source, .. }) = socket.as_any().downcast_ref() {
             let converter = Converter::new(sounds::RATE);
             let rate = rate.round() as u32;
-            *self.0.borrow_mut() = End::Track(track.clone(), converter, rate);
+            *self.0.borrow_mut() = End::Live(source.clone(), converter, rate);
         }
         Ok(())
     }
@@ -238,10 +238,8 @@ impl AudioSink for Output {
         match &mut *self.0.borrow_mut() {
             End::Nowhere => {}
             End::Speakers(speaking) => speaking.push(chunk),
-            End::Track(track, converter, rate) => {
-                if let Some(source) = track.source() {
-                    source.push_sound(&converter.convert(&samples(chunk, *rate)));
-                }
+            End::Live(source, converter, rate) => {
+                source.push_sound(&converter.convert(&samples(chunk, *rate)));
             }
         }
         Ok(())

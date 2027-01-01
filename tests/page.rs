@@ -8547,7 +8547,7 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
         "Content-Type: text/html",
         r#"<style>* { margin: 0 } html { background: red }</style><script>SAY
         const heard = [];
-        let level = "silent", plays = "", state;
+        let level = "silent", plays = "", recorded = 0, state;
         const listen = async () => {
             const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
             const [track] = stream.getTracks();
@@ -8566,14 +8566,20 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
             sound.muted = true;
             sound.ontimeupdate = () => plays = sound.currentTime > 0 ? "plays" : "";
             sound.play();
+            const recorder = new MediaRecorder(stream);
+            recorder.ondataavailable = event => recorded += event.data.size > 0;
+            recorder.start();
             heard.push("on");
         };
         onclick = () => listen().catch(error => heard.push(error.name));
-        onkeydown = event => event.key === "f" && document.documentElement.requestFullscreen();
+        onkeydown = event => {
+            if (event.key === "f") document.documentElement.requestFullscreen();
+            if (event.key === "r" && !event.ctrlKey) location.reload();
+        };
         setInterval(async () => {
             state = (await navigator.permissions.query({ name: "microphone" })).state;
             const [device] = await navigator.mediaDevices.enumerateDevices();
-            document.title = `${state}|${device.label}|${heard}|${level}|${plays}|`;
+            document.title = `${state}|${device.label}|${heard}|${level}|${plays}|${recorded}|`;
         }, 50);
         onload = () => say("end");</script>"#,
     )];
@@ -8619,9 +8625,26 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
         wait_until("a sign", &|| color_at(browser, 764, 15) != RED);
         type_keys(browser, &[9]);
         wait_until("the bar", &|| color_at(browser, 400, 75) != RED);
-        // The sign in the tab. The website has to ask again after that.
+        // The same if the page does it while the bar is out over it: F11, the upper edge, and F.
+        type_keys(browser, &[95]);
+        wait_until("a window without a bar", &|| {
+            color_at(browser, 400, 75) == RED
+        });
+        let (display, root) = browser.1.connect();
+        let to_edge = display.xtest_fake_input(MOTION_NOTIFY_EVENT, 0, 0, root, 400, 0, 0);
+        to_edge.unwrap().check().unwrap();
+        wait_until("the bar over it", &|| color_at(browser, 400, 75) != RED);
+        type_keys(browser, &[41]);
+        wait_until("the full screen", &|| color_at(browser, 400, 75) == RED);
+        wait_until("a sign", &|| color_at(browser, 764, 15) != RED);
+        type_keys(browser, &[9]);
+        rest(browser);
+        type_keys(browser, &[95]);
+        wait_until("the bar", &|| color_at(browser, 400, 75) != RED);
+        rest(browser);
+        // The sign in the tab. The website has to ask again after that, and its recording is over.
         click(browser, 190, 22);
-        wait_for("prompt||NotAllowedError,on,ended false|silent|");
+        wait_for("prompt||NotAllowedError,on,ended false|silent|plays|1|");
         wait_until("silence", &|| !is_on.load(Ordering::Relaxed));
         // With the box. The answer stays for the next page, but it doesn't listen by itself.
         click(browser, 100, 500);
@@ -8630,6 +8653,21 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
         press_with_control(browser, KEY_R);
         wait_for("granted|Microphone||silent||");
         wait_until("silence", &|| !is_on.load(Ordering::Relaxed));
+        click(browser, 100, 500);
+        wait_for("granted|Microphone|on|loud|");
+        // What the person turns off stays off, also if the page loads itself again.
+        click(browser, 190, 22);
+        wait_for("denied||on,ended false|silent|");
+        click(browser, 100, 500);
+        wait_for("denied||on,ended false,NotAllowedError|silent|");
+        // R.
+        type_keys(browser, &[KEY_R]);
+        wait_for("denied|||silent||");
+        click(browser, 100, 500);
+        wait_for("denied||NotAllowedError|silent|");
+        assert!(!is_on.load(Ordering::Relaxed));
+        press_with_control(browser, KEY_R);
+        wait_for("granted|Microphone||silent||");
         click(browser, 100, 500);
         wait_for("granted|Microphone|on|loud|");
     });
@@ -8651,7 +8689,10 @@ fn a_page_records_the_sound_that_it_makes() {
             const tone = new OscillatorNode(context, { frequency: 500 });
             tone.connect(end);
             tone.start();
-            const recorder = new MediaRecorder(end.stream);
+            // A copy goes on without the first one.
+            const stream = end.stream.clone();
+            end.stream.getTracks()[0].stop();
+            const recorder = new MediaRecorder(stream);
             const heard = [], parts = [];
             const over = new Promise(done => recorder.addEventListener("stop", done));
             for (const name of ["start", "pause", "resume", "dataavailable", "stop"]) {
@@ -8679,7 +8720,7 @@ fn a_page_records_the_sound_that_it_makes() {
             const samples = sound.getChannelData(0).slice(sound.sampleRate * 0.3, sound.sampleRate * 0.4);
             const ups = samples.filter((value, at) => at && samples[at - 1] < 0 && value >= 0).length;
             const is_long = sound.duration > 1 && sound.duration < 3;
-            const rate = new MediaRecorder(end.stream, { bitsPerSecond: 32000 }).audioBitsPerSecond;
+            const rate = new MediaRecorder(stream, { bitsPerSecond: 32000 }).audioBitsPerSecond;
             document.title = [...heard, file.type, is_long, Math.abs(ups - 50) < 3, rate].join();
         };
         onload = () => say("end");</script>"#,
@@ -8726,7 +8767,9 @@ fn only_a_website_that_may_look_learns_that_there_is_no_camera() {
             document.title = heard.join();
         };
         look();
-        onclick = () => navigator.mediaDevices.getUserMedia({ audio: true, video: true })
+        // The browser takes the closest size that there can be.
+        const video = { height: { ideal: 1e99 } };
+        onclick = () => navigator.mediaDevices.getUserMedia({ audio: true, video })
             .catch(error => heard.push(error.name)).then(look);
         onload = () => say("end");</script>"#,
     )];

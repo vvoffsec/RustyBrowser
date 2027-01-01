@@ -14,7 +14,7 @@ use zune_core::colorspace::ColorSpace;
 use zune_core::options::DecoderOptions;
 use zune_jpeg::JpegDecoder;
 
-use super::{MOMENT, Picture, Trouble};
+use super::{LONGEST_SIDE, MOMENT, Picture, Trouble, is_possible};
 use crate::microphone::Failure;
 
 /// How many cameras are looked at. One often has several files.
@@ -306,7 +306,9 @@ fn choose_format(file: &File, (width, height): (u32, u32)) -> Result<Option<Form
             rest: [0; 44],
         };
         match SET_FORMAT.run(file, &mut format) {
-            Ok(()) if format.pixels == pixels => return Ok(Some(format)),
+            Ok(()) if format.pixels == pixels && is_possible((format.width, format.height)) => {
+                return Ok(Some(format));
+            }
             // It has chosen something else.
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::InvalidInput => {}
@@ -319,7 +321,11 @@ fn choose_format(file: &File, (width, height): (u32, u32)) -> Result<Option<Form
 impl Format {
     fn picture(&self, data: &[u8]) -> Option<Picture> {
         if self.pixels == JPEG {
-            let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::BGRA);
+            // The picture can have another size than the camera said.
+            let options = DecoderOptions::default()
+                .jpeg_set_out_colorspace(ColorSpace::BGRA)
+                .set_max_width(LONGEST_SIDE as usize)
+                .set_max_height(LONGEST_SIDE as usize);
             let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
             let pixels = decoder.decode().ok()?;
             let info = decoder.info()?;

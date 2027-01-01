@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-#[cfg(not(windows))]
 use std::time::Duration;
 
 use log::warn;
@@ -23,12 +22,13 @@ use self::linux::Camera;
 use self::macos::Camera;
 #[cfg(windows)]
 use self::windows::Camera;
-use crate::microphone::Failure;
+use crate::microphone::{Ending, Failure};
 
 /// The largest picture that is asked for, because all of them are copied several times.
 const LARGEST: (u32, u32) = (1280, 720);
+/// Cameras choose what they can do. This is the longest side that they can say.
+const LONGEST_SIDE: u32 = 4096;
 /// How long it waits for a picture at once. In between, it looks whether somebody still wants one.
-#[cfg(not(windows))]
 const MOMENT: Duration = Duration::from_millis(200);
 /// How often in a row there can be no picture. Some cameras need seconds to start.
 const MOST_BROKEN: usize = 60;
@@ -38,6 +38,11 @@ pub struct Picture {
     pub width: u32,
     pub height: u32,
     pub pixels: Vec<u8>,
+}
+
+fn is_possible((width, height): (u32, u32)) -> bool {
+    let sides = 1..=LONGEST_SIDE;
+    sides.contains(&width) && sides.contains(&height)
 }
 
 /// Why there is no picture this time.
@@ -79,7 +84,6 @@ impl Watchers {
         }
     }
 
-    /// Only those hear why who have seen nothing so far.
     fn end(&mut self, failure: Failure) {
         self.tell(&Err(failure));
         self.all.clear();
@@ -106,20 +110,23 @@ pub fn watch(
     let watching = Watching(NUMBERS.fetch_add(1, Ordering::Relaxed));
     let (sender, seen) = mpsc::sync_channel::<Seen>(1);
     let number = watching.0;
+    let mut ending = Ending::new(end);
     let run = move || {
-        let mut failure = None;
-        while let Ok(seen) = seen.recv() {
-            match seen {
-                Ok(picture) if take(&picture) => {}
-                Ok(_) => break,
-                Err(reason) => {
-                    failure = Some(reason);
-                    break;
+        // Goes before the end.
+        let _watching = Watching(number);
+        loop {
+            match seen.recv() {
+                Ok(Ok(picture)) => {
+                    ending.is_fine();
+                    if !take(&picture) {
+                        return;
+                    }
                 }
+                Ok(Err(reason)) => return ending.fail(reason),
+                // Nobody wants it any more.
+                Err(_) => return ending.is_fine(),
             }
         }
-        drop(Watching(number));
-        end(failure);
     };
     if let Err(error) = thread::Builder::new().spawn(run) {
         warn!("The camera can't be used: {error}");
@@ -138,15 +145,29 @@ pub fn watch(
             Ok(_) => watchers.is_on = true,
             Err(error) => {
                 warn!("The camera can't be used: {error}");
-                watchers.all.clear();
+                watchers.end(Failure::Busy);
             }
         }
     }
     watching
 }
 
+/// If the camera's thread panics, the next one who looks can start it again.
+struct OnPanic;
+
+impl Drop for OnPanic {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let mut watchers = watchers();
+            watchers.is_on = false;
+            watchers.end(Failure::Busy);
+        }
+    }
+}
+
 /// Goes on until nobody looks any more.
 fn look() {
+    let _guard = OnPanic;
     loop {
         let size = {
             let mut watchers = watchers();
@@ -163,6 +184,16 @@ fn look() {
 }
 
 fn use_camera(size: (u32, u32)) {
+    // The system may ask the person, and the page can be gone after that.
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(failure) = macos::may_see() {
+            return watchers().end(failure);
+        }
+        if watchers().all.is_empty() {
+            return;
+        }
+    }
     let mut camera = match Camera::open(size) {
         Ok(camera) => camera,
         Err(failure) => return watchers().end(failure),

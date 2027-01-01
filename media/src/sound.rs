@@ -13,7 +13,7 @@ use crate::demux::{Codec, Track};
 use crate::files::guard;
 
 /// Surround sound with height has at most this many.
-const MOST_CHANNELS: usize = 16;
+pub(crate) const MOST_CHANNELS: usize = 16;
 
 /// Samples of a packet, one after the other for each channel.
 #[derive(Debug, Default, Deserialize, Serialize)]

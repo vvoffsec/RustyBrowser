@@ -23,7 +23,7 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSBundle, NSDictionary, NSNumber, NSString, ns_string};
 
-use super::{MOMENT, Picture, Trouble};
+use super::{MOMENT, Picture, Trouble, is_possible};
 use crate::microphone::Failure;
 
 /// Whether the person lets this program use the microphone. The system asks them the first time, and
@@ -34,6 +34,23 @@ pub fn may_hear() -> bool {
         unsafe { AVMediaTypeAudio },
         ns_string!("NSMicrophoneUsageDescription"),
     )
+}
+
+/// The same for the camera.
+pub(super) fn may_see() -> Result<(), Failure> {
+    device()?;
+    // SAFETY: the system sets it before the program starts.
+    let kind = unsafe { AVMediaTypeVideo };
+    is_allowed(kind, ns_string!("NSCameraUsageDescription"))
+        .then_some(())
+        .ok_or(Failure::Busy)
+}
+
+fn device() -> Result<Retained<AVCaptureDevice>, Failure> {
+    // SAFETY: the system sets it before the program starts.
+    let kind = unsafe { AVMediaTypeVideo }.ok_or(Failure::Missing)?;
+    // SAFETY: this is the kind for video.
+    unsafe { AVCaptureDevice::defaultDeviceWithMediaType(kind) }.ok_or(Failure::Missing)
 }
 
 /// `reason` is where the program says why. Without one, the system would end the whole browser.
@@ -103,9 +120,11 @@ fn picture(image: &CVPixelBuffer) -> Option<Picture> {
         let (width, height) = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image));
         let step = CVPixelBufferGetBytesPerRow(image);
         let start = CVPixelBufferGetBaseAddress(image).cast::<u8>().cast_const();
-        let mut pixels = Vec::with_capacity(width * height * 4);
-        let is_there = !start.is_null() && step >= width * 4;
+        let mut pixels = vec![];
+        let is_there =
+            !start.is_null() && is_possible((width as u32, height as u32)) && step >= width * 4;
         if is_there {
+            pixels.reserve(width * height * 4);
             for row in 0..height {
                 pixels.extend_from_slice(from_raw_parts(start.add(row * step), width * 4));
             }
@@ -140,14 +159,7 @@ impl Drop for Camera {
 
 impl Camera {
     pub fn open((width, height): (u32, u32)) -> Result<Self, Failure> {
-        // SAFETY: the system sets it before the program starts.
-        let kind = unsafe { AVMediaTypeVideo }.ok_or(Failure::Missing)?;
-        // SAFETY: this is the kind for video.
-        let device = unsafe { AVCaptureDevice::defaultDeviceWithMediaType(kind) };
-        let device = device.ok_or(Failure::Missing)?;
-        if !is_allowed(Some(kind), ns_string!("NSCameraUsageDescription")) {
-            return Err(Failure::Busy);
-        }
+        let device = device()?;
         let (sender, pictures) = mpsc::sync_channel(1);
         let eye = Eye::new(sender);
         let queue = DispatchQueue::new("Camera", None);

@@ -83,79 +83,147 @@ impl PositionWish {
 
 pub static ASKED: Slot<Asked> = Slot::new();
 
-/// Answers that only count as long as the tab shows this page. They go before the others.
-static FOR_NOW: Mutex<ForNow> = Mutex::new(BTreeMap::new());
+/// The camera and the microphone.
+const CAPTURES: [Permission; 2] = [Permission::Camera, Permission::Microphone];
 
-static CHOSEN: Mutex<BTreeMap<(String, Permission), bool>> = Mutex::new(BTreeMap::new());
+struct Answers {
+    /// Those that the window keeps, by the origin of the website.
+    chosen: BTreeMap<(String, Permission), bool>,
+    /// A yes that only counts as long as the tab shows this page.
+    for_now: BTreeSet<(PipelineId, String, Permission)>,
+    /// What the person has turned off although the website may always use it. Otherwise a page would only
+    /// have to load itself again.
+    stopped: BTreeSet<(WebViewId, String, Permission)>,
+}
+
+static ANSWERS: Mutex<Answers> = Mutex::new(Answers::new());
 static NOTES: Mutex<Vec<Note>> = Mutex::new(Vec::new());
 static WISHES: Mutex<Vec<PositionWish>> = Mutex::new(Vec::new());
 
-type ForNow = BTreeMap<(PipelineId, String, Permission), bool>;
-
-fn for_now() -> MutexGuard<'static, ForNow> {
-    FOR_NOW.lock().unwrap_or_else(PoisonError::into_inner)
+fn answers() -> MutexGuard<'static, Answers> {
+    ANSWERS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn chosen() -> MutexGuard<'static, BTreeMap<(String, Permission), bool>> {
-    CHOSEN.lock().unwrap_or_else(PoisonError::into_inner)
+impl Answers {
+    const fn new() -> Self {
+        Self {
+            chosen: BTreeMap::new(),
+            for_now: BTreeSet::new(),
+            stopped: BTreeSet::new(),
+        }
+    }
+
+    fn choose(&mut self, chosen: BTreeMap<(String, Permission), bool>) {
+        let last = std::mem::replace(&mut self.chosen, chosen);
+        let chosen = &self.chosen;
+        self.for_now.retain(|(_, origin, permission)| {
+            chosen.get(&(origin.clone(), *permission)) != Some(&false)
+        });
+        self.stopped.retain(|(_, origin, permission)| {
+            let key = (origin.clone(), *permission);
+            chosen.get(&key) == last.get(&key)
+        });
+    }
+
+    fn allow(&mut self, tab: WebViewId, page: PipelineId, origin: &str, permission: Permission) {
+        self.stopped.remove(&(tab, origin.to_owned(), permission));
+        self.for_now.insert((page, origin.to_owned(), permission));
+    }
+
+    fn stop(&mut self, tab: WebViewId, page: PipelineId, mut origins: BTreeSet<String>) {
+        let now = self.for_now.extract_if(.., |(asker, _, permission)| {
+            *asker == page && CAPTURES.contains(permission)
+        });
+        origins.extend(now.map(|(_, origin, _)| origin));
+        for origin in origins {
+            for permission in CAPTURES {
+                if self.chosen.get(&(origin.clone(), permission)) == Some(&true) {
+                    self.stopped.insert((tab, origin.clone(), permission));
+                }
+            }
+        }
+    }
+
+    fn of(
+        &self,
+        tab: WebViewId,
+        page: PipelineId,
+        origin: &str,
+        permission: Permission,
+    ) -> Option<bool> {
+        let origin = || origin.to_owned();
+        if self.for_now.contains(&(page, origin(), permission)) {
+            return Some(true);
+        }
+        if self.stopped.contains(&(tab, origin(), permission)) {
+            return Some(false);
+        }
+        self.chosen.get(&(origin(), permission)).copied()
+    }
 }
 
-/// Replaces all answers of the person, by the origin of the website.
-pub fn choose(answers: BTreeMap<(String, Permission), bool>) {
-    *chosen() = answers;
-    review();
+/// Replaces all answers of the person, by the origin of the website. What isn't allowed any more ends
+/// at once.
+pub fn choose(chosen: BTreeMap<(String, Permission), bool>) {
+    answers().choose(chosen);
+    captures::keep(|it| of(it.tab, &it.origin, it.permission) == Some(true));
 }
 
 /// A yes that only counts as long as the tab shows the page that it showed for the question.
 pub fn allow_for_now(asked: Asked) {
-    if !questions::is_shown(asked.tab, &asked.asker) {
-        return;
-    }
+    let page = asked.asker.main_page;
     for permission in asked.permissions {
-        let key = (asked.asker.main_page, asked.origin.clone(), permission);
-        for_now().insert(key, true);
+        answers().allow(asked.tab, page, &asked.origin, permission);
     }
-    asked.answer.send(true);
+    // Who leaves a page forgets its answers after that, so this has to look afterwards, too.
+    if questions::is_shown(asked.tab, &asked.asker) {
+        asked.answer.send(true);
+    } else {
+        forget_page(page);
+    }
 }
 
-/// Ends all use of the camera and the microphone in this tab. Its page can't begin again without a
-/// question, or at all if it may always use them.
-pub fn stop_captures(tab: WebViewId) {
+/// Which of the camera and the microphone the page in this tab may use until it goes, whether it does
+/// that or not.
+pub fn captures_for_now(tab: WebViewId) -> BTreeSet<Permission> {
+    let Some(page) = questions::shown_page(tab) else {
+        return BTreeSet::new();
+    };
+    let answers = answers();
+    let now = answers.for_now.iter();
+    let now = now
+        .filter(|(asker, _, permission)| *asker == page.main_page && CAPTURES.contains(permission));
+    now.map(|(.., permission)| *permission).collect()
+}
+
+/// Ends all use of the camera and the microphone in this tab, which shows a page with this origin. The
+/// page can't begin again without a question. If it may always use them, it can't at all until the
+/// person loads a page in this tab.
+pub fn stop_captures(tab: WebViewId, origin: Option<String>) {
+    let used = captures::by_website(tab);
+    let origins = used.into_iter().map(|(origin, _)| origin).chain(origin);
     if let Some(page) = questions::shown_page(tab) {
         // Before they end, so that none can begin in between.
-        for (origin, permission) in captures::by_website(tab) {
-            let is_always = of_website(&origin, permission).is_some();
-            let key = (page.main_page, origin, permission);
-            if is_always {
-                for_now().insert(key, false);
-            } else {
-                for_now().remove(&key);
-            }
-        }
+        answers().stop(tab, page.main_page, origins.collect());
     }
     captures::keep(|capture| capture.tab != tab);
 }
 
+/// The person loads a page in this tab, so what they turned off there can be used again. Or the tab is
+/// gone.
+pub fn start_over(tab: WebViewId) {
+    answers().stopped.retain(|(stopped, ..)| *stopped != tab);
+}
+
 /// The tab has left this page.
 pub(crate) fn forget_page(main_page: PipelineId) {
-    for_now().retain(|(page, ..), _| *page != main_page);
+    answers().for_now.retain(|(page, ..)| *page != main_page);
 }
 
 /// What the person has answered. Nothing if that's still open.
 pub(crate) fn of(tab: WebViewId, origin: &str, permission: Permission) -> Option<bool> {
     let page = questions::shown_page(tab)?.main_page;
-    let key = (page, origin.to_owned(), permission);
-    let now = for_now().get(&key).copied();
-    now.or_else(|| of_website(origin, permission))
-}
-
-fn of_website(origin: &str, permission: Permission) -> Option<bool> {
-    chosen().get(&(origin.to_owned(), permission)).copied()
-}
-
-/// What isn't allowed any more ends at once.
-fn review() {
-    captures::keep(|it| of(it.tab, &it.origin, it.permission) == Some(true));
+    answers().of(tab, page, origin, permission)
 }
 
 /// The window looks for them when `ASKED` calls it.
@@ -185,6 +253,94 @@ pub(crate) fn find(wish: PositionWish) {
         ASKED.call();
     } else {
         drop(wishes);
-        wish.send(Err(GeolocationError::position_unavailable("Too many at once")));
+        wish.send(Err(GeolocationError::position_unavailable(
+            "Too many at once",
+        )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::id::{PainterId, PipelineNamespace, TEST_NAMESPACE};
+
+    use super::*;
+
+    const HERE: &str = "https://here.example";
+    const FRAME: &str = "https://frame.example";
+    const LOOK: Permission = Permission::Camera;
+    const HEAR: Permission = Permission::Microphone;
+
+    fn chosen(all: &[(&str, Permission, bool)]) -> BTreeMap<(String, Permission), bool> {
+        let all = all.iter();
+        all.map(|(origin, permission, answer)| ((origin.to_string(), *permission), *answer))
+            .collect()
+    }
+
+    /// Call it once for each test.
+    fn tabs_and_pages() -> ([WebViewId; 2], [PipelineId; 2]) {
+        PipelineNamespace::install(TEST_NAMESPACE);
+        let painter = PainterId::next();
+        let tabs = [(); 2].map(|()| WebViewId::new(painter));
+        (tabs, [(); 2].map(|()| PipelineId::new()))
+    }
+
+    #[test]
+    fn turning_off_takes_back_both_also_what_is_not_used() {
+        let ([tab, _], [page, other]) = tabs_and_pages();
+        let mut answers = Answers::new();
+        for (page, origin, permission) in [
+            (page, HERE, LOOK),
+            (page, HERE, HEAR),
+            (page, FRAME, HEAR),
+            (page, HERE, Permission::Location),
+            (other, HERE, HEAR),
+        ] {
+            answers.allow(tab, page, origin, permission);
+        }
+        answers.stop(tab, page, BTreeSet::new());
+        for (origin, permission) in [(HERE, LOOK), (HERE, HEAR), (FRAME, HEAR)] {
+            assert_eq!(answers.of(tab, page, origin, permission), None);
+        }
+        assert_eq!(
+            answers.of(tab, page, HERE, Permission::Location),
+            Some(true)
+        );
+        assert_eq!(answers.of(tab, other, HERE, HEAR), Some(true));
+    }
+
+    #[test]
+    fn a_page_cannot_turn_on_again_what_the_person_turned_off() {
+        let ([tab, other_tab], [page, next]) = tabs_and_pages();
+        let mut answers = Answers::new();
+        let always = chosen(&[(HERE, LOOK, true), (HERE, HEAR, true), (FRAME, HEAR, true)]);
+        answers.choose(always.clone());
+        answers.stop(tab, page, [HERE.to_owned()].into());
+        // Also on its next page, and if something else in the settings changes.
+        answers.choose(always);
+        for page in [page, next] {
+            assert_eq!(answers.of(tab, page, HERE, LOOK), Some(false));
+            assert_eq!(answers.of(tab, page, HERE, HEAR), Some(false));
+        }
+        assert_eq!(answers.of(tab, next, FRAME, HEAR), Some(true));
+        assert_eq!(answers.of(other_tab, next, HERE, HEAR), Some(true));
+        // A new answer counts.
+        answers.allow(tab, next, HERE, LOOK);
+        assert_eq!(answers.of(tab, next, HERE, LOOK), Some(true));
+        answers.choose(chosen(&[(HERE, HEAR, false)]));
+        answers.choose(chosen(&[(HERE, HEAR, true)]));
+        assert_eq!(answers.of(tab, next, HERE, HEAR), Some(true));
+    }
+
+    #[test]
+    fn a_stored_no_ends_a_yes_for_now() {
+        let ([tab, _], [page, other]) = tabs_and_pages();
+        let mut answers = Answers::new();
+        answers.allow(tab, page, HERE, HEAR);
+        answers.allow(tab, other, HERE, LOOK);
+        answers.choose(chosen(&[(FRAME, HEAR, false)]));
+        assert_eq!(answers.of(tab, page, HERE, HEAR), Some(true));
+        answers.choose(chosen(&[(HERE, HEAR, false)]));
+        assert_eq!(answers.of(tab, page, HERE, HEAR), Some(false));
+        assert_eq!(answers.of(tab, other, HERE, LOOK), Some(true));
     }
 }

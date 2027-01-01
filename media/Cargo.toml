@@ -44,6 +44,8 @@ symphonia = { version = "0.6.1", default-features = false, features = ["aac"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader"] }
+# The code that `implement` makes names it.
+windows-core = "0.62.2"
 
 # The system's own decoders for H.264 and AAC.
 [target.'cfg(target_os = "macos")'.dependencies]

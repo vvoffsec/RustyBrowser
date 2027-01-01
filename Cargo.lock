@@ -5869,6 +5869,7 @@ dependencies = [
  "vp8-decoder",
  "vp8-encoder",
  "windows",
+ "windows-core",
  "yuv",
  "zune-core",
  "zune-jpeg",

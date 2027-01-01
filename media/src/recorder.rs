@@ -1,6 +1,7 @@
 //! Records live tracks, for pages that want a file of them: WebM with VP8 and Opus. Nobody has to pay
 //! for these, and every browser plays them.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -343,7 +344,7 @@ impl SoundEncoder {
                 SOUND,
                 Duration::from_micros(self.start * 1_000_000 / u64::from(RATE)),
                 true,
-                &data,
+                data,
             );
             self.start += SAMPLES_IN_PACKET as u64;
             self.rest = rest.to_vec();
@@ -430,7 +431,7 @@ impl PictureEncoder {
         // Nothing if it would take too many bytes.
         if let Some(encoded) = log(self.0.encode(&picture, false))? {
             file.size.get_or_insert((width, height));
-            file.add(PICTURES, time, encoded.keyframe, &encoded.data);
+            file.add(PICTURES, time, encoded.keyframe, encoded.data);
         }
         Some(())
     }
@@ -442,6 +443,16 @@ const PICTURES: u8 = 2;
 const EARLY: usize = 312;
 /// How long a cluster can be. Its blocks say when they are in 16 bits.
 const LONGEST_CLUSTER: Duration = Duration::from_secs(5);
+/// How long a block waits for earlier ones of the other track.
+const MOST_WAITING: Duration = Duration::from_secs(1);
+
+/// An encoded piece of a track.
+struct Block {
+    track: u8,
+    time: Duration,
+    is_complete: bool,
+    data: Vec<u8>,
+}
 
 /// A WebM file that grows at its end only, as RFC 9559 describes it.
 struct File {
@@ -451,6 +462,13 @@ struct File {
     size: Option<(u32, u32)>,
     has_head: bool,
     done: Vec<u8>,
+    /// By their times. The tracks take turns, but sound comes a little later than pictures.
+    waiting: VecDeque<Block>,
+    /// Of the last block of each track.
+    sound_until: Duration,
+    pictures_until: Duration,
+    /// Of the last one that doesn't wait any more.
+    written: Duration,
     /// The blocks of the last cluster, and when it starts.
     cluster: Option<(Duration, Vec<u8>)>,
 }
@@ -474,6 +492,10 @@ impl File {
             size: None,
             has_head: false,
             done: vec![],
+            waiting: VecDeque::new(),
+            sound_until: Duration::ZERO,
+            pictures_until: Duration::ZERO,
+            written: Duration::ZERO,
             cluster: None,
         }
     }
@@ -533,7 +555,48 @@ impl File {
         file
     }
 
-    fn add(&mut self, track: u8, time: Duration, is_complete: bool, data: &[u8]) {
+    fn add(&mut self, track: u8, time: Duration, is_complete: bool, data: Vec<u8>) {
+        // Times never go back, so what comes too late moves.
+        let time = time.max(self.written);
+        if track == SOUND {
+            self.sound_until = self.sound_until.max(time);
+        } else {
+            self.pictures_until = self.pictures_until.max(time);
+        }
+        let place = self.waiting.partition_point(|block| block.time <= time);
+        self.waiting.insert(
+            place,
+            Block {
+                track,
+                time,
+                is_complete,
+                data,
+            },
+        );
+        let last = self.sound_until.max(self.pictures_until);
+        let until = if self.has_sound && self.has_pictures {
+            let both = self.sound_until.min(self.pictures_until);
+            both.max(last.saturating_sub(MOST_WAITING))
+        } else {
+            last
+        };
+        self.write_until(until);
+    }
+
+    fn write_until(&mut self, time: Duration) {
+        while let Some(block) = self.waiting.pop_front_if(|block| block.time <= time) {
+            self.write(&block);
+        }
+    }
+
+    fn write(&mut self, block: &Block) {
+        let &Block {
+            track,
+            time,
+            is_complete,
+            ref data,
+        } = block;
+        self.written = time;
         let is_over = self.cluster.as_ref().is_some_and(|(start, _)| {
             time >= *start + LONGEST_CLUSTER || (track == PICTURES && is_complete)
         });
@@ -544,7 +607,7 @@ impl File {
         let after = time.as_millis() as i64 - start.as_millis() as i64;
         let [high, low] = (after as i16).to_be_bytes();
         let head = [0x80 | track, high, low, u8::from(is_complete) << 7];
-        blocks.extend(element(0xa3, &[&head, data].concat()));
+        blocks.extend(element(0xa3, &[&head, &data[..]].concat()));
     }
 
     fn end_cluster(&mut self) {
@@ -555,9 +618,12 @@ impl File {
         }
     }
 
-    /// What is done so far and wasn't taken yet. Nothing before the first picture, because the head of
+    /// What is done so far and wasn't taken yet, without what still waits. Nothing before the first picture, because the head of
     /// the file says how large it is.
     fn take(&mut self, is_last: bool) -> Vec<u8> {
+        if is_last {
+            self.write_until(Duration::MAX);
+        }
         if !self.has_head {
             if self.has_pictures && self.size.is_none() && !is_last {
                 return vec![];
@@ -567,5 +633,42 @@ impl File {
         }
         self.end_cluster();
         std::mem::take(&mut self.done)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demux::{Demuxer, Event, Pieces, SECOND};
+    use crate::webm::Webm;
+
+    /// Who takes them can be very slow.
+    #[test]
+    fn what_comes_far_too_late_keeps_the_order() {
+        let mut file = File::new(true, true);
+        file.size = Some((2, 2));
+        for (track, time) in [
+            (PICTURES, 0),
+            (PICTURES, 40_000),
+            (SOUND, 1000),
+            (SOUND, 500),
+            (SOUND, 41_000),
+            (SOUND, 2000),
+        ] {
+            let is_complete = track == SOUND;
+            file.add(track, Duration::from_millis(time), is_complete, vec![1]);
+        }
+        let mut pieces = Pieces::default();
+        pieces.push(&file.take(true));
+        pieces.is_complete = true;
+        let (mut webm, mut times) = (Webm::new(), vec![]);
+        loop {
+            match webm.next(&mut pieces).unwrap() {
+                Event::Packet(packet) => times.push(packet.time * 1000 / SECOND),
+                Event::End => break,
+                _ => {}
+            }
+        }
+        assert_eq!(times, [0, 1000, 1000, 40_000, 40_000, 41_000]);
     }
 }

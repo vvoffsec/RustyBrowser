@@ -160,6 +160,30 @@ fn pauses_and_gaps_keep_their_place() {
     assert!((5..=6).contains(&after.len()), "{times:?}");
 }
 
+/// Each piece of sound began before the pictures that came while it was heard.
+#[test]
+fn times_never_go_back() {
+    let (sounds, colors) = (Source::new(Audio), Source::new(Video));
+    let (ear, eye) = (Track::new(&sounds), Track::new(&colors));
+    let (recording, parts) = record(&[&ear, &eye], Some(Duration::from_millis(100)));
+    for index in 0..30 {
+        thread::sleep(Duration::from_millis(50));
+        colors.push_picture(&plain(32, 32, [index * 8, 0, 0, 255]));
+        if index % 6 == 5 {
+            sounds.push_sound(&tone(0.3));
+        }
+    }
+    drop(recording);
+    let file: Vec<u8> = parts.iter().flat_map(|part| part.data).collect();
+    let (_, packets) = read(&file);
+    let times: Vec<_> = (packets.iter())
+        .map(|it| (it.time * 1000 / SECOND, it.track))
+        .collect();
+    assert!(times.is_sorted_by_key(|(time, _)| *time), "{times:?}");
+    let sound = (times.iter()).filter(|(_, track)| *track == times[0].1);
+    assert!(times.len() > 75 && sound.count() > 15, "{times:?}");
+}
+
 #[test]
 fn sound_that_begins_late_stays_late() {
     let source = Source::new(Audio);

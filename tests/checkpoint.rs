@@ -12,6 +12,8 @@ mod answers;
 mod blob_tokens;
 #[path = "../vendor/servo-constellation/broadcastchannel.rs"]
 mod broadcastchannel;
+#[path = "../vendor/servo-constellation/captures.rs"]
+mod captures;
 #[path = "../vendor/servo-constellation/claims.rs"]
 mod claims;
 #[path = "../vendor/servo-constellation/connections.rs"]
@@ -42,6 +44,8 @@ mod page_loads;
 mod page_log;
 #[path = "../vendor/servo-constellation/paint_messages.rs"]
 mod paint_messages;
+#[path = "../vendor/servo-constellation/permissions.rs"]
+mod permissions;
 #[path = "../vendor/servo-constellation/ports.rs"]
 mod ports;
 #[path = "../vendor/servo-constellation/posted_data.rs"]

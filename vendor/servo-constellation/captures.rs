@@ -96,7 +96,7 @@ pub(crate) fn begin(
         match failure {
             Some(Failure::Missing) => fail(&sender, CaptureError::Missing),
             Some(Failure::Busy) => fail(&sender, CaptureError::Busy),
-            None => {},
+            None => {}
         }
     };
     let device: Box<dyn Any + Send> = match device {
@@ -109,7 +109,7 @@ pub(crate) fn begin(
                 to_page.send(message).is_ok()
             };
             Box::new(microphone::listen(take, end))
-        },
+        }
         Device::Camera(width, height) => {
             let mut has_started = false;
             let take = move |picture: &camera::Picture| {
@@ -130,7 +130,7 @@ pub(crate) fn begin(
                 to_page.send(message).is_ok() && answer.try_recv_timeout(PATIENCE).is_ok()
             };
             Box::new(camera::watch((width, height), take, end))
-        },
+        }
     };
     // If it's gone already, this turns it off.
     let mut captures = captures();

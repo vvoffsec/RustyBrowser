@@ -1,7 +1,7 @@
 //! The browser window: its tabs, the page in front, and what the person does with them.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -990,7 +990,7 @@ impl Browser {
         self.all.vault.person_opens(url.host_str());
         let page = self.page();
         if let Some(page) = &page {
-            self.drop_asks(page);
+            self.leave_page(page);
         }
         let is_new = page.is_none();
         let page = page.unwrap_or_else(|| {
@@ -1249,7 +1249,7 @@ impl Browser {
             (Order::ReloadTab(number), _) => {
                 let page = self.page_in(number);
                 if let Some(page) = page {
-                    self.drop_asks(&page);
+                    self.leave_page(&page);
                     page.reload();
                 }
             }
@@ -1420,7 +1420,7 @@ impl Browser {
                 }
             }
             (Order::Reload, Some(page)) => {
-                self.drop_asks(&page);
+                self.leave_page(&page);
                 page.reload();
             }
             (Order::Stop, Some(page)) => self.stop(&page),
@@ -1446,11 +1446,11 @@ impl Browser {
             }
             (Order::Find(words, step), page) => self.find(page, &words, step),
             (Order::Back, Some(page)) if page.can_go_back() => {
-                self.drop_asks(&page);
+                self.leave_page(&page);
                 page.go_back(1);
             }
             (Order::Forward, Some(page)) if page.can_go_forward() => {
-                self.drop_asks(&page);
+                self.leave_page(&page);
                 page.go_forward(1);
             }
             _ => {}
@@ -2080,6 +2080,12 @@ impl Browser {
         !taken.is_empty()
     }
 
+    /// The person leaves this page, or loads it again.
+    fn leave_page(&self, page: &WebView) {
+        self.drop_asks(page);
+        permissions::start_over(page.id());
+    }
+
     fn drop_asks(&self, page: &WebView) {
         DANGERS.forget(page.id());
         self.take_asks(|ask| ask.page.as_ref() == Some(page) && !ask.is_about_file());
@@ -2234,7 +2240,10 @@ impl Browser {
         let can_move = address.as_ref().is_some_and(policy::may_open);
         let can_close = |only_after| !tabs.others(number, only_after).is_empty();
         let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
-        let capture = (tab.page.as_ref()).and_then(|page| capture_in(page.id()));
+        let capture = (tab.page.as_ref()).and_then(|page| {
+            let used = captures::of(page.id());
+            capture(&(&used | &permissions::captures_for_now(page.id())))
+        });
         let capture = capture.map(|capture| format!("Turn off {}", capture.name()));
         let is_muted = tab.is_muted;
         let mute = if is_muted { "Unmute tab" } else { "Mute tab" };
@@ -2644,7 +2653,8 @@ impl Browser {
             tab.and_then(|tab| tab.page.clone())
         };
         if let Some(page) = page {
-            permissions::stop_captures(page.id());
+            let origin = page.url().map(|url| url.origin().ascii_serialization());
+            permissions::stop_captures(page.id(), origin);
         }
     }
 
@@ -2799,7 +2809,7 @@ impl Browser {
                 let pages: Vec<_> = pages.filter_map(|tab| tab.page.clone()).collect();
                 drop(tabs);
                 for page in pages {
-                    window.drop_asks(&page);
+                    window.leave_page(&page);
                     page.reload();
                 }
             }
@@ -3714,7 +3724,7 @@ impl Browser {
 
     /// What websites use while nobody sees the signs in the tabs. This window can also cover others.
     fn hidden_capture(&self) -> Option<Capture> {
-        if self.bar_height() > 0 || self.is_bar_out.get() {
+        if self.bar_height() > 0 || (self.is_bar_over_page() && self.is_bar_out.get()) {
             return None;
         }
         let windows = self.all.windows();
@@ -4692,7 +4702,10 @@ fn connection(tab: &Tab<WebView>) -> Option<Connection> {
 }
 
 fn capture_in(tab: WebViewId) -> Option<Capture> {
-    let used = captures::of(tab);
+    capture(&captures::of(tab))
+}
+
+fn capture(used: &BTreeSet<Permission>) -> Option<Capture> {
     let has = |permission| used.contains(&permission);
     match (has(Permission::Camera), has(Permission::Microphone)) {
         (true, true) => Some(Capture::Both),

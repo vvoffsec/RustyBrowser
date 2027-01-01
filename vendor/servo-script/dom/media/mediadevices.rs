@@ -189,8 +189,10 @@ fn camera(constraints: &BooleanOrMediaTrackConstraints) -> Device {
         // Large pictures are usually wide.
         (Some(width), None) if width > 640 => Device::Camera(width, width / 16 * 9),
         (Some(width), None) => Device::Camera(width, width / 4 * 3),
-        (None, Some(height)) if height > 480 => Device::Camera(height / 9 * 16, height),
-        (None, Some(height)) => Device::Camera(height / 3 * 4, height),
+        (None, Some(height)) if height > 480 => {
+            Device::Camera((height / 9).saturating_mul(16), height)
+        },
+        (None, Some(height)) => Device::Camera((height / 3).saturating_mul(4), height),
         (None, None) => Device::Camera(640, 480),
     }
 }

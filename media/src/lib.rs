@@ -113,9 +113,10 @@ impl Backend for RustBackend {
         &self,
         kind: MediaStreamType,
     ) -> (Box<dyn MediaSocket>, MediaStreamId) {
-        let track = live::Track::new(&live::Source::new(kind));
-        let id = track.id();
-        (Box::new(live::Socket(track)), id)
+        let source = live::Source::new(kind);
+        let first = live::Track::new(&source);
+        let id = first.id();
+        (Box::new(live::Socket { source, first }), id)
     }
 
     fn create_audioinput_stream(&self, _: MediaTrackConstraintSet) -> Option<MediaStreamId> {
