@@ -2014,7 +2014,7 @@ impl ScriptThread {
                 panic!("should have handled {:?} already", msg)
             },
             ScriptThreadMessage::SetScrollStates(pipeline_id, scroll_states) => {
-                self.handle_set_scroll_states(pipeline_id, scroll_states)
+                self.handle_set_scroll_states(cx, pipeline_id, scroll_states)
             },
             ScriptThreadMessage::EvaluateJavaScript(
                 webview_id,
@@ -2086,7 +2086,12 @@ impl ScriptThread {
         }
     }
 
-    fn handle_set_scroll_states(&self, pipeline_id: PipelineId, scroll_states: ScrollStateUpdate) {
+    fn handle_set_scroll_states(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        scroll_states: ScrollStateUpdate,
+    ) {
         let Some(window) = self.documents.borrow().find_window(pipeline_id) else {
             warn!("Received scroll states for closed pipeline {pipeline_id}");
             return;
@@ -2105,7 +2110,7 @@ impl ScriptThread {
         window
             .Document()
             .event_handler()
-            .handle_embedder_scroll_event(scroll_states.scrolled_node);
+            .handle_embedder_scroll_event(cx.no_gc(), scroll_states.scrolled_node);
     }
 
     #[cfg(feature = "webgpu")]

@@ -12141,6 +12141,52 @@ fn a_tab_that_a_page_wrote_comes_back() {
     });
 }
 
+/// Also if the page puts a new box in the place of the one that was scrolled last.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn boxes_hear_that_the_mouse_scrolls_them() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>body { margin: 0; background: red }
+        div { height: 200px; overflow: scroll } p { height: 9000px }</style><body><script>SAY
+        let heard = [];
+        const add = name => {
+            const box = document.createElement("div");
+            box.innerHTML = "<p>";
+            box.onscroll = () => {
+                if (heard.at(-1) !== name) heard.push(name);
+                document.title = heard.join();
+            };
+            return box;
+        };
+        const first = add("first");
+        document.body.append(first, add("second"));
+        onclick = () => {
+            first.replaceWith(add("new"));
+            document.title = "replaced";
+        };
+        onload = () => say("end");</script>"#,
+    )];
+    say_and_look("scrolled-boxes", pages, |browser| {
+        let titles = Titles::new(browser);
+        rest(browser);
+        let scroll = |y, expected: &str| {
+            click_with(browser, 5, 300, y);
+            let seen = titles.wait_for(|title| title.contains(expected));
+            assert!(seen.last().unwrap().contains(expected), "{seen:?}");
+        };
+        scroll(BAR + 100, "first");
+        scroll(BAR + 300, "first,second");
+        scroll(BAR + 100, "first,second,first");
+        click(browser, 300, BAR + 300);
+        titles.wait_for(|title| title.contains("replaced"));
+        rest(browser);
+        scroll(BAR + 100, "first,second,first,new");
+    });
+}
+
 /// The server never answers, so the tab has no page yet.
 #[test]
 #[ignore = "opens a browser window"]

@@ -12,8 +12,7 @@ use embedder_traits::{
     Cursor, EditingAction, EmbedderMsg, ImeEvent, InputEvent, InputEventId, InputEventOutcome,
     InputEventResult, KeyboardEvent as EmbedderKeyboardEvent, MouseButton, MouseButtonAction,
     MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, TouchEvent as EmbedderTouchEvent,
-    TouchEventType, TouchId, TouchPointerType, UntrustedNodeAddress,
-    WheelEvent as EmbedderWheelEvent,
+    TouchEventType, TouchId, TouchPointerType, WheelEvent as EmbedderWheelEvent,
 };
 #[cfg(feature = "gamepad")]
 use embedder_traits::{
@@ -80,7 +79,7 @@ use crate::dom::element::referrer_policy_for_element;
 use crate::dom::links::htmlhyperlinkelementutils::HyperlinkElementTraits;
 use crate::dom::links::relations::LinkRelations;
 use crate::dom::node::focus::FocusTrigger;
-use crate::dom::node::{self, Node, NodeTraits};
+use crate::dom::node::{Node, NodeTraits};
 use crate::dom::pointerevent::{PointerEvent, PointerId};
 use crate::dom::types::{
     CompositionEvent, Element, Event, EventTarget, GlobalScope, HTMLAnchorElement, HTMLAreaElement,
@@ -237,6 +236,8 @@ pub(crate) struct DocumentEventHandler {
     mouse_button_state: Cell<MouseButtons>,
     /// The element that is currently hovered by the cursor.
     current_hover_target: MutNullableDom<Element>,
+    /// What painting scrolled last, apart from the page itself. Most often, it's the same again.
+    last_scrolled_node: MutNullableDom<Node>,
     /// The element that was most recently activated during a mouse button press or touch
     /// event.
     current_active_element: MutNullableDom<Element>,
@@ -284,6 +285,7 @@ impl DocumentEventHandler {
             button_click_state: Default::default(),
             mouse_button_state: Cell::new(MouseButtons::empty()),
             current_hover_target: Default::default(),
+            last_scrolled_node: Default::default(),
             current_active_element: Default::default(),
             most_recently_clicked_element: Default::default(),
             most_recent_mousemove_point: Default::default(),
@@ -2381,8 +2383,11 @@ impl DocumentEventHandler {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scrolling-events>
-    #[expect(unsafe_code)]
-    pub(crate) fn handle_embedder_scroll_event(&self, scrolled_node: ExternalScrollId) {
+    pub(crate) fn handle_embedder_scroll_event(
+        &self,
+        no_gc: &NoGC,
+        scrolled_node: ExternalScrollId,
+    ) {
         // If it is a viewport scroll.
         let document = self.window.Document();
         if scrolled_node.is_root() {
@@ -2392,8 +2397,20 @@ impl DocumentEventHandler {
             // pseudo element we follow Gecko or Chromium's behavior to ensure that the event reaches the originating
             // node.
             let node_id = node_id_from_scroll_id(scrolled_node.0 as usize);
-            let node = unsafe {
-                node::from_untrusted_node_address(UntrustedNodeAddress::from_id(node_id))
+            // Look for it among the nodes of the document.
+            let root = document.upcast::<Node>();
+            let is_scrolled = |node: &Node| node.to_opaque().id() == node_id;
+            let is_same = |node: &DomRoot<Node>| {
+                is_scrolled(node) && node.is_connected() && node.owner_doc() == document
+            };
+            let node = self.last_scrolled_node.get().filter(is_same).or_else(|| {
+                root.traverse_preorder_unrooted(no_gc, ShadowIncluding::Yes)
+                    .find(|node| is_scrolled(node))
+                    .map(|node| DomRoot::from_ref(&**node))
+            });
+            self.last_scrolled_node.set(node.as_deref());
+            let Some(node) = node else {
+                return;
             };
             let Some(element) = node
                 .inclusive_ancestors(ShadowIncluding::Yes)

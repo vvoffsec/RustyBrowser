@@ -3291,6 +3291,13 @@ impl Window {
         self.reflow(cx, ReflowGoal::LayoutQuery(query_msg));
     }
 
+    /// Like [`Self::layout_reflow`], for queries that answer with nodes. Only the layout of an
+    /// active document is up to date.
+    fn has_current_layout(&self, cx: &mut JSContext, query_msg: QueryMsg) -> bool {
+        self.layout_reflow(cx, query_msg);
+        self.Document().is_fully_active()
+    }
+
     /// Trigger a reflow that is required by a certain queries.
     #[expect(unsafe_code)]
     pub(crate) fn layout_reflow_deprecated(&self, query_msg: QueryMsg) {
@@ -3540,7 +3547,9 @@ impl Window {
         cx: &mut JSContext,
         node: &Node,
     ) -> (Option<DomRoot<Element>>, Rect<Au, CSSPixel>) {
-        self.layout_reflow(cx, QueryMsg::OffsetParentQuery);
+        if !self.has_current_layout(cx, QueryMsg::OffsetParentQuery) {
+            return Default::default();
+        }
         let response = self
             .layout
             .borrow()
@@ -3605,7 +3614,9 @@ impl Window {
         node: &Node,
         point_in_viewport: Point2D<Au, CSSPixel>,
     ) -> Option<(DomRoot<Node>, Utf32CodeUnits)> {
-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        if !self.has_current_layout(cx, QueryMsg::TextIndexOrSegmentQuery) {
+            return None;
+        }
         let result = self
             .layout
             .borrow()
@@ -3626,7 +3637,9 @@ impl Window {
         offset: Utf32CodeUnitsOrNodeOffset,
         granularity: SegmentGranularity,
     ) -> Option<(RootedSelectionBoundary, RootedSelectionBoundary)> {
-        self.layout_reflow(cx, QueryMsg::TextIndexOrSegmentQuery);
+        if !self.has_current_layout(cx, QueryMsg::TextIndexOrSegmentQuery) {
+            return None;
+        }
         let ((start_node, start_offset), (end_node, end_offset)) = self
             .layout()
             .query_text_segment(node.to_trusted_node_address(), offset, granularity)?;
@@ -3647,7 +3660,9 @@ impl Window {
         flags: HitTestFlags,
         point: LayoutPoint,
     ) -> layout_api::HitTestResult {
-        self.layout_reflow(cx, QueryMsg::ElementsFromPoint);
+        if !self.has_current_layout(cx, QueryMsg::ElementsFromPoint) {
+            return Default::default();
+        }
         self.layout().hit_test(flags, point)
     }
 
