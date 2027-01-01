@@ -12,7 +12,7 @@ Google works to provide the most accurate and up-to-date information about unsaf
 ## What Google learns
 
 - The browser gets lists from Google, about every half an hour. They don't have addresses in them, only the first 4 bytes of a hash (SHA-256) for each. The comparison happens on your computer.
-- If something in the address of a page has a hash that begins like one in the lists, the browser sends those 4 bytes to Google and gets all the full hashes that begin like that. Many addresses share the same 4 bytes. This also happens for about one in a hundred harmless addresses.
+- If something in the address of a page has a hash that begins like one in the lists, the browser sends those 4 bytes to Google and gets all the full hashes that begin like that. Many addresses share the same 4 bytes. This also happens for less than one in a hundred harmless addresses.
 - Google never gets the address, a cookie or anything else about you, but it sees the address of your network, as every server does. This also goes for private windows.
 - The answers are kept in memory for as long as Google says, at most a day. The lists are kept in the folder `Dangers` of the browser's data. They are the same for everybody.
 

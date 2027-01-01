@@ -40,7 +40,7 @@ const KEY: Option<&str> = option_env!("SAFE_BROWSING_KEY");
 const LONGEST_CHECK: Duration = Duration::from_secs(3);
 const LONGEST_UPDATE: Duration = Duration::from_secs(120);
 
-/// In bytes. Three full lists have a quarter of it.
+/// In bytes. Three full lists fit in it.
 const LARGEST_ANSWER: usize = 64 << 20;
 
 /// After an update that failed, and twice as long after each one more.

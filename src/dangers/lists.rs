@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 pub const NAMES: [&str; 3] = ["se-4b", "mw-4b", "uws-4b"];
 
 /// How many entries a list may have. It takes four bytes of memory for each. Google leaves out the
-/// others, so this has to be more than it has.
+/// others, so this has to be more than it has, which was 2.3 million at the start of 2027.
 pub const MOST: usize = 1 << 23;
 
 const LENGTH_OF_CHECKSUM: usize = 32;
