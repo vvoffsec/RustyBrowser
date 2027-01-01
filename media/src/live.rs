@@ -52,6 +52,8 @@ pub struct Source {
     tracks: Mutex<Vec<Weak<Track>>>,
     /// None once it has ended.
     on_end: Mutex<Option<Vec<OnEnd>>>,
+    /// Of the last picture.
+    size: Mutex<Option<(u32, u32)>>,
 }
 
 impl Source {
@@ -60,6 +62,7 @@ impl Source {
             kind,
             tracks: Mutex::default(),
             on_end: Mutex::new(Some(vec![])),
+            size: Mutex::default(),
         })
     }
 
@@ -81,6 +84,7 @@ impl Source {
     }
 
     pub fn push_picture(&self, picture: &Frame) {
+        *lock(&self.size) = Some((picture.width, picture.height));
         for track in self.tracks() {
             if track.is_enabled() {
                 track.for_listeners(|listener| listener.see(picture));
@@ -177,6 +181,11 @@ impl Track {
 
     pub fn source(&self) -> Option<Arc<Source>> {
         lock(&self.source).clone()
+    }
+
+    /// Of the last picture, if there was one.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        *lock(&self.source()?.size)
     }
 
     pub fn is_enabled(&self) -> bool {

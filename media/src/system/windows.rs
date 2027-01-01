@@ -58,21 +58,21 @@ pub fn sound(track: &Track) -> Option<Box<dyn Sound>> {
     Some(Box::new(Aac::new(track)?))
 }
 
-fn library(name: PCWSTR) -> Option<HMODULE> {
+pub(crate) fn library(name: PCWSTR) -> Option<HMODULE> {
     // SAFETY: the name ends with a zero, and only Windows itself can put libraries in System32.
     unsafe { LoadLibraryExW(name, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
 }
 
 /// # Safety
 /// `F` has to be the type of a pointer to the function with this name.
-unsafe fn function<F: Copy>(library: HMODULE, name: PCSTR) -> Option<F> {
+pub(crate) unsafe fn function<F: Copy>(library: HMODULE, name: PCSTR) -> Option<F> {
     const { assert!(size_of::<F>() == size_of::<usize>()) };
     // SAFETY: the name ends with a zero, and libraries are never unloaded here. The caller made
     // sure that the type is right.
     unsafe { GetProcAddress(library, name).map(|function| std::mem::transmute_copy(&function)) }
 }
 
-struct MediaFoundation {
+pub(crate) struct MediaFoundation {
     create_type: unsafe extern "system" fn(*mut Option<IMFMediaType>) -> HRESULT,
     create_sample: unsafe extern "system" fn(*mut Option<IMFSample>) -> HRESULT,
     create_buffer: unsafe extern "system" fn(u32, u32, *mut Option<IMFMediaBuffer>) -> HRESULT,
@@ -80,7 +80,7 @@ struct MediaFoundation {
 
 /// Some editions of Windows come without it. If it was linked in the usual way, this whole program
 /// wouldn't start there. It's never shut down, because it's needed until the process ends.
-static MEDIA_FOUNDATION: LazyLock<Option<MediaFoundation>> = LazyLock::new(|| {
+pub(crate) static MEDIA_FOUNDATION: LazyLock<Option<MediaFoundation>> = LazyLock::new(|| {
     let library = library(w!("mfplat.dll"))?;
     // SAFETY: the types are those in mfapi.h, where the pointers are to an interface or null.
     unsafe {
@@ -96,7 +96,7 @@ static MEDIA_FOUNDATION: LazyLock<Option<MediaFoundation>> = LazyLock::new(|| {
 });
 
 impl MediaFoundation {
-    fn media_type(&self) -> Option<IMFMediaType> {
+    pub(crate) fn media_type(&self) -> Option<IMFMediaType> {
         let mut media_type = None;
         // SAFETY: the pointer is to a local variable, which can hold the new interface.
         unsafe { (self.create_type)(&mut media_type) }.ok().ok()?;
@@ -121,10 +121,10 @@ impl MediaFoundation {
 }
 
 /// Keeps COM ready on this thread.
-struct Com;
+pub(crate) struct Com;
 
 impl Com {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         // SAFETY: each call that works is followed by one of `CoUninitialize`, on the same thread,
         // because what holds this can't be sent to another one.
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }

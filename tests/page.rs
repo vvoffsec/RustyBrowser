@@ -8627,6 +8627,63 @@ fn a_website_hears_the_person_only_while_they_allow_it() {
     });
 }
 
+/// A page doesn't learn it from the question, or from the list of devices.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn only_a_website_that_may_look_learns_that_there_is_no_camera() {
+    if Path::new("/dev/video0").exists() {
+        return;
+    }
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>* { margin: 0 } html { background: red }</style><script>SAY
+        const heard = [];
+        const look = async () => {
+            const devices = await navigator.mediaDevices.enumerateDevices();
+            heard.push(devices.map(device => device.kind[0] + device.label));
+            document.title = heard.join();
+        };
+        look();
+        onclick = () => navigator.mediaDevices.getUserMedia({ audio: true, video: true })
+            .catch(error => heard.push(error.name)).then(look);
+        onload = () => say("end");</script>"#,
+    )];
+    say_and_look("no-camera", pages, |browser| {
+        let titles = Titles::new(browser);
+        let wait_for = |expected: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(expected));
+            let is_there = seen.last().is_some_and(|seen| seen.contains(expected));
+            assert!(is_there, "{expected} never came: {seen:?}");
+        };
+        let is_on = hum(&browser.2);
+        wait_for("a,v");
+        wait_for_color(browser, RED);
+        give_keyboard(browser);
+        for (keys, expected) in [
+            (&[9][..], "NotAllowedError,a,v"),
+            (&[23, 23, 65], "NotFoundError,aMicrophone,vCamera"),
+        ] {
+            click(browser, 100, 500);
+            let end = Instant::now() + Duration::from_secs(60);
+            while color_at(browser, 400, 100) == RED {
+                assert!(Instant::now() < end, "it never asked");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            rest(browser);
+            type_keys(browser, keys);
+            wait_for(expected);
+        }
+        // The microphone doesn't stay on for nobody.
+        let end = Instant::now() + Duration::from_secs(60);
+        while is_on.load(Ordering::Relaxed) {
+            assert!(Instant::now() < end, "it's still on");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+}
+
 /// Or the person would answer it while they see another website.
 #[test]
 #[ignore = "opens a browser window"]
@@ -9672,6 +9729,7 @@ fn a_saved_page_has_everything_in_one_file() {
         has("color: rgb(1, 2, 3)");
         has("<template shadowrootmode=\"open\"><b>inside</b></template>");
         has("i { top: 1px }");
+        has("id=\"changed\"");
         has("/next\">next</a><a href=\"#here\">");
         has(&format!(
             "<canvas width=\"2\" height=\"2\" style=\"mask:&#32;url(&#34;{svg}&#34;)"

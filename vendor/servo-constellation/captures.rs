@@ -2,15 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-//! Which pages use the microphone now. Each of them has to be shown in a tab and allowed to, from the
-//! start to the end. The page only gets the samples, and has no say in any of this.
+//! Which pages use the camera and the microphone now. Each of them has to be shown in a tab and allowed to, from the
+//! start to the end. The page only gets pictures and samples, and has no say in any of this.
 
+use std::any::Any;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
-use rustybrowser_media::microphone::{self, Failure, Heard, Listening};
-use servo_base::generic_channel::GenericSender;
+use rustybrowser_media::camera;
+use rustybrowser_media::microphone::{self, Failure, Heard};
+use servo_base::generic_channel::{self, GenericSender, GenericSharedMemory};
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::{CaptureError, Captured, Device, Permission};
 
@@ -18,6 +21,8 @@ use crate::slot::Slot;
 
 /// For one tab at once.
 const MOST: usize = 16;
+/// How long a page can take for one picture.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// A capture has begun or ended.
 pub static CHANGED: Slot<()> = Slot::new();
@@ -28,8 +33,8 @@ pub(crate) struct Capture {
     pub(crate) page: PipelineId,
     pub(crate) origin: String,
     pub(crate) permission: Permission,
-    /// None until it's on.
-    device: Option<Listening>,
+    /// Dropping it turns the device off. None until it's on.
+    device: Option<Box<dyn Any + Send>>,
 }
 
 static CAPTURES: Mutex<Vec<Capture>> = Mutex::new(Vec::new());
@@ -46,8 +51,7 @@ pub fn of(tab: WebViewId) -> BTreeSet<Permission> {
 }
 
 /// Ends all that don't fit any more. The page hears that it has ended, but not why.
-pub(crate) fn keep(is_fit: impl FnMut(&Capture) -> bool) {
-    let mut is_fit = is_fit;
+pub(crate) fn keep(mut is_fit: impl FnMut(&Capture) -> bool) {
     let ended: Vec<_> = captures().extract_if(.., |it| !is_fit(it)).collect();
     if !ended.is_empty() {
         CHANGED.put(());
@@ -64,7 +68,6 @@ pub(crate) fn begin(
 ) {
     static NUMBERS: AtomicU64 = AtomicU64::new(0);
     let number = NUMBERS.fetch_add(1, Ordering::Relaxed);
-    let Device::Microphone = device;
     {
         let mut captures = captures();
         if captures.iter().filter(|capture| capture.tab == tab).count() >= MOST {
@@ -83,13 +86,6 @@ pub(crate) fn begin(
     }
     CHANGED.put(());
     let to_page = sender.clone();
-    let take = move |heard| {
-        let message = match heard {
-            Heard::Started => Captured::Started,
-            Heard::Samples(samples) => Captured::Sound(samples),
-        };
-        to_page.send(message).is_ok()
-    };
     let end = move |failure| {
         keep(|capture| capture.number != number);
         match failure {
@@ -98,11 +94,43 @@ pub(crate) fn begin(
             None => {},
         }
     };
-    let listening = microphone::listen(take, end);
+    let device: Box<dyn Any + Send> = match device {
+        Device::Microphone => {
+            let take = move |heard| {
+                let message = match heard {
+                    Heard::Started => Captured::Started,
+                    Heard::Samples(samples) => Captured::Sound(samples),
+                };
+                to_page.send(message).is_ok()
+            };
+            Box::new(microphone::listen(take, end))
+        },
+        Device::Camera(width, height) => {
+            let mut has_started = false;
+            let take = move |picture: &camera::Picture| {
+                let is_new = !std::mem::replace(&mut has_started, true);
+                if is_new && to_page.send(Captured::Started).is_err() {
+                    return false;
+                }
+                // So that no more than one waits for a page that doesn't take them.
+                let Some((taken, answer)) = generic_channel::channel() else {
+                    return false;
+                };
+                let message = Captured::Picture {
+                    width: picture.width,
+                    height: picture.height,
+                    pixels: GenericSharedMemory::from_bytes(&picture.pixels),
+                    taken,
+                };
+                to_page.send(message).is_ok() && answer.try_recv_timeout(PATIENCE).is_ok()
+            };
+            Box::new(camera::watch((width, height), take, end))
+        },
+    };
     // If it's gone already, this turns it off.
     let mut captures = captures();
     if let Some(capture) = captures.iter_mut().find(|it| it.number == number) {
-        capture.device = Some(listening);
+        capture.device = Some(device);
     }
 }
 

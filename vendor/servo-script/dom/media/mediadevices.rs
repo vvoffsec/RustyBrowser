@@ -8,7 +8,7 @@ use std::thread;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
-use rustybrowser_media::live::{Source, Track};
+use rustybrowser_media::live::{Frame, Source, Track};
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::{self, GenericReceiver};
 use servo_constellation_traits::{
@@ -24,7 +24,9 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
     PermissionName, PermissionState,
 };
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
-use crate::dom::bindings::codegen::UnionTypes::BooleanOrMediaTrackConstraints;
+use crate::dom::bindings::codegen::UnionTypes::{
+    BooleanOrMediaTrackConstraints, ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
+};
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
 use crate::dom::bindings::reflector::DomGlobal;
@@ -105,6 +107,7 @@ impl MediaDevices {
 /// The real name could tell people apart.
 fn label(device: Device) -> &'static str {
     match device {
+        Device::Camera(..) => "Camera",
         Device::Microphone => "Microphone",
     }
 }
@@ -127,6 +130,7 @@ fn begin(
     }
     let sources = receivers.into_iter().map(|(device, receiver)| {
         let source = Source::new(match device {
+            Device::Camera(..) => MediaStreamType::Video,
             Device::Microphone => MediaStreamType::Audio,
         });
         let weak = Arc::downgrade(&source);
@@ -140,6 +144,19 @@ fn begin(
                     Ok(Captured::Sound(samples)) => {
                         let both: Vec<_> = samples.into_iter().map(|sample| [sample; 2]).collect();
                         source.push_sound(&both);
+                    },
+                    Ok(Captured::Picture {
+                        width,
+                        height,
+                        pixels,
+                        taken,
+                    }) => {
+                        source.push_picture(&Frame {
+                            width,
+                            height,
+                            pixels: pixels.into_arc_vec(),
+                        });
+                        let _ = taken.send(());
                     },
                     Ok(Captured::Started) => {},
                     Ok(Captured::Failed(_)) | Err(_) => return source.end(),
@@ -155,6 +172,29 @@ fn is_wanted(constraints: &BooleanOrMediaTrackConstraints) -> bool {
     !matches!(constraints, BooleanOrMediaTrackConstraints::Boolean(false))
 }
 
+/// The size that fits the wishes best. The browser process has the last word.
+fn camera(constraints: &BooleanOrMediaTrackConstraints) -> Device {
+    let BooleanOrMediaTrackConstraints::MediaTrackConstraints(wishes) = constraints else {
+        return Device::Camera(640, 480);
+    };
+    let length = |wish: &Option<ConstrainULong>| match wish.as_ref()? {
+        ConstrainULong::ClampedUnsignedLong(length) => Some(*length),
+        ConstrainULong::ConstrainULongRange(range) => {
+            let (least, most) = (range.parent.min, range.parent.max);
+            range.exact.or(range.ideal).or(least).or(most)
+        },
+    };
+    match (length(&wishes.parent.width), length(&wishes.parent.height)) {
+        (Some(width), Some(height)) => Device::Camera(width, height),
+        // Large pictures are usually wide.
+        (Some(width), None) if width > 640 => Device::Camera(width, width / 16 * 9),
+        (Some(width), None) => Device::Camera(width, width / 4 * 3),
+        (None, Some(height)) if height > 480 => Device::Camera(height / 9 * 16, height),
+        (None, Some(height)) => Device::Camera(height / 3 * 4, height),
+        (None, None) => Device::Camera(640, 480),
+    }
+}
+
 impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
     // https://w3c.github.io/mediacapture-main/#dom-mediadevices-ondevicechange
     event_handler!(devicechange, GetOndevicechange, SetOndevicechange);
@@ -166,9 +206,16 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
         constraints: &MediaStreamConstraints,
     ) -> RootedPromise {
         let promise = Promise::new_in_realm(cx);
-        let wants_sound = is_wanted(&constraints.audio);
-        let wants_video = is_wanted(&constraints.video);
-        if !wants_sound && !wants_video {
+        let (mut devices, mut names) = (vec![], vec![]);
+        if is_wanted(&constraints.audio) {
+            devices.push(Device::Microphone);
+            names.push(PermissionName::Microphone);
+        }
+        if is_wanted(&constraints.video) {
+            devices.push(camera(&constraints.video));
+            names.push(PermissionName::Camera);
+        }
+        if devices.is_empty() {
             let error = Error::Type(c"Neither sound nor video is asked for".to_owned());
             promise.reject_error(cx, error);
             return promise;
@@ -178,17 +225,11 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
             promise.reject_error(cx, Error::InvalidState(None));
             return promise;
         }
-        if wants_video {
-            // Cameras aren't supported yet.
-            promise.reject_error(cx, Error::NotFound(None));
-            return promise;
-        }
         let this = Trusted::new(self);
         let trusted = TrustedPromise::from(&promise);
-        let names = [PermissionName::Microphone];
         request_permission_to_use(&names, &global, move |cx, state| {
             if state == PermissionState::Granted {
-                this.root().capture(cx, vec![Device::Microphone], trusted);
+                this.root().capture(cx, devices, trusted);
             } else {
                 trusted.root(cx).reject_error(cx, Error::NotAllowed(None));
             }
@@ -208,14 +249,25 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
     fn EnumerateDevices(&self, cx: &mut JSContext) -> RootedPromise {
         let global = self.global();
         let promise = Promise::new(cx, &global);
-        let state = descriptor_permission_state(PermissionName::Microphone, Some(&global));
-        let (id, name) = if state == PermissionState::Granted {
-            ("default", label(Device::Microphone))
-        } else {
-            ("", "")
-        };
-        let info = MediaDeviceInfo::new(cx, &global, id, MediaDeviceKind::Audioinput, name, "");
-        promise.resolve_native(cx, &vec![info]);
+        let devices = [
+            (
+                PermissionName::Microphone,
+                MediaDeviceKind::Audioinput,
+                "Microphone",
+            ),
+            (PermissionName::Camera, MediaDeviceKind::Videoinput, "Camera"),
+        ];
+        let mut infos = vec![];
+        for (permission, kind, name) in devices {
+            let state = descriptor_permission_state(permission, Some(&global));
+            let (id, name) = if state == PermissionState::Granted {
+                ("default", name)
+            } else {
+                ("", "")
+            };
+            infos.push(MediaDeviceInfo::new(cx, &global, id, kind, name, ""));
+        }
+        promise.resolve_native(cx, &infos);
         promise
     }
 }

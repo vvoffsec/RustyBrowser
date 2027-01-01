@@ -39,6 +39,7 @@ if [ "$RUNNER_OS" = macOS ]; then
 <key>CFBundleName</key><string>RustyBrowser</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
+<key>NSCameraUsageDescription</key><string>Websites can see you if you allow it.</string>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Websites can hear you if you allow it.</string>
 </dict></plist>

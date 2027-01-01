@@ -29,7 +29,6 @@ dictionary MediaStreamConstraints {
 dictionary MediaTrackSupportedConstraints {
              boolean width = true;
              boolean height = true;
-             boolean frameRate = true;
 };
 
 dictionary DoubleRange {

@@ -3,6 +3,7 @@
 
 mod bare;
 pub mod buffers;
+pub mod camera;
 pub mod decoders;
 pub mod demux;
 pub mod files;

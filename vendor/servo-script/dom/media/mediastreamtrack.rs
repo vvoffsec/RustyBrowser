@@ -173,6 +173,9 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
         if self.ty() == MediaStreamType::Audio {
             settings.sampleRate = Some(RATE);
             settings.channelCount = Some(1);
+        } else if let Some((width, height)) = self.track.size() {
+            settings.width = Some(width);
+            settings.height = Some(height);
         }
         settings
     }

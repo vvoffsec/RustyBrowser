@@ -32,7 +32,7 @@ use profile_traits::{mem, time as profile_time};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use servo_base::Epoch;
-use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, SendResult};
+use servo_base::generic_channel::{GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendResult};
 use servo_base::id::{
     BroadcastChannelRouterId, BrowsingContextId, HistoryStateId, MessagePortId,
     MessagePortRouterId, PipelineId, ScriptEventLoopId, ServiceWorkerId,
@@ -974,12 +974,15 @@ pub enum Permission {
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub enum Device {
+    /// With the size that the page would like.
+    Camera(u32, u32),
     Microphone,
 }
 
 impl Device {
     pub fn permission(self) -> Permission {
         match self {
+            Self::Camera(..) => Permission::Camera,
             Self::Microphone => Permission::Microphone,
         }
     }
@@ -992,6 +995,14 @@ pub enum Captured {
     Failed(CaptureError),
     /// For one ear, 48,000 times per second.
     Sound(Vec<f32>),
+    Picture {
+        width: u32,
+        height: u32,
+        /// In the order blue, green, red and alpha.
+        pixels: GenericSharedMemory,
+        /// The next picture comes after this has an answer.
+        taken: GenericSender<()>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -90,6 +90,11 @@ fn open(pieces: SyncSender<Samples>, stop: Sender<()>) -> Result<Stream, cpal::E
     let device = cpal::default_host()
         .default_input_device()
         .ok_or_else(|| cpal::Error::from(ErrorKind::DeviceNotAvailable))?;
+    // Otherwise it would only hear silence.
+    #[cfg(target_os = "macos")]
+    if !crate::camera::macos::may_hear() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
     // Not every system converts what comes in.
     let usual = device.default_input_config()?;
     let (format, config) = (usual.sample_format(), usual.config());
