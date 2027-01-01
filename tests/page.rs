@@ -12277,6 +12277,57 @@ fn a_website_keeps_its_zoom() {
     });
 }
 
+/// The page gets its room with F11. At the top edge it comes back, also for a click without any other
+/// move of the mouse.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_bar_leaves_the_full_screen_to_the_page() {
+    const PAGE: &str = r#"<body style="margin: 0; height: 100vh"><script>SAY
+        const name = location.pathname.slice(1) || "first";
+        let last = 0;
+        const show = () => document.title = `${name} ${innerHeight} ${last}`;
+        show(); onresize = show; onload = () => say("end");
+        onclick = event => {
+            last = event.clientY;
+            if (name == "first") open("/second"); else show();
+        };</script>"#;
+    let pages = &[
+        ("/", "Content-Type: text/html", PAGE),
+        ("/second", "Content-Type: text/html", PAGE),
+    ];
+    say_and_look("f11", pages, |browser| {
+        let titles = Titles::new(browser);
+        let (display, root) = browser.1.connect();
+        let window = window_of(&display, root, browser.0.id()).unwrap();
+        let size = display.get_geometry(window).unwrap().reply().unwrap();
+        let next = |wanted: String| {
+            let seen = titles.wait_for(|title| title.contains(&wanted));
+            let is_there = seen.iter().any(|title| title.contains(&wanted));
+            assert!(is_there, "no {wanted} in {seen:?}");
+            rest(browser);
+        };
+        type_keys(browser, &[]);
+        let small = size.height - 84;
+        next(format!("first {small} 0"));
+        click(browser, 300, 300);
+        next(format!("second {small} 0"));
+        type_keys(browser, &[95]);
+        next(format!("second {} 0", size.height));
+        click(browser, 300, 50);
+        next(format!("second {} 50", size.height));
+        let send = |event, detail| {
+            let input = display.xtest_fake_input(event, detail, 0, root, 60, 0, 0);
+            input.unwrap().check().unwrap();
+        };
+        send(MOTION_NOTIFY_EVENT, 0);
+        rest(browser);
+        send(BUTTON_PRESS_EVENT, 1);
+        send(BUTTON_RELEASE_EVENT, 1);
+        next(format!("first {} 216", size.height));
+    });
+}
+
 /// The window closes while its box for a new bookmark is open.
 #[test]
 #[ignore = "opens a browser window"]

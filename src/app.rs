@@ -245,7 +245,6 @@ const PRIVATE_LIST: &str = "This window is private. It doesn't show what your ot
 const NOT_WRITTEN: &str = "RustyBrowser can't change its files at the moment. What you add to your \
      history, bookmarks and settings may not last, and what you remove may come back. Is the disk \
      full, or another RustyBrowser open? This one keeps trying.";
-const FULL_WINDOW: &str = "Press F11 to leave the full screen. Your tabs are at the top edge.";
 /// How long the mouse has to be over something before its tooltip comes.
 const HOVER: Duration = Duration::from_millis(600);
 
@@ -417,6 +416,9 @@ struct Browser {
     is_page_full: Cell<bool>,
     /// The mouse has the bar out while the window is as large as the screen.
     is_bar_out: Cell<bool>,
+    /// The website that the person was told of since the window fills the screen. None inside if it
+    /// was an empty tab.
+    named: RefCell<Option<Option<String>>>,
     /// The window had the whole screen before the page took it.
     was_full: Cell<bool>,
     /// The window has to leave the full screen, but some systems give it the keyboard then. So it
@@ -790,6 +792,7 @@ impl Browser {
             asked_to: RefCell::default(),
             is_page_full: Cell::new(false),
             is_bar_out: Cell::new(false),
+            named: RefCell::default(),
             was_full: Cell::new(false),
             gets_small: Cell::new(false),
             turned: Cell::new(0.0),
@@ -915,11 +918,8 @@ impl Browser {
             self.change_theme();
         }
         for tab in self.tabs.borrow().iter() {
-            if let Some(page) = &tab.page
-                && let Some(url) = page.url()
-                && settings.zoom_at(&url) != before.zoom_at(&url)
-            {
-                page.set_page_zoom(settings.zoom_at(&url));
+            if let Some(page) = &tab.page {
+                self.set_zoom(page);
             }
         }
         permissions::choose(settings.permissions());
@@ -1545,6 +1545,7 @@ impl Browser {
         let job = self.printing.take()?;
         let scale = Scale::new(self.window.scale_factor() as f32);
         job.page.set_hidpi_scale_factor(scale);
+        self.set_zoom(&job.page);
         let sheets = job.end();
         self.resize();
         Some(sheets)
@@ -1658,6 +1659,20 @@ impl Browser {
     fn reload_all(self: &Rc<Self>) {
         self.all.servo.network_manager().clear_cache();
         self.carry_out(Order::Reload);
+    }
+
+    /// Gives the page the zoom of its website. One that is printed gets it at the end.
+    fn set_zoom(&self, page: &WebView) {
+        let printing = self.printing.borrow();
+        if printing.as_ref().is_some_and(|job| job.page == *page) {
+            return;
+        }
+        if let Some(url) = page.url() {
+            let zoom = self.all.memory.borrow().settings.zoom_at(&url);
+            if (page.page_zoom() - zoom).abs() > 0.01 {
+                page.set_page_zoom(zoom);
+            }
+        }
     }
 
     fn zoom(&self, change: impl FnOnce(f32) -> f32) {
@@ -1799,9 +1814,6 @@ impl Browser {
             .set_fullscreen(is_small.then_some(Fullscreen::Borderless(None)));
         self.is_bar_out.set(false);
         self.notice.replace(None);
-        if is_small && !cfg!(target_os = "macos") {
-            self.tell(FULL_WINDOW.into(), LONG);
-        }
         self.is_changed.set(true);
         self.draw_soon();
     }
@@ -1813,6 +1825,31 @@ impl Browser {
             && !self.is_page_full.get()
             && self.window.fullscreen().is_some()
             && self.page().is_some()
+    }
+
+    /// While the bar is away, a page could draw one with another address. So the person hears where they
+    /// are, each time that it changes.
+    fn name_site(&self) {
+        let is_full = !cfg!(target_os = "macos")
+            && !self.is_page_full.get()
+            && self.window.fullscreen().is_some();
+        let site = is_full.then(|| {
+            let address = address(self.tabs.borrow().front());
+            address.map(|url| Address::of(&url).site)
+        });
+        if self.named.replace(site.clone()) == site {
+            return;
+        }
+        match site {
+            Some(Some(site)) => self.tell(
+                format!(
+                    "{site} fills the whole screen. Press F11 to go back. Tabs are at the top."
+                ),
+                LONG,
+            ),
+            Some(None) => self.tell("Press F11 to leave the full screen.".into(), LONG),
+            None => {}
+        }
     }
 
     fn next_ask(&self) -> u64 {
@@ -4272,7 +4309,8 @@ impl Browser {
         }
         // A page decides where its lists open, and could cover the note about the whole screen with one.
         // Everywhere else, a question matters more, and its title says who asks.
-        let is_note_last = self.is_page_full.get();
+        let is_note_last =
+            self.is_page_full.get() || self.is_bar_over_page() && !self.shown_question();
         let mut moves = !is_note_last && self.note.borrow_mut().draw(size);
         let over = self.look_at_ask(|ask| self.over.borrow_mut().draw(size, &ask.what));
         moves |= over.unwrap_or(false);
@@ -4350,6 +4388,7 @@ impl Browser {
                 self.window.set_title(&title);
                 self.title.replace(title);
             }
+            self.name_site();
             self.draw_soon();
         }
     }
@@ -4520,14 +4559,9 @@ impl WebViewDelegate for Browser {
     }
 
     /// This also comes if an address had nothing to show, such as a file to download.
-    fn notify_url_changed(&self, page: WebView, url: Url) {
+    fn notify_url_changed(&self, page: WebView, _: Url) {
         self.drop_old_asks(&page);
-        let zoom = self.all.memory.borrow().settings.zoom_at(&url);
-        // One that is printed gets its zoom back at the end.
-        let is_printed = self.printing.borrow().is_some() && self.page().as_ref() == Some(&page);
-        if (page.page_zoom() - zoom).abs() > 0.01 && !is_printed {
-            page.set_page_zoom(zoom);
-        }
+        self.set_zoom(&page);
         if let Some(tab) = self.tabs.borrow_mut().of(&page) {
             tab.is_waiting = false;
         }
@@ -4908,13 +4942,23 @@ impl ApplicationHandler<Wake> for App {
                 let to = DevicePoint::new(position.x as f32, position.y as f32);
                 browser.move_pointer(&event, to);
             }
-            WindowEvent::MouseInput { state, button, .. } => {
+            WindowEvent::MouseInput {
+                device_id,
+                state,
+                button,
+            } => {
                 let down = browser.buttons_down.get();
                 let action = match state {
                     ElementState::Pressed => {
-                        // The bar may have come or gone under a pointer that stands still.
-                        if down == 0 {
-                            browser.part.set(browser.part_under_pointer());
+                        // The bar may have come or gone under a pointer that stands still, and doesn't
+                        // know yet where that is.
+                        if down == 0 && browser.part_under_pointer() != browser.part.get() {
+                            let to = browser.pointer.get();
+                            let moved = WindowEvent::CursorMoved {
+                                device_id: *device_id,
+                                position: PhysicalPosition::new(to.x, to.y).cast(),
+                            };
+                            browser.move_pointer(&moved, to);
                         }
                         browser.buttons_down.set(down + 1);
                         MouseButtonAction::Down

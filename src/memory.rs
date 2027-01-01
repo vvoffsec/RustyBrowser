@@ -188,9 +188,7 @@ impl Memory {
             self.history.drop_new();
         }
         self.history.load(&history, now());
-        if self.has_forgotten {
-            self.forget_sites();
-        }
+        self.forget_sites();
         self.bookmarks.load(&bookmarks, now());
         self.folders.load(&folders);
         self.has_news = true;
@@ -394,10 +392,15 @@ impl Memory {
         if let Some(folders) = self.folders.write(&self.bookmarks, lacks(Name::Folders)) {
             self.keeper.replace(Name::Folders, folders);
         }
-        let is_new = self.kept_settings.as_ref() != Some(&self.settings) || lacks(Name::Settings);
+        let mut settings = self.settings.clone();
+        if !settings.keeps_history {
+            // They tell where the person was.
+            settings.zooms.clear();
+        }
+        let is_new = self.kept_settings.as_ref() != Some(&settings) || lacks(Name::Settings);
         if is_new && !self.has_lost_settings {
-            self.kept_settings = Some(self.settings.clone());
-            self.keeper.replace(Name::Settings, self.settings.write());
+            self.keeper.replace(Name::Settings, settings.write());
+            self.kept_settings = Some(settings);
         }
         // Without any page there is nothing to come back to, and the last ones still can.
         if self.tabs != self.kept_tabs && !self.tabs.is_empty() {
@@ -672,6 +675,16 @@ mod tests {
         let (mut memory, read) = start(folder.path());
         read(&mut memory);
         assert_eq!(memory.settings, Settings::default());
+
+        // Without a history, they only last until the end.
+        change(&mut memory, |settings| {
+            settings.keeps_history = false;
+            settings.zooms.insert("a.test".into(), 150);
+        });
+        assert_eq!(memory.settings.zooms.len(), 1);
+        memory.finish(false);
+        let settings = memory.kept_settings.take().unwrap();
+        assert!(!settings.keeps_history && settings.zooms.is_empty());
     }
 
     #[test]

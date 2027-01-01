@@ -1890,7 +1890,11 @@ fn show_group(
 ) {
     let look = Look::of(ui);
     let color = group_color(ui, group.color);
-    let response = ui.interact(rect, tab_id(group.number), Sense::click_and_drag());
+    let response = ui.interact(
+        rect.with_min_y(0.0),
+        tab_id(group.number),
+        Sense::click_and_drag(),
+    );
     let middle = rect.center().y;
     if end > rect.right() + 1.0 {
         let line = Rect::from_min_max(
@@ -1948,7 +1952,8 @@ fn show_tab(
 ) {
     let look = Look::of(ui);
     let id = tab_id(tab.number);
-    let response = ui.interact(rect, id, Sense::click_and_drag());
+    // The mouse stops at the edge of a full screen.
+    let response = ui.interact(rect.with_min_y(0.0), id, Sense::click_and_drag());
     let is_hovered = response.contains_pointer();
     if !is_front {
         let hovered = f32::from(u8::from(is_hovered));

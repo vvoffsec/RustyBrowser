@@ -152,7 +152,6 @@ pub struct Job {
     news: Rc<RefCell<Option<News>>>,
     wake: Rc<dyn Fn()>,
     /// How the page was before.
-    zoom: f32,
     scrolled: (f64, f64),
     /// Dots for each pixel of CSS.
     scale: f64,
@@ -171,7 +170,6 @@ pub struct Job {
 
 impl Job {
     pub fn begin(page: WebView, title: String, paper: Paper, wake: impl Fn() + 'static) -> Self {
-        let zoom = page.page_zoom();
         let job = Self {
             page,
             end: Instant::now() + PATIENCE,
@@ -183,7 +181,6 @@ impl Job {
             step: Step::Begin,
             news: Rc::default(),
             wake: Rc::new(wake),
-            zoom,
             scrolled: (0.0, 0.0),
             scale: f64::from(DENSITY / PIXELS),
             is_shrunk: false,
@@ -390,11 +387,11 @@ impl Job {
         State::Working
     }
 
-    /// Shows the page as it was before. Its size comes back together with the window's.
+    /// Shows the page as it was before. Its zoom has to be back already, and its size comes back
+    /// together with the window's.
     pub fn end(self) -> Unpacked {
         let (left, top) = self.scrolled;
         let pdf = "self.pdfForPrint?.show(0)";
-        self.page.set_page_zoom(self.zoom);
         self.page.evaluate_javascript(
             format!("{pdf}; scrollTo({{ left: {left}, top: {top}, behavior: 'instant' }}); {DONE}"),
             |_| {},
