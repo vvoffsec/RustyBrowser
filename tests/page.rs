@@ -12069,6 +12069,75 @@ fn several_windows_work_side_by_side() {
     });
 }
 
+/// A new tab starts with an empty page if nothing else comes in time.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn nobody_goes_back_to_the_empty_page_of_a_new_tab() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<script>SAY
+            document.title = `FAR/other first got () length: ${history.length}`; say("end");</script>"#,
+        ),
+        (
+            "/other",
+            "Content-Type: text/html",
+            "<script>document.title = `length: ${history.length}`</script>",
+        ),
+    ];
+    say_and_look("empty-start", pages, |browser| {
+        let titles = Titles::new(browser);
+        let other = other_address(&titles);
+        write(browser, CONTROL, "t");
+        write(browser, &[], "about:blank\n");
+        rest(browser);
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{other}\n"));
+        let seen = titles.wait_for(|title| title.contains("length: "));
+        assert!(seen.last().unwrap().contains("length: 1"), "{seen:?}");
+        // From then on, every page counts.
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{}\n", other.replace("/other", "/")));
+        let seen = titles.wait_for(|title| title.contains("length: 2"));
+        assert!(seen.last().unwrap().contains("length: 2"), "{seen:?}");
+    });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_tab_that_a_page_wrote_comes_back() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<title>FAR/other first got ()</title><body style="background: red"><script>SAY
+            onclick = () => open().document.write("<title>written</title>");
+            onload = () => say("end");</script>"#,
+        ),
+        ("/other", "Content-Type: text/html", "<title>typed</title>"),
+    ];
+    say_and_look("written-tab", pages, |browser| {
+        let titles = Titles::new(browser);
+        let other = other_address(&titles);
+        wait_for_color(browser, RED);
+        click(browser, 300, 300);
+        let wait_for = |expected: &str| {
+            let seen = titles.wait_for(|title| title.contains(expected));
+            assert!(seen.last().unwrap().contains(expected), "{seen:?}");
+            rest(browser);
+        };
+        wait_for("written");
+        write(browser, CONTROL, "l");
+        write(browser, &[], &format!("{other}\n"));
+        wait_for("typed");
+        write(browser, &[64], "←");
+        wait_for("written");
+    });
+}
+
 /// The server never answers, so the tab has no page yet.
 #[test]
 #[ignore = "opens a browser window"]

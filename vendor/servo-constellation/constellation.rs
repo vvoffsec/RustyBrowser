@@ -1666,13 +1666,28 @@ where
                         };
                     },
                 };
+                // The empty page of a new tab isn't one to go back to. It's only there if it was quicker
+                // than the first address. But a page may have written into one that it opened.
+                let is_empty = |page: &Pipeline| {
+                    page.url.as_str() == "about:blank" && !page.load_data.is_initial_about_blank
+                };
+                let is_first = |webview: &ConstellationWebView| {
+                    webview.session_history.history_length() == 1
+                };
+                let history_handling = if self.pipelines.get(&pipeline_id).is_some_and(is_empty) &&
+                    self.webviews.get(&webview_id).is_some_and(is_first)
+                {
+                    NavigationHistoryBehavior::Replace
+                } else {
+                    NavigationHistoryBehavior::Push
+                };
                 // Since this is a top-level load, initiated by the embedder, go straight to load_url,
                 // bypassing schedule_navigation.
                 self.load_url(
                     webview_id,
                     pipeline_id,
                     load_data,
-                    NavigationHistoryBehavior::Push,
+                    history_handling,
                     TargetSnapshotParams::default(),
                     LoadStarter::Embedder,
                 );
