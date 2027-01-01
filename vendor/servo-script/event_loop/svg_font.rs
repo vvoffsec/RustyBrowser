@@ -194,6 +194,19 @@ impl FontResolver for SvgFontResolver {
                     continue;
                 };
 
+                // Whatever goes into the database gets a new ID, so only the data tells them apart.
+                let was_tried = excluded.iter().any(|id| {
+                    let Some((fontdb::Source::Binary(tried), index)) = database.face_source(*id)
+                    else {
+                        return false;
+                    };
+                    index == data_and_index.index
+                        && std::ptr::eq((*tried).as_ref(), data_and_index.data.as_ref())
+                });
+                if was_tried {
+                    continue;
+                }
+
                 let ids = Arc::make_mut(database).load_font_source(fontdb::Source::Binary(
                     Arc::new(data_and_index.data.clone()),
                 ));
@@ -201,10 +214,6 @@ impl FontResolver for SvgFontResolver {
                 let Some(id) = ids.get(data_and_index.index as usize) else {
                     continue;
                 };
-
-                if excluded.contains(id) {
-                    continue;
-                }
 
                 return Some(*id);
             }

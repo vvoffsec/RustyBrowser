@@ -13804,27 +13804,27 @@ fn fonts_load_when_a_letter_needs_them() {
     assert_eq!(said, expected);
 }
 
-/// Only drawings name the first font. Its A is a full rectangle, and that of other fonts is empty at
+/// Only drawings name these fonts, and the second one comes after its drawing. Their A is a full rectangle, and that of other fonts is empty at
 /// the place that the test looks at. Both drawings keep their text while fonts come and colors change.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
 fn the_text_of_drawings_gets_its_font() {
     const PAGE: &str = concat!(
-        r#"<!DOCTYPE html><style>body { margin: 0; font-family: late } svg { display: block }
+        r#"<!DOCTYPE html><style>body { margin: 0 } svg { display: block }
         @font-face { font-family: drawn; src: url("data:font/ttf;base64,"#,
         include_str!("font_a.txt"),
         r#"") }</style>
         <svg width="800" height="300"><text x="60" y="1516" fill="red" font-size="2000"
             font-family="drawn, serif">A</text></svg>
         <svg width="800" height="300"><text id="second" x="60" y="1316" fill="blue"
-            font-size="2000" font-family="drawn, serif">A</text></svg><p>A<script>SAY
+            font-size="2000" font-family="late, serif">A</text></svg><script>SAY
             onload = async () => {
+                await wait(700);
+                second.setAttribute("fill", "lime");
                 await wait(700);
                 document.styleSheets[0].insertRule(
                     document.styleSheets[0].cssRules[2].cssText.replace("drawn", "late"));
-                await wait(700);
-                second.setAttribute("fill", "lime");
                 await wait(700);
                 say("end");
             };</script>"#
