@@ -984,6 +984,7 @@ impl Browser {
         tab.files = Files::default();
         tab.cause = cause;
         drop(tabs);
+        self.has_moved.set(true);
         if is_new {
             self.show_front();
         }
@@ -1094,6 +1095,7 @@ impl Browser {
         }
         drop(tabs);
         self.show_pages();
+        self.has_moved.set(true);
         self.is_changed.set(true);
     }
 
@@ -2750,7 +2752,11 @@ impl Browser {
                     }
                     memory.has_changed();
                 }
-                if let Some(address) = url.as_ref().and_then(places::to_keep) {
+                // Its first page may not have come yet, or only a file or nothing before it.
+                let is_empty = |url: &&Url| tab.is_waiting && url.as_str() == "about:blank";
+                let address = url.as_ref().filter(|url| !is_empty(url));
+                let address = address.or(tab.opened.as_ref());
+                if let Some(address) = address.and_then(places::to_keep) {
                     if tab.number == front {
                         session.front = session.addresses.len();
                     }

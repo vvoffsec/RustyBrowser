@@ -12069,6 +12069,59 @@ fn several_windows_work_side_by_side() {
     });
 }
 
+/// The server never answers, so the tab has no page yet.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_window_comes_back_with_a_tab_that_still_loads() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        "<script>SAY say('end')</script>",
+    )];
+    let (port, server) = listen();
+    let (sender, asked) = channel();
+    handle_connections(server, move |mut connection| {
+        let _ = sender.send(());
+        // Until the browser gives up.
+        let _ = connection.read_to_end(&mut Vec::new());
+    });
+    say_and_look("window-loads", pages, |browser| {
+        let wait_for_request = |what: &str| {
+            asked.recv_timeout(Duration::from_secs(60)).expect(what);
+            rest(browser);
+        };
+        let (display, root) = browser.1.connect();
+        let windows = || windows_of(&display, root, browser.0.id()).unwrap_or_default();
+        let wait_for_windows = |count: usize| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while windows().len() != count {
+                assert!(Instant::now() < end, "{:?}", windows());
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            rest(browser);
+        };
+        let give_keyboard = |window: u32| {
+            let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
+            focus.unwrap().check().unwrap();
+            rest(browser);
+        };
+        let first = windows()[0];
+        write(browser, CONTROL, "n");
+        wait_for_windows(2);
+        let second = windows().into_iter().find(|it| *it != first).unwrap();
+        give_keyboard(second);
+        write_in_front(browser, &[], &format!("127.0.0.1:{port}\n"));
+        wait_for_request("nobody asked for the page");
+        close(&display, second);
+        wait_for_windows(1);
+        give_keyboard(first);
+        while asked.try_recv().is_ok() {}
+        write_in_front(browser, &[CONTROL[0], SHIFT[0]], "t");
+        wait_for_request("the tab didn't come back");
+    });
+}
+
 /// It gets nothing from the window that opened it, stays when that one closes, and writes nothing about
 /// its pages on the disk, not even when it's stopped by force.
 #[test]
