@@ -13,10 +13,15 @@ use rav1d::src::lib::{
     dav1d_close, dav1d_data_create, dav1d_data_unref, dav1d_default_settings, dav1d_get_picture,
     dav1d_open, dav1d_picture_unref, dav1d_send_data,
 };
-use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
+use vp8_encoder::scale_i420;
+use yuv::{
+    BufferStoreMut, YuvConversionMode, YuvPlanarImage, YuvPlanarImageMut, YuvRange,
+    YuvStandardMatrix,
+};
 
 use crate::decoders::Remote;
 use crate::demux::{Codec, Packet, Time, Track};
+use crate::live::Frame;
 use crate::system::Colors;
 
 /// In pixels: 8K. Each picture that waits to be shown takes four bytes for each of them.
@@ -129,6 +134,68 @@ fn shorten(plane: &[u8], bits: u32) -> Vec<u8> {
     plane.as_chunks().0.iter().map(value).collect()
 }
 
+/// A picture in the form that encoders want, with its planes one after the other.
+pub struct PlanarFrame {
+    width: u32,
+    height: u32,
+    planes: Vec<u8>,
+}
+
+impl PlanarFrame {
+    pub fn new(frame: &Frame) -> Option<Self> {
+        let (width, height) = (frame.width, frame.height);
+        let half = width.div_ceil(2);
+        let y_size = (width * height) as usize;
+        let uv_size = (half * height.div_ceil(2)) as usize;
+        let mut planes = vec![0; y_size + 2 * uv_size];
+        let (y, rest) = planes.split_at_mut(y_size);
+        let (u, v) = rest.split_at_mut(uv_size);
+        let mut image = YuvPlanarImageMut {
+            y_plane: BufferStoreMut::Borrowed(y),
+            y_stride: width,
+            u_plane: BufferStoreMut::Borrowed(u),
+            u_stride: half,
+            v_plane: BufferStoreMut::Borrowed(v),
+            v_stride: half,
+            width,
+            height,
+        };
+        let (range, matrix) = (YuvRange::Limited, YuvStandardMatrix::Bt601);
+        let mode = YuvConversionMode::Balanced;
+        yuv::bgra_to_yuv420(&mut image, &frame.pixels, width * 4, range, matrix, mode).ok()?;
+        Some(Self {
+            width,
+            height,
+            planes,
+        })
+    }
+
+    pub fn scale(&self, (width, height): (u32, u32)) -> Self {
+        let mut planes = vec![];
+        scale_i420(&self.picture(), width, height, &mut planes);
+        Self {
+            width,
+            height,
+            planes,
+        }
+    }
+
+    pub fn picture(&self) -> vp8_decoder::Picture<'_> {
+        let half = self.width.div_ceil(2) as usize;
+        let (y, rest) = (self.planes).split_at(self.width as usize * self.height as usize);
+        let (u, v) = rest.split_at(half * self.height.div_ceil(2) as usize);
+        vp8_decoder::Picture {
+            width: self.width,
+            height: self.height,
+            y,
+            u,
+            v,
+            y_stride: self.width as usize,
+            uv_stride: half,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Broken;
 
@@ -157,7 +224,7 @@ pub trait Show {
 
 pub fn decoder(track: &Track) -> Option<Box<dyn Decoder>> {
     Some(match track.codec {
-        Codec::Vp8 => Box::new(Vp8::new()),
+        Codec::Vp8 => Box::new(Vp8::default()),
         Codec::Vp9 => Box::new(Vp9::new()),
         Codec::Av1 => Box::new(Av1::new(&track.setup)?),
         Codec::H264 => Box::new(Remote::open(track)?),
@@ -165,25 +232,20 @@ pub fn decoder(track: &Track) -> Option<Box<dyn Decoder>> {
     })
 }
 
-struct Vp8(vp8_decoder::Decoder);
+pub struct Vp8(vp8_decoder::Decoder);
 
-impl Vp8 {
-    fn new() -> Self {
+impl Default for Vp8 {
+    fn default() -> Self {
         let mut decoder = vp8_decoder::Decoder::new();
         decoder.set_max_pixels(MOST_PIXELS.into());
         Self(decoder)
     }
 }
 
-impl Decoder for Vp8 {
-    fn decode(&mut self, packet: &Packet, show: &mut dyn Show) -> Result<(), Broken> {
-        let Some(picture) = self.0.decode(&packet.data).map_err(|_| Broken)? else {
-            return Ok(());
-        };
-        if !show.wants(packet.time) {
-            return Ok(());
-        }
-        let planes = Planes {
+impl Vp8 {
+    fn planes(&mut self, data: &[u8]) -> Result<Option<Planes<'_>>, Broken> {
+        let picture = self.0.decode(data).map_err(|_| Broken)?;
+        Ok(picture.map(|picture| Planes {
             width: picture.width,
             height: picture.height,
             planes: [
@@ -194,8 +256,23 @@ impl Decoder for Vp8 {
             sharing: Sharing::Quarter,
             colors: Colors::Bt601,
             is_full_range: false,
-        };
-        show.show(planes.draw(packet.time).ok_or(Broken)?);
+        }))
+    }
+
+    pub fn picture(&mut self, data: &[u8]) -> Result<Option<Picture>, Broken> {
+        let planes = self.planes(data)?;
+        let draw = |planes: Planes<'_>| planes.draw(Time::default()).ok_or(Broken);
+        planes.map(draw).transpose()
+    }
+}
+
+impl Decoder for Vp8 {
+    fn decode(&mut self, packet: &Packet, show: &mut dyn Show) -> Result<(), Broken> {
+        if let Some(planes) = self.planes(&packet.data)?
+            && show.wants(packet.time)
+        {
+            show.show(planes.draw(packet.time).ok_or(Broken)?);
+        }
         Ok(())
     }
 

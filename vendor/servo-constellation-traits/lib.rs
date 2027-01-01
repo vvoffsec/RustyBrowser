@@ -8,6 +8,7 @@
 //! embedding/rendering layer all the way to script, thus it should have very minimal dependencies
 //! on other parts of Servo.
 
+pub mod calls;
 pub mod finding;
 mod from_script_message;
 mod icon;

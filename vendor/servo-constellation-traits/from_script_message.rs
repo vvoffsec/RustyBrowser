@@ -49,6 +49,7 @@ use strum::IntoStaticStr;
 use webgpu_traits::{WebGPU, WebGPUAdapterResponse};
 use zeroize::Zeroize;
 
+use crate::calls::FromNetwork;
 use crate::icon::Icon;
 use crate::structured_data::{BroadcastChannelMsg, StructuredSerializedData};
 use crate::{
@@ -957,6 +958,9 @@ pub enum ScriptToConstellationMessage {
     AskForPermission(BTreeSet<Permission>, GenericCallback<Option<bool>>),
     /// Wants what this device hears or sees from now on. It ends when the page drops the other end.
     Capture(Device, GenericSender<Captured>),
+    /// Wants a way to the network for a call to another page. What is hidden from the page comes from
+    /// the browser process, and it ends with the page.
+    OpenCall(GenericSender<FromNetwork>),
     /// Asks where the computer is, and whether that should be as exact as possible.
     GetPosition(bool, GenericCallback<GeolocationResult>),
     /// Tells the person something outside of the page.
@@ -993,8 +997,12 @@ impl Device {
 pub enum Captured {
     Started,
     Failed(CaptureError),
-    /// For one ear, 48,000 times per second.
-    Sound(Vec<f32>),
+    /// Both are for one ear, 48,000 times per second, and equally long.
+    Sound {
+        heard: Vec<f32>,
+        /// What the page's process played itself, to take it out.
+        played: Vec<f32>,
+    },
     Picture {
         width: u32,
         height: u32,

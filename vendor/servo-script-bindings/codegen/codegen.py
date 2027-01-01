@@ -3069,6 +3069,10 @@ def DomTypes(
                 valuetype = fixupInterfaceTypeReferences(
                     getRetvalDeclarationForType(iterableDecl.valueType, descriptor).define()
                 )
+                if iterableDecl.valueType.isDictionary():
+                    # This file doesn't import them.
+                    module = getModuleFromObject(iterableDecl)
+                    valuetype = f"{module}::{valuetype}"
                 traits += [f"crate::like::Maplike<Key={keytype}, Value={valuetype}>"]
             if iterableDecl.isSetlike():
                 keytype = fixupInterfaceTypeReferences(

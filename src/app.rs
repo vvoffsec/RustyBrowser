@@ -542,6 +542,7 @@ impl Common {
                 dom_notification_enabled: true,
                 dom_geolocation_enabled: position::IS_THERE,
                 dom_permissions_enabled: true,
+                dom_webrtc_enabled: true,
                 ..Preferences::default()
             })
             .event_loop_waker(Box::new(waker.clone()))

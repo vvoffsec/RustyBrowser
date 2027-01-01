@@ -396,6 +396,8 @@ pub struct Constellation<STF, SWF> {
 
     /// The words that the person looks for in pages.
     searches: Searches,
+    /// The ways to the network that pages have for their calls.
+    calls: Vec<page_messages::OpenCall>,
 
     /// The tab of pages that are gone. It's never open, and has nothing in it.
     closed_tab: WebViewId,
@@ -803,6 +805,7 @@ where
                     early_messages: Default::default(),
                     evaluations: Default::default(),
                     searches: Default::default(),
+                    calls: Vec::new(),
                     // No window gets this painter.
                     closed_tab: WebViewId::new(PainterId::next()),
                     event_loops: Default::default(),
@@ -1453,6 +1456,7 @@ where
         #[cfg(not(feature = "multiprocess"))]
         let next_end = None;
         self.look_at_captures();
+        self.look_at_calls();
         let next_late = loop {
             let (late, next) = self.searches.late(Instant::now());
             if late.is_empty() {
@@ -2418,6 +2422,9 @@ where
             },
             ScriptToConstellationMessage::Capture(device, sender) => {
                 self.handle_capture(source_pipeline_id, device, sender);
+            },
+            ScriptToConstellationMessage::OpenCall(sender) => {
+                self.handle_open_call(source_pipeline_id, sender);
             },
             ScriptToConstellationMessage::GetPosition(is_exact, answer) => {
                 self.handle_get_position(source_pipeline_id, is_exact, answer);

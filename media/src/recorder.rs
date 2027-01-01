@@ -9,16 +9,12 @@ use std::time::{Duration, Instant};
 use log::warn;
 use opus_pure::{Application, MAX_PACKET_BYTES, OpusEncoder};
 use servo_media::streams::MediaStreamType;
-use vp8_decoder::Picture;
 use vp8_encoder::{Encoder, EncoderConfig};
-use yuv::{
-    BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
-    bgra_to_yuv420,
-};
 
 use crate::files::guard;
 use crate::kinds;
 use crate::live::{Frame, Listener, Track};
+use crate::pictures::PlanarFrame;
 use crate::sounds::RATE;
 
 /// Whether files of such a type can be made. An empty one leaves the choice to this.
@@ -396,41 +392,10 @@ impl PictureEncoder {
     }
 
     fn encode(&mut self, time: Duration, frame: &Frame, file: &mut File) -> Option<()> {
-        let (width, height) = self.size();
-        let (y_stride, uv_stride) = (width, width.div_ceil(2));
-        let plane = |stride, rows| BufferStoreMut::Owned(vec![0; (stride * rows) as usize]);
-        let mut planes = YuvPlanarImageMut {
-            y_plane: plane(y_stride, height),
-            y_stride,
-            u_plane: plane(uv_stride, height.div_ceil(2)),
-            u_stride: uv_stride,
-            v_plane: plane(uv_stride, height.div_ceil(2)),
-            v_stride: uv_stride,
-            width,
-            height,
-        };
-        let (range, matrix) = (YuvRange::Limited, YuvStandardMatrix::Bt601);
-        let mode = YuvConversionMode::Balanced;
-        log(bgra_to_yuv420(
-            &mut planes,
-            &frame.pixels,
-            width * 4,
-            range,
-            matrix,
-            mode,
-        ))?;
-        let picture = Picture {
-            width,
-            height,
-            y: planes.y_plane.borrow(),
-            u: planes.u_plane.borrow(),
-            v: planes.v_plane.borrow(),
-            y_stride: y_stride as usize,
-            uv_stride: uv_stride as usize,
-        };
+        let planes = PlanarFrame::new(frame)?;
         // Nothing if it would take too many bytes.
-        if let Some(encoded) = log(self.0.encode(&picture, false))? {
-            file.size.get_or_insert((width, height));
+        if let Some(encoded) = log(self.0.encode(&planes.picture(), false))? {
+            file.size.get_or_insert(self.size());
             file.add(PICTURES, time, encoded.keyframe, encoded.data);
         }
         Some(())

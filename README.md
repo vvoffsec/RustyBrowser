@@ -18,7 +18,8 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Downloads, with a list of them behind a button next to the address bar
 - Searching the open tabs, and muting a tab: click the speaker on it, or use its menu. Tabs that opened each other can only be muted together.
 - Notifications and your location, for websites that you allow it. The settings show what you have answered. Notifications come through your system while a page of the website is open. On macOS, the browser's window shows them, and websites can't ask for the location yet.
-- The camera and the microphone, for websites that you allow it: until you leave the page, or from then on. The tab shows a sign while a website watches or listens, and a click on it turns them off. Nobody has tried it with a real camera so far. Video calls don't work yet.
+- The camera and the microphone, for websites that you allow it: until you leave the page, or from then on. The tab shows a sign while a website watches or listens, and a click on it turns them off. Nobody has tried it with a real camera so far.
+- Video calls on websites, with VP8 and Opus. They are always encrypted, also against quantum computers if the other side knows how. What the other side says isn't sent back to them as an echo. Calls don't work yet in networks that only let websites through, and nobody has tried them with other browsers so far.
 - Recordings that websites make of the camera, the microphone or their own sound, as WebM files with VP8 and Opus
 - Warnings about websites that may be dangerous, from Google Safe Browsing, if the browser was built with a key for it. The settings switch them off. [How they work](docs/dangers.md)
 - Deleting what a website has stored, or what all have, in the settings

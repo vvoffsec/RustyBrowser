@@ -8,6 +8,7 @@ use std::thread;
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::realm::CurrentRealm;
+use rustybrowser_media::echo::{Cleaner, Cleaning};
 use rustybrowser_media::live::{Frame, Source, Track};
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::generic_channel::{self, GenericReceiver};
@@ -25,7 +26,8 @@ use crate::dom::bindings::codegen::Bindings::PermissionStatusBinding::{
 };
 use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::{
-    BooleanOrMediaTrackConstraints, ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
+    BooleanOrConstrainBooleanParameters as ConstrainBoolean, BooleanOrMediaTrackConstraints,
+    ClampedUnsignedLongOrConstrainULongRange as ConstrainULong,
 };
 use crate::dom::bindings::error::Error;
 use crate::dom::bindings::refcounted::{Trusted, TrustedPromise};
@@ -56,7 +58,13 @@ impl MediaDevices {
     }
 
     /// Turns on what the person has allowed.
-    fn capture(&self, cx: &mut JSContext, devices: Vec<Device>, promise: TrustedPromise) {
+    fn capture(
+        &self,
+        cx: &mut JSContext,
+        devices: Vec<Device>,
+        cleaning: Cleaning,
+        promise: TrustedPromise,
+    ) {
         let global = self.global();
         let to_browser = global.script_to_constellation_chan().clone();
         let tasks = global
@@ -73,7 +81,7 @@ impl MediaDevices {
         }
         let this = Trusted::new(self);
         let run = move || {
-            let started = begin(receivers);
+            let started = begin(receivers, cleaning);
             tasks.queue(task!(give_stream: move |cx| {
                 let promise = promise.root(cx);
                 match started {
@@ -115,6 +123,7 @@ fn label(device: Device) -> &'static str {
 /// Waits until all of them work. They end together with their sources.
 fn begin(
     receivers: Vec<(Device, GenericReceiver<Captured>)>,
+    cleaning: Cleaning,
 ) -> Result<Vec<(Device, Arc<Source>)>, Error> {
     for (_, receiver) in &receivers {
         let error = match receiver.recv() {
@@ -135,13 +144,21 @@ fn begin(
         });
         let weak = Arc::downgrade(&source);
         let _ = thread::Builder::new().spawn(move || {
+            let mut cleaner = match device {
+                Device::Microphone => Cleaner::new(cleaning),
+                Device::Camera(..) => None,
+            };
             loop {
                 let captured = receiver.recv();
                 // Once the page has stopped all tracks, the browser process notices that nobody
                 // listens any more.
                 let Some(source) = weak.upgrade() else { return };
                 match captured {
-                    Ok(Captured::Sound(samples)) => {
+                    Ok(Captured::Sound { heard, played }) => {
+                        let samples = match &mut cleaner {
+                            Some(cleaner) => cleaner.clean(&heard, &played),
+                            None => heard,
+                        };
                         let both: Vec<_> = samples.into_iter().map(|sample| [sample; 2]).collect();
                         source.push_sound(&both);
                     },
@@ -170,6 +187,26 @@ fn begin(
 
 fn is_wanted(constraints: &BooleanOrMediaTrackConstraints) -> bool {
     !matches!(constraints, BooleanOrMediaTrackConstraints::Boolean(false))
+}
+
+/// A website can want the sound as it is, such as for music.
+fn cleaning(constraints: &BooleanOrMediaTrackConstraints) -> Cleaning {
+    let wishes = match constraints {
+        BooleanOrMediaTrackConstraints::MediaTrackConstraints(wishes) => Some(&wishes.parent),
+        BooleanOrMediaTrackConstraints::Boolean(_) => None,
+    };
+    let is_wanted = |wish: Option<&ConstrainBoolean>| match wish {
+        Some(ConstrainBoolean::Boolean(wish)) => *wish,
+        Some(ConstrainBoolean::ConstrainBooleanParameters(wish)) => {
+            wish.exact.or(wish.ideal).unwrap_or(true)
+        },
+        None => true,
+    };
+    Cleaning {
+        echo: is_wanted(wishes.and_then(|it| it.echoCancellation.as_ref())),
+        noise: is_wanted(wishes.and_then(|it| it.noiseSuppression.as_ref())),
+        gain: is_wanted(wishes.and_then(|it| it.autoGainControl.as_ref())),
+    }
 }
 
 /// The size that fits the wishes best. The browser process has the last word.
@@ -227,11 +264,12 @@ impl MediaDevicesMethods<crate::DomTypeHolder> for MediaDevices {
             promise.reject_error(cx, Error::InvalidState(None));
             return promise;
         }
+        let cleaning = cleaning(&constraints.audio);
         let this = Trusted::new(self);
         let trusted = TrustedPromise::from(&promise);
         request_permission_to_use(&names, &global, move |cx, state| {
             if state == PermissionState::Granted {
-                this.root().capture(cx, devices, trusted);
+                this.root().capture(cx, devices, cleaning, trusted);
             } else {
                 trusted.root(cx).reject_error(cx, Error::NotAllowed(None));
             }

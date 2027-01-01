@@ -10,226 +10,126 @@ use js::context::JSContext;
 use js::conversions::ToJSValConvertible;
 use js::jsapi::JSObject;
 use js::jsval::UndefinedValue;
-use js::realm::CurrentRealm;
 use js::rust::CustomAutoRooterGuard;
 use js::typedarray::{ArrayBuffer, ArrayBufferU8, ArrayBufferView};
-use script_bindings::cell::DomRefCell;
-use script_bindings::domstring::TracedDOMString;
-use script_bindings::match_domstring_ascii;
+use rustybrowser_media::calls::{ChannelConfig, Reliability};
 use script_bindings::reflector::reflect_dom_object;
-use script_bindings::weakref::WeakRef;
 use servo_constellation_traits::BlobImpl;
-use servo_media::webrtc::{
-    DataChannelId, DataChannelInit, DataChannelMessage, DataChannelState, WebRtcError,
-};
+use stylo_atoms::Atom;
 
-use crate::conversions::Convert;
 use crate::dom::bindings::buffer_source::create_buffer_source;
 use crate::dom::bindings::codegen::Bindings::RTCDataChannelBinding::{
-    RTCDataChannelInit, RTCDataChannelMethods, RTCDataChannelState,
+    RTCDataChannelMethods, RTCDataChannelState,
 };
-use crate::dom::bindings::codegen::Bindings::RTCErrorBinding::{RTCErrorDetailType, RTCErrorInit};
-use crate::dom::bindings::error::{Error, Fallible};
+use crate::dom::bindings::error::{Error, ErrorResult};
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::{DOMString, USVString};
 use crate::dom::blob::Blob;
-use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
-use crate::dom::globalscope::GlobalScope;
 use crate::dom::messageevent::MessageEvent;
-use crate::dom::rtcerror::RTCError;
-use crate::dom::rtcerrorevent::RTCErrorEvent;
 use crate::dom::rtcpeerconnection::RTCPeerConnection;
+use crate::realms::enter_auto_realm;
 
-#[derive(JSTraceable, MallocSizeOf)]
-struct DroppableRTCDataChannel {
-    servo_media_id: DataChannelId,
-    peer_connection: WeakRef<RTCPeerConnection>,
-}
+/// The longest message that other browsers take.
+const LONGEST: usize = 256 * 1024;
 
-impl DroppableRTCDataChannel {
-    fn new(peer_connection: WeakRef<RTCPeerConnection>, servo_media_id: DataChannelId) -> Self {
-        DroppableRTCDataChannel {
-            servo_media_id,
-            peer_connection,
-        }
-    }
-
-    pub(crate) fn get_servo_media_id(&self) -> DataChannelId {
-        self.servo_media_id
-    }
-}
-
-impl Drop for DroppableRTCDataChannel {
-    fn drop(&mut self) {
-        if let Some(root) = self.peer_connection.root() {
-            root.unregister_data_channel(&self.get_servo_media_id());
-        }
-    }
-}
-
+/// Sends messages of a page to the other side of a call.
 #[dom_struct]
 pub(crate) struct RTCDataChannel {
     eventtarget: EventTarget,
-    label: USVString,
-    ordered: bool,
-    max_packet_life_time: Option<u16>,
-    max_retransmits: Option<u16>,
-    protocol: USVString,
-    negotiated: bool,
-    id: Option<u16>,
+    connection: Dom<RTCPeerConnection>,
+    /// What the call knows it by.
+    number: usize,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Small"]
+    config: ChannelConfig,
+    /// None until both sides know each other.
+    id: Cell<Option<u16>>,
     ready_state: Cell<RTCDataChannelState>,
-    binary_type: DomRefCell<TracedDOMString>,
-    peer_connection: Dom<RTCPeerConnection>,
-    droppable: DroppableRTCDataChannel,
+    /// Otherwise the page gets an `ArrayBuffer`.
+    wants_blobs: Cell<bool>,
+    low: Cell<u32>,
 }
 
 impl RTCDataChannel {
-    pub(crate) fn new_inherited(
-        peer_connection: &RTCPeerConnection,
-        label: USVString,
-        options: &RTCDataChannelInit,
-        servo_media_id: Option<DataChannelId>,
-    ) -> RTCDataChannel {
-        let mut init: DataChannelInit = options.convert();
-        init.label = label.0.clone();
-
-        let controller = peer_connection.get_webrtc_controller().borrow();
-        let servo_media_id = servo_media_id.unwrap_or(
-            controller
-                .as_ref()
-                .unwrap()
-                .create_data_channel(init)
-                .expect("Expected data channel id"),
-        );
-
-        RTCDataChannel {
-            eventtarget: EventTarget::new_inherited(),
-            label,
-            ordered: options.ordered,
-            max_packet_life_time: options.maxPacketLifeTime,
-            max_retransmits: options.maxRetransmits,
-            protocol: options.protocol.clone(),
-            negotiated: options.negotiated,
-            id: options.id,
-            ready_state: Cell::new(RTCDataChannelState::Connecting),
-            binary_type: DomRefCell::new(DOMString::from_static("blob").traced()),
-            peer_connection: Dom::from_ref(peer_connection),
-            droppable: DroppableRTCDataChannel::new(WeakRef::new(peer_connection), servo_media_id),
-        }
-    }
-
     pub(crate) fn new(
         cx: &mut JSContext,
-        global: &GlobalScope,
-        peer_connection: &RTCPeerConnection,
-        label: USVString,
-        options: &RTCDataChannelInit,
-        servo_media_id: Option<DataChannelId>,
+        connection: &RTCPeerConnection,
+        number: usize,
+        config: ChannelConfig,
+        id: Option<u16>,
     ) -> DomRoot<RTCDataChannel> {
-        let rtc_data_channel = reflect_dom_object(
-            cx,
-            Box::new(RTCDataChannel::new_inherited(
-                peer_connection,
-                label,
-                options,
-                servo_media_id,
-            )),
-            global,
-        );
-
-        peer_connection
-            .register_data_channel(rtc_data_channel.get_servo_media_id(), &rtc_data_channel);
-
-        rtc_data_channel
-    }
-
-    pub(crate) fn get_servo_media_id(&self) -> DataChannelId {
-        self.droppable.get_servo_media_id()
-    }
-
-    pub(crate) fn on_open(&self, cx: &mut JSContext) {
-        let event = Event::new(
-            cx,
-            &self.global(),
-            atom!("open"),
-            EventBubbles::DoesNotBubble,
-            EventCancelable::NotCancelable,
-        );
-        event.upcast::<Event>().fire(cx, self.upcast());
-    }
-
-    pub(crate) fn on_close(&self, cx: &mut JSContext) {
-        let event = Event::new(
-            cx,
-            &self.global(),
-            atom!("close"),
-            EventBubbles::DoesNotBubble,
-            EventCancelable::NotCancelable,
-        );
-        event.upcast::<Event>().fire(cx, self.upcast());
-
-        self.peer_connection
-            .unregister_data_channel(&self.get_servo_media_id());
-    }
-
-    pub(crate) fn on_error(&self, cx: &mut CurrentRealm, error: WebRtcError) {
-        let global = self.global();
-        let window = global.as_window();
-        let init = RTCErrorInit {
-            errorDetail: RTCErrorDetailType::Data_channel_failure,
-            httpRequestStatusCode: None,
-            receivedAlert: None,
-            sctpCauseCode: None,
-            sdpLineNumber: None,
-            sentAlert: None,
+        let this = RTCDataChannel {
+            eventtarget: EventTarget::new_inherited(),
+            connection: Dom::from_ref(connection),
+            number,
+            config,
+            id: Cell::new(id),
+            ready_state: Cell::new(RTCDataChannelState::Connecting),
+            wants_blobs: Cell::new(false),
+            low: Cell::new(0),
         };
-        let message = match error {
-            WebRtcError::Backend(message) => DOMString::from(message),
-        };
-        let error = RTCError::new(cx, window, &init, message);
-        let event = RTCErrorEvent::new(cx, window, atom!("error"), false, false, &error);
-        event.upcast::<Event>().fire(cx, self.upcast());
+        reflect_dom_object(cx, Box::new(this), &*connection.global())
     }
 
-    pub(crate) fn on_message(&self, cx: &mut CurrentRealm, channel_message: DataChannelMessage) {
-        let global = self.global();
-        rooted!(&in(cx) let mut message = UndefinedValue());
+    fn fire(&self, cx: &mut JSContext, name: &'static str) {
+        (self.upcast::<EventTarget>()).fire_event(cx, Atom::from(name));
+    }
 
-        match channel_message {
-            DataChannelMessage::Text(text) => {
-                text.to_jsval(cx, message.handle_mut());
-            },
-            DataChannelMessage::Binary(data) => {
-                let binary_type = self.binary_type.borrow();
-                match_domstring_ascii!(binary_type,
-                    "blob" => {
-                        let blob = Blob::new(
-                            cx,
-                            &global,
-                            BlobImpl::new_from_bytes(data, String::new()),
-                        );
-                        blob.to_jsval(cx, message.handle_mut());
-                    },
-                    "arraybuffer" => {
-                        rooted!(&in(cx) let mut array_buffer = ptr::null_mut::<JSObject>());
-                        assert!(
-                            create_buffer_source::<ArrayBufferU8>(
-                                cx,
-                                &data,
-                                array_buffer.handle_mut()
-                            )
-                            .is_ok()
-                        );
-                        (*array_buffer).to_jsval(cx, message.handle_mut());
-                    },
-                    _ => unreachable!(),
-                )
-            },
+    pub(crate) fn open(&self, cx: &mut JSContext, id: u16) {
+        if self.ready_state.get() == RTCDataChannelState::Connecting {
+            self.id.set(Some(id));
+            self.ready_state.set(RTCDataChannelState::Open);
+            self.connection
+                .call()
+                .set_low(self.number, self.low.get() as usize);
+            self.fire(cx, "open");
         }
+    }
 
+    /// The connection was closed by this page, which doesn't have to hear of it.
+    pub(crate) fn forget(&self) {
+        self.ready_state.set(RTCDataChannelState::Closed);
+    }
+
+    /// Nothing more comes.
+    pub(crate) fn end(&self, cx: &mut JSContext) {
+        // Otherwise the other side has closed it.
+        if self.ready_state.get() != RTCDataChannelState::Closing {
+            self.ready_state.set(RTCDataChannelState::Closing);
+            self.fire(cx, "closing");
+        }
+        self.ready_state.set(RTCDataChannelState::Closed);
+        self.fire(cx, "close");
+    }
+
+    pub(crate) fn tell_low(&self, cx: &mut JSContext) {
+        self.fire(cx, "bufferedamountlow");
+    }
+
+    pub(crate) fn hear(&self, cx: &mut JSContext, is_text: bool, data: Vec<u8>) {
+        if self.ready_state.get() != RTCDataChannelState::Open {
+            return;
+        }
+        let global = self.global();
+        let mut realm = enter_auto_realm(cx, &*global);
+        let cx = &mut realm.current_realm();
+        rooted!(&in(cx) let mut message = UndefinedValue());
+        if is_text {
+            let text = String::from_utf8_lossy(&data);
+            text.to_jsval(cx, message.handle_mut());
+        } else if self.wants_blobs.get() {
+            let blob = BlobImpl::new_from_bytes(data, String::new());
+            Blob::new(cx, &global, blob).to_jsval(cx, message.handle_mut());
+        } else {
+            rooted!(&in(cx) let mut buffer = ptr::null_mut::<JSObject>());
+            if create_buffer_source::<ArrayBufferU8>(cx, &data, buffer.handle_mut()).is_err() {
+                return;
+            }
+            (*buffer).to_jsval(cx, message.handle_mut());
+        }
         MessageEvent::dispatch_jsval(
             cx,
             self.upcast(),
@@ -241,53 +141,19 @@ impl RTCDataChannel {
         );
     }
 
-    pub(crate) fn on_state_change(&self, cx: &mut JSContext, state: DataChannelState) {
-        if let DataChannelState::Closing = state {
-            let event = Event::new(
-                cx,
-                &self.global(),
-                atom!("closing"),
-                EventBubbles::DoesNotBubble,
-                EventCancelable::NotCancelable,
-            );
-            event.upcast::<Event>().fire(cx, self.upcast());
-        };
-        self.ready_state.set(state.convert());
-    }
-
-    fn send(&self, source: &SendSource) -> Fallible<()> {
+    fn send(&self, is_text: bool, data: &[u8]) -> ErrorResult {
         if self.ready_state.get() != RTCDataChannelState::Open {
             return Err(Error::InvalidState(None));
         }
-
-        let message = match source {
-            SendSource::String(string) => DataChannelMessage::Text(string.0.clone()),
-            SendSource::Blob(blob) => {
-                DataChannelMessage::Binary(blob.get_bytes().unwrap_or(vec![]))
-            },
-            SendSource::ArrayBuffer(array) => {
-                DataChannelMessage::Binary(array.to_vec().unwrap_or_default())
-            },
-            SendSource::ArrayBufferView(array) => {
-                DataChannelMessage::Binary(array.to_vec().unwrap_or_default())
-            },
-        };
-
-        let controller = self.peer_connection.get_webrtc_controller().borrow();
-        controller
-            .as_ref()
-            .unwrap()
-            .send_data_channel_message(&self.get_servo_media_id(), message);
-
+        if data.len() > LONGEST {
+            return Err(Error::Type(c"The message is too long".to_owned()));
+        }
+        if !self.connection.call().send(self.number, is_text, data) {
+            let text = "Too many messages wait already".to_owned();
+            return Err(Error::Operation(Some(text)));
+        }
         Ok(())
     }
-}
-
-enum SendSource<'a, 'b> {
-    String(&'a USVString),
-    Blob(&'a Blob),
-    ArrayBuffer(CustomAutoRooterGuard<'b, ArrayBuffer>),
-    ArrayBufferView(CustomAutoRooterGuard<'b, ArrayBufferView>),
 }
 
 impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
@@ -310,36 +176,43 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-label>
     fn Label(&self) -> USVString {
-        self.label.clone()
+        self.config.label.clone().into()
     }
+
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-ordered>
     fn Ordered(&self) -> bool {
-        self.ordered
+        self.config.ordered
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-maxpacketlifetime>
     fn GetMaxPacketLifeTime(&self) -> Option<u16> {
-        self.max_packet_life_time
+        match self.config.reliability {
+            Reliability::MaxPacketLifetime { lifetime } => Some(lifetime),
+            _ => None,
+        }
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-maxretransmits>
     fn GetMaxRetransmits(&self) -> Option<u16> {
-        self.max_retransmits
+        match self.config.reliability {
+            Reliability::MaxRetransmits { retransmits } => Some(retransmits),
+            _ => None,
+        }
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-protocol>
     fn Protocol(&self) -> USVString {
-        self.protocol.clone()
+        self.config.protocol.clone().into()
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-negotiated>
     fn Negotiated(&self) -> bool {
-        self.negotiated
+        self.config.negotiated.is_some()
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-id>
     fn GetId(&self) -> Option<u16> {
-        self.id
+        self.id.get()
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-readystate>
@@ -347,80 +220,69 @@ impl RTCDataChannelMethods<crate::DomTypeHolder> for RTCDataChannel {
         self.ready_state.get()
     }
 
-    // XXX We need a way to know when the underlying data transport
-    // actually sends data from its queue to decrease buffered amount.
+    /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-bufferedamount>
+    fn BufferedAmount(&self) -> u32 {
+        let waiting = self.connection.call().waiting(self.number);
+        u32::try_from(waiting).unwrap_or(u32::MAX)
+    }
 
-    //    fn BufferedAmount(&self) -> u32;
-    //    fn BufferedAmountLowThreshold(&self) -> u32;
-    //    fn SetBufferedAmountLowThreshold(&self, value: u32) -> ();
+    /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-bufferedamountlowthreshold>
+    fn BufferedAmountLowThreshold(&self) -> u32 {
+        self.low.get()
+    }
+
+    /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-bufferedamountlowthreshold>
+    fn SetBufferedAmountLowThreshold(&self, low: u32) {
+        self.low.set(low);
+        self.connection.call().set_low(self.number, low as usize);
+    }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-close>
     fn Close(&self) {
-        let controller = self.peer_connection.get_webrtc_controller().borrow();
-        controller
-            .as_ref()
-            .unwrap()
-            .close_data_channel(&self.get_servo_media_id());
+        if matches!(
+            self.ready_state.get(),
+            RTCDataChannelState::Connecting | RTCDataChannelState::Open
+        ) {
+            self.ready_state.set(RTCDataChannelState::Closing);
+            self.connection.call().close_channel(self.number);
+        }
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
     fn BinaryType(&self) -> DOMString {
-        self.binary_type.borrow().clone().root()
+        DOMString::from_static(if self.wants_blobs.get() {
+            "blob"
+        } else {
+            "arraybuffer"
+        })
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-datachannel-binarytype>
-    fn SetBinaryType(&self, value: DOMString) -> Fallible<()> {
-        if value != "blob" || value != "arraybuffer" {
+    fn SetBinaryType(&self, value: DOMString) -> ErrorResult {
+        if value != "blob" && value != "arraybuffer" {
             return Err(Error::Syntax(None));
         }
-        *self.binary_type.borrow_mut() = value.traced();
+        self.wants_blobs.set(value == "blob");
         Ok(())
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-send>
-    fn Send(&self, data: USVString) -> Fallible<()> {
-        self.send(&SendSource::String(&data))
+    fn Send(&self, data: USVString) -> ErrorResult {
+        self.send(true, data.as_bytes())
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-send!overload-1>
-    fn Send_(&self, data: &Blob) -> Fallible<()> {
-        self.send(&SendSource::Blob(data))
+    fn Send_(&self, data: &Blob) -> ErrorResult {
+        self.send(false, &data.get_bytes().unwrap_or_default())
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-send!overload-2>
-    fn Send__(&self, data: CustomAutoRooterGuard<ArrayBuffer>) -> Fallible<()> {
-        self.send(&SendSource::ArrayBuffer(data))
+    fn Send__(&self, data: CustomAutoRooterGuard<ArrayBuffer>) -> ErrorResult {
+        self.send(false, &data.to_vec().unwrap_or_default())
     }
 
     /// <https://www.w3.org/TR/webrtc/#dom-rtcdatachannel-send!overload-3>
-    fn Send___(&self, data: CustomAutoRooterGuard<ArrayBufferView>) -> Fallible<()> {
-        self.send(&SendSource::ArrayBufferView(data))
-    }
-}
-
-impl Convert<DataChannelInit> for &RTCDataChannelInit {
-    fn convert(self) -> DataChannelInit {
-        DataChannelInit {
-            label: String::new(),
-            id: self.id,
-            max_packet_life_time: self.maxPacketLifeTime,
-            max_retransmits: self.maxRetransmits,
-            negotiated: self.negotiated,
-            ordered: self.ordered,
-            protocol: self.protocol.to_string(),
-        }
-    }
-}
-
-impl Convert<RTCDataChannelState> for DataChannelState {
-    fn convert(self) -> RTCDataChannelState {
-        match self {
-            DataChannelState::Connecting | DataChannelState::__Unknown(_) => {
-                RTCDataChannelState::Connecting
-            },
-            DataChannelState::Open => RTCDataChannelState::Open,
-            DataChannelState::Closing => RTCDataChannelState::Closing,
-            DataChannelState::Closed => RTCDataChannelState::Closed,
-        }
+    fn Send___(&self, data: CustomAutoRooterGuard<ArrayBufferView>) -> ErrorResult {
+        self.send(false, &data.to_vec().unwrap_or_default())
     }
 }

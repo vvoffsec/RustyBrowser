@@ -66,6 +66,10 @@ impl Source {
         })
     }
 
+    pub fn kind(&self) -> MediaStreamType {
+        self.kind
+    }
+
     fn tracks(&self) -> Vec<Arc<Track>> {
         let mut tracks = lock(&self.tracks);
         tracks.retain(|track| track.strong_count() > 0);

@@ -40,6 +40,19 @@ use crate::dom::trustedtypes::trustedscript::TrustedScript;
 use crate::dom::window::Window;
 use crate::tasks::task::TaskOnce;
 
+/// <https://w3c.github.io/webappsec-csp/#should-rtc-peer-connections-be-blocked-for-global>
+pub(crate) fn are_calls_blocked(policies: &Option<CspList>) -> bool {
+    let policies = policies.iter().flat_map(|policies| &policies.0);
+    policies
+        .filter(|policy| policy.disposition == PolicyDisposition::Enforce)
+        .flat_map(|policy| &policy.directive_set)
+        .any(|rule| {
+            let value = rule.value.first().map(String::as_str);
+            rule.name == "webrtc" &&
+                value.is_some_and(|value| value.eq_ignore_ascii_case("'block'"))
+        })
+}
+
 pub(crate) trait CspReporting {
     fn is_js_evaluation_allowed(
         &self,

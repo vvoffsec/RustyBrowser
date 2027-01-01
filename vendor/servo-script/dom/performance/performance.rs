@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -18,7 +19,7 @@ use script_bindings::codegen::GenericBindings::WindowBinding::WindowMethods;
 use script_bindings::codegen::GenericUnionTypes::StringOrPerformanceMeasureOptions;
 use script_bindings::reflector::reflect_dom_object;
 use servo_base::cross_process_instant::CrossProcessInstant;
-use time::Duration;
+use time::{Duration, UtcDateTime};
 
 use super::performanceentry::{EntryType, PerformanceEntry};
 use super::performancemark::PerformanceMark;
@@ -624,7 +625,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
 
     /// <https://www.w3.org/TR/hr-time-2/#dom-performance-timeorigin>
     fn TimeOrigin(&self) -> DOMHighResTimeStamp {
-        (self.time_origin - CrossProcessInstant::epoch()).to_dom_high_res_time_stamp()
+        Finite::wrap(since_1970(self.time_origin) as f64)
     }
 
     /// <https://www.w3.org/TR/performance-timeline-2/#dom-performance-getentries>
@@ -892,6 +893,17 @@ pub(crate) fn coarse(instant: CrossProcessInstant) -> CrossProcessInstant {
     let since_epoch = instant - CrossProcessInstant::epoch();
     let since_step = since_epoch.whole_nanoseconds() % CLOCK_STEP.whole_nanoseconds();
     instant - Duration::nanoseconds(since_step as i64)
+}
+
+/// In milliseconds. The instants of the system count from another moment, such as when the computer was
+/// turned on, which is nobody's business.
+pub(crate) fn since_1970(instant: CrossProcessInstant) -> i128 {
+    static EPOCH: LazyLock<i128> = LazyLock::new(|| {
+        let now = CrossProcessInstant::now() - CrossProcessInstant::epoch();
+        let since_1970 = UtcDateTime::now() - UtcDateTime::UNIX_EPOCH;
+        (since_1970 - now).whole_milliseconds()
+    });
+    *EPOCH + (coarse(instant) - CrossProcessInstant::epoch()).whole_milliseconds()
 }
 
 pub(crate) trait ToDOMHighResTimeStamp {

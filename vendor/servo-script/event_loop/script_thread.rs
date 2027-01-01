@@ -2963,6 +2963,7 @@ impl ScriptThread {
                 if throttled {
                     window.Document().stop_sharing_functions();
                 }
+                window.Document().queue_visibility_change();
             },
             None => {
                 let mut loads = self.incomplete_loads.borrow_mut();

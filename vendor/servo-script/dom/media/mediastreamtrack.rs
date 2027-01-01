@@ -13,7 +13,7 @@ use rustybrowser_media::sounds::RATE;
 use script_bindings::reflector::reflect_dom_object;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
-use stylo_atoms::atom;
+use stylo_atoms::{Atom, atom};
 
 use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::MediaTrackConstraints;
 use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::{
@@ -38,6 +38,8 @@ pub(crate) struct MediaStreamTrack {
     label: &'static str,
     /// The page did it. Otherwise it hears of the end.
     was_stopped: Cell<bool>,
+    /// Nothing comes from the other side of a call now.
+    is_muted: Cell<bool>,
 }
 
 impl MediaStreamTrack {
@@ -47,6 +49,7 @@ impl MediaStreamTrack {
             track,
             label,
             was_stopped: Cell::new(false),
+            is_muted: Cell::new(false),
         }
     }
 
@@ -65,21 +68,27 @@ impl MediaStreamTrack {
         // The browser process ends what comes from a device when the page is left, so this can't keep
         // the track forever.
         if let Some(source) = source.filter(|_| !label.is_empty()) {
-            let trusted = Trusted::new(&*this);
-            let tasks = global
-                .task_manager()
-                .dom_manipulation_task_source()
-                .to_sendable();
-            source.on_end(move || {
-                tasks.queue(task!(end_track: move |cx| {
-                    let this = trusted.root();
-                    if !this.was_stopped.get() {
-                        this.upcast::<EventTarget>().fire_event(cx, atom!("ended"));
-                    }
-                }));
-            });
+            source.on_end(this.to_tell_end());
         }
         this
+    }
+
+    /// Lets the page know that nothing more comes, unless it has stopped the track itself.
+    pub(crate) fn to_tell_end(&self) -> impl FnOnce() + Send + 'static {
+        let trusted = Trusted::new(self);
+        let tasks = self
+            .global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .to_sendable();
+        move || {
+            tasks.queue(task!(end_track: move |cx| {
+                let this = trusted.root();
+                if !this.was_stopped.get() {
+                    this.upcast::<EventTarget>().fire_event(cx, atom!("ended"));
+                }
+            }));
+        }
     }
 
     pub(crate) fn id(&self) -> MediaStreamId {
@@ -88,6 +97,19 @@ impl MediaStreamTrack {
 
     pub(crate) fn ty(&self) -> MediaStreamType {
         self.track.kind()
+    }
+
+    /// Returns whether that's new.
+    pub(crate) fn set_muted(&self, is_muted: bool) -> bool {
+        self.is_muted.replace(is_muted) != is_muted
+    }
+
+    /// Lets the page know too.
+    pub(crate) fn mute(&self, cx: &mut JSContext, is_muted: bool) {
+        if self.set_muted(is_muted) && !self.track.has_stopped() {
+            let name = if is_muted { "mute" } else { "unmute" };
+            (self.upcast::<EventTarget>()).fire_event(cx, Atom::from(name));
+        }
     }
 
     pub(crate) fn track(&self) -> &Arc<Track> {
@@ -126,7 +148,7 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-muted>
     fn Muted(&self) -> bool {
-        false
+        self.is_muted.get()
     }
 
     // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-onmute

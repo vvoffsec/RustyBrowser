@@ -48,6 +48,16 @@ impl RTCSessionDescription {
     }
 }
 
+impl RTCSessionDescription {
+    pub(crate) fn kind(&self) -> RTCSdpType {
+        self.ty
+    }
+
+    pub(crate) fn text(&self) -> String {
+        self.sdp.clone().root().to_string()
+    }
+}
+
 impl RTCSessionDescriptionMethods<crate::DomTypeHolder> for RTCSessionDescription {
     /// <https://w3c.github.io/webrtc-pc/#dom-sessiondescription>
     fn Constructor(

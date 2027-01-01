@@ -3,9 +3,11 @@
 
 mod bare;
 pub mod buffers;
+pub mod calls;
 pub mod camera;
 pub mod decoders;
 pub mod demux;
+pub mod echo;
 pub mod files;
 pub mod graph;
 pub mod kinds;

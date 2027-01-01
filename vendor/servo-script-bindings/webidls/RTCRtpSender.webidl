@@ -15,12 +15,26 @@ dictionary RTCRtcpParameters {
   boolean reducedSize;
 };
 
-dictionary RTCRtpCodecParameters {
-  required octet payloadType;
+// https://w3c.github.io/webrtc-pc/#dom-rtcrtpcodec
+dictionary RTCRtpCodec {
   required DOMString mimeType;
   required unsigned long clockRate;
   unsigned short channels;
   DOMString sdpFmtpLine;
+};
+
+dictionary RTCRtpCodecParameters : RTCRtpCodec {
+  required octet payloadType;
+};
+
+dictionary RTCRtpHeaderExtensionCapability {
+  required DOMString uri;
+};
+
+// https://w3c.github.io/webrtc-pc/#dom-rtcrtpcapabilities
+dictionary RTCRtpCapabilities {
+  required sequence<RTCRtpCodec> codecs;
+  required sequence<RTCRtpHeaderExtensionCapability> headerExtensions;
 };
 
 dictionary RTCRtpParameters {
@@ -34,14 +48,14 @@ dictionary RTCRtpSendParameters : RTCRtpParameters {
   required sequence<RTCRtpEncodingParameters> encodings;
 };
 
-[Exposed=Window, Pref="dom_webrtc_transceiver_enabled"]
+[Exposed=Window, Pref="dom_webrtc_enabled"]
 interface RTCRtpSender {
-  //readonly attribute MediaStreamTrack? track;
+  readonly attribute MediaStreamTrack? track;
   //readonly attribute RTCDtlsTransport? transport;
-  //static RTCRtpCapabilities? getCapabilities(DOMString kind);
+  static RTCRtpCapabilities? getCapabilities(DOMString kind);
   Promise<undefined> setParameters(RTCRtpSendParameters parameters);
   RTCRtpSendParameters getParameters();
-  //Promise<void> replaceTrack(MediaStreamTrack? withTrack);
-  //void setStreams(MediaStream... streams);
-  //Promise<RTCStatsReport> getStats();
+  Promise<undefined> replaceTrack(MediaStreamTrack? withTrack);
+  Promise<RTCStatsReport> getStats();
+  [Throws] undefined setStreams(MediaStream... streams);
 };

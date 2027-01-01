@@ -273,8 +273,75 @@ pub struct Mixer {
     silenced: BTreeSet<u64>,
     /// When each process was loud enough to be heard, the last time.
     loud: BTreeMap<u64, Instant>,
+    taps: BTreeMap<u64, Tapped>,
     /// Only here so that `fill` needs no new memory each time.
     sums: Vec<[f32; 2]>,
+}
+
+/// Gets a copy of what one page process plays, to take it out of what the microphone hears. The process
+/// gets nothing of what others play.
+pub struct Tap(u64);
+
+struct Tapped {
+    process: u64,
+    /// For one ear. The microphone hasn't asked for them yet.
+    samples: std::collections::VecDeque<f32>,
+    /// When the last one of them is heard.
+    end: Instant,
+}
+
+impl Tap {
+    pub fn new(process: u64) -> Self {
+        static TAPS: AtomicU64 = AtomicU64::new(0);
+        let number = TAPS.fetch_add(1, Ordering::Relaxed);
+        let tapped = Tapped {
+            process,
+            samples: Default::default(),
+            end: Instant::now(),
+        };
+        speakers::mixer().taps.insert(number, tapped);
+        Self(number)
+    }
+
+    /// What was played while the microphone heard the newest `count` samples, or a bit later.
+    pub fn take(&self, count: usize) -> Vec<f32> {
+        let mut mixer = speakers::mixer();
+        let tapped = mixer.taps.get_mut(&self.0);
+        tapped.map_or_else(Vec::new, |tapped| tapped.take(count, Instant::now()))
+    }
+}
+
+impl Drop for Tap {
+    fn drop(&mut self) {
+        speakers::mixer().taps.remove(&self.0);
+    }
+}
+
+impl Tapped {
+    /// The speakers' clock and the microphone's aren't the same. Small differences don't matter, and
+    /// each jump takes a moment to get used to.
+    const SLACK: usize = RATE as usize / 25;
+
+    fn add(&mut self, sums: &[[f32; 2]]) {
+        let start = self.samples.len().saturating_sub(sums.len());
+        for (sample, [left, right]) in self.samples.range_mut(start..).zip(sums) {
+            *sample += (left + right) / 2.;
+        }
+    }
+
+    fn take(&mut self, count: usize, now: Instant) -> Vec<f32> {
+        // These can't be in what the microphone heard until now.
+        let later = self.end.saturating_duration_since(now).as_secs_f64() * f64::from(RATE);
+        let fitting = count + later as usize;
+        if self.samples.len() > fitting + Self::SLACK {
+            self.samples.drain(..self.samples.len() - fitting);
+        }
+        let mut taken: Vec<_> = (self.samples)
+            .drain(..count.min(self.samples.len()))
+            .collect();
+        taken.resize(count, 0.);
+        taken
+    }
 }
 
 /// Takes out what doesn't move. That can't be heard, but it would leave no room for the sound of
@@ -416,6 +483,16 @@ impl Mixer {
             }
         };
         let (frames, _) = output.as_chunks_mut::<2>();
+        let length = Duration::from_secs_f64(frames.len() as f64 / f64::from(RATE));
+        for tapped in self.taps.values_mut() {
+            // Nobody takes them any more.
+            if tapped.samples.len() > MOST_WAITING {
+                tapped.samples.clear();
+            }
+            let samples = tapped.samples.len() + frames.len();
+            tapped.samples.resize(samples, 0.);
+            tapped.end = Instant::now() + delay + length;
+        }
         let playing = self.sounds.iter_mut().filter(|(_, sound)| sound.is_playing);
         let mut playing = playing.peekable();
         while let Some(&(&(process, _), _)) = playing.peek() {
@@ -439,6 +516,11 @@ impl Mixer {
             const QUIET: f32 = 0.001;
             if self.sums.iter().flatten().any(|sum| sum.abs() > QUIET) {
                 self.loud.insert(process, Instant::now());
+            }
+            // The process doesn't get to know that it was silenced.
+            let taps = self.taps.values_mut();
+            for tapped in taps.filter(|tapped| tapped.process == process) {
+                tapped.add(&self.sums);
             }
             if self.silenced.contains(&process) {
                 self.sums.fill([0.; 2]);
@@ -658,6 +740,36 @@ mod tests {
         assert_eq!(progress(&mixer, 2), (150, 0, 1));
         mixer.forget(2);
         assert!(mixer.report(2).is_empty());
+    }
+
+    #[test]
+    fn a_tap_gets_the_sound_of_one_process_in_time() {
+        let mut mixer = Mixer::default();
+        for process in [1, 2] {
+            start(&mut mixer, process, 0, 100);
+        }
+        let tapped = Tapped {
+            process: 1,
+            samples: [].into(),
+            end: Instant::now(),
+        };
+        mixer.taps.insert(0, tapped);
+        mixer.silenced = [1].into();
+        mixer.fill(&mut [0.; 400], Duration::ZERO);
+        let tapped = mixer.taps.get_mut(&0).unwrap();
+        let (end, late) = (tapped.end, Duration::from_secs(1));
+        // The other one isn't in it, and it goes on when nothing plays.
+        assert_eq!(
+            tapped.take(150, end),
+            [vec![0.25; 100], vec![0.; 50]].concat()
+        );
+        assert_eq!(tapped.take(60, end), [0.; 60]);
+        assert!(tapped.samples.is_empty());
+        // What was heard too long ago is left out, but not what is still to come.
+        let count = Tapped::SLACK + 100;
+        tapped.samples = (0..count).map(|at| at as f32).collect();
+        assert_eq!(tapped.take(1, end - late), [0.]);
+        assert_eq!(tapped.take(10, end)[0], (count - 10) as f32);
     }
 
     #[test]

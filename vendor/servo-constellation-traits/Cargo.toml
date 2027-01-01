@@ -156,6 +156,7 @@ optional = true
 
 [dependencies.zeroize]
 version = "1.8"
+features = ["derive"]
 
 [lints.clippy]
 manual_string_new = "warn"

@@ -1278,8 +1278,8 @@ impl Document {
                 }
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
-                // Step 4.6.3 Update the visibility state of document to "visible".
-                document.update_visibility_state(cx, DocumentVisibilityState::Visible);
+                // Step 4.6.3 Update the visibility state of document, which can be in a hidden tab.
+                document.update_visibility_state(cx, document.visibility_of_tab());
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -3413,6 +3413,9 @@ impl Document {
     }
 
     pub(crate) fn set_navigation_start(&self, navigation_start: CrossProcessInstant) {
+        self.navigation_timing()
+            .navigation_start
+            .set(Some(navigation_start));
         self.interactive_time
             .borrow_mut()
             .set_navigation_start(navigation_start);
@@ -4691,9 +4694,7 @@ impl Document {
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
             fonts: Default::default(),
-            // TODO: This is intended to workaround the issue where `visibilityState`
-            // is always hidden. This should really be hooked with system visibility
-            // which involves more work.
+            // A page in a hidden tab hears that it's hidden when it begins to show.
             visibility_state: Cell::new(DocumentVisibilityState::Visible),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),
@@ -5675,6 +5676,29 @@ impl Document {
     }
     pub(crate) fn set_declarative_refresh(&self, refresh: DeclarativeRefresh) {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
+    }
+
+    fn visibility_of_tab(&self) -> DocumentVisibilityState {
+        if self.window.throttled() {
+            DocumentVisibilityState::Hidden
+        } else {
+            DocumentVisibilityState::Visible
+        }
+    }
+
+    /// The tab was hidden or shown.
+    pub(crate) fn queue_visibility_change(&self) {
+        let document = Trusted::new(self);
+        self.owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task!(change_visibility: move |cx| {
+                let document = document.root();
+                // The others hear it when they are shown again.
+                if document.page_showing.get() {
+                    document.update_visibility_state(cx, document.visibility_of_tab());
+                }
+            }));
     }
 
     /// <https://html.spec.whatwg.org/multipage/#visibility-state>
@@ -7402,6 +7426,13 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
         readystatechange,
         GetOnreadystatechange,
         SetOnreadystatechange
+    );
+
+    // https://html.spec.whatwg.org/multipage/#handler-onvisibilitychange
+    event_handler!(
+        visibilitychange,
+        GetOnvisibilitychange,
+        SetOnvisibilitychange
     );
 
     /// <https://drafts.csswg.org/cssom-view/#dom-document-elementfrompoint>

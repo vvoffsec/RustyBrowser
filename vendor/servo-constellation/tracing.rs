@@ -207,6 +207,7 @@ mod from_script {
                 Self::GetPermission(..) => target!("GetPermission"),
                 Self::AskForPermission(..) => target!("AskForPermission"),
                 Self::Capture(..) => target!("Capture"),
+                Self::OpenCall(..) => target!("OpenCall"),
                 Self::GetPosition(..) => target!("GetPosition"),
                 Self::TellPerson(..) => target!("TellPerson"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),

@@ -13,6 +13,7 @@ use std::time::Duration;
 
 use rustybrowser_media::camera;
 use rustybrowser_media::microphone::{self, Failure, Heard};
+use rustybrowser_media::sounds::Tap;
 use servo_base::generic_channel::{self, GenericSender, GenericSharedMemory};
 use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::{CaptureError, Captured, Device, Permission};
@@ -65,10 +66,11 @@ pub(crate) fn keep(mut is_fit: impl FnMut(&Capture) -> bool) {
     }
 }
 
-/// Begins one for a page that may do it.
+/// Begins one for a page that may do it. `process` is the number of its sounds.
 pub(crate) fn begin(
     tab: WebViewId,
     page: PipelineId,
+    process: Option<u64>,
     origin: String,
     device: Device,
     sender: GenericSender<Captured>,
@@ -101,10 +103,16 @@ pub(crate) fn begin(
     };
     let device: Box<dyn Any + Send> = match device {
         Device::Microphone => {
+            let tap = process.map(Tap::new);
             let take = move |heard| {
                 let message = match heard {
                     Heard::Started => Captured::Started,
-                    Heard::Samples(samples) => Captured::Sound(samples),
+                    Heard::Samples(heard) => Captured::Sound {
+                        played: tap
+                            .as_ref()
+                            .map_or_else(Vec::new, |tap| tap.take(heard.len())),
+                        heard,
+                    },
                 };
                 to_page.send(message).is_ok()
             };

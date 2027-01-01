@@ -26,16 +26,15 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
-    #[no_trace]
-    id: MediaStreamId,
+    id: String,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
 }
 
 impl MediaStream {
-    pub(crate) fn new_inherited() -> MediaStream {
+    fn new_inherited(id: String) -> MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
-            id: MediaStreamId::new(),
+            id,
             tracks: DomRefCell::new(vec![]),
         }
     }
@@ -52,7 +51,18 @@ impl MediaStream {
         global: &GlobalScope,
         proto: Option<HandleObject>,
     ) -> DomRoot<MediaStream> {
-        reflect_dom_object_with_proto(cx, Box::new(MediaStream::new_inherited()), global, proto)
+        let this = MediaStream::new_inherited(MediaStreamId::new().id().to_string());
+        reflect_dom_object_with_proto(cx, Box::new(this), global, proto)
+    }
+
+    /// One of the other side of a call, with the name that it has there.
+    pub(crate) fn with_id(
+        cx: &mut js::context::JSContext,
+        global: &GlobalScope,
+        id: &str,
+    ) -> DomRoot<MediaStream> {
+        let this = MediaStream::new_inherited(id.to_owned());
+        reflect_dom_object_with_proto(cx, Box::new(this), global, None)
     }
 
     pub(crate) fn new_single(
@@ -113,7 +123,7 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-id>
     fn Id(&self) -> DOMString {
-        self.id.id().to_string().into()
+        self.id.clone().into()
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-active>

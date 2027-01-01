@@ -4713,6 +4713,11 @@ fn every_clock_moves_in_steps() {
                 onload = async () => {
                     check("now", ...several(() => performance.now()));
                     check("origin", performance.timeOrigin);
+                    // They count from 1970, and not from the start of the computer.
+                    const now = Date.now();
+                    const isNow = time => Math.abs(now - time) < 20000;
+                    say(["since", isNow(performance.timeOrigin),
+                        isNow(performance.timing.navigationStart)].join());
                     check("event", ...several(() => new Event("a").timeStamp));
                     check("timeline", ...several(() => new DocumentTimeline().currentTime));
                     check("document", document.timeline.currentTime);
@@ -4734,7 +4739,16 @@ fn every_clock_moves_in_steps() {
         )],
     );
     let expected = [
-        "document", "entries", "event", "frame", "measure", "now", "origin", "timeline", "worker",
+        "document",
+        "entries",
+        "event",
+        "frame",
+        "measure",
+        "now",
+        "origin",
+        "since,true,true",
+        "timeline",
+        "worker",
     ];
     assert_eq!(said, expected);
 }
@@ -8823,6 +8837,269 @@ fn a_page_records_the_sound_that_it_makes() {
         let seen = titles.wait_for(|seen| seen.contains(expected));
         let is_there = seen.last().is_some_and(|seen| seen.contains(expected));
         assert!(is_there, "{seen:?}");
+    });
+}
+
+/// Two sides of a call in one page send each other messages.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn two_sides_of_a_call_send_messages() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<script>SAY
+        onunhandledrejection = event => { say(`${event.reason}`); say("end"); };
+        const connect = async (one, other) => {
+            one.onicecandidate = event => other.addIceCandidate(event.candidate);
+            other.onicecandidate = event => one.addIceCandidate(event.candidate);
+            await one.setLocalDescription();
+            await other.setRemoteDescription(one.localDescription);
+            await other.setLocalDescription();
+            await one.setRemoteDescription(other.localDescription);
+        };
+        const next = (target, name) =>
+            new Promise(done => target.addEventListener(name, done, { once: true }));
+        onload = async () => {
+            const [one, other] = [new RTCPeerConnection, new RTCPeerConnection];
+            const states = { signalingState: [], iceGatheringState: [], connectionState: [] };
+            for (const name in states)
+                one.addEventListener(name.toLowerCase() + "change", () => states[name].push(one[name]));
+            let isNeeded = 0;
+            one.onnegotiationneeded = () => isNeeded++;
+            const chat = one.createDataChannel("chat", { protocol: "words" });
+            say(chat.readyState);
+            const arrived = next(other, "datachannel");
+            await next(one, "negotiationneeded");
+            await connect(one, other);
+            const answer = (await arrived).channel;
+            answer.binaryType = "blob";
+            if (chat.readyState != "open") await next(chat, "open");
+            const heard = [];
+            const all = new Promise(done => answer.onmessage = async ({ data }) => {
+                heard.push(data);
+                if (heard.length == 2) done();
+            });
+            chat.send("h\u00e9");
+            chat.send(new Uint8Array(200000).fill(7));
+            await all;
+            const bytes = new Uint8Array(await heard[1].arrayBuffer());
+            say([heard[0] == "h\u00e9", bytes.length, bytes[199999]].join());
+            say([answer.label, answer.protocol, answer.readyState, answer.id === chat.id].join());
+            const reply = next(chat, "message");
+            answer.send(new Uint8Array([1, 2]));
+            say(new Uint8Array((await reply).data).join("+"));
+            // Another one needs no new agreement.
+            const second = next(one, "datachannel");
+            other.createDataChannel("second");
+            say([(await second).channel.label, isNeeded, ...Object.values(states)].join());
+            const names = one.localDescription.sdp.match(/candidate:.*/g).map(it => it.split(" ")[4]);
+            say([names.length, names.every(it => it.endsWith(".local"))].join());
+            const closed = next(answer, "close");
+            chat.close();
+            await closed;
+            say([chat.readyState != "open", answer.readyState].join());
+            one.close();
+            say([one.connectionState, one.signalingState].join());
+            try { one.createDataChannel("late") } catch (error) { say(error.name) }
+            say("end");
+        };</script>"#,
+    )];
+    let said = say_in_order("call-messages", pages);
+    let expected = [
+        "connecting",
+        "true,200000,7",
+        "chat,words,open,true",
+        "1+2",
+        "second,1,have-local-offer,stable,gathering,complete,connecting,connected",
+        "1,true",
+        "true,closed",
+        "closed,closed",
+        "InvalidStateError",
+    ];
+    assert_eq!(said, expected);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_knows_whether_its_tab_is_shown() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<style>html { height: 100%; background: red }</style><script>SAY
+            const states = [document.visibilityState];
+            document.onvisibilitychange = () => {
+                states.push(document.visibilityState);
+                document.title = states.join(" ");
+            };
+            onload = () => say("end");
+            onclick = () => open("/second");</script>"#,
+        ),
+        (
+            "/second",
+            "Content-Type: text/html",
+            "<title>second</title><script>setTimeout(close, 1000)</script>",
+        ),
+    ];
+    say_and_look("visibility", pages, |browser| {
+        let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
+        click(browser, 100, 500);
+        let seen = titles.wait_for(|seen| seen.contains("second"));
+        assert!(seen.last().unwrap().contains("second"), "{seen:?}");
+        let seen = titles.wait_for(|seen| seen.contains("visible hidden visible"));
+        assert!(seen.last().unwrap().contains("hidden visible"), "{seen:?}");
+    });
+}
+
+/// Without an address, a call can't reach anybody.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn websites_choose_who_can_make_calls() {
+    const CALL: &str = r#"<script>
+        const call = new RTCPeerConnection;
+        let found = 0;
+        call.onicecandidate = ({ candidate }) => {
+            if (candidate?.candidate) return found++;
+            parent.postMessage(new URLSearchParams(location.search).get("name") + found, "*");
+        };
+        call.createDataChannel("chat");
+        call.setLocalDescription();
+        </script>"#;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<script>SAY
+            let ready = 0;
+            onmessage = ({ data }) => {
+                say(data);
+                if (++ready == 4) say("end");
+            };
+            </script>
+            <iframe src="OWN/call?name=own"></iframe>
+            <iframe src="FAR/call?name=far"></iframe>
+            <iframe src="OWN/blocked?name=blocked"></iframe>
+            <iframe src="OWN/allowed?name=allowed"></iframe>"#,
+        ),
+        ("/call", "Content-Type: text/html", CALL),
+        (
+            "/blocked",
+            "Content-Type: text/html\r\nContent-Security-Policy: webrtc 'block'",
+            CALL,
+        ),
+        (
+            "/allowed",
+            "Content-Type: text/html\r\nContent-Security-Policy: webrtc 'allow'",
+            CALL,
+        ),
+    ];
+    let said = visit("call-rules", pages);
+    assert_eq!(said, ["allowed1", "blocked0", "far0", "own1"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn two_sides_of_a_call_hear_each_other() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>html { height: 100%; background: red }</style><script>SAY
+        const all = [];
+        const note = text => { all.push(text); document.title = all.join(" "); };
+        onunhandledrejection = event => document.title = `${all} ${event.reason}`;
+        onload = () => say("end");
+        const next = (target, name) =>
+            new Promise(done => target.addEventListener(name, done, { once: true }));
+        onclick = async () => {
+            onclick = null;
+            const context = new AudioContext;
+            const play = frequency => {
+                const tone = new OscillatorNode(context, { frequency });
+                const end = context.createMediaStreamDestination();
+                tone.connect(end);
+                tone.start();
+                return end.stream;
+            };
+            // Waits until such a tone is the loudest.
+            const hear = async (stream, frequency) => {
+                const analyser = context.createAnalyser();
+                context.createMediaStreamSource(stream).connect(analyser);
+                const levels = new Uint8Array(analyser.frequencyBinCount);
+                for (let tries = 0; tries < 100; tries++) {
+                    await wait(50);
+                    analyser.getByteFrequencyData(levels);
+                    const loudest = levels.indexOf(Math.max(...levels));
+                    const width = context.sampleRate / analyser.fftSize;
+                    if (Math.abs(loudest * width - frequency) < 2 * width) return true;
+                }
+                return false;
+            };
+            const [one, other] = [new RTCPeerConnection, new RTCPeerConnection];
+            one.onicecandidate = event => other.addIceCandidate(event.candidate);
+            other.onicecandidate = event => one.addIceCandidate(event.candidate);
+            const agree = async () => {
+                await one.setLocalDescription();
+                await other.setRemoteDescription(one.localDescription);
+                await other.setLocalDescription();
+                await one.setRemoteDescription(other.localDescription);
+            };
+            const mine = play(1000);
+            const sender = one.addTrack(mine.getTracks()[0], mine);
+            const theirs = play(3000);
+            other.addTrack(theirs.getTracks()[0], theirs);
+            const arrives = Promise.all([one, other].map(it => next(it, "track")));
+            await agree();
+            const tracks = await arrives;
+            const [back, there] = tracks.map(event => event.streams[0]);
+            note([there.id == mine.id, back.id == theirs.id, tracks[1].track.kind].join());
+            note([tracks[1].transceiver.currentDirection, one.getTransceivers().length].join());
+            const track = tracks[1].track;
+            if (track.muted) await next(track, "unmute");
+            note((await Promise.all([hear(there, 1000), hear(back, 3000)])).join());
+            // They are counted once a second.
+            let count;
+            for (let tries = 0; tries < 30; tries++) {
+                const all = [...(await other.getStats()).values()];
+                count = all.find(it => it.type == "inbound-rtp" && it.packetsReceived > 20);
+                if (count) break;
+                await wait(100);
+            }
+            const mySide = await sender.getStats();
+            const sent = [...mySide.values()].find(it => it.type == "outbound-rtp");
+            const late = Date.now() - count.timestamp;
+            const way = mySide.get(mySide.get("transport").selectedCandidatePairId);
+            note([count.kind == "audio", count.trackIdentifier == track.id, count.audioLevel > 0.5,
+                mySide.get(sent.codecId).mimeType == "audio/opus", late > -50 && late < 3000,
+                way.state == "succeeded"].map(Number).join(""));
+            await sender.replaceTrack(play(5000).getTracks()[0]);
+            note(await hear(there, 5000));
+            // The other side hears that it's gone.
+            const mutes = next(track, "mute");
+            one.removeTrack(sender);
+            await agree();
+            await mutes;
+            note([track.muted, track.readyState, there.getTracks().length].join());
+            const ends = next(track, "ended");
+            one.getTransceivers()[0].stop();
+            await agree();
+            await ends;
+            note([track.readyState, other.getTransceivers().length].join());
+            note("end");
+        };</script>"#,
+    )];
+    say_and_look("call-sound", pages, |browser| {
+        let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
+        click(browser, 100, 500);
+        let seen = titles.wait_for(|seen| seen.contains(" end") || seen.contains("Error"));
+        let expected = "true,true,audio sendrecv,1 true,true 111111 true true,live,0 ended,0 end";
+        let is_right = seen.last().is_some_and(|seen| seen.contains(expected));
+        assert!(is_right, "{seen:?}");
     });
 }
 

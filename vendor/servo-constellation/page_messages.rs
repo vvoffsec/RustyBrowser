@@ -21,6 +21,7 @@ use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use layout_api::ScriptThreadFactory;
 use log::{error, warn};
+use rustybrowser_media::calls::sockets::{self, Caller};
 use net_traits::request::Referrer;
 use net_traits::{CoreResourceThread, NetworkError, ReferrerPolicy, ResourceThreads};
 use paint_api::CrossProcessPaintApi;
@@ -33,6 +34,7 @@ use servo_base::id::{
     ScriptEventLoopId, WebViewId,
 };
 use servo_config::pref;
+use servo_constellation_traits::calls::FromNetwork;
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
     CaptureError, Captured, DateRequest, Device, Icon, PasskeyAnswer, PasskeyRequest, Permission,
@@ -67,6 +69,9 @@ use crate::pipeline::Pipeline;
 use crate::posted_data;
 use crate::questions::{self, Asker, Print};
 use crate::site::{Site, is_blank_or_srcdoc, site_of_origin};
+
+/// How many calls the pages of a tab can have at once.
+const MOST_CALLS: usize = 32;
 
 /// The same limit as for redirects within a site.
 const MOST_REDIRECTS: u32 = 20;
@@ -888,6 +893,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::AskForPasskey(..)
             | ScriptToConstellationMessage::AskForPermission(..)
             | ScriptToConstellationMessage::Capture(..)
+            | ScriptToConstellationMessage::OpenCall(_)
             | ScriptToConstellationMessage::GetPosition(..)
             | ScriptToConstellationMessage::TellPerson(_)
             | ScriptToConstellationMessage::AskForDate(..) => Some(source),
@@ -1350,7 +1356,10 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             && let Some((tab, origin)) = self.origin_for_permission(page)
             && permissions::of(tab, &origin, device.permission()) == Some(true)
         {
-            captures::begin(tab, page, origin, device, sender);
+            let event_loop = self.pipelines.get(&page).map(|page| page.event_loop.id());
+            let processes = self.process_manager.sound_processes();
+            let process = event_loop.and_then(|id| processes.get(&id).copied());
+            captures::begin(tab, page, process, origin, device, sender);
         } else {
             captures::fail(&sender, CaptureError::NotAllowed);
         }
@@ -1364,6 +1373,54 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                     .is_some_and(|(tab, origin)| tab == capture.tab && origin == capture.origin)
                 && permissions::of(capture.tab, &capture.origin, capture.permission) == Some(true)
         });
+    }
+
+    /// Only for a page that could also have the camera and the microphone, whether or not it has them.
+    pub(super) fn handle_open_call(&mut self, page: PipelineId, sender: GenericSender<FromNetwork>) {
+        self.look_at_calls();
+        let refuse = || {
+            let _ = sender.send(FromNetwork::Closed);
+        };
+        let Some((tab, origin)) = self.origin_for_permission(page) else {
+            return refuse();
+        };
+        if self.get_activity(page) != DocumentActivity::FullyActive
+            || self.calls.iter().filter(|call| call.tab == tab).count() >= MOST_CALLS
+        {
+            return refuse();
+        }
+        let site = (self.pipelines.get(&page))
+            .and_then(|page| site_of_origin(&origin_of_page(page)))
+            .map_or_else(|| origin.clone(), |site| site.to_string());
+        let mut devices = [Permission::Camera, Permission::Microphone].into_iter();
+        let caller = Caller {
+            is_trusted: devices.any(|it| permissions::of(tab, &origin, it) == Some(true)),
+            has_proxy: !pref!(network_http_proxy_uri).is_empty()
+                || !pref!(network_https_proxy_uri).is_empty(),
+            site,
+        };
+        let Some(sockets) = sockets::open(caller, sender.clone()) else {
+            return refuse();
+        };
+        self.calls.push(OpenCall {
+            tab,
+            page,
+            origin,
+            sockets,
+        });
+    }
+
+    /// Ends those whose page has left, or has others around it now. They go on if the person turns
+    /// the camera and the microphone off, to see and hear the other side.
+    pub(super) fn look_at_calls(&mut self) {
+        let mut calls = std::mem::take(&mut self.calls);
+        calls.retain(|call| {
+            !call.sockets.is_over()
+                && self.get_activity(call.page) == DocumentActivity::FullyActive
+                && (self.origin_for_permission(call.page))
+                    .is_some_and(|(tab, origin)| tab == call.tab && origin == call.origin)
+        });
+        self.calls = calls;
     }
 
     pub(super) fn handle_get_position(
@@ -1742,6 +1799,14 @@ fn origin_of_page(page: &Pipeline) -> ImmutableOrigin {
     } else {
         origin_of_source(page)
     }
+}
+
+/// The way to the network that a page has for a call.
+pub(super) struct OpenCall {
+    tab: WebViewId,
+    page: PipelineId,
+    origin: String,
+    sockets: sockets::Sockets,
 }
 
 /// The origin of where the page came from, as if it weren't in a sandbox.

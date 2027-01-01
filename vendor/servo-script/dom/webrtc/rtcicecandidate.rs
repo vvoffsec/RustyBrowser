@@ -9,7 +9,7 @@ use script_bindings::domstring::TracedDOMString;
 use script_bindings::reflector::{Reflector, reflect_dom_object_with_proto};
 
 use crate::dom::bindings::codegen::Bindings::RTCIceCandidateBinding::{
-    RTCIceCandidateInit, RTCIceCandidateMethods,
+    RTCIceCandidateInit, RTCIceCandidateMethods, RTCIceCandidateType, RTCIceProtocol,
 };
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::root::DomRoot;
@@ -83,6 +83,14 @@ impl RTCIceCandidate {
     }
 }
 
+impl RTCIceCandidate {
+    /// Such as in "candidate:1 1 udp 2113937151 192.0.2.1 54400 typ host".
+    fn word(&self, number: usize) -> Option<String> {
+        let text = self.candidate.clone().root().to_string();
+        text.split_whitespace().nth(number).map(str::to_owned)
+    }
+}
+
 impl RTCIceCandidateMethods<crate::DomTypeHolder> for RTCIceCandidate {
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-constructor>
     fn Constructor(
@@ -120,6 +128,26 @@ impl RTCIceCandidateMethods<crate::DomTypeHolder> for RTCIceCandidate {
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-sdpmlineindex>
     fn GetSdpMLineIndex(&self) -> Option<u16> {
         self.sdp_m_line_index
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-address>
+    fn GetAddress(&self) -> Option<DOMString> {
+        self.word(4).map(DOMString::from)
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-protocol>
+    fn GetProtocol(&self) -> Option<RTCIceProtocol> {
+        self.word(2)?.to_ascii_lowercase().parse().ok()
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-port>
+    fn GetPort(&self) -> Option<u16> {
+        self.word(5)?.parse().ok()
+    }
+
+    /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-type>
+    fn GetType(&self) -> Option<RTCIceCandidateType> {
+        self.word(7)?.parse().ok()
     }
 
     /// <https://w3c.github.io/webrtc-pc/#dom-rtcicecandidate-usernamefragment>

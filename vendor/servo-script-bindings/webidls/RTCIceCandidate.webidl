@@ -14,15 +14,27 @@ interface RTCIceCandidate {
     // readonly attribute DOMString?              foundation;
     // readonly attribute RTCIceComponent?        component;
     // readonly attribute unsigned long?          priority;
-    // readonly attribute DOMString?              address;
-    // readonly attribute RTCIceProtocol?         protocol;
-    // readonly attribute unsigned short?         port;
-    // readonly attribute RTCIceCandidateType?    type;
+    readonly attribute DOMString?              address;
+    readonly attribute RTCIceProtocol?         protocol;
+    readonly attribute unsigned short?         port;
+    readonly attribute RTCIceCandidateType?    type;
     // readonly attribute RTCIceTcpCandidateType? tcpType;
     // readonly attribute DOMString?              relatedAddress;
     // readonly attribute unsigned short?         relatedPort;
     readonly attribute DOMString?              usernameFragment;
     RTCIceCandidateInit toJSON();
+};
+
+enum RTCIceProtocol {
+    "udp",
+    "tcp"
+};
+
+enum RTCIceCandidateType {
+    "host",
+    "srflx",
+    "prflx",
+    "relay"
 };
 
 dictionary RTCIceCandidateInit {
