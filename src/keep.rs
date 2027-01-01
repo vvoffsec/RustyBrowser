@@ -145,7 +145,7 @@ impl Keeper {
 }
 
 /// What the browser deletes when the person wants it to forget everything.
-const FORGOTTEN: [Name; 2] = [Name::History, Name::Tabs];
+pub const FORGOTTEN: [Name; 2] = [Name::History, Name::Tabs];
 
 /// Another browser has the files. Once that has ended, they can still be deleted.
 fn only_forget(folder: &Path, orders: Receiver<Order>, report: impl Fn(Name, bool)) {
@@ -171,7 +171,6 @@ fn carry_out(
     tell: impl FnOnce(Result<Found, String>),
     report: impl Fn(Name, bool),
 ) {
-    // Nobody can do more about it here.
     let report = |name, result: io::Result<()>| {
         if let Err(error) = &result {
             crate::app::log(&format!("Couldn't write what the browser keeps: {error}"));
@@ -180,6 +179,10 @@ fn carry_out(
     };
     let mut tell = Some(tell);
     let mut files = None;
+    // The last try to write or delete these has failed, and then what other keys have written has to
+    // go, too. Both can be known before there is a key.
+    let mut has_failed = [false; NAMES.len()];
+    let mut has_old = has_failed;
     for order in orders {
         match (order, &mut files) {
             (Order::Open(key), _) => {
@@ -193,24 +196,32 @@ fn carry_out(
                 }
             }
             (Order::Add(name, piece), Some(files)) => {
-                let file = &mut files[name as usize];
+                let has_failed = &mut has_failed[name as usize];
                 // Otherwise it only comes with the whole file.
-                if !file.has_failed {
-                    let result = again(|| file.add(&piece));
-                    file.has_failed = result.is_err();
-                    if file.has_failed {
+                if !*has_failed {
+                    let result = again(|| files[name as usize].add(&piece));
+                    *has_failed = result.is_err();
+                    if *has_failed {
                         report(name, result);
                     }
                 }
             }
             (Order::Replace(name, all), Some(files)) => {
-                let file = &mut files[name as usize];
-                let result = if file.has_failed {
-                    file.replace(&all)
-                } else {
-                    again(|| file.replace(&all))
+                let index = name as usize;
+                let mut write = || {
+                    files[index].replace(&all)?;
+                    if has_old[index] {
+                        remove(old(&files[index].path))?;
+                    }
+                    Ok(())
                 };
-                file.has_failed = result.is_err();
+                let result = if has_failed[index] {
+                    write()
+                } else {
+                    again(write)
+                };
+                has_failed[index] = result.is_err();
+                has_old[index] &= result.is_err();
                 report(name, result);
             }
             (Order::Add(..) | Order::Replace(..), None) => {}
@@ -221,9 +232,9 @@ fn carry_out(
                     if let Some(files) = files {
                         let file = &mut files[name as usize];
                         (file.count, file.length) = (0, 0);
-                        file.has_failed = result.is_err();
-                        file.has_old = result.is_err();
                     }
+                    has_failed[name as usize] = result.is_err();
+                    has_old[name as usize] = result.is_err();
                     report(name, result);
                 }
             }
@@ -332,10 +343,6 @@ struct Kept {
     length: u64,
     /// Something was there, but nothing of it opens. That stays so until something new is written.
     is_lost: bool,
-    /// The last try to write or delete it has failed.
-    has_failed: bool,
-    /// Those that were written with other keys have to go too.
-    has_old: bool,
 }
 
 impl Kept {
@@ -346,8 +353,6 @@ impl Kept {
             count: 0,
             length: 0,
             is_lost: false,
-            has_failed: false,
-            has_old: false,
         }
     }
 
@@ -455,10 +460,6 @@ impl Kept {
         }
         self.count = 1;
         self.length = sealed.len() as u64;
-        if self.has_old {
-            remove(old(&self.path))?;
-            self.has_old = false;
-        }
         Ok(())
     }
 }
@@ -612,15 +613,20 @@ mod tests {
         keeper.finish();
         assert_eq!(kept(folder, "history", 1).read().unwrap(), [b"two"]);
 
-        // One from another key can't go, and then it can.
-        let (keeper, told, reports) = start(folder, ask);
-        assert!(told.recv().unwrap().is_ok());
+        // One from another key can't go while the system still asks for the key, and then it can.
         let old = folder.join("history.old1");
         fs::create_dir(&old).unwrap();
+        let (keeper, told, reports) = start(folder, |folder| {
+            while folder.join("history.old1").is_dir() {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(Zeroizing::new([1; KEY_LENGTH]))
+        });
         keeper.forget();
         assert_eq!(reports.recv().unwrap(), (Name::History, false));
         assert_eq!(reports.recv().unwrap(), (Name::Tabs, true));
         fs::remove_dir(&old).unwrap();
+        assert!(told.recv().unwrap().is_ok());
         fs::write(&old, "something").unwrap();
         keeper.add(Name::History, b"only with the whole file".into());
         keeper.replace(Name::History, b"three".into());

@@ -10255,7 +10255,11 @@ fn rest(browser: &Browser) {
 #[cfg(target_os = "linux")]
 fn give_keyboard(browser: &Browser) {
     let (display, root) = browser.1.connect();
-    let window = window_of(&display, root, browser.0.id()).unwrap();
+    give_keyboard_to(&display, window_of(&display, root, browser.0.id()).unwrap());
+}
+
+#[cfg(target_os = "linux")]
+fn give_keyboard_to(display: &impl Connection, window: u32) {
     let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
     focus.unwrap().check().unwrap();
 }
@@ -11972,8 +11976,7 @@ fn several_windows_work_side_by_side() {
                 .unwrap()
                 .check()
                 .unwrap();
-            let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-            focus.unwrap().check().unwrap();
+            give_keyboard_to(&display, window);
             std::thread::sleep(WAIT);
         };
         let shows = |window, expected: [u8; 3]| {
@@ -12171,8 +12174,7 @@ fn a_window_comes_back_with_a_tab_that_still_loads() {
             rest(browser);
         };
         let give_keyboard = |window: u32| {
-            let focus = display.set_input_focus(InputFocus::PARENT, window, x11rb::CURRENT_TIME);
-            focus.unwrap().check().unwrap();
+            give_keyboard_to(&display, window);
             rest(browser);
         };
         let first = windows()[0];
@@ -12188,6 +12190,67 @@ fn a_window_comes_back_with_a_tab_that_still_loads() {
         while asked.try_recv().is_ok() {}
         write_in_front(browser, &[CONTROL[0], SHIFT[0]], "t");
         wait_for_request("the tab didn't come back");
+    });
+}
+
+/// The window closes while its box for a new bookmark is open.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_bookmark_keeps_the_name_that_was_just_typed() {
+    const HTML: &str = "Content-Type: text/html";
+    let pages = &[
+        (
+            "/",
+            HTML,
+            "<title>first</title><script>SAY say('end')</script>",
+        ),
+        ("/marked", HTML, "<title>marked</title>"),
+    ];
+    say_and_look("typed-name", pages, |browser| {
+        let (display, root) = browser.1.connect();
+        let windows = || windows_of(&display, root, browser.0.id()).unwrap_or_default();
+        let title = |window| title_in(&display, window).unwrap_or_default();
+        let wait_until = |what: &str, is_it: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while !is_it() {
+                assert!(Instant::now() < end, "{what}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            rest(browser);
+        };
+        let give_keyboard = |window: u32| {
+            give_keyboard_to(&display, window);
+            rest(browser);
+        };
+        let first = windows()[0];
+        wait_until("no first page", &|| title(first).contains("] first"));
+        let shown = title(first);
+        let site = shown.split(['[', ']', ',']).nth(1).unwrap();
+        write(browser, CONTROL, "n");
+        wait_until("no second window", &|| windows().len() == 2);
+        let second = windows().into_iter().find(|it| *it != first).unwrap();
+        give_keyboard(second);
+        write_in_front(browser, &[], &format!("http://{site}/marked\n"));
+        wait_until("no page to mark", &|| title(second).contains("] marked"));
+        write_in_front(browser, CONTROL, "d");
+        rest(browser);
+        // The title of the page is selected there.
+        write_in_front(browser, &[], "zebra");
+        rest(browser);
+        close(&display, second);
+        wait_until("the second window stays", &|| windows().len() == 1);
+
+        give_keyboard(first);
+        write_in_front(browser, &[CONTROL[0], SHIFT[0]], "o");
+        rest(browser);
+        write_in_front(browser, &[], "zebra");
+        rest(browser);
+        // The only page that is left opens.
+        write_in_front(browser, &[], "\n");
+        wait_until("no bookmark with that name", &|| {
+            title(first).contains("] marked")
+        });
     });
 }
 

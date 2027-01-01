@@ -419,6 +419,9 @@ impl Memory {
                 first.goes_on = goes_on;
             }
             self.write();
+        } else if self.lacks_something() {
+            // The other browser may have ended since the last try.
+            self.keeper.forget();
         }
         if self.works() || self.has_forgotten {
             self.keeper.finish();
@@ -460,6 +463,7 @@ mod tests {
     use std::sync::mpsc::channel;
 
     use super::*;
+    use crate::keep::FORGOTTEN;
     use crate::places::Cause;
 
     /// What the browser remembers in this folder. The disk is only read once `now` is called.
@@ -622,6 +626,23 @@ mod tests {
         assert_eq!(others[0], windows[1]);
         assert_eq!(read_tabs(&encode_tabs(&[])), []);
         assert_eq!(read_tabs(&[]), []);
+    }
+
+    #[test]
+    fn the_last_try_to_forget_comes_at_the_end() {
+        let folder = tempfile::tempdir().unwrap();
+        let paths = ["history", "tabs"].map(|name| folder.path().join(name));
+        paths.iter().for_each(|path| fs::write(path, "").unwrap());
+        // Another browser has the files until this one ends, too.
+        let other = fs::File::create(folder.path().join("lock")).unwrap();
+        other.lock().unwrap();
+        let (mut memory, _read) = start(folder.path());
+        memory.forget_since(0);
+        look_until(&mut memory, |it| it.lacking == FORGOTTEN.into());
+        assert!(paths.iter().all(|path| path.exists()));
+        drop(other);
+        memory.finish(false);
+        assert!(!paths.iter().any(|path| path.exists()));
     }
 
     #[test]
