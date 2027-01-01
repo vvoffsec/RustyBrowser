@@ -543,9 +543,13 @@ impl ElementStylesheetLoader<'_> {
 
         // If element's media attribute's value matches the environment and
         // element is potentially render-blocking, then block rendering on element.
+        // What a sheet imports belongs to it, so it blocks as long as something does, also once there
+        // is a body. Otherwise the page would be drawn without it first.
+        let is_import = matches!(context.source, StylesheetContextSource::Import(_));
         context.is_render_blocking = element.media_attribute_matches_media_environment() &&
             owner.potentially_render_blocking() &&
-            document.allows_adding_render_blocking_elements();
+            (document.allows_adding_render_blocking_elements() ||
+                (is_import && document.is_render_blocked()));
         if context.is_render_blocking {
             document.increment_render_blocking_element_count();
         }

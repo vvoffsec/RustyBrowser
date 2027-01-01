@@ -8972,9 +8972,23 @@ fn a_page_knows_whether_its_tab_is_shown() {
             document.onvisibilitychange = () => {
                 states.push(document.visibilityState);
                 document.title = states.join(" ");
+                if (!document.hidden) return;
+                // One that loads meanwhile knows it from the start.
+                const frame = document.createElement("iframe");
+                frame.src = "/frame";
+                document.body.append(frame);
             };
+            onmessage = ({ data }) => document.title = states.push(data) && states.join(" ");
             onload = () => say("end");
             onclick = () => open("/second");</script>"#,
+        ),
+        (
+            "/frame",
+            "Content-Type: text/html",
+            r#"<script>
+            const tell = () => parent.postMessage("frame-" + document.visibilityState, "*");
+            tell();
+            document.onvisibilitychange = tell;</script>"#,
         ),
         (
             "/second",
@@ -8988,9 +9002,86 @@ fn a_page_knows_whether_its_tab_is_shown() {
         click(browser, 100, 500);
         let seen = titles.wait_for(|seen| seen.contains("second"));
         assert!(seen.last().unwrap().contains("second"), "{seen:?}");
-        let seen = titles.wait_for(|seen| seen.contains("visible hidden visible"));
-        assert!(seen.last().unwrap().contains("hidden visible"), "{seen:?}");
+        let states = [
+            "visible hidden",
+            "frame-hidden",
+            " visible",
+            "frame-visible",
+        ];
+        let is_there = |seen: &str| states.iter().all(|state| seen.contains(state));
+        let seen = titles.wait_for(is_there);
+        assert!(is_there(seen.last().unwrap()), "{seen:?}");
     });
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn calls_end_with_their_page() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<iframe src="/other"></iframe><script>SAY
+            const call = new RTCPeerConnection;
+            const frame = document.querySelector("iframe");
+            call.onconnectionstatechange = () => {
+                if (call.connectionState == "connecting") return;
+                say(call.connectionState);
+                if (call.connectionState == "connected") return frame.src = "/empty";
+                say("end");
+            };
+            onload = async () => {
+                const other = frame.contentWindow.call;
+                call.onicecandidate = event => other.addIceCandidate(event.candidate);
+                other.onicecandidate = event => call.addIceCandidate(event.candidate);
+                call.createDataChannel("chat");
+                await call.setLocalDescription();
+                await other.setRemoteDescription(call.localDescription);
+                await other.setLocalDescription();
+                await call.setRemoteDescription(other.localDescription);
+            };</script>"#,
+        ),
+        (
+            "/other",
+            "Content-Type: text/html",
+            "<script>var call = new RTCPeerConnection;</script>",
+        ),
+        ("/empty", "Content-Type: text/html", ""),
+    ];
+    let said = say_in_order("call-end", pages);
+    assert_eq!(said, ["connected", "disconnected"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_is_not_drawn_before_its_imported_styles() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<head><script>SAY
+            const look = () => {
+                if (!document.body) return requestAnimationFrame(look);
+                say(getComputedStyle(document.body).color.replaceAll(" ", ""));
+                say("end");
+            };
+            look();</script>
+            <link rel="stylesheet" href="/sheet.css"></head><body>Words</body>"#,
+        ),
+        (
+            "/sheet.css",
+            "Content-Type: text/css",
+            "@import '/slow.css';",
+        ),
+        (
+            "/slow.css",
+            "Content-Type: text/css",
+            "body { color: rgb(0, 128, 0) }",
+        ),
+    ];
+    assert_eq!(say_in_order("imports", pages), ["rgb(0,128,0)"]);
 }
 
 /// Without an address, a call can't reach anybody.
@@ -9016,10 +9107,11 @@ fn websites_choose_who_can_make_calls() {
             let ready = 0;
             onmessage = ({ data }) => {
                 say(data);
-                if (++ready == 4) say("end");
+                if (++ready == 5) say("end");
             };
             </script>
             <iframe src="OWN/call?name=own"></iframe>
+            <iframe src="OWN/call?name=sandboxed" sandbox="allow-scripts"></iframe>
             <iframe src="FAR/call?name=far"></iframe>
             <iframe src="OWN/blocked?name=blocked"></iframe>
             <iframe src="OWN/allowed?name=allowed"></iframe>"#,
@@ -9037,7 +9129,7 @@ fn websites_choose_who_can_make_calls() {
         ),
     ];
     let said = visit("call-rules", pages);
-    assert_eq!(said, ["allowed1", "blocked0", "far0", "own1"]);
+    assert_eq!(said, ["allowed1", "blocked0", "far0", "own1", "sandboxed0"]);
 }
 
 #[test]

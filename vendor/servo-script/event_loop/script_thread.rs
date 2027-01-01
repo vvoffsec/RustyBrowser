@@ -3856,6 +3856,10 @@ impl ScriptThread {
 
         // Step 10. Set window's associated Document to document.
         window.init_document(&document);
+        if incomplete.throttled {
+            window.set_throttled(true);
+            document.start_hidden();
+        }
 
         let iframe = incomplete.parent_info.and_then(|parent_id| {
             self.documents
@@ -4017,10 +4021,6 @@ impl ScriptThread {
             window.resume(cx);
         } else {
             window.suspend(cx);
-        }
-
-        if incomplete.throttled {
-            window.set_throttled(true);
         }
 
         document

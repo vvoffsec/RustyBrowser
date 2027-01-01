@@ -2285,8 +2285,9 @@ async fn http_network_fetch(
     let request_id = request.id.0;
     if log_enabled!(log::Level::Info) {
         info!("{:?} request for {}", request.method, url);
-        for header in request.headers.iter() {
-            debug!(" - {:?}", header);
+        // Without what they say, as that can be a sign-in.
+        for name in request.headers.keys() {
+            debug!(" - {name}");
         }
     }
 
@@ -2385,8 +2386,8 @@ async fn http_network_fetch(
 
     if log_enabled!(log::Level::Info) {
         debug!("{:?} response for {}", response_stream.version(), url);
-        for header in response_stream.headers().iter() {
-            debug!(" - {:?}", header);
+        for name in response_stream.headers().keys() {
+            debug!(" - {name}");
         }
     }
 

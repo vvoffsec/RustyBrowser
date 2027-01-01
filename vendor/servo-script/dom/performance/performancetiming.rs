@@ -23,6 +23,8 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct PerformanceTiming {
     reflector_: Reflector,
+    /// See `performance::clock_start`.
+    clock_start: i64,
     /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-redirectstart>
     redirect_start: Cell<u64>,
     /// <https://www.w3.org/TR/navigation-timing/#dom-performancetiming-redirectend>
@@ -48,9 +50,10 @@ pub(crate) struct PerformanceTiming {
 }
 
 impl PerformanceTiming {
-    pub(crate) fn new_inherited() -> PerformanceTiming {
+    pub(crate) fn new_inherited(clock_start: i64) -> PerformanceTiming {
         PerformanceTiming {
             reflector_: Reflector::new(),
+            clock_start,
             redirect_start: Default::default(),
             redirect_end: Default::default(),
             fetch_start: Default::default(),
@@ -65,14 +68,18 @@ impl PerformanceTiming {
         }
     }
 
-    pub(crate) fn new(cx: &mut JSContext, global: &GlobalScope) -> DomRoot<PerformanceTiming> {
-        reflect_dom_object(cx, Box::new(PerformanceTiming::new_inherited()), global)
+    pub(crate) fn new(
+        cx: &mut JSContext,
+        global: &GlobalScope,
+        clock_start: i64,
+    ) -> DomRoot<PerformanceTiming> {
+        reflect_dom_object(cx, Box::new(PerformanceTiming::new_inherited(clock_start)), global)
     }
 
-    fn instant_to_millis(instant: Option<CrossProcessInstant>) -> u64 {
+    fn instant_to_millis(&self, instant: Option<CrossProcessInstant>) -> u64 {
         // From <https://www.w3.org/TR/navigation-timing/#terminology>:
         // Throughout this work, time is measured in milliseconds since midnight of January 1, 1970 (UTC).
-        instant.map_or(0, |instant| since_1970(instant) as u64)
+        instant.map_or(0, |instant| since_1970(instant, self.clock_start) as u64)
     }
 
     fn navigation_timing(&self) -> Option<Rc<NavigationTiming>> {
@@ -85,7 +92,7 @@ impl PerformanceTiming {
 impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-navigationstart>
     fn NavigationStart(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.navigation_start.get()),
         )
@@ -93,7 +100,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-unloadeventstart
     fn UnloadEventStart(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.unload_event_start.get()),
         )
@@ -101,7 +108,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-unloadeventend>
     fn UnloadEventEnd(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.unload_event_end.get()),
         )
@@ -164,7 +171,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domloading>
     fn DomLoading(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.dom_loading.get()),
         )
@@ -172,7 +179,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-dominteractive>
     fn DomInteractive(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.dom_interactive.get()),
         )
@@ -180,7 +187,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domcontentloadedeventstart>
     fn DomContentLoadedEventStart(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.dom_content_loaded_event_start.get()),
         )
@@ -188,7 +195,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domcontentloadedeventend>
     fn DomContentLoadedEventEnd(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.dom_content_loaded_event_end.get()),
         )
@@ -196,7 +203,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-domcomplete>
     fn DomComplete(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.dom_complete.get()),
         )
@@ -204,7 +211,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-loadeventstart>
     fn LoadEventStart(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.load_event_start.get()),
         )
@@ -212,7 +219,7 @@ impl PerformanceTimingMethods<crate::DomTypeHolder> for PerformanceTiming {
 
     /// <https://w3c.github.io/navigation-timing/#dom-performancetiming-loadeventend>
     fn LoadEventEnd(&self) -> u64 {
-        Self::instant_to_millis(
+        self.instant_to_millis(
             self.navigation_timing()
                 .and_then(|timing| timing.load_event_end.get()),
         )

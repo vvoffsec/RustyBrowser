@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::sync::LazyLock;
 
 use dom_struct::dom_struct;
 use js::context::JSContext;
@@ -129,6 +128,8 @@ pub(crate) struct Performance {
     /// The `timeOrigin` as described in
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-time-origin>.
     time_origin: CrossProcessInstant,
+    /// See `clock_start`.
+    clock_start: i64,
     /// <https://w3c.github.io/resource-timing/#performance-resource-timing-buffer-size-limit>
     /// The max-size of the buffer, set to 0 once the pipeline exits.
     /// TODO: have one max-size per entry type.
@@ -151,6 +152,7 @@ pub(crate) struct Performance {
 impl Performance {
     fn new_inherited(
         time_origin: CrossProcessInstant,
+        clock_start: i64,
         timing: &PerformanceTiming,
         navigation: &PerformanceNavigation,
     ) -> Performance {
@@ -160,6 +162,7 @@ impl Performance {
             observers: DomRefCell::new(Vec::new()),
             pending_notification_observers_task: Cell::new(false),
             time_origin,
+            clock_start,
             resource_timing_buffer_size_limit: Cell::new(250),
             resource_timing_buffer_current_size: Cell::new(0),
             resource_timing_buffer_pending_full_event: Cell::new(false),
@@ -176,12 +179,14 @@ impl Performance {
         global: &GlobalScope,
         navigation_start: CrossProcessInstant,
     ) -> DomRoot<Performance> {
-        let timing = PerformanceTiming::new(cx, global);
+        let clock_start = clock_start();
+        let timing = PerformanceTiming::new(cx, global, clock_start);
         let navigation = PerformanceNavigation::new(cx, global);
         reflect_dom_object(
             cx,
             Box::new(Performance::new_inherited(
                 navigation_start,
+                clock_start,
                 &timing,
                 &navigation,
             )),
@@ -625,7 +630,7 @@ impl PerformanceMethods<crate::DomTypeHolder> for Performance {
 
     /// <https://www.w3.org/TR/hr-time-2/#dom-performance-timeorigin>
     fn TimeOrigin(&self) -> DOMHighResTimeStamp {
-        Finite::wrap(since_1970(self.time_origin) as f64)
+        Finite::wrap(since_1970(self.time_origin, self.clock_start) as f64)
     }
 
     /// <https://www.w3.org/TR/performance-timeline-2/#dom-performance-getentries>
@@ -895,15 +900,18 @@ pub(crate) fn coarse(instant: CrossProcessInstant) -> CrossProcessInstant {
     instant - Duration::nanoseconds(since_step as i64)
 }
 
-/// In milliseconds. The instants of the system count from another moment, such as when the computer was
-/// turned on, which is nobody's business.
-pub(crate) fn since_1970(instant: CrossProcessInstant) -> i128 {
-    static EPOCH: LazyLock<i128> = LazyLock::new(|| {
-        let now = CrossProcessInstant::now() - CrossProcessInstant::epoch();
-        let since_1970 = UtcDateTime::now() - UtcDateTime::UNIX_EPOCH;
-        (since_1970 - now).whole_milliseconds()
-    });
-    *EPOCH + (coarse(instant) - CrossProcessInstant::epoch()).whole_milliseconds()
+/// When the instants of the system have begun to count, in milliseconds since 1970. That can be when the
+/// computer was turned on, which is nobody's business. Each page looks again, because on some systems
+/// they stand still while the computer sleeps.
+fn clock_start() -> i64 {
+    let now = CrossProcessInstant::now() - CrossProcessInstant::epoch();
+    let since_1970 = UtcDateTime::now() - UtcDateTime::UNIX_EPOCH;
+    (since_1970 - now).whole_milliseconds() as i64
+}
+
+/// In milliseconds.
+pub(crate) fn since_1970(instant: CrossProcessInstant, clock_start: i64) -> i64 {
+    clock_start + (coarse(instant) - CrossProcessInstant::epoch()).whole_milliseconds() as i64
 }
 
 pub(crate) trait ToDOMHighResTimeStamp {

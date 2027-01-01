@@ -22,6 +22,7 @@ use fonts::SystemFontServiceProxySender;
 use http::{HeaderMap, Method};
 use layout_api::ScriptThreadFactory;
 use log::{error, warn};
+use rustc_hash::FxHashMap;
 use rustybrowser_media::calls::sockets::{self, Caller};
 use net_traits::request::Referrer;
 use net_traits::{CoreResourceThread, NetworkError, ReferrerPolicy, ResourceThreads};
@@ -1440,12 +1441,19 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     /// needs the permission.
     pub(super) fn look_at_calls(&mut self) {
         let mut calls = std::mem::take(&mut self.calls);
+        // A page can have many, and this happens often, so each page is only looked at once.
+        let mut pages = FxHashMap::default();
         calls.retain(|call| {
-            (call.sockets).trust(may_be_seen_or_heard(call.tab, &call.origin));
-            !call.sockets.is_over()
-                && self.get_activity(call.page) == DocumentActivity::FullyActive
-                && (self.origin_for_permission(call.page))
-                    .is_some_and(|(tab, origin)| tab == call.tab && origin == call.origin)
+            let found = pages.entry(call.page).or_insert_with(|| {
+                let is_active = self.get_activity(call.page) == DocumentActivity::FullyActive;
+                let found = self.origin_for_permission(call.page).filter(|_| is_active);
+                found.map(|(tab, origin)| (may_be_seen_or_heard(tab, &origin), tab, origin))
+            });
+            let Some((is_trusted, tab, origin)) = found else {
+                return false;
+            };
+            call.sockets.trust(*is_trusted);
+            !call.sockets.is_over() && *tab == call.tab && *origin == call.origin
         });
         self.calls = calls;
     }

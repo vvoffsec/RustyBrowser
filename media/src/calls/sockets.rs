@@ -28,6 +28,8 @@ pub use servo_constellation_traits::calls::{FromNetwork, ToNetwork};
 const LONGEST: usize = 2000;
 /// A name in a STUN message has up to 513 bytes, and the rest needs much less.
 const LONGEST_STUN: usize = 800;
+/// Many home routers look into what goes to these, and open ways into the network for it.
+const REFUSED_PORTS: [u16; 8] = [69, 137, 161, 1719, 1720, 5060, 5061, 10080];
 /// How many pieces can wait for a page. More are lost, as on any way that is too slow.
 const MOST_WAITING: usize = 2000;
 /// How many requests all calls of a website can send each second to those who haven't agreed.
@@ -263,13 +265,17 @@ impl Ways {
         }
     }
 
+    /// Whether the page can reach somebody new.
+    fn may_go_out(&self) -> bool {
+        self.is_trusted || !self.has_proxy
+    }
+
     /// Whether the page can reach it if it hasn't agreed yet.
-    fn is_fit(&self, address: IpAddr) -> bool {
-        if self.is_trusted {
-            is_public(address) || is_local(address)
-        } else {
-            is_public(address) && !self.has_proxy
-        }
+    fn is_fit(&self, address: SocketAddr) -> bool {
+        let ip = address.ip();
+        self.may_go_out()
+            && !REFUSED_PORTS.contains(&address.port())
+            && (is_public(ip) || (self.is_trusted && is_local(ip)))
     }
 
     fn has_agreed(&self, address: SocketAddr, now: Instant) -> bool {
@@ -475,7 +481,7 @@ impl Shared {
     fn is_fit(&self, address: SocketAddr, is_allowed: impl FnOnce(&mut Ways) -> bool) -> bool {
         let mut ways = lock(&self.ways);
         let has_agreed = ways.has_agreed(address, Instant::now());
-        let is_fit = (has_agreed || ways.is_fit(address.ip())) && is_allowed(&mut ways);
+        let is_fit = (has_agreed || ways.is_fit(address)) && is_allowed(&mut ways);
         let is_trusted = ways.is_trusted;
         drop(ways);
         is_fit && (has_agreed || !is_near(address.ip(), is_trusted))
@@ -567,7 +573,8 @@ impl Shared {
             && name.len() < 254
             && name.contains(['.', ':'])
             && !name.ends_with(".local");
-        let search = (self.v4.is_some() && is_fit).then(|| Search::begin(&self.site));
+        let may_go_out = self.v4.is_some() && lock(&self.ways).may_go_out();
+        let search = (may_go_out && is_fit).then(|| Search::begin(&self.site));
         let Some(search) = search.flatten() else {
             // So that the page doesn't wait for it.
             let _ = self.to_page.send(FromNetwork::Found {
@@ -589,7 +596,7 @@ impl Shared {
             // It doesn't say if one is near, because the page would learn from that where the person is.
             let addresses = {
                 let ways = lock(&shared.ways);
-                let found = found.into_iter().filter(|it| ways.is_fit(it.ip()));
+                let found = found.into_iter().filter(|it| ways.is_fit(*it));
                 found.take(8).collect()
             };
             let _ = shared.to_page.send(FromNetwork::Found {
@@ -719,7 +726,15 @@ mod tests {
             "2001::1",
         ];
         let (page, person) = (Ways::new(false, false), Ways::new(true, true));
-        let is_fit = |ways: &Ways, address: &str| ways.is_fit(address.parse().unwrap());
+        let is_fit = |ways: &Ways, address: &str| {
+            let address: IpAddr = address.parse().unwrap();
+            assert!(
+                REFUSED_PORTS
+                    .iter()
+                    .all(|port| !ways.is_fit((address, *port).into()))
+            );
+            ways.is_fit((address, 3478).into())
+        };
         for address in public {
             assert!(
                 is_fit(&page, address) && is_fit(&person, address),
@@ -746,11 +761,11 @@ mod tests {
         let (local, public) = ("10.1.2.3:4", "8.8.8.8:5");
         let (local, public): (SocketAddr, SocketAddr) =
             (local.parse().unwrap(), public.parse().unwrap());
-        assert!(ways.is_fit(local.ip()) && ways.is_fit(public.ip()));
+        assert!(ways.is_fit(local) && ways.is_fit(public));
         ways.is_trusted = false;
-        assert!(!ways.is_fit(local.ip()) && !ways.is_fit(public.ip()));
+        assert!(!ways.is_fit(local) && !ways.is_fit(public));
         ways.has_proxy = false;
-        assert!(!ways.is_fit(local.ip()) && ways.is_fit(public.ip()));
+        assert!(!ways.is_fit(local) && ways.is_fit(public));
     }
 
     #[test]

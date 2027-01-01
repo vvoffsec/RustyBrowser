@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dom_struct::dom_struct;
 use indexmap::IndexMap;
@@ -48,6 +48,16 @@ fn number(number: impl Into<f64>) -> Option<Finite<f64>> {
     Finite::new(number.into())
 }
 
+/// A page sees time pass in the same steps everywhere.
+fn time(milliseconds: f64) -> Option<Finite<f64>> {
+    number((milliseconds * 10.).floor() / 10.)
+}
+
+/// In seconds.
+fn length(time_passed: Duration) -> Option<Finite<f64>> {
+    number((time_passed.as_micros() / 100) as f64 / 10_000.)
+}
+
 fn name_of(kind: MediaStreamType) -> &'static str {
     match kind {
         MediaStreamType::Audio => "audio",
@@ -70,7 +80,7 @@ impl RTCStatsReport {
             let stats = RTCStats {
                 id: text(&*id),
                 type_: text(kind),
-                timestamp: number(now - at.elapsed().as_secs_f64() * 1000.),
+                timestamp: time(now - at.elapsed().as_secs_f64() * 1000.),
                 ..stats
             };
             map.insert(DOMString::from(id), stats);
@@ -127,7 +137,7 @@ impl RTCStatsReport {
                         packetsLost: Some(seen.packets_lost),
                         jitter: number(f64::from(seen.jitter) / rate),
                         fractionLost: sent.loss.and_then(number),
-                        roundTripTime: sent.rtt.and_then(|it| number(it.as_secs_f64())),
+                        roundTripTime: sent.rtt.and_then(length),
                         ..common()
                     };
                     add("remote-inbound-rtp", remote, sent.timestamp, stats);
@@ -177,7 +187,6 @@ impl RTCStatsReport {
             };
             add("transport", TRANSPORT.into(), all.timestamp, stats);
             if let Some(way) = way {
-                let time = way.current_round_trip_time;
                 let stats = RTCStats {
                     transportId: text(TRANSPORT),
                     localCandidateId: text("local"),
@@ -186,8 +195,8 @@ impl RTCStatsReport {
                     nominated: Some(true),
                     bytesSent: Some(all.peer_bytes_tx),
                     bytesReceived: Some(all.peer_bytes_rx),
-                    currentRoundTripTime: time.and_then(|it| number(it.as_secs_f64())),
-                    totalRoundTripTime: number(way.total_round_trip_time.as_secs_f64()),
+                    currentRoundTripTime: way.current_round_trip_time.and_then(length),
+                    totalRoundTripTime: length(way.total_round_trip_time),
                     responsesReceived: Some(way.responses_received),
                     availableOutgoingBitrate: all.bwe_tx.and_then(|it| number(it.as_f64())),
                     ..RTCStats::empty()

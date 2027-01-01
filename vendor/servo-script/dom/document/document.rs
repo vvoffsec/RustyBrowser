@@ -1282,7 +1282,7 @@ impl Document {
                 // Step 4.6.2 Set document's page showing flag to true.
                 document.page_showing.set(true);
                 // Step 4.6.3 Update the visibility state of document, which can be in a hidden tab.
-                document.update_visibility_state(cx, document.visibility_of_tab());
+                document.update_visibility_state(cx, visibility_of_tab(window));
                 // Step 4.6.4 Fire a page transition event named pageshow at document's relevant
                 // global object with true.
                 let event = PageTransitionEvent::new(
@@ -2091,7 +2091,8 @@ impl Document {
 
         // Step 2. If document allows adding render-blocking elements,
         // then append el to document's render-blocking element set.
-        assert!(self.allows_adding_render_blocking_elements());
+        // A style sheet can also still import others while it blocks rendering itself.
+        assert!(self.allows_adding_render_blocking_elements() || self.is_render_blocked());
         let count_cell = &self.render_blocking_element_count;
         count_cell.set(count_cell.get() + 1);
     }
@@ -5687,12 +5688,9 @@ impl Document {
         *self.declarative_refresh.borrow_mut() = Some(refresh);
     }
 
-    fn visibility_of_tab(&self) -> DocumentVisibilityState {
-        if self.window.throttled() {
-            DocumentVisibilityState::Hidden
-        } else {
-            DocumentVisibilityState::Visible
-        }
+    /// For a page that loads in a hidden tab, before its scripts run.
+    pub(crate) fn start_hidden(&self) {
+        self.visibility_state.set(DocumentVisibilityState::Hidden);
     }
 
     /// The tab was hidden or shown.
@@ -5704,8 +5702,8 @@ impl Document {
             .queue(task!(change_visibility: move |cx| {
                 let document = document.root();
                 // The others hear it when they are shown again.
-                if document.page_showing.get() {
-                    document.update_visibility_state(cx, document.visibility_of_tab());
+                if document.is_fully_active() {
+                    document.update_visibility_state(cx, visibility_of_tab(document.window()));
                 }
             }));
     }
@@ -8166,5 +8164,13 @@ impl Iterator for LocalDescendantNavigablesIterator {
             };
         }
         None
+    }
+}
+
+fn visibility_of_tab(window: &Window) -> DocumentVisibilityState {
+    if window.throttled() {
+        DocumentVisibilityState::Hidden
+    } else {
+        DocumentVisibilityState::Visible
     }
 }
