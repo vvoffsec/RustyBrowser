@@ -517,6 +517,7 @@ mod tests {
             for (name, list) in &dangers.state().lists {
                 println!("{name} has {} entries", list.len());
                 assert!(list.len() > 0 && !list.version.is_empty(), "{name}");
+                assert!(list.len() < lists::MOST, "{name} is cut off");
             }
         }
         dangers.state().updates = Some(source.runtime.spawn(std::future::pending()));

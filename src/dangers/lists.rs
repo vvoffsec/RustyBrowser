@@ -13,8 +13,9 @@ use serde::{Deserialize, Deserializer};
 /// What computers need. The other lists are about programs for Android.
 pub const NAMES: [&str; 3] = ["se-4b", "mw-4b", "uws-4b"];
 
-/// How many entries a list may have. It takes four bytes of memory for each.
-pub const MOST: usize = 1 << 20;
+/// How many entries a list may have. It takes four bytes of memory for each. Google leaves out the
+/// others, so this has to be more than it has.
+pub const MOST: usize = 1 << 23;
 
 const LENGTH_OF_CHECKSUM: usize = 32;
 
