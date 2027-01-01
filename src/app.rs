@@ -219,6 +219,8 @@ const CALM: Duration = Duration::from_millis(500);
 /// How long a note about the zoom or the whole screen stays.
 const SHORT: Duration = Duration::from_millis(1500);
 const LONG: Duration = Duration::from_secs(5);
+/// In the notes that say who fills the screen.
+const FILLS: &str = "fills the whole screen";
 /// Finds the article of a page, and shows only that. The page can have a `module` of its own.
 const READ: &str = concat!(
     "(() => { let module;",
@@ -1690,8 +1692,9 @@ impl Browser {
 
     /// Says something for a while.
     fn tell(&self, text: String, time: Duration) {
-        // How to leave the full screen matters more.
-        if !self.is_page_full.get() || self.notice.borrow().is_none() {
+        // Who fills the screen, and how to leave that, matters more.
+        let names = |(text, _): &(String, Instant)| text.contains(FILLS);
+        if !self.notice.borrow().as_ref().is_some_and(names) {
             self.notice.replace(Some((text, Instant::now() + time)));
         }
         self.draw_soon();
@@ -1778,7 +1781,7 @@ impl Browser {
                 .map(|url| Address::of(&url).site)
                 .unwrap_or_default();
             // This one matters more than any other that is there.
-            let text = format!("{site} fills the whole screen. Press Esc to go back.");
+            let text = format!("{site} {FILLS}. Press Esc to go back.");
             self.notice.replace(Some((text, Instant::now() + LONG)));
         } else {
             self.notice.replace(None);
@@ -1840,16 +1843,14 @@ impl Browser {
         if self.named.replace(site.clone()) == site {
             return;
         }
-        match site {
-            Some(Some(site)) => self.tell(
-                format!(
-                    "{site} fills the whole screen. Press F11 to go back. Tabs are at the top."
-                ),
-                LONG,
-            ),
-            Some(None) => self.tell("Press F11 to leave the full screen.".into(), LONG),
-            None => {}
-        }
+        let Some(site) = site else { return };
+        let text = match site {
+            Some(site) => format!("{site} {FILLS}. Press F11 to go back. Tabs are at the top."),
+            None => "Press F11 to leave the full screen.".into(),
+        };
+        // It also takes the place of the note about the last website.
+        self.notice.replace(Some((text, Instant::now() + LONG)));
+        self.draw_soon();
     }
 
     fn next_ask(&self) -> u64 {
