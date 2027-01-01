@@ -181,6 +181,9 @@ use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions, forget_compiled_scripts};
 use crate::tasks::task_queue::TaskQueue;
 
+/// How long a picture stays on a display with 60 pictures a second.
+const LONGEST_FRAME: Duration = Duration::from_micros(16_667);
+
 thread_local!(static SCRIPT_THREAD_ROOT: Cell<Option<*const ScriptThread>> = const { Cell::new(None) });
 
 fn with_optional_script_thread<R>(f: impl FnOnce(Option<&ScriptThread>) -> R) -> R {
@@ -429,6 +432,12 @@ pub struct ScriptThread {
     /// change that requires a rendering update.
     needs_rendering_update: Arc<AtomicBool>,
 
+    /// Whether a page can show its first picture, see [`ScriptThread::draw_soon`].
+    draws_soon: Cell<bool>,
+
+    /// When that happened last.
+    last_early_picture: Cell<Option<Instant>>,
+
     #[cfg(feature = "devtools")]
     debugger_global: Option<Dom<DebuggerGlobalScope>>,
 
@@ -644,9 +653,13 @@ impl ScriptThread {
         self.needs_rendering_update.store(true, Ordering::Relaxed);
     }
 
-    /// Draws at the end of this iteration of the event loop.
+    /// Draws before the next task, if the last such picture isn't from just now. Many tasks can wait,
+    /// such as all scripts of a page from the cache.
     pub(crate) fn draw_soon() {
-        with_script_thread(|script_thread| script_thread.set_needs_rendering_update());
+        with_script_thread(|script_thread| {
+            script_thread.draws_soon.set(true);
+            script_thread.set_needs_rendering_update();
+        });
     }
 
     /// <https://html.spec.whatwg.org/multipage/#navigate-to-a-javascript:-url>
@@ -1029,6 +1042,8 @@ impl ScriptThread {
                     layout_factory,
                     scheduled_update_the_rendering: Default::default(),
                     needs_rendering_update: Arc::new(AtomicBool::new(false)),
+                    draws_soon: Cell::default(),
+                    last_early_picture: Cell::default(),
                     #[cfg(feature = "devtools")]
                     debugger_global: debugger_global
                         .map(|debugger_global| debugger_global.as_traced()),
@@ -1126,13 +1141,13 @@ impl ScriptThread {
         let now = Instant::now();
         let last = self.last_render_opportunity_time.replace(Some(now));
         // Displays can be faster than 60 frames a second, so this takes the last one as the measure.
-        let longest = Duration::from_micros(16_667);
-        let frame = last.map_or(longest, |last| longest.min(now - last));
+        let frame = last.map_or(LONGEST_FRAME, |last| LONGEST_FRAME.min(now - last));
         let frame = time::Duration::nanoseconds(frame.as_nanos() as i64);
         self.next_frame
             .set(Some(CrossProcessInstant::now() + frame));
         self.cancel_scheduled_update_the_rendering();
         self.needs_rendering_update.store(false, Ordering::Relaxed);
+        self.draws_soon.set(false);
 
         if !self.can_continue_running_inner() {
             return false;
@@ -1497,6 +1512,7 @@ impl ScriptThread {
             !self.needs_rendering_update.load(Ordering::Relaxed);
 
         debug!("Processing {} messages", sequential.len());
+        let mut built_any_display_lists = false;
         for message in sequential.drain(..) {
             let result = match message
                 .pipeline_id()
@@ -1513,6 +1529,12 @@ impl ScriptThread {
             if result.is_break() {
                 return result;
             }
+            let last = self.last_early_picture.get();
+            // Many frames can have their style sheets at once, and share a picture.
+            if self.draws_soon.get() && last.is_none_or(|last| last.elapsed() >= LONGEST_FRAME) {
+                built_any_display_lists |= self.update_the_rendering(cx);
+                self.last_early_picture.set(Some(Instant::now()));
+            }
         }
         debug!("Done processing messages");
 
@@ -1527,7 +1549,7 @@ impl ScriptThread {
                 .perform_a_dom_garbage_collection_checkpoint();
         }
 
-        let built_any_display_lists =
+        built_any_display_lists |=
             self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx);
 
         self.maybe_fulfill_font_ready_promises(cx);

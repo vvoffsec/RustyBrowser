@@ -16901,6 +16901,51 @@ fn a_page_is_drawn_as_soon_as_it_has_its_style_sheets() {
     assert_eq!(said, ["at-once"; LOADS]);
 }
 
+/// Everything that comes while a page is busy waits together, as it does if all is in the cache.
+#[test]
+#[ignore = "opens a browser window"]
+fn a_page_is_drawn_before_the_scripts_that_wait() {
+    const SCRIPTS: usize = 30;
+    let leak = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+    let scripts: String = (0..SCRIPTS)
+        .map(|i| format!("<script async src='/{i}.js'></script>"))
+        .collect();
+    let page = format!(
+        r#"<!DOCTYPE html><script>SAY
+        let ran = 0, before;
+        const {{ port1, port2 }} = new MessageChannel();
+        const busy = time => {{
+            const start = performance.now();
+            while (performance.now() < start + time);
+        }};
+        // The style sheet is ready while the scripts run, and their messages wait behind it.
+        port1.onmessage = () => {{ ran++; busy(1); }};
+        requestAnimationFrame(async () => {{
+            const between = ran - (before ?? ran);
+            await say(between < 4 ? "before" : `after-${{between}}`);
+            say("end");
+        }});
+        setTimeout(() => busy(1000));
+        </script><link rel="stylesheet" href="/sheet.css" onload="before = ran">{scripts}<body><p>Text"#
+    );
+    let mut pages = vec![
+        ("/", "Content-Type: text/html", leak(page)),
+        ("/sheet.css", "Content-Type: text/css", "p { color: green }"),
+    ];
+    pages.extend((0..SCRIPTS).map(|i| {
+        let path = leak(format!("/{i}.js"));
+        (
+            path,
+            "Content-Type: text/javascript",
+            "busy(5); port2.postMessage('');",
+        )
+    }));
+    assert_eq!(
+        say_in_order("drawn-before-scripts", pages.leak()),
+        ["before"]
+    );
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {
