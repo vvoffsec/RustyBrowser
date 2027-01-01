@@ -37,6 +37,8 @@ pub(crate) use dom::canvas_context;
 mod drag;
 mod engine;
 mod event_loop;
+#[cfg(windows)]
+mod exact_timer;
 pub mod layout_dom;
 pub mod printing;
 mod moving;

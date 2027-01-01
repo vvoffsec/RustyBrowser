@@ -940,6 +940,8 @@ impl ScriptThread {
             // Initialized to `never` until WebGPU is initialized.
             #[cfg(feature = "webgpu")]
             webgpu_receiver: RefCell::new(crossbeam_channel::never()),
+            #[cfg(windows)]
+            exact_timer: Default::default(),
         };
 
         let opts = opts::get();

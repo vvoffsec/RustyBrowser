@@ -78,6 +78,10 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
     let animation_frame_tick_index = select.recv(animation_frame_tick_receiver);
     let timer_index = select.recv(&timer_receiver);
 
+    #[cfg(windows)]
+    if let Some(deadline) = scope.timer_scheduler().next_deadline() {
+        scope.exact_timer().unpark_at(deadline);
+    }
     let operation = select.select();
     let event = match operation.index() {
         index if index == control_index => operation

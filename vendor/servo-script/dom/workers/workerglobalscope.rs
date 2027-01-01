@@ -102,6 +102,8 @@ use crate::dom::window::{base64_atob, base64_btoa};
 use crate::dom::workerlocation::WorkerLocation;
 use crate::dom::workernavigator::WorkerNavigator;
 use crate::event_loop::timers::{IsInterval, OneshotTimers, TimerCallback};
+#[cfg(windows)]
+use crate::exact_timer::ExactTimer;
 use crate::fetch::fetch::{
     CspViolationsProcessor, Fetch, RequestWithGlobalScope, load_whole_resource,
 };
@@ -362,6 +364,11 @@ pub(crate) struct WorkerGlobalScope {
     #[no_trace]
     timer_scheduler: RefCell<TimerScheduler>,
 
+    #[cfg(windows)]
+    #[no_trace]
+    #[ignore_malloc_size_of = "Only has handles"]
+    exact_timer: ExactTimer,
+
     /// The mechanism by which time-outs and intervals are scheduled.
     /// <https://html.spec.whatwg.org/multipage/#timers>
     timers: OnceCell<OneshotTimers>,
@@ -474,6 +481,8 @@ impl WorkerGlobalScope {
             navigation_start: CrossProcessInstant::now(),
             performance: Default::default(),
             timer_scheduler: RefCell::default(),
+            #[cfg(windows)]
+            exact_timer: Default::default(),
             timers: Default::default(),
             websockets: DOMTracker::new(),
             insecure_requests_policy,
@@ -675,6 +684,11 @@ impl WorkerGlobalScope {
     /// Get a mutable reference to the [`TimerScheduler`] for this [`ServiceWorkerGlobalScope`].
     pub(crate) fn timer_scheduler(&self) -> RefMut<'_, TimerScheduler> {
         self.timer_scheduler.borrow_mut()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn exact_timer(&self) -> &ExactTimer {
+        &self.exact_timer
     }
 
     /// <https://html.spec.whatwg.org/multipage/#initialize-worker-policy-container> and

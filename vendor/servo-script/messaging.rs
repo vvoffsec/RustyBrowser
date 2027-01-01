@@ -36,6 +36,8 @@ use crate::dom::dedicatedworkerglobalscope::DedicatedWorkerScriptMsg;
 use crate::dom::serviceworkerglobalscope::ServiceWorkerScriptMsg;
 use crate::dom::sharedworkerglobalscope::SharedWorkerScriptMsg;
 use crate::dom::worker::TrustedWorkerAddress;
+#[cfg(windows)]
+use crate::exact_timer::ExactTimer;
 use crate::runtime::script_runtime::ScriptThreadEventCategory;
 use crate::tasks::task::TaskBox;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
@@ -462,6 +464,10 @@ pub(crate) struct ScriptThreadReceivers {
     #[no_trace]
     #[cfg(feature = "webgpu")]
     pub(crate) webgpu_receiver: RefCell<RoutedReceiver<WebGPUMsg>>,
+
+    #[no_trace]
+    #[cfg(windows)]
+    pub(crate) exact_timer: ExactTimer,
 }
 
 impl ScriptThreadReceivers {
@@ -529,6 +535,8 @@ impl ScriptThreadReceivers {
         };
 
         if let Some(deadline) = deadline {
+            #[cfg(windows)]
+            self.exact_timer.unpark_at(deadline);
             select
                 .select_deadline(deadline)
                 .map(message_from_operation)

@@ -494,6 +494,14 @@ package = "servo-xpath"
 version = "0.7"
 optional = true
 
+[target.'cfg(windows)'.dependencies.windows-sys]
+version = "0.61"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+]
+
 [lints.clippy]
 manual_string_new = "warn"
 

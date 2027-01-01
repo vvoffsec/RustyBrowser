@@ -16948,6 +16948,44 @@ fn a_page_is_drawn_before_the_scripts_that_wait() {
 
 #[test]
 #[ignore = "opens a browser window"]
+fn short_timers_are_not_late() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<!DOCTYPE html><body><script src="/measure"></script><script>SAY
+            onload = async () => {
+                await wait(1000);
+                await say(await measure());
+                const worker = new Worker("/measure");
+                await say(await new Promise(done => worker.onmessage = event => done(event.data)));
+                say("end");
+            };
+            </script>"#,
+        ),
+        (
+            "/measure",
+            "Content-Type: text/javascript",
+            r#"async function measure() {
+                const { port1, port2 } = new MessageChannel(), times = [];
+                for (let i = 0; i < 50; i++) {
+                    // A timer that another timer starts can last longer.
+                    await new Promise(done => { port1.onmessage = done; port2.postMessage(""); });
+                    const start = performance.now();
+                    await new Promise(done => setTimeout(done, 2));
+                    times.push(performance.now() - start);
+                }
+                const middle = times.sort((a, b) => a - b)[25];
+                return middle < 2 ? `early-${middle}` : middle < 6 ? "on-time" : `late-${middle}`;
+            }
+            if (!self.document) measure().then(postMessage);"#,
+        ),
+    ];
+    assert_eq!(say_in_order("short-timers", pages), ["on-time", "on-time"]);
+}
+
+#[test]
+#[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {
     // The first address of each font only says that it was asked for. The A of the second one is
     // 0.6 times as wide as its size, and a full rectangle.

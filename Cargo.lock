@@ -7782,6 +7782,7 @@ dependencies = [
  "web_atoms",
  "webdriver",
  "webrender_api",
+ "windows-sys 0.61.2",
  "xml5ever",
 ]
 
