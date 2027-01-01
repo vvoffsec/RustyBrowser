@@ -3,12 +3,12 @@
 //!
 //!     cargo build --manifest-path vault/Cargo.toml --target-dir vault/target --features test-prompts
 
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 /// Longer than anything here takes on a slow computer.
 pub const LONG: Duration = Duration::from_secs(300);
@@ -93,8 +93,13 @@ impl Computer {
         let mut found = Vec::new();
         let mut folders = vec![self.folder.join("home")];
         while let Some(folder) = folders.pop() {
-            for file in fs::read_dir(folder).unwrap() {
-                let path = file.unwrap().path();
+            // A browser that runs can delete a folder meanwhile.
+            let files: io::Result<Vec<_>> = fs::read_dir(folder).and_then(Iterator::collect);
+            if matches!(&files, Err(error) if error.kind() == io::ErrorKind::NotFound) {
+                continue;
+            }
+            for file in files.unwrap() {
+                let path = file.path();
                 if path.is_dir() {
                     folders.push(path);
                 } else if has(&fs::read(&path).unwrap_or_default(), secret) {
