@@ -14725,8 +14725,9 @@ fn compiled_scripts_are_kept_apart() {
         };</script>"#;
     let html = "Content-Type: text/html";
     let page = |rest: &str| -> &'static str { Box::leak(format!("{LOAD}{rest}").into_boxed_str()) };
+    // Most of it is in a function, which is only compiled when it is called.
     let large = format!(
-        "if (self.never) {{ {} }}",
+        "function late() {{ if (self.never) {{ {} }} }}\nlate();",
         "x = x * 3 + 1; ".repeat(300_000)
     );
     let pages = Box::leak(Box::new([
@@ -14857,7 +14858,7 @@ fn kept_modules_run_like_new_ones() {
     };
     let large: &str = Box::leak(
         format!(
-            "if (self.never) {{ {} }}",
+            "function late() {{ if (self.never) {{ {} }} }}\nlate();",
             "self.x = self.x * 3 + 1; ".repeat(300_000)
         )
         .into_boxed_str(),

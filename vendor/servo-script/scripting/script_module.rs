@@ -21,11 +21,11 @@ use js::context::JSContext;
 use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::gc::{HandleObject, MutableHandleValue};
 use js::jsapi::{
-    CallArgs, ColumnNumberOneOrigin, GetFunctionNativeReserved, GetModuleLoadHook,
-    Handle as RawHandle, HandleValue as RawHandleValue, Heap, JS_GetFunctionObject,
-    JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime, JSScript, ModuleType,
-    SetFunctionNativeReserved, SetModuleLoadHook, SetModuleMetadataHook, SetModulePrivate,
-    SetScriptPrivateReferenceHooks, Value,
+    CallArgs, CollectDelazificationsResult, ColumnNumberOneOrigin, GetFunctionNativeReserved,
+    GetModuleLoadHook, Handle as RawHandle, HandleValue as RawHandleValue, Heap,
+    JS_GetFunctionObject, JSContext as RawJSContext, JSObject, JSPROP_ENUMERATE, JSRuntime,
+    JSScript, ModuleType, SetFunctionNativeReserved, SetModuleLoadHook, SetModuleMetadataHook,
+    SetModulePrivate, SetScriptPrivateReferenceHooks, Value,
 };
 use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
 use js::module_stencil::compile_module_to_stencil;
@@ -34,6 +34,7 @@ use js::rust::wrappers2::{
     CompileJsonModule1, CreateDefaultExportSyntheticModule, DefineFunctionWithReserved,
     GetModuleRequestSpecifier, InstantiateModuleStencil, JS_ClearPendingException,
     JS_DefineProperty4, JS_GetModulePrivate, JS_GetPendingException, JS_NewStringCopyN,
+    StartCollectingDelazifications1,
 };
 use js::rust::{
     Handle, HandleValue, ToString, instantiate_options, transform_str_to_source_text,
@@ -278,6 +279,15 @@ impl ModuleTree {
 
             // Step 9. Set script's record to result.
             module.set_record(module_script.handle());
+
+            if key.is_some() {
+                // As for classic scripts.
+                let mut result = CollectDelazificationsResult::NotSupported;
+                let module = module_script.handle();
+                if !StartCollectingDelazifications1(cx, module, **stencil, &mut result) {
+                    JS_ClearPendingException(cx);
+                }
+            }
 
             if kept.is_none() &&
                 let Some(key) = key

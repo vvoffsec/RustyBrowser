@@ -15,8 +15,9 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use js::context::JSContext;
 use js::gc::Handle;
 use js::jsapi::{
-    ExceptionStackBehavior, HadFrontendErrors, Heap, InstantiateOptions, InstantiationStorage,
-    JSObject, JSScript, ModuleErrorBehaviour, SetScriptPrivate,
+    CollectDelazificationsResult, ExceptionStackBehavior, HadFrontendErrors, Heap,
+    InstantiateOptions, InstantiationStorage, JSObject, JSScript, ModuleErrorBehaviour,
+    SetScriptPrivate,
 };
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
@@ -24,7 +25,7 @@ use js::panic::maybe_resume_unwind;
 use js::rust::wrappers2::{
     Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
     JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
-    ThrowOnModuleEvaluationFailure,
+    StartCollectingDelazifications, ThrowOnModuleEvaluationFailure,
 };
 use js::rust::{
     CompileOptionsWrapper, HandleValue, MutableHandleValue, Stencil, instantiate_options,
@@ -208,7 +209,23 @@ impl ClassicScript {
             key.url.clone(),
             fetch_options.clone(),
         );
+        script.keep_functions(cx, &stencil);
         Some(script)
+    }
+
+    /// The engine compiles most functions when they are first called. From here on, it adds those
+    /// to the stencil too, until this script is gone. They only depend on the text of the script.
+    #[expect(unsafe_code)]
+    fn keep_functions(&self, cx: &mut JSContext, stencil: &Stencil) {
+        let Some(script) = self.record() else {
+            return;
+        };
+        let mut result = CollectDelazificationsResult::NotSupported;
+        unsafe {
+            if !StartCollectingDelazifications(cx, script, **stencil, &mut result) {
+                JS_ClearPendingException(cx);
+            }
+        }
     }
 
     #[expect(unsafe_code)]
@@ -278,6 +295,7 @@ impl ClassicScript {
                     fetch_options,
                 );
                 if let Some(key) = key {
+                    classic_script.keep_functions(cx, &stencil);
                     keep_compiled_script(CompiledScript {
                         key,
                         source,
