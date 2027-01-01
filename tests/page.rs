@@ -11243,16 +11243,11 @@ fn a_crash_in_a_tab_leaves_the_others_alone() {
         let before = page_processes(browser);
         write(browser, CONTROL, "t");
         write(browser, &[], &format!("{address}\n"));
-        let wait_until = |is_it: &dyn Fn(&[String]) -> bool| {
-            let start = Instant::now();
-            while !is_it(&page_processes(browser)) {
-                assert!(start.elapsed() < Duration::from_secs(60));
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        };
-        wait_until(&|now| now.len() > before.len());
-        let crashed = page_processes(browser);
-        wait_until(&|now| !crashed.iter().all(|process| now.contains(process)));
+        let seen = titles.wait_for(|title| title.contains("This page crashed"));
+        assert!(
+            seen.last().unwrap().contains("This page crashed"),
+            "{seen:?}"
+        );
         write(browser, CONTROL, "1");
         write(browser, &[], "1");
         let seen = titles.wait_for(|title| title.contains("first got (1)"));
