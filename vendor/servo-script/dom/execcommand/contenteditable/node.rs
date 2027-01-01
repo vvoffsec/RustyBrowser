@@ -13,6 +13,7 @@ use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::RangeBinding::RangeMethods;
 use script_bindings::inheritance::Castable;
 use style::attr::parse_legacy_color;
+use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::values::specified::box_::DisplayOutside;
 
 use crate::dom::Document;
@@ -20,6 +21,7 @@ use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::codegen::Bindings::CharacterDataBinding::CharacterDataMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::HTMLAnchorElementBinding::HTMLAnchorElementMethods;
+use crate::dom::bindings::codegen::Bindings::HTMLElementBinding::HTMLElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::inheritance::NodeTypeId;
@@ -988,6 +990,27 @@ impl Node {
     /// Whether the caret can only be before or after this, and one key deletes it.
     pub(crate) fn goes_as_a_whole(&self, cx: &mut JSContext) -> bool {
         self.shows_something() && !self.is::<HTMLBRElement>() && self.is_visible(cx)
+    }
+
+    /// Whether this is a part that can't be edited in something that can.
+    fn is_fixed_part(&self) -> bool {
+        self.downcast::<HTMLElement>()
+            .is_some_and(|element| element.ContentEditable().str() == "false") &&
+            self.GetParentNode()
+                .is_some_and(|parent| parent.is_editable_or_editing_host())
+    }
+
+    /// The fixed part that this is in, if the other node isn't in it too.
+    pub(crate) fn fixed_part_without(&self, other: &Node) -> Option<DomRoot<Node>> {
+        self.inclusive_ancestors(ShadowIncluding::No)
+            .take_while(|node| !node.is_inclusive_ancestor_of(other))
+            .filter(|node| node.is_fixed_part())
+            .last()
+    }
+
+    /// Whether this is deleted with the selection that it's in.
+    pub(crate) fn can_be_deleted(&self, cx: &mut JSContext) -> bool {
+        self.is_editable(cx) || self.is_fixed_part()
     }
 
     /// Removes this from its parent, and returns that. If nothing is left in its line, the line gets a
@@ -2017,8 +2040,19 @@ impl Node {
         true
     }
 
+    /// Whether several spaces in this element, or in the one around this text, are shown as one.
+    pub(crate) fn collapses_whitespace(&self, cx: &mut JSContext) -> bool {
+        let mut around = self.inclusive_ancestors(ShadowIncluding::No);
+        let element = around.find_map(DomRoot::downcast::<Element>);
+        // Note that for "pre" and "pre-wrap", the longhand "white-space-collapse: preserve" applies
+        // https://www.w3.org/TR/css-text-4/#white-space-property
+        element.and_then(|element| element.style(cx)).is_some_and(|style| {
+            style.get_inherited_text().white_space_collapse != WhiteSpaceCollapse::Preserve
+        })
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#canonical-space-sequence>
-    fn canonical_space_sequence(
+    pub(crate) fn canonical_space_sequence(
         n: usize,
         non_breaking_start: bool,
         non_breaking_end: bool,

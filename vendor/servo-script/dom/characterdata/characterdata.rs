@@ -7,7 +7,7 @@ use std::cell::LazyCell;
 
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use dom_struct::dom_struct;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use script_bindings::codegen::InheritTypes::{CharacterDataTypeId, NodeTypeId, TextTypeId};
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits};
 
@@ -73,6 +73,11 @@ impl CharacterData {
     #[inline]
     pub(crate) fn data(&self) -> AtomicRef<'_, String> {
         self.data.borrow()
+    }
+
+    /// Frees the text of a node that nobody can reach anymore, before the garbage collector comes.
+    pub(crate) fn forget_data(&self, no_gc: &NoGC) {
+        *self.data.safe_borrow_mut(no_gc) = String::new();
     }
 
     #[inline]

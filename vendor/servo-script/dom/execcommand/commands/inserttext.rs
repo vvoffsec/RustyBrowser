@@ -20,6 +20,23 @@ use crate::dom::execcommand::contenteditable::selection::SelectionDeletionStripW
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
 
+/// So that none of several spaces between two words disappears.
+fn canonicalize_spaces(text: &str) -> String {
+    let is_space = |letter: char| matches!(letter, ' ' | '\u{A0}');
+    let mut canonical = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(is_space) {
+        let (word, behind) = rest.split_at(start);
+        let after = behind.trim_start_matches(is_space);
+        let spaces = behind[..behind.len() - after.len()].chars().count();
+        canonical.push_str(word);
+        canonical.push_str(&Node::canonical_space_sequence(spaces, false, false));
+        rest = after;
+    }
+    canonical.push_str(rest);
+    canonical
+}
+
 /// <https://w3c.github.io/editing/docs/execCommand/#the-inserttext-command>
 pub(crate) fn execute_insert_text_command(
     cx: &mut JSContext,
@@ -46,26 +63,28 @@ pub(crate) fn execute_insert_text_command(
 
     // Step 3. If value's length is greater than one:
     // NOTE: In theory, the 'spec' wants us to do insertText for every UTF-16 code unit. Only white space gets
-    //       special handling, so we insert everything between it in one go, which is much faster.
+    //       special handling, so we insert each line in one go, which is much faster: a long text would be
+    //       looked through again for each of its words.
     //       This shouldn't cause any issues since the events that a MutationObserver sees aren't per-character
     //       in other browsers.
-    let is_special = |el: char| matches!(el, ' ' | '\u{A0}' | '\n');
-    if value.str().contains(is_special) && value.str().chars().nth(1).is_some() {
+    if value.str().contains('\n') && value.str().chars().nth(1).is_some() {
         // Step 3.1. For each code unit el in value, take the action for the insertText command, with value equal to el.
         let value = String::from(value);
-        for part in value.split_inclusive(is_special) {
-            let (word, special) = match part.chars().next_back() {
-                Some(last) if is_special(last) => part.split_at(part.len() - last.len_utf8()),
-                _ => (part, ""),
-            };
-            for el in [word, special].into_iter().filter(|el| !el.is_empty()) {
-                execute_insert_text_command(cx, document, selection, DOMString::from(el));
+        for (number, line) in value.split('\n').enumerate() {
+            if number > 0 {
+                execute_insert_text_command(cx, document, selection, DOMString::from("\n"));
             }
+            execute_insert_text_command(cx, document, selection, DOMString::from(line));
         }
 
         // Step 3.2. Return true.
         return true;
     }
+    // The steps below only look at the white space at both ends.
+    let value = match active_range.start_container().collapses_whitespace(cx) {
+        true => DOMString::from(canonicalize_spaces(&value.str())),
+        false => value,
+    };
 
     // Step 4. If value is the empty string, return true.
     if value.is_empty() {

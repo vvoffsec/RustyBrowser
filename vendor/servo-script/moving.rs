@@ -77,8 +77,8 @@ fn written_places(written: &str, shown: impl Iterator<Item = char>) -> Vec<u32> 
     places
 }
 
-/// Whether the caret can't get into this element.
-fn is_thing(element: &Element) -> bool {
+/// Whether the caret can't get into this element. What can't be edited still has text to copy.
+fn is_thing(element: &Element, is_for_copying: bool) -> bool {
     let Some(html) = element.downcast::<HTMLElement>() else {
         // A drawing or a formula.
         return true;
@@ -90,7 +90,7 @@ fn is_thing(element: &Element) -> bool {
     ];
     element.is_void() ||
         names.iter().any(|it| **name == **it) ||
-        &*html.ContentEditable().str() == "false"
+        !is_for_copying && &*html.ContentEditable().str() == "false"
 }
 
 impl Piece {
@@ -130,6 +130,10 @@ impl Piece {
 
 impl Text {
     pub(crate) fn of(cx: &mut JSContext, root: &Node) -> Self {
+        Self::new(cx, root, false)
+    }
+
+    fn new(cx: &mut JSContext, root: &Node, is_for_copying: bool) -> Self {
         // So that the layout is up to date.
         root.content_box(cx);
         let no_gc = cx.no_gc();
@@ -162,7 +166,7 @@ impl Text {
                         }
                         let start = letters.len();
                         let is_break = node.is::<HTMLBRElement>();
-                        let is_thing = **node != *root && is_thing(element);
+                        let is_thing = **node != *root && is_thing(element, is_for_copying);
                         if style.is_some() && is_break {
                             add(start..start + 1, Kind::LineBreak);
                             letters.push('\n');
@@ -495,7 +499,7 @@ pub(crate) fn text_between(
 ) -> Option<String> {
     let mut around = start.container.inclusive_ancestors(ShadowIncluding::Yes);
     let root = around.find(|it| it.is_shadow_including_inclusive_ancestor_of(&end.container))?;
-    let text = Text::of(cx, &root);
+    let text = Text::new(cx, &root, true);
     let range = text.number(cx, start)?..text.number(cx, end)?;
     let mut cache = Default::default();
     let mut copied = String::new();

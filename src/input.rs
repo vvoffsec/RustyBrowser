@@ -145,6 +145,10 @@ impl Composer {
         }
     }
 
+    pub fn is_composing(&self) -> bool {
+        self.shown.is_some()
+    }
+
     /// Nothing more comes for now, so the person has given up if nothing is there anymore.
     pub fn rest(&mut self) -> Vec<ImeEvent> {
         if self.is_taken_away {

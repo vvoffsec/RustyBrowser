@@ -805,6 +805,9 @@ impl Selection {
 
     /// What gets copied.
     pub(crate) fn text_for_clipboard(&self, cx: &mut JSContext) -> String {
+        if self.RangeCount() == 0 {
+            return String::new();
+        }
         let boundary = |(container, offset)| RootedSelectionBoundary { container, offset };
         let (start, end) = (self.start_boundary(cx), self.end_boundary(cx));
         text_between(cx, &boundary(start), &boundary(end)).unwrap_or_default()

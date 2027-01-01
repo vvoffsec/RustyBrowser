@@ -26,6 +26,9 @@ use crate::dom::selection_range::RootedSelectionBoundary;
 const HOSTS: usize = 4;
 /// This many steps of each.
 pub(crate) const STEPS: usize = 100;
+/// All steps together have at most this many bytes, or a large picture in a mail would fill the memory
+/// with its copies. The last step always stays.
+const MOST: usize = 20_000_000;
 
 /// A place, as the number of the child in each element on the way there.
 #[derive(Clone, Default, JSTraceable, MallocSizeOf, PartialEq)]
@@ -37,6 +40,29 @@ struct Path(Vec<u32>, u32);
 struct Shot {
     content: Dom<DocumentFragment>,
     selected: (Path, Path),
+    size: usize,
+}
+
+/// Frees what large copies hold. The garbage collector doesn't know how much that is, so it may not
+/// come for a long time.
+fn forget(no_gc: &NoGC, shots: impl IntoIterator<Item = Shot>) {
+    for shot in shots {
+        forget_content(no_gc, shot.content.upcast());
+    }
+}
+
+/// Nobody may be able to reach the content anymore.
+fn forget_content(no_gc: &NoGC, content: &Node) {
+    for node in content.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+        if let Some(text) = node.downcast::<CharacterData>() {
+            text.forget_data(no_gc);
+        }
+        if let Some(element) = node.downcast::<Element>() {
+            while !element.attrs().borrow().is_empty() {
+                element.attrs().remove(0);
+            }
+        }
+    }
 }
 
 #[derive(JSTraceable, MallocSizeOf)]
@@ -96,6 +122,21 @@ fn content(no_gc: &NoGC, host: &Node) -> u64 {
     number.finish()
 }
 
+/// About how many bytes a copy of the content needs.
+fn size(no_gc: &NoGC, host: &Node) -> usize {
+    let nodes = host.traverse_preorder_unrooted(no_gc, ShadowIncluding::No);
+    nodes
+        .map(|node| {
+            let text = node.downcast::<CharacterData>().map_or(0, |text| text.data().len());
+            let attributes = node.downcast::<Element>().map_or(0, |element| {
+                let attributes = element.attrs().borrow();
+                attributes.iter().map(|it| 50 + it.value().len()).sum()
+            });
+            300 + text + attributes
+        })
+        .sum()
+}
+
 fn selected(cx: &mut JSContext, host: &Node, selection: &Selection) -> (Path, Path) {
     let (start, end) = (selection.start_boundary(cx), selection.end_boundary(cx));
     (path(host, start), path(host, end))
@@ -132,9 +173,9 @@ impl Document {
             let mut all = self.undo_steps().borrow_mut();
             if let Some(steps) = all.iter_mut().find(|steps| *steps.host == *host) {
                 if steps.content != content {
-                    steps.undo.clear();
+                    forget(cx.no_gc(), steps.undo.drain(..));
                 }
-                steps.redo.clear();
+                forget(cx.no_gc(), steps.redo.drain(..));
                 let is_word = typed.is_none_or(|it| !it.starts_with(char::is_whitespace));
                 let is_same = steps.kind == kind && steps.selected == selected;
                 let can_go_on = kind == "insertText" || kind.starts_with("deleteContent");
@@ -147,11 +188,13 @@ impl Document {
             }
         }
         let copy = self.copy_of(cx, host);
+        let size = size(cx.no_gc(), host);
         let mut all = self.undo_steps().borrow_mut();
         let number = all.iter().position(|steps| *steps.host == *host);
         let number = number.unwrap_or_else(|| {
             if all.len() == HOSTS {
-                all.remove(0);
+                let oldest = all.remove(0);
+                forget(cx.no_gc(), oldest.undo.into_iter().chain(oldest.redo));
             }
             all.push(Steps {
                 host: Dom::from_ref(host),
@@ -165,13 +208,29 @@ impl Document {
         });
         let steps = &mut all[number];
         if steps.undo.len() == STEPS {
-            steps.undo.remove(0);
+            forget(cx.no_gc(), [steps.undo.remove(0)]);
         }
         steps.kind = kind.into();
         steps.undo.push(Shot {
             content: Dom::from_ref(&copy),
             selected,
+            size,
         });
+        // The oldest steps go first, and those of the element that is written in now at last.
+        let sum = |all: &[Steps]| -> usize {
+            let shots = all.iter().flat_map(|steps| steps.undo.iter().chain(&steps.redo));
+            shots.map(|shot| shot.size).sum()
+        };
+        let mut too_much = sum(&all).saturating_sub(MOST);
+        all.rotate_left(number + 1);
+        let now = all.len() - 1;
+        for (number, steps) in all.iter_mut().enumerate() {
+            while too_much > 0 && steps.undo.len() > usize::from(number == now) {
+                let oldest = steps.undo.remove(0);
+                too_much = too_much.saturating_sub(oldest.size);
+                forget(cx.no_gc(), [oldest]);
+            }
+        }
     }
 
     /// After a change.
@@ -195,9 +254,13 @@ impl Document {
         let is_known = {
             let mut all = self.undo_steps().borrow_mut();
             let content = content(cx.no_gc(), host);
-            all.retain(|steps| *steps.host != *host || steps.content == content);
-            let steps = all.iter().find(|steps| *steps.host == *host);
-            steps.is_some_and(|it| !if again { &it.redo } else { &it.undo }.is_empty())
+            let steps = all.iter_mut().find(|steps| *steps.host == *host);
+            steps.is_some_and(|it| {
+                if it.content != content {
+                    forget(cx.no_gc(), it.undo.drain(..).chain(it.redo.drain(..)));
+                }
+                !if again { &it.redo } else { &it.undo }.is_empty()
+            })
         };
         if !is_known {
             return false;
@@ -206,6 +269,7 @@ impl Document {
         let now = Shot {
             content: Dom::from_ref(&now),
             selected: selected(cx, host, selection),
+            size: size(cx.no_gc(), host),
         };
         let (content, (start, end)) = {
             let mut all = self.undo_steps().borrow_mut();
@@ -248,6 +312,8 @@ impl Document {
         for node in new {
             let _ = host.InsertBefore(cx, &node, behind.as_deref());
         }
+        // These parts are the same in the page.
+        forget_content(cx.no_gc(), content);
         if let (Some(start), Some(end)) = (place(host, &start), place(host, &end)) {
             selection.set_anchor_and_focus(cx, &start, &end);
         }

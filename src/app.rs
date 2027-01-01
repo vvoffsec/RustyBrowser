@@ -1080,12 +1080,26 @@ impl Browser {
         drop((self.saving.take(), self.drag.take()));
     }
 
-    /// Returns when this window has something to do again.
-    fn prepare_to_wait(&self) -> Option<Instant> {
+    fn rest_composer(&self) {
         let events = self.composer.borrow_mut().rest();
         for event in events {
             self.page_input(InputEvent::Ime(event));
         }
+    }
+
+    /// The page ends a word where the person clicks. The system must not go on with it then.
+    fn end_word(&self) {
+        self.rest_composer();
+        if self.composer.take().is_composing() {
+            self.window.set_ime_allowed(false);
+            self.writes.set(Writes::Nobody);
+            self.follow_field();
+        }
+    }
+
+    /// Returns when this window has something to do again.
+    fn prepare_to_wait(&self) -> Option<Instant> {
+        self.rest_composer();
         // The person can also end it with the button of the system.
         if cfg!(target_os = "macos")
             && self.is_page_full.get()
@@ -4405,6 +4419,7 @@ impl Browser {
                         self.buttons_in_page.borrow_mut().insert(button, page);
                     }
                     self.begin_deed();
+                    self.end_word();
                 }
                 let at = self.point_in_page().into();
                 let event = MouseButtonEvent::new(action, button, at);

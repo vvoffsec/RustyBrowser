@@ -232,6 +232,16 @@ impl Selection {
             end_node = end_node.GetParentNode().expect("Must always have a parent");
         }
 
+        // A part that can't be edited goes as a whole, if the selection doesn't begin or end in it.
+        if let Some(part) = start_node.fixed_part_without(&start_container) {
+            start_offset = part.index();
+            start_node = part.GetParentNode().expect("Must always have a parent");
+        }
+        if let Some(part) = end_node.fixed_part_without(&end_container) {
+            end_offset = part.index() + 1;
+            end_node = part.GetParentNode().expect("Must always have a parent");
+        }
+
         // Step 9. Call collapse(start node, start offset) on the context object's selection.
         let _ = self.Collapse(cx, Some(&start_node), start_offset);
 
@@ -379,7 +389,7 @@ impl Selection {
             // `RootedVec<DomRoot<Node>>`. The type alias here doesn't upset test-tidy,
             // while also providing the necessary information to the compiler to work.
             type DomRootNode = DomRoot<Node>;
-            if node.is_editable(cx) &&
+            if node.can_be_deleted(cx) &&
                 !(node.is::<HTMLTableSectionElement>() ||
                     node.is::<HTMLTableRowElement>() ||
                     node.is::<HTMLTableCellElement>()) &&

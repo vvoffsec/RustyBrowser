@@ -6139,6 +6139,7 @@ dependencies = [
  "servo-paint-api",
  "servo-pixels",
  "servo-profile-traits",
+ "servo-script",
  "servo-storage-traits",
  "servo-url",
  "stylo",

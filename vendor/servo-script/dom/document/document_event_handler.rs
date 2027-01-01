@@ -1233,6 +1233,9 @@ impl DocumentEventHandler {
                     pointer_event_result
                 };
 
+                // What an input method shows stays where it is, and not at the place of the click.
+                self.end_composition(cx);
+
                 // Step 7. Let result = dispatch event at target
                 let result = mouse_event
                     .upcast::<Event>()
@@ -2042,6 +2045,9 @@ impl DocumentEventHandler {
     ) -> InputEventResult {
         let document = self.window.Document();
         let composed = document.composed();
+        if composition_event.state == CompositionState::Start {
+            self.end_composition(cx);
+        }
         match composition_event.state {
             CompositionState::Start => *composed.borrow_mut() = Some(String::new()),
             // It belongs to a field that the person has left.

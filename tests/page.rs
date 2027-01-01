@@ -14965,6 +14965,95 @@ fn wrong_words_are_underlined_and_corrected() {
     assert_eq!(said, ["checks_true_false"]);
 }
 
+/// A page can have parts in it that can't be edited, take an editor away while it's written in, and
+/// have very large pictures in it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn typing_copes_with_what_pages_do() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><style>
+        body { margin: 0; background: white }
+        </style><main></main><textarea></textarea>
+        <script>SAY
+        const main = document.querySelector("main"), field = document.querySelector("textarea");
+        const vanish = type => {
+            main.innerHTML = "<div contenteditable>one</div>";
+            main.firstChild.addEventListener(type, event => {
+                if (event.key == "Control") return;
+                main.firstChild.remove();
+                getSelection().removeAllRanges();
+            });
+            main.firstChild.focus();
+        };
+        const parts = [
+            () => {
+                main.innerHTML = `<div contenteditable>Hi <i contenteditable="false">@name</i></div>`;
+                main.firstChild.focus();
+            },
+            () => main.innerHTML = `<p>one</p><div contenteditable="false">two</div><p>three</p>`,
+            () => vanish("beforeinput"),
+            () => vanish("keydown"),
+            () => main.textContent = "one",
+            () => {
+                main.innerHTML = "<div contenteditable><p>-</p><i></i></div>";
+                main.querySelector("i").dataset.large = "x".repeat(8e6);
+                main.firstChild.focus();
+                getSelection().collapse(main.querySelector("p").firstChild, 1);
+            },
+            () => {},
+        ];
+        let number = 0;
+        const next = () => {
+            field.value = "";
+            field.blur();
+            getSelection().removeAllRanges();
+            parts[number++]();
+            document.title = `part${number}`;
+        };
+        addEventListener("keydown", event => {
+            if (event.key == "Insert") field.focus();
+            if (event.key != "F2") return;
+            document.title = `${number}:${main.textContent}:${field.value.trim().replace(/\s+/g, "_")}`;
+            setTimeout(next, 200);
+        }, true);
+        onload = () => { next(); say("end"); };
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("typing", pages, |browser| {
+        type_keys(browser, &[]);
+        let titles = Titles::new(browser);
+        type Keys = (&'static [u8], &'static str);
+        let steps: &[(&[Keys], &str)] = &[
+            (
+                &[(CONTROL, "ax"), (&[], "⎀"), (CONTROL, "v")],
+                "1::Hi_@name",
+            ),
+            (
+                &[(CONTROL, "ac"), (&[], "⎀"), (CONTROL, "v")],
+                "2:onetwothree:one_two_three",
+            ),
+            (&[(&[], "x")], "3::"),
+            (&[(CONTROL, "b")], "4::"),
+            // Nothing is selected.
+            (&[(CONTROL, "cx")], "5:one:"),
+            // The oldest steps are gone.
+            (&[(&[], "a b c d"), (CONTROL, "zzzz")], "6:-a b:"),
+        ];
+        for (number, (keys, expected)) in steps.iter().enumerate() {
+            titles.wait_for(|seen| seen.contains(&format!("part{}", number + 1)));
+            for (held, text) in *keys {
+                write_in_front(browser, held, text);
+            }
+            write_in_front(browser, &[], "②");
+            let seen = titles.wait_for(|seen| seen.contains(&format!("] {}:", number + 1)));
+            let is_right = seen
+                .iter()
+                .any(|it| it.contains(&format!("] {expected} - ")));
+            assert!(is_right, "{expected}: {seen:?}");
+        }
+    });
+}
+
 /// What the keyboard does in a part of a page that can be edited, and what the page hears of it.
 #[test]
 #[ignore = "opens a browser window"]
@@ -15230,6 +15319,10 @@ fn editing_commands_keep_the_text() {
                     `<p>one</p><div contenteditable="false">@name</div><p>|two</p>`, "delete"],
                 ["<p>one</p><p>two</p>",
                     `<p>one|</p><div contenteditable="false">@name</div><p>two</p>`, "forwardDelete"],
+                // Selected, they go with the rest.
+                ["ad", `a~b<i contenteditable="false">@name</i>c|d`, "delete"],
+                ["a", `a~b<i contenteditable="false">@name</i>|`, "delete"],
+                ["xd", `~<i contenteditable="false">@name</i>c|d`, "insertText", "x"],
                 // Sizes stay.
                 [`<b><font size="5">one</font></b>`, `<font size="5">~one|</font>`, "bold"],
                 [`<font size="5"><font color="${red}">one</font></font>`,
@@ -15278,6 +15371,15 @@ fn editing_commands_keep_the_text() {
             document.execCommand("forwardDelete");
             document.execCommand("insertText", false, "x");
             say(host.textContent);
+            // Long lines don't take long, and keep their spaces.
+            host.contentEditable = "true";
+            host.textContent = "ab";
+            getSelection().collapse(host.firstChild, 1);
+            const line = "  one two  three&".repeat(20000), began = performance.now();
+            document.execCommand("insertText", false, line);
+            const took = performance.now() - began;
+            if (host.innerText.replaceAll("\u{a0}", " ") != `a${line}b` || took > 10000) say(`line ${took}`);
+            host.contentEditable = "inherit";
             // The caret starts before a wide space, which is shown.
             host.innerHTML = "<p contenteditable>\n \u3000one</p>";
             getSelection().removeAllRanges();

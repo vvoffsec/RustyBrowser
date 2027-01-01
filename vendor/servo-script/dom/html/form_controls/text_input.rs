@@ -199,6 +199,8 @@ pub struct TextInput<T: ClipboardProvider> {
     undo: Vec<Step>,
     #[no_trace]
     redo: Vec<Step>,
+    /// Whether the last step is the word that an input method writes, which changes until it's final.
+    is_composing: bool,
 
     #[no_trace]
     pub(crate) previous_selection_range: Range<RopeIndex>,
@@ -274,6 +276,7 @@ impl<T: ClipboardProvider> TextInput<T> {
             version: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            is_composing: false,
             previous_selection_range: Default::default(),
             selection_for_layout: None,
         }
@@ -472,6 +475,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// single line mode this *will* strip newlines, as opposed to [`Self::set_content`],
     /// which does not.
     pub fn replace_selection(&mut self, insert: &DOMString) {
+        self.replace_selection_with(insert, false);
+    }
+
+    fn replace_selection_with(&mut self, insert: &DOMString, is_composing: bool) {
         let string_to_insert = if let Some(max_length) = self.max_length {
             let utf16_length_without_selection =
                 self.len_utf16().saturating_sub(self.selection_utf16_len());
@@ -497,7 +504,19 @@ impl<T: ClipboardProvider> TextInput<T> {
         };
         if !step.removed.is_empty() || !step.added.is_empty() {
             self.redo.clear();
-            if !self.undo.last_mut().is_some_and(|last| last.join(&step)) {
+            let is_known = self.undo.last_mut().is_some_and(|last| {
+                if !is_composing {
+                    return last.join(&step);
+                }
+                let is_same_word =
+                    self.is_composing && last.start == step.start && last.added == step.removed;
+                if is_same_word {
+                    last.added.clone_from(&step.added);
+                }
+                is_same_word
+            });
+            self.is_composing = is_composing;
+            if !is_known {
                 self.undo.push(step);
                 let too_many = self.undo.len().saturating_sub(STEPS);
                 self.undo.drain(..too_many);
@@ -536,7 +555,10 @@ impl<T: ClipboardProvider> TextInput<T> {
     }
 
     /// Takes the last change back, or does it again. Returns whether there was one.
-    pub(crate) fn undo(&mut self, again: bool) -> bool {
+    ///
+    /// This is public so that it can be used in external unit tests.
+    pub fn undo(&mut self, again: bool) -> bool {
+        self.is_composing = false;
         let steps = if again { &mut self.redo } else { &mut self.undo };
         let Some(Step {
             start,
@@ -682,6 +704,11 @@ impl<T: ClipboardProvider> TextInput<T> {
                 KeyReaction::DispatchInput(Some(text), InputEventType::InsertCompositionText)
             },
             EditingAction::EndComposition(..) => {
+                let is_nothing = |last: &mut Step| last.removed.is_empty() && last.added.is_empty();
+                if std::mem::take(&mut self.is_composing) {
+                    // The person has given the word up.
+                    self.undo.pop_if(is_nothing);
+                }
                 self.clear_selection();
                 KeyReaction::RedrawSelection
             },
@@ -717,13 +744,10 @@ impl<T: ClipboardProvider> TextInput<T> {
 
     fn insert_for_composition<S: Into<String>>(&mut self, insertion: S) {
         let start = self.selection_start_offset();
-        let insertion = insertion.into();
-        self.insert(&insertion);
-        self.set_selection_range_utf8(
-            start,
-            start + Utf8CodeUnits(insertion.len() as u32),
-            SelectionDirection::Forward,
-        );
+        self.replace_selection_with(&DOMString::from(insertion.into()), true);
+        // Less may have been inserted, if there's a longest length.
+        let end = self.rope.index_to_utf8_offset(self.edit_point);
+        self.set_selection_range_utf8(start, end, SelectionDirection::Forward);
     }
 
     fn edit_point_for_hit_test_result(&self, hit_test_result: &HitTestResult) -> RopeIndex {

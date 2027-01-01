@@ -204,16 +204,17 @@ impl Document {
     pub(crate) fn edited(&self, cx: &mut JSContext) -> Option<(DomRoot<Node>, DomRoot<Selection>)> {
         let host = self.edited_host()?;
         let selection = self.GetSelection(cx)?;
-        let is_inside = |place: (DomRoot<Node>, u32)| host.is_inclusive_ancestor_of(&place.0);
-        let has_range = selection.RangeCount() > 0;
-        if !has_range ||
-            !is_inside(selection.start_boundary(cx)) ||
-            !is_inside(selection.end_boundary(cx))
-        {
+        let is_inside = |cx: &mut JSContext| {
+            selection.RangeCount() > 0 &&
+                host.is_inclusive_ancestor_of(&selection.start_boundary(cx).0) &&
+                host.is_inclusive_ancestor_of(&selection.end_boundary(cx).0)
+        };
+        if !is_inside(cx) {
             let (start, _) = ends_of(cx, &host);
             selection.collapse_to_dom_position(cx, &start);
         }
-        Some((host, selection))
+        // A page can have taken the element away, and then nothing in it can be selected.
+        is_inside(cx).then(|| (host.clone(), selection.clone()))
     }
 
     pub(crate) fn is_editing(&self, cx: &mut JSContext) -> bool {
@@ -418,7 +419,9 @@ impl Document {
             let _ = selection.Extend(cx, &to.container, to.offset);
         }
         if make(self, cx) {
-            self.changed_for_undo(cx, &host, &selection);
+            if selection.RangeCount() > 0 {
+                self.changed_for_undo(cx, &host, &selection);
+            }
             self.tell_about(cx, &host, "input", &change, None);
         }
         if let Some((host, selection)) = self.edited(cx) &&
@@ -444,6 +447,7 @@ impl Document {
         // As in other browsers, a page can't stop an input method.
         let can_refuse = is_before && change.kind != "insertCompositionText";
         flags.set(InputEventFlags::CANCELABLE, can_refuse);
+        flags.set(InputEventFlags::COMPOSING, self.composed().borrow().is_some());
         let event = InputEvent::new(
             cx,
             window,
