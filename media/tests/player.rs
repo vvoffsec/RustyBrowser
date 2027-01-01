@@ -760,3 +760,38 @@ fn a_live_player_follows_the_tracks_of_its_stream() {
     thread::sleep(Duration::from_millis(100));
     assert!(has_ended());
 }
+
+#[test]
+fn a_live_player_mixes_the_sounds_of_its_stream() {
+    let wire = Wire::new(48_000.);
+    wire.set_secret(false);
+    let callback = GenericCallback::new(|_: Result<PlayerEvent, _>| {});
+    let page = ClientContextId::build(1, 3);
+    let player = live::Player::new(page, callback.unwrap(), None, Some(wire.clone()));
+    let sources = [(); 2].map(|()| Source::new(MediaStreamType::Audio));
+    let tracks = sources.each_ref().map(LiveTrack::new);
+    player.set_stream(&tracks[0].id(), false).unwrap();
+    player.set_stream(&tracks[1].id(), true).unwrap();
+    player.play().unwrap();
+    // The loudest sample of the second half.
+    let hear = |sources: &[Arc<Source>]| {
+        let mut heard = vec![];
+        for _ in 0..60 {
+            for source in sources {
+                source.push_sound(&[[0.25; 2]; 480]);
+            }
+            for _ in 0..4 {
+                let block = wire.pull();
+                if !block.is_empty() {
+                    heard.extend_from_slice(block.data_chan(0));
+                }
+                thread::sleep(Duration::from_micros(2400));
+            }
+        }
+        let last = &heard[heard.len() / 2..];
+        last.iter().fold(0_f32, |most, value| most.max(*value))
+    };
+    assert_eq!(hear(&sources), 0.5);
+    // One that says nothing for a while doesn't hold up the other one.
+    assert_eq!(hear(&sources[..1]), 0.25);
+}

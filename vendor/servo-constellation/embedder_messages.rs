@@ -106,7 +106,13 @@ impl PersonInput {
             self.presses.insert(to, (now, place_of(&event.event)));
             self.may_ask.insert(to);
         }
-        if is_press(&event.event) || opens_menu(&event.event) {
+        // Here, keys such as Shift and text from an input method count too: the page asks for the
+        // person's words with the first one.
+        let is_key = matches!(&event.event, InputEvent::Keyboard(event)
+            if event.event.state == KeyState::Down
+                && event.event.key != Key::Named(NamedKey::Escape));
+        let is_text = matches!(&event.event, InputEvent::Ime(_));
+        if is_key || is_text || is_press(&event.event) || opens_menu(&event.event) {
             self.used.insert(to);
         }
         if opens_menu(&event.event) {
@@ -1061,11 +1067,24 @@ mod tests {
         input.sent(
             process,
             TEST_WEBVIEW_ID,
-            &press("a", Modifiers::empty()),
+            &InputEvent::Keyboard(KeyboardEvent::new_without_event(
+                KeyState::Down,
+                Key::Named(NamedKey::Shift),
+                Code::ShiftLeft,
+                Location::Left,
+                Modifiers::empty(),
+                false,
+                false,
+            ))
+            .into(),
             Instant::now(),
         );
+        assert!(!input.take_press(process, Instant::now()));
+        assert!(input.is_used(process));
+        let key = press("a", Modifiers::empty());
+        input.sent(process, TEST_WEBVIEW_ID, &key, Instant::now());
         // Something may have been opened because of it.
-        input.take_press(process, Instant::now());
+        assert!(input.take_press(process, Instant::now()));
         assert!(input.is_used(process) && !input.is_used(ScriptEventLoopId::new()));
         input.left(process);
         assert!(!input.is_used(process));

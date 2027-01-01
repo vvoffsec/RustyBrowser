@@ -25,8 +25,14 @@ use crate::dom::node::node::{Node, NodeTraits};
 
 impl Element {
     pub(crate) fn resolved_display_value(&self, cx: &mut JSContext) -> Option<DisplayOutside> {
-        self.style(cx)
-            .map(|style| style.get_box().display.outside())
+        let display = self.style(cx)?.get_box().display;
+        // Such an element has no box, but what is in it can be seen. Its `outside` is the same as that
+        // of one that can't.
+        Some(if display.is_contents() {
+            DisplayOutside::Inline
+        } else {
+            display.outside()
+        })
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#specified-command-value>

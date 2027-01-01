@@ -829,10 +829,18 @@ impl State {
         if !self.has_messages {
             return;
         }
-        for channel in &mut self.channels {
+        for (number, channel) in self.channels.iter_mut().enumerate() {
             // The others get a free id, which is only certain once those with an id are there.
             let is_ready = self.is_encrypted || channel.config.negotiated.is_some();
             if channel.id.is_none() && !channel.is_closed && is_ready {
+                // The other side can take the one that the page has chosen before both have agreed.
+                let chosen = channel.config.negotiated;
+                let api = self.rtc.direct_api();
+                if chosen.is_some_and(|id| api.channel_id_by_sctp_stream_id(id).is_some()) {
+                    channel.is_closed = true;
+                    self.events.push_back(Event::ChannelClosed(number));
+                    continue;
+                }
                 let mut changes = self.rtc.sdp_api();
                 channel.id = Some(changes.add_channel_with_config(channel.config.clone()));
                 changes.apply();
@@ -843,6 +851,18 @@ impl State {
     fn create_offer(&mut self, wishes: &mut [Wish], is_restart: bool) -> Result<String, Trouble> {
         if self.remote_offer.is_some() || self.answer.is_some() {
             return Err(Trouble::Order("The other side waits for an answer"));
+        }
+        let offers_messages = !self.has_messages && self.channels.iter().any(|it| !it.is_closed);
+        let mut unused = None;
+        if offers_messages {
+            let api = self.rtc.direct_api();
+            // The other side can have taken some.
+            unused = (FIRST_UNUSED + self.unused..u16::MAX)
+                .find(|id| api.channel_id_by_sctp_stream_id(*id).is_none());
+            let Some(id) = unused else {
+                return Err(Trouble::Order("There were too many offers"));
+            };
+            self.unused = id + 1 - FIRST_UNUSED;
         }
         let mut changes = self.rtc.sdp_api();
         for wish in wishes.iter_mut() {
@@ -862,18 +882,13 @@ impl State {
                 }
             }
         }
-        if !self.has_messages && self.channels.iter().any(|it| !it.is_closed) {
-            let id = FIRST_UNUSED + self.unused;
-            if id == u16::MAX {
-                return Err(Trouble::Order("There were too many offers"));
-            }
-            self.unused += 1;
+        if unused.is_some() {
             changes.add_channel_with_config(ChannelConfig {
-                negotiated: Some(id),
+                negotiated: unused,
                 ..ChannelConfig::default()
             });
         }
-        if is_restart || !changes.has_changes() || self.are_messages_refused {
+        if is_restart || !changes.has_changes() || (self.are_messages_refused && offers_messages) {
             // str0m only makes an offer if it has something new, and messages that were offered once
             // aren't new to it.
             changes.ice_restart(true);

@@ -448,6 +448,14 @@ fn messages_that_the_other_side_refuses_arent_offered_again() {
     one.call.take_answer(&refused).unwrap();
     one.wait(|event| matches!(event, Event::ChannelClosed(0)).then_some(()));
     assert!(!one.call.wants_messages());
+    // Other offers don't look for a new way.
+    let name = |offer: &str| {
+        let line = offer.lines().find(|it| it.starts_with("a=ice-ufrag:"));
+        line.unwrap().to_owned()
+    };
+    wishes[0].direction = Direction::SendOnly;
+    let next = one.call.create_offer(&mut wishes, false).unwrap();
+    assert_eq!(name(&next), name(&offer));
     // The next one is a new try.
     one.call.add_channel(ChannelConfig::default()).unwrap();
     assert!(one.call.wants_messages());

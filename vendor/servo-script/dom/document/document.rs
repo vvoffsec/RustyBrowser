@@ -4700,7 +4700,7 @@ impl Document {
             declarative_refresh: Default::default(),
             resize_observers: Default::default(),
             fonts: Default::default(),
-            // A page in a hidden tab hears that it's hidden when it begins to show.
+            // See `start_hidden` for a page that loads in a hidden tab.
             visibility_state: Cell::new(DocumentVisibilityState::Visible),
             status_code,
             is_initial_about_blank: Cell::new(is_initial_about_blank),

@@ -29,6 +29,7 @@ use style::stylesheets::{
     ImportRule, Origin, Stylesheet, StylesheetLoader as StyleStylesheetLoader, UrlExtraData,
 };
 use style::values::CssUrl;
+use url::Position;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::Trusted;
@@ -83,6 +84,9 @@ pub(crate) trait StylesheetOwner {
     fn load_finished(&self, successful: bool) -> Option<bool>;
 }
 
+/// How deep a sheet that the page waits for can be imported. A server could go on for ever.
+const DEEPEST_BLOCKING_IMPORT: usize = 8;
+
 pub(crate) enum StylesheetContextSource {
     LinkElement,
     Import(Arc<Locked<ImportRule>>),
@@ -121,6 +125,8 @@ struct StylesheetContext {
     source: StylesheetContextSource,
     media: Arc<Locked<MediaList>>,
     url: ServoUrl,
+    /// The sheets that have imported this one.
+    importers: Vec<ServoUrl>,
     metadata: Option<Metadata>,
     /// The response body received to date.
     data: BytesMut,
@@ -436,15 +442,19 @@ impl FetchResponseListener for StylesheetContext {
 
         self.unminify_css(&document, metadata.final_url.clone());
 
+        let mut importers = std::mem::take(&mut self.importers);
+        importers.push(self.url.clone());
         let loader = if pref!(dom_parallel_css_parsing_enabled) {
             ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader::new(
                 &element,
                 self.is_listed && self.origin_clean,
+                importers,
             ))
         } else {
             ElementStylesheetLoader::Synchronous {
                 element: &element,
                 lists_imports: self.is_listed && self.origin_clean,
+                importers,
             }
         };
         loader.parse(self, &element, &document, cx);
@@ -478,6 +488,8 @@ pub(crate) enum ElementStylesheetLoader<'a> {
         element: &'a HTMLElement,
         /// See `StylesheetContext::is_listed`.
         lists_imports: bool,
+        /// See `StylesheetContext::importers`. The last one is the sheet itself, if it has an address.
+        importers: Vec<ServoUrl>,
     },
     Asynchronous(AsynchronousStylesheetLoader),
 }
@@ -487,6 +499,7 @@ impl<'a> ElementStylesheetLoader<'a> {
         ElementStylesheetLoader::Synchronous {
             element,
             lists_imports: true,
+            importers: vec![],
         }
     }
 }
@@ -498,6 +511,7 @@ impl ElementStylesheetLoader<'_> {
         source: StylesheetContextSource,
         media: Arc<Locked<MediaList>>,
         url: ServoUrl,
+        importers: Vec<ServoUrl>,
         cors_setting: Option<CorsSettings>,
         integrity_metadata: String,
         is_listed: bool,
@@ -513,6 +527,7 @@ impl ElementStylesheetLoader<'_> {
             source,
             media,
             url: url.clone(),
+            importers,
             metadata: None,
             data: BytesMut::new(),
             document: Trusted::new(&*document),
@@ -545,7 +560,8 @@ impl ElementStylesheetLoader<'_> {
         // element is potentially render-blocking, then block rendering on element.
         // What a sheet imports belongs to it, so it blocks as long as something does, also once there
         // is a body. Otherwise the page would be drawn without it first.
-        let is_import = matches!(context.source, StylesheetContextSource::Import(_));
+        let is_import = matches!(context.source, StylesheetContextSource::Import(_)) &&
+            context.importers.len() <= DEEPEST_BLOCKING_IMPORT;
         context.is_render_blocking = element.media_attribute_matches_media_environment() &&
             owner.potentially_render_blocking() &&
             (document.allows_adding_render_blocking_elements() ||
@@ -663,6 +679,27 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             },
         };
 
+        let (ElementStylesheetLoader::Synchronous { importers, .. } |
+        ElementStylesheetLoader::Asynchronous(AsynchronousStylesheetLoader {
+            importers, ..
+        })) = self;
+        // A circle would never end, and as in other browsers, such an import does nothing.
+        let resolved_url = ServoUrl::from(resolved_url);
+        let is_same = |importer: &ServoUrl| {
+            importer.as_url()[..Position::AfterQuery] ==
+                resolved_url.as_url()[..Position::AfterQuery]
+        };
+        if importers.iter().any(is_same) {
+            return Arc::new(lock.wrap(ImportRule {
+                url,
+                stylesheet: ImportSheet::new_refused(),
+                supports,
+                layer,
+                source_location,
+            }));
+        }
+        let importers = importers.clone();
+
         let import_rule = Arc::new(lock.wrap(ImportRule {
             url,
             stylesheet: ImportSheet::new_pending(),
@@ -679,6 +716,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
             ElementStylesheetLoader::Synchronous {
                 element,
                 lists_imports,
+                ..
             } => {
                 // TODO: https://github.com/servo/servo/issues/44685
                 #[expect(unsafe_code)]
@@ -688,7 +726,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
                     element,
                     source,
                     media,
-                    resolved_url.into(),
+                    resolved_url,
+                    importers,
                     None,
                     String::new(),
                     *lists_imports,
@@ -699,6 +738,7 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
                 lists_imports,
                 generation,
                 task_source,
+                ..
             }) => {
                 let element = element.clone();
                 let lists_imports = *lists_imports;
@@ -714,7 +754,8 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
                         &element,
                         source,
                         media,
-                        resolved_url.into(),
+                        resolved_url,
+                        importers,
                         None,
                         String::new(),
                         lists_imports,
@@ -730,16 +771,22 @@ impl StyleStylesheetLoader for ElementStylesheetLoader<'_> {
 pub(crate) struct AsynchronousStylesheetLoader {
     element: Trusted<HTMLElement>,
     lists_imports: bool,
+    importers: Vec<ServoUrl>,
     generation: Option<RequestGenerationId>,
     task_source: SendableTaskSource,
 }
 
 impl AsynchronousStylesheetLoader {
-    pub(crate) fn new(element: &HTMLElement, lists_imports: bool) -> Self {
+    pub(crate) fn new(
+        element: &HTMLElement,
+        lists_imports: bool,
+        importers: Vec<ServoUrl>,
+    ) -> Self {
         let window = element.owner_window();
         Self {
             element: Trusted::new(element),
             lists_imports,
+            importers,
             generation: generation_of(element),
             task_source: window
                 .as_global_scope()

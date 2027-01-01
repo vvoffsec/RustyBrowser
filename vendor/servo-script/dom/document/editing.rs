@@ -132,6 +132,9 @@ impl Document {
             return InputEventResult::empty();
         }
 
+        // It can come from the menu, and not with a key.
+        self.spelling().person_did_something();
+
         // Step 2. Fire a clipboard event
         let event_target = editing_context.event_target();
         let clipboard_event = self.fire_clipboard_event(cx, &event_target, clipboard_event_type);

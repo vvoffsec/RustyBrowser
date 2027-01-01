@@ -9078,7 +9078,8 @@ fn a_page_is_not_drawn_before_its_imported_styles() {
         (
             "/slow.css",
             "Content-Type: text/css",
-            "body { color: rgb(0, 128, 0) }",
+            // One that imports those above it doesn't wait for itself.
+            "@import '/sheet.css'; @import '/slow.css#self'; body { color: rgb(0, 128, 0) }",
         ),
     ];
     assert_eq!(say_in_order("imports", pages), ["rgb(0,128,0)"]);
@@ -14886,6 +14887,23 @@ fn editing_commands_keep_the_text() {
                 const edited = edit(...rest);
                 if (edited != expected) say(`${rest} makes ${edited}`);
             }
+            // What is around it, or in it, has no box of its own.
+            const around = document.body;
+            around.style.display = "contents";
+            for (const [expected, ...rest] of [
+                ["<div>one</div><div>tw</div>", "<div>one</div><div>two|</div>", "delete"],
+                [`<p style="display: contents">one</p><p>tw</p>`,
+                    `<p style="display: contents">one</p><p>two|</p>`, "delete"],
+            ]) {
+                const edited = edit(...rest);
+                if (edited != expected) say(`${rest} makes ${edited}`);
+            }
+            host.innerHTML = "<div>one</div><div>two<br></div>";
+            getSelection().setBaseAndExtent(
+                host.firstChild.firstChild, 2, host.lastChild.firstChild, 1);
+            document.execCommand("delete");
+            say(host.textContent);
+            around.style.display = "";
             host.innerHTML = "<div>one</div>\n<div>two</div>";
             getSelection().collapse(host, 1);
             document.execCommand("insertParagraph");
@@ -14894,7 +14912,7 @@ fn editing_commands_keep_the_text() {
         };
         </script>"#;
     let said = say_and_look("editing", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
-    assert_eq!(said, ["onetwo"]);
+    assert_eq!(said, ["onwo", "onetwo"]);
 }
 
 /// Also in frames, of the same and of other sites. The pages around them move there, too.

@@ -383,12 +383,14 @@ struct Feed {
     track: MediaStreamId,
     kind: MediaStreamType,
     is_over: AtomicBool,
+    /// Sound that waits for that of the other tracks.
+    waiting: Mutex<VecDeque<[f32; 2]>>,
 }
 
 impl Listener for Feed {
     fn hear(&self, sound: &[[f32; 2]]) {
         if let Some(player) = self.player.upgrade() {
-            player.hear(sound);
+            player.hear(self, sound);
         }
     }
 
@@ -417,6 +419,29 @@ impl State {
 
     fn is_running(&self) -> bool {
         self.wants_to_play && !self.is_suspended && self.is_known && !self.is_over()
+    }
+
+    /// All tracks together, as far as all have something. One that is too late is silent.
+    fn mix(&self) -> Vec<[f32; 2]> {
+        let mut waiting: Vec<_> = (self.feeds.iter())
+            .filter(|feed| {
+                feed.kind == MediaStreamType::Audio && !feed.is_over.load(Ordering::Relaxed)
+            })
+            .map(|feed| lock(&feed.waiting))
+            .collect();
+        let lengths = || waiting.iter().map(|sound| sound.len());
+        let late = lengths().max().unwrap_or(0);
+        let late = late.saturating_sub(samples_in(LEAST_WAITING, RATE));
+        let count = lengths().min().unwrap_or(0).max(late);
+        let mut mixed = vec![[0.; 2]; count];
+        for sound in &mut waiting {
+            let count = count.min(sound.len());
+            for (all, one) in mixed.iter_mut().zip(sound.drain(..count)) {
+                all[0] += one[0];
+                all[1] += one[1];
+            }
+        }
+        mixed
     }
 
     fn position(&self) -> Duration {
@@ -516,15 +541,18 @@ impl Shared {
         }
     }
 
-    fn hear(&self, sound: &[[f32; 2]]) {
+    fn hear(&self, feed: &Feed, sound: &[[f32; 2]]) {
         let mut state = lock(&self.state);
         self.report_position(&mut state);
         if !state.is_running() {
+            lock(&feed.waiting).clear();
             return;
         }
+        lock(&feed.waiting).extend(sound);
+        let sound = state.mix();
         let rate = self.voice.rate();
         let waiting = state.pushed.saturating_sub(self.voice.taken()) as usize;
-        if waiting > samples_in(MOST_WAITING, rate) {
+        if sound.is_empty() || waiting > samples_in(MOST_WAITING, rate) {
             return;
         }
         let mut samples = state.converter.convert(&Samples {
@@ -770,6 +798,7 @@ impl servo_media::player::Player for Player {
                         track: *id,
                         kind: track.kind(),
                         is_over: AtomicBool::new(false),
+                        waiting: Mutex::default(),
                     });
                     new = Some(Arc::downgrade(&feed));
                     feed

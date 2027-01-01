@@ -776,6 +776,7 @@ impl HTMLLinkElement {
             StylesheetContextSource::LinkElement,
             media,
             link_url,
+            vec![],
             cors_setting,
             integrity_metadata,
             true,

@@ -2008,6 +2008,7 @@ impl DocumentEventHandler {
     }
 
     fn handle_ime_event(&self, cx: &mut JSContext, event: ImeEvent) -> InputEventResult {
+        self.window.Document().spelling().person_did_something();
         match event {
             ImeEvent::Dismissed => {
                 self.window.Document().focus_handler().focus(
