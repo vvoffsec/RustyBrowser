@@ -113,7 +113,7 @@ jobs:
       # Without -noreset, Xvfb starts again each time a browser closes.
       - name: Stay signed in
         if: ${{ !cancelled() }}
-        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --test sign_ins -- --ignored
+        run: ${{ runner.os == 'Linux' && 'xvfb-run -a -s -noreset' || '' }} cargo test --locked --no-fail-fast --test sign_ins --test quitting -- --ignored
 
       # Not the browser that people use: this one takes updates from the test.
       - name: Update the browser

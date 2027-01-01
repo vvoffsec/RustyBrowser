@@ -47,7 +47,7 @@ use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::asks::{self, Ask, Then};
+use crate::asks::{self, Ask, Closing, Then};
 use crate::bar::{self, Bar, Capture, GROUP_COLORS, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
 use crate::dangers::DANGERS;
@@ -71,6 +71,8 @@ use crate::places::{self, Cause, Place, now};
 use crate::position::{self, Finder};
 use crate::printing::{self, Document, Job, Writing};
 use crate::private;
+#[cfg(target_os = "macos")]
+use crate::quitting;
 use crate::settings::{Search, Settings};
 use crate::shown_text::{self, Address};
 use crate::start::{self, StartPage};
@@ -626,6 +628,11 @@ impl Common {
             .iter()
             .filter_map(Weak::upgrade)
             .collect()
+    }
+
+    /// Whether files get lost if the browser ends now.
+    fn is_saving(&self) -> bool {
+        self.downloads.borrow().are_arriving() || self.windows().iter().any(|it| it.is_saving())
     }
 
     fn window_of(&self, tab: WebViewId) -> Option<Rc<Browser>> {
@@ -1461,7 +1468,7 @@ impl Browser {
 
     fn update(&self) {
         if self.all.updates.is_some() {
-            self.finish(true);
+            self.finish(Closing::Update);
         }
     }
 
@@ -2014,7 +2021,7 @@ impl Browser {
         let mut asks = self.asks.borrow_mut();
         // Otherwise nobody would see that closing did something. And after a request for a passkey, a
         // page has to wait for its other questions as long as if the vault had asked.
-        if ask.is_about_closing() || ask.is_about_passkey() {
+        if ask.closing().is_some() || ask.is_about_passkey() {
             asks.insert(0, ask);
         } else {
             asks.push(ask);
@@ -3080,30 +3087,44 @@ impl Browser {
         }
     }
 
-    /// The person wants to close the window, or to start the browser again for an update.
-    fn finish(&self, updates: bool) {
-        let was_asked = self.asks.borrow().iter().any(Ask::is_about_closing);
+    /// The person wants to close the window or the browser, or to start it again for an update.
+    fn finish(&self, mut closing: Closing) {
         // Others may close in the same moment.
         let windows = self.all.windows();
-        let is_last = updates || windows.iter().filter(|it| !it.is_over.get()).count() == 1;
-        let is_busy = if is_last {
-            self.all.downloads.borrow().are_arriving() || windows.iter().any(|it| it.is_saving())
-        } else {
-            self.is_saving()
+        if closing == Closing::Window && windows.iter().filter(|it| !it.is_over.get()).count() == 1
+        {
+            closing = Closing::Browser;
+        }
+        // A question about this window didn't say anything about the others.
+        let counts = |asked| closing == Closing::Window || asked != Closing::Window;
+        let was_asked = (self.asks.borrow().iter()).any(|ask| ask.closing().is_some_and(counts));
+        let loses_files = match closing {
+            Closing::Window => self.is_saving(),
+            _ => self.all.is_saving(),
         };
-        if was_asked || !is_busy {
-            self.end(updates);
+        if was_asked || !loses_files {
+            self.end(closing);
         } else {
-            self.ask(Ask::close(self.next_ask(), updates, is_last));
+            self.ask(Ask::close(self.next_ask(), closing));
         }
     }
 
-    fn end(&self, updates: bool) {
-        if let Some(it) = self.all.updates.filter(|_| updates) {
-            it.start_again();
-            self.all.starts_again.set(true);
+    fn end(&self, closing: Closing) {
+        match closing {
+            Closing::Window => self.is_over.set(true),
+            Closing::Browser => {
+                for window in self.all.windows() {
+                    window.is_over.set(true);
+                }
+            }
+            Closing::Update => {
+                if let Some(updates) = self.all.updates {
+                    updates.start_again();
+                    self.all.starts_again.set(true);
+                }
+                self.is_over.set(true);
+            }
         }
-        self.is_over.set(true);
     }
 
     /// Drops what the pages before asked.
@@ -3702,7 +3723,7 @@ impl Browser {
                 Then::Permit(asked, is_allowed) => self.permit(asked, is_allowed),
                 Then::PermitForNow(asked) => permissions::allow_for_now(asked),
                 Then::ForgetData(site) => self.forget_data(site),
-                Then::Close { updates } => self.end(updates),
+                Then::Close(closing) => self.end(closing),
                 Then::KeepHistory(is_wanted) => self.all.memory.borrow_mut().go_on_with(is_wanted),
             }
             self.update_over();
@@ -3820,7 +3841,7 @@ impl Browser {
             self.all.memory.borrow_mut().close(address.as_ref());
         } else {
             // It comes back with its window.
-            self.finish(false);
+            self.finish(Closing::Window);
         }
     }
 
@@ -5007,6 +5028,8 @@ pub fn log(line: &str) {
 impl ApplicationHandler<Wake> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.all.is_none() {
+            #[cfg(target_os = "macos")]
+            quitting::listen();
             let (waker, private) = (self.waker.clone(), self.private.take());
             let all = Rc::new(Common::new(waker, private, self.vault, self.updates));
             let start = self.start.take().map_or(Start::Empty, Start::Text);
@@ -5072,6 +5095,13 @@ impl ApplicationHandler<Wake> for App {
         for start in all.wanted.take() {
             self.open(event_loop, &all, start);
         }
+        #[cfg(target_os = "macos")]
+        if quitting::is_wanted(all.is_saving())
+            && let Some(window) = all.windows().last()
+        {
+            window.finish(Closing::Browser);
+            window.come_to_front();
+        }
         if self.windows.iter().any(|window| window.is_over.get()) {
             if all.starts_again.get() || self.windows.iter().all(|window| window.is_over.get()) {
                 // Windows would wait for something else to happen first.
@@ -5114,7 +5144,7 @@ impl ApplicationHandler<Wake> for App {
             browser.draw_soon();
         }
         match &event {
-            WindowEvent::CloseRequested => browser.finish(false),
+            WindowEvent::CloseRequested => browser.finish(Closing::Window),
             WindowEvent::RedrawRequested => browser.draw(),
             WindowEvent::Resized(_) => browser.resize(),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {

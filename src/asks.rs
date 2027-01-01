@@ -45,6 +45,14 @@ pub struct Ask {
     from: From,
 }
 
+/// What ends. An update starts the browser again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Closing {
+    Window,
+    Browser,
+    Update,
+}
+
 enum From {
     List(SelectElement),
     Menu(ContextMenu),
@@ -74,9 +82,7 @@ enum From {
     Passkey {
         _reply: Held,
     },
-    Close {
-        updates: bool,
-    },
+    Close(Closing),
     LostSettings,
     /// What the website stored, or all of them.
     Data(Option<String>),
@@ -103,9 +109,7 @@ pub enum Then {
     /// The person wants to see a website although it may be dangerous.
     OpenAnyway(String),
     Leave,
-    Close {
-        updates: bool,
-    },
+    Close(Closing),
     KeepHistory(bool),
     /// Delete what this registrable domain has stored, or what all websites have.
     ForgetData(Option<String>),
@@ -569,13 +573,12 @@ impl Ask {
         matches!(self.from, From::Browser(_))
     }
 
-    /// The person closes the browser while files arrive, or starts it again for an update.
-    /// `is_last` says whether the browser ends with this window.
-    pub fn close(number: u64, updates: bool, is_last: bool) -> Self {
-        let (title, yes) = match (updates, is_last) {
-            (true, _) => ("Update RustyBrowser now?", "Update"),
-            (false, true) => ("Close RustyBrowser?", "Close"),
-            (false, false) => ("Close this window?", "Close"),
+    /// The person closes something while files arrive.
+    pub fn close(number: u64, closing: Closing) -> Self {
+        let (title, yes) = match closing {
+            Closing::Window => ("Close this window?", "Close"),
+            Closing::Browser => ("Close RustyBrowser?", "Close"),
+            Closing::Update => ("Update RustyBrowser now?", "Update"),
         };
         let question = Question {
             title: title.into(),
@@ -584,12 +587,7 @@ impl Ask {
             no: Some("Go back"),
             ..Question::default()
         };
-        Self::own(
-            number,
-            None,
-            What::Question(question),
-            From::Close { updates },
-        )
+        Self::own(number, None, What::Question(question), From::Close(closing))
     }
 
     /// Whether there is a history belongs to the settings, and those can't be opened.
@@ -645,8 +643,11 @@ impl Ask {
         matches!(self.from, From::File(number, _) if number == file)
     }
 
-    pub fn is_about_closing(&self) -> bool {
-        matches!(self.from, From::Close { .. })
+    pub fn closing(&self) -> Option<Closing> {
+        match self.from {
+            From::Close(closing) => Some(closing),
+            _ => None,
+        }
     }
 
     pub fn is_about_settings(&self) -> bool {
@@ -832,7 +833,7 @@ impl Ask {
                     page.evaluate_javascript(printing::DONE, |_| {});
                 }
             }
-            (From::Close { updates }, _, Answer::Yes) => return Then::Close { updates },
+            (From::Close(closing), _, Answer::Yes) => return Then::Close(closing),
             (From::Data(site), _, Answer::Yes) => return Then::ForgetData(site),
             (From::LostSettings, _, answer) => return Then::KeepHistory(answer == Answer::Yes),
             // Dropping these is a no.
@@ -1048,10 +1049,10 @@ mod tests {
 
     #[test]
     fn closing_for_an_update_is_asked_like_any_other() {
-        for updates in [true, false] {
-            let ask = |answer| Ask::close(1, updates, true).answer(answer);
-            assert!(Ask::close(1, updates, true).is_about_closing());
-            assert!(matches!(ask(Answer::Yes), Then::Close { updates: it } if it == updates));
+        for closing in [Closing::Window, Closing::Browser, Closing::Update] {
+            let ask = |answer| Ask::close(1, closing).answer(answer);
+            assert_eq!(Ask::close(1, closing).closing(), Some(closing));
+            assert!(matches!(ask(Answer::Yes), Then::Close(it) if it == closing));
             assert!(matches!(ask(Answer::No), Then::Nothing));
         }
     }

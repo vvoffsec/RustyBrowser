@@ -34,6 +34,8 @@ mod policy;
 mod position;
 mod printing;
 mod private;
+#[cfg(target_os = "macos")]
+mod quitting;
 mod sandbox;
 mod settings;
 mod shown_text;

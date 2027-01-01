@@ -152,8 +152,19 @@ impl Browser {
         if cfg!(target_os = "macos") {
             self.process.kill().unwrap();
         } else {
-            close_window(self.process.id());
+            quit(self.process.id());
         }
+        self.end()
+    }
+
+    /// Ends the browser like a person, with its only window or from the Dock. It may ask first.
+    #[allow(dead_code, reason = "only the test for quitting needs it")]
+    pub fn ask_to_quit(&self) {
+        quit(self.process.id());
+    }
+
+    /// Waits until the browser has ended, and returns the log.
+    pub fn end(mut self) -> Vec<u8> {
         let start = Instant::now();
         while self.process.try_wait().unwrap().is_none() {
             assert!(start.elapsed() < LONG, "the browser doesn't end");
@@ -189,7 +200,7 @@ pub fn window_of(
 }
 
 #[cfg(target_os = "linux")]
-fn close_window(process: u32) {
+fn quit(process: u32) {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
 
@@ -258,14 +269,22 @@ pub fn repeat_until<T>(mut act: impl FnMut(Duration) -> Option<T>) -> T {
 
 /// Without `/F`, this closes the windows of the program.
 #[cfg(windows)]
-fn close_window(process: u32) {
+fn quit(process: u32) {
     let result = Command::new("taskkill")
         .args(["/PID", &process.to_string()])
         .status();
     assert!(result.unwrap().success());
 }
 
+/// Does the same as "Quit" in the Dock.
 #[cfg(target_os = "macos")]
-fn close_window(_: u32) {
-    unreachable!()
+fn quit(process: u32) {
+    let script = format!(
+        "ObjC.import('AppKit'); \
+         $.NSRunningApplication.runningApplicationWithProcessIdentifier({process}).terminate"
+    );
+    let result = Command::new("osascript")
+        .args(["-l", "JavaScript", "-e", &script])
+        .status();
+    assert!(result.unwrap().success());
 }
