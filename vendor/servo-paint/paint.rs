@@ -176,18 +176,10 @@ bitflags! {
     impl RepaintReason: u8 {
         /// We're performing the single repaint in headless mode.
         const ReadyForScreenshot = 1 << 0;
-        /// We're performing a repaint to run an animation.
-        const ChangedAnimationState = 1 << 1;
         /// A new WebRender frame has arrived.
         const NewWebRenderFrame = 1 << 2;
         /// The window has been resized and will need to be synchronously repainted.
         const Resize = 1 << 3;
-        /// A fling has started and a repaint needs to happen to process the animation.
-        const StartedFlinging = 1 << 4;
-        /// A blinking text caret requires a redraw.
-        const BlinkingCaret = 1 << 5;
-        /// The observers of the refresh driver wait for a paint after the next frame start.
-        const FrameStart = 1 << 6;
     }
 }
 

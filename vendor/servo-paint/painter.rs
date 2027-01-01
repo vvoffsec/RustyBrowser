@@ -364,6 +364,11 @@ impl Painter {
             dynamic_properties_updated,
             scroll_offset_updates,
         );
+
+        // Otherwise, the next paint notifies the observers.
+        if self.needs_repaint.get().is_empty() {
+            self.refresh_driver.clone().notify_frame_start(self);
+        }
     }
 
     #[track_caller]
@@ -428,13 +433,6 @@ impl Painter {
         !self.refresh_driver.wait_to_paint()
     }
 
-    /// Returns true if any animation callbacks (ie `requestAnimationFrame`) are waiting for a response.
-    pub(crate) fn animation_callbacks_running(&self) -> bool {
-        self.webview_renderers
-            .values()
-            .any(WebViewRenderer::animation_callbacks_running)
-    }
-
     pub(crate) fn is_animating(&self) -> bool {
         self.webview_renderers.values().any(WebViewRenderer::animating)
     }
@@ -455,7 +453,8 @@ impl Painter {
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
         let refresh_driver = self.refresh_driver.clone();
-        let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
+        refresh_driver.notify_frame_start(self);
+        debug!("Drawing the window: {}", self.needs_repaint.get().bits());
 
         if let Err(error) = self.rendering_context.make_current() {
             error!("Failed to make the rendering context current: {error:?}");
@@ -489,10 +488,6 @@ impl Painter {
         // We've painted the default target, which means that from the embedder's perspective,
         // the scene no longer needs to be repainted.
         self.needs_repaint.set(RepaintReason::empty());
-
-        if !notified_refresh_driver_observers {
-            self.set_needs_repaint(RepaintReason::FrameStart);
-        }
 
         if self.prepares_shaders.is_none() {
             let is_time = Arc::default();
@@ -1399,7 +1394,7 @@ impl Painter {
                     _ => {},
                 }
 
-                webview_renderer.notify_input_event(&self.webrender_api, &self.needs_repaint, event)
+                webview_renderer.notify_input_event(&self.webrender_api, event)
             })
     }
 
@@ -1470,7 +1465,7 @@ impl Painter {
             warn!("Handled input event for unknown webview: {webview_id}");
             return;
         };
-        webview_renderer.notify_input_event_handled(&self.needs_repaint, input_event_id, result);
+        webview_renderer.notify_input_event_handled(input_event_id, result);
     }
 
     pub(crate) fn refresh_cursor(&self) {
@@ -1495,12 +1490,12 @@ impl Painter {
         }
     }
 
-    pub(crate) fn handle_new_webrender_frame_ready(&self, repaint_needed: bool) {
+    pub(crate) fn handle_new_webrender_frame_ready(&mut self, repaint_needed: bool) {
         if repaint_needed {
             self.refresh_cursor()
         }
 
-        if repaint_needed || self.animation_callbacks_running() {
+        if repaint_needed {
             self.set_needs_repaint(RepaintReason::NewWebRenderFrame);
         }
 
@@ -1510,6 +1505,13 @@ impl Painter {
         if !repaint_needed {
             self.screenshot_taker
                 .maybe_trigger_paint_for_screenshot(self);
+
+            // The next paint may be far away, and the frames would wait for it.
+            if self.rendering_context.make_current().is_ok() &&
+                let Some(renderer) = self.webrender_renderer.as_mut()
+            {
+                renderer.update();
+            }
         }
     }
 

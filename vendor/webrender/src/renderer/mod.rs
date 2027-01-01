@@ -1058,7 +1058,11 @@ impl Renderer {
 
                     //TODO: associate `document_id` with target window
                     self.pending_texture_cache_updates |= !resource_update_list.texture_updates.updates.is_empty();
-                    self.pending_texture_updates.push(resource_update_list.texture_updates);
+                    // Only drawing empties the list, and frames without a change aren't drawn.
+                    let updates = resource_update_list.texture_updates;
+                    if !updates.is_nop() || !updates.copies.is_empty() || updates.clears_shared_cache {
+                        self.pending_texture_updates.push(updates);
+                    }
                     self.pending_native_surface_updates.extend(resource_update_list.native_surface_updates);
                     self.documents_seen.insert(document_id);
                 }

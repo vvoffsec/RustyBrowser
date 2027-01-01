@@ -4621,11 +4621,8 @@ impl Browser {
         self.look_for_files();
         self.start_search();
         self.go_on_printing();
-        if self.pace.is_due() {
-            if self.moves.take() {
-                self.is_changed.set(true);
-            }
-            self.draw_soon();
+        if self.pace.is_due() && self.moves.take() {
+            self.is_changed.set(true);
         }
         // The system may not ask for a drawing of a hidden window, and each one that Servo keeps
         // needs memory.

@@ -64,10 +64,6 @@ pub(crate) struct PipelineDetails {
 }
 
 impl PipelineDetails {
-    pub(crate) fn animation_callbacks_running(&self) -> bool {
-        self.animation_callbacks_running
-    }
-
     pub(crate) fn animating(&self) -> bool {
         !self.throttled && (self.animation_callbacks_running || self.animations_running)
     }

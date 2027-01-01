@@ -16984,6 +16984,68 @@ fn short_timers_are_not_late() {
     assert_eq!(say_in_order("short-timers", pages), ["on-time", "on-time"]);
 }
 
+/// The page moves something outside of the view first, and then in it.
+#[test]
+#[ignore = "opens a browser window"]
+fn frames_without_a_change_are_not_drawn() {
+    const PAGE: &str = "data:text/html,<style>
+        @keyframes turn { to { transform: rotate(1turn) } }
+        div { position: absolute; top: -500px; width: 50px; height: 50px; background: red; animation: turn 1s linear infinite }
+        </style><div></div><script>
+        requestAnimationFrame(function step() { requestAnimationFrame(step); });
+        setTimeout(() => document.querySelector('div').style.top = '99px', 6000);
+        </script>";
+    let temporary = temporary_folder("unchanged-frames");
+    let mut command = Browser::command(PAGE, &temporary);
+    let mut browser = Browser::start(command.env("RUST_LOG", "paint=debug"));
+    let errors = BufReader::new(browser.0.stderr.take().unwrap());
+    let (sender, times) = channel();
+    std::thread::spawn(move || {
+        for line in errors.lines().map_while(Result::ok) {
+            if line.contains("Drawing the window") {
+                let _ = sender.send(Instant::now());
+            }
+        }
+    });
+    let end = Instant::now() + Duration::from_secs(20);
+    let mut drawings = Vec::new();
+    while let Ok(time) = times.recv_timeout(end.saturating_duration_since(Instant::now())) {
+        drawings.push(time);
+        let second = Duration::from_secs(1);
+        let in_last_second = drawings.iter().filter(|time| time.elapsed() < second);
+        let has_waited = |pair: &[Instant]| pair[1] - pair[0] > 2 * second;
+        if drawings.windows(2).any(has_waited) && in_last_second.count() > 20 {
+            return;
+        }
+    }
+    panic!("{} drawings, never 2 s without one", drawings.len());
+}
+
+/// Scrolling draws the window again, although the frames of the box outside of the view had no change.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_stays_after_frames_without_a_change() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style>
+        @keyframes turn { to { transform: rotate(1turn) } }
+        body { background: red; height: 3000px }
+        div { position: absolute; top: -500px; width: 50px; height: 50px; background: blue;
+            animation: turn 1s linear infinite }
+        </style><div></div>Text<script>SAY
+        onload = async () => {
+            await wait(2000);
+            scrollTo(0, 20);
+            await wait(500);
+            say("end");
+        };
+        </script>"#,
+    )];
+    say_and_look("stays", pages, |browser| wait_for_color(browser, RED));
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {

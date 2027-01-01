@@ -93,16 +93,11 @@ impl BaseRefreshDriver {
         }
     }
 
-    /// Notify the observers that a frame is about to be painted. Returns whether they were
-    /// notified, which they are not while waiting for the next frame to start. When they
-    /// are not notified, it is the caller's responsibility to ensure that a paint happens
-    /// once the next frame starts, so that the observers are notified then.
-    pub(crate) fn notify_will_paint(&self, painter: &mut Painter) -> bool {
-        // If we are still waiting for the frame to timeout this paint was caused for some
-        // non-animation related reason and we should wait until the frame start to notify the
-        // observers.
+    /// Tells the observers that a frame has started, and asks for the next one if they still want
+    /// any. Does nothing if the last frame that they asked for hasn't started yet.
+    pub(crate) fn notify_frame_start(&self, painter: &mut Painter) {
         if self.wait_to_paint() {
-            return false;
+            return;
         }
 
         // Limit the borrow of `self.observers` to the minimum here.
@@ -115,7 +110,6 @@ impl BaseRefreshDriver {
         if still_has_observers {
             self.observe_next_frame();
         }
-        true
     }
 
     fn observe_next_frame(&self) {

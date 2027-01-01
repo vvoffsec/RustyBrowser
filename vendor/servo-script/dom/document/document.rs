@@ -2209,7 +2209,7 @@ impl Document {
             !window.viewport_details().device_size.is_empty()
     }
 
-    /// Tells `Paint` whether this document needs ticks. Each tick draws the whole window, so there are
+    /// Tells `Paint` whether this document needs ticks. Each tick costs time, so there are
     /// none for a frame that isn't shown. `Paint` itself knows which pages are throttled.
     pub(crate) fn report_animations(&self) {
         let is_shown = self.is_in_shown_frame();

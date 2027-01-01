@@ -46,8 +46,7 @@ impl Pace {
         }
     }
 
-    /// Whether the next picture is due. Servo only asks for further ones when the window is drawn, so
-    /// it has to be drawn even if nothing has changed.
+    /// Whether the next picture is due.
     pub fn is_due(&self) -> bool {
         self.is_due.swap(false, Ordering::Relaxed)
     }

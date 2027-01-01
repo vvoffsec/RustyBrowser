@@ -2,7 +2,6 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 
@@ -34,7 +33,6 @@ use webrender_api::units::{
 };
 use webrender_api::{DocumentId, ExternalScrollId, PropertyBindingKey, ScrollLocation};
 
-use crate::paint::RepaintReason;
 use crate::painter::Painter;
 use crate::pinch_zoom::PinchZoom;
 use crate::pipeline_details::PipelineDetails;
@@ -179,12 +177,6 @@ impl WebViewRenderer {
             self.webrender_document,
             point,
         )
-    }
-
-    pub(crate) fn animation_callbacks_running(&self) -> bool {
-        self.pipelines
-            .values()
-            .any(PipelineDetails::animation_callbacks_running)
     }
 
     /// Whether this [`WebViewRenderer`] is animating. Note that hidden `WebView`s
@@ -341,8 +333,7 @@ impl WebViewRenderer {
 
         // It's important that an animation tick is triggered even if the
         // WebViewRenderer's overall animation state hasn't changed. It's possible that
-        // the WebView was animating, but not producing new display lists. In that case,
-        // no repaint will happen and thus no repaint will trigger the next animation tick.
+        // the WebView was animating, but nobody has asked for the next animation tick.
         started_animating
     }
 
@@ -359,8 +350,7 @@ impl WebViewRenderer {
 
         // It's important that an animation tick is triggered even if the
         // WebViewRenderer's overall animation state hasn't changed. It's possible that
-        // the WebView was animating, but not producing new display lists. In that case,
-        // no repaint will happen and thus no repaint will trigger the next animation tick.
+        // the WebView was animating, but nobody has asked for the next animation tick.
         started_animating
     }
 
@@ -476,11 +466,10 @@ impl WebViewRenderer {
     pub(crate) fn notify_input_event(
         &mut self,
         render_api: &RenderApi,
-        repaint_reason: &Cell<RepaintReason>,
         event_and_id: InputEventAndId,
     ) -> bool {
         if let InputEvent::Touch(touch_event) = event_and_id.event {
-            return self.on_touch_event(render_api, repaint_reason, touch_event, event_and_id.id);
+            return self.on_touch_event(render_api, touch_event, event_and_id.id);
         }
 
         if let InputEvent::Wheel(wheel_event) = event_and_id.event {
@@ -521,7 +510,6 @@ impl WebViewRenderer {
     pub(crate) fn on_touch_event(
         &mut self,
         render_api: &RenderApi,
-        repaint_reason: &Cell<RepaintReason>,
         event: TouchEvent,
         id: InputEventId,
     ) -> bool {
@@ -533,10 +521,7 @@ impl WebViewRenderer {
         };
 
         self.touch_handler
-            .add_touch_move_refresh_observer_if_necessary(
-                self.refresh_driver.clone(),
-                repaint_reason,
-            );
+            .add_touch_move_refresh_observer_if_necessary(self.refresh_driver.clone());
         result
     }
 
@@ -1178,7 +1163,6 @@ impl WebViewRenderer {
 
     pub(crate) fn notify_input_event_handled(
         &mut self,
-        repaint_reason: &Cell<RepaintReason>,
         id: InputEventId,
         result: InputEventResult,
     ) {
@@ -1187,10 +1171,7 @@ impl WebViewRenderer {
         {
             self.on_touch_event_processed(pending_touch_input_event, result);
             self.touch_handler
-                .add_touch_move_refresh_observer_if_necessary(
-                    self.refresh_driver.clone(),
-                    repaint_reason,
-                );
+                .add_touch_move_refresh_observer_if_necessary(self.refresh_driver.clone());
         }
 
         if let Some(wheel_event) = self.pending_wheel_events.remove(&id) &&

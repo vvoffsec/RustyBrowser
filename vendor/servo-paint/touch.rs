@@ -15,7 +15,6 @@ use style_traits::CSSPixel;
 use webrender_api::units::{DevicePixel, DevicePoint, DeviceVector2D};
 
 use self::TouchSequenceState::*;
-use crate::paint::RepaintReason;
 use crate::painter::Painter;
 use crate::refresh_driver::{BaseRefreshDriver, RefreshDriverObserver};
 use crate::webview_renderer::{ScrollEvent, ScrollZoomEvent, WebViewRenderer};
@@ -830,7 +829,6 @@ impl TouchHandler {
     pub(crate) fn add_touch_move_refresh_observer_if_necessary(
         &self,
         refresh_driver: Rc<BaseRefreshDriver>,
-        repaint_reason: &Cell<RepaintReason>,
     ) {
         if self.observing_frames_for_fling.get() {
             return;
@@ -851,7 +849,6 @@ impl TouchHandler {
             webview_id: self.webview_id,
         }));
         self.observing_frames_for_fling.set(true);
-        repaint_reason.set(repaint_reason.get().union(RepaintReason::StartedFlinging));
     }
 }
 
