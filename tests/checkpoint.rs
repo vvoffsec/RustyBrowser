@@ -22,6 +22,8 @@ mod display_lists;
 mod downloads;
 #[path = "../vendor/servo-constellation/embedder_messages.rs"]
 mod embedder_messages;
+#[path = "../vendor/servo-constellation/finding.rs"]
+mod finding;
 #[path = "../vendor/servo-constellation/font_messages.rs"]
 mod font_messages;
 #[path = "../vendor/servo-constellation/gate.rs"]

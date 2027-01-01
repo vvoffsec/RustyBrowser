@@ -185,7 +185,7 @@ use webgpu::canvas_context::WebGpuExternalImageMap;
 use webgpu_traits::{WebGPU, WebGPURequest};
 
 use super::embedder::ConstellationToEmbedderMsg;
-use crate::finding::Searches;
+use crate::finding::{self, Asked, Searches};
 use crate::broadcastchannel::BroadcastChannels;
 use crate::browsingcontext::{
     AllBrowsingContextsIterator, BrowsingContext, FullyActiveBrowsingContextsIterator,
@@ -1452,10 +1452,15 @@ where
         let next_end = self.end_unused_processes();
         #[cfg(not(feature = "multiprocess"))]
         let next_end = None;
-        let (late, next_late) = self.searches.late(Instant::now());
-        for (webview_id, id, page) in late {
-            self.page_found(webview_id, id, page, None);
-        }
+        let next_late = loop {
+            let (late, next) = self.searches.late(Instant::now());
+            if late.is_empty() {
+                break next;
+            }
+            for (webview_id, id, page) in late {
+                self.page_found(webview_id, id, page, Asked::Words, None);
+            }
+        };
         let next_end = next_end.into_iter().chain(next_late).min();
 
         // Get one incoming request.
@@ -2434,14 +2439,15 @@ where
                     .send(mem::ProfilerMsg::Report(sender));
             },
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                if !self.searches.has_answered(evaluation_id, source_pipeline_id) {
+                let asked = self.searches.has_answered(evaluation_id, source_pipeline_id);
+                let Some(what) = asked else {
                     return self.handle_finish_javascript_evaluation(evaluation_id, result);
-                }
+                };
                 let found = match result {
                     Ok(JSValue::String(text)) => Found::read(&text),
                     _ => None,
                 };
-                self.page_found(webview_id, evaluation_id, source_pipeline_id, found);
+                self.page_found(webview_id, evaluation_id, source_pipeline_id, what, found);
             },
             ScriptToConstellationMessage::ForwardKeyboardScroll(pipeline_id, scroll) => {
                 if let Some(pipeline) = self.pipelines.get(&pipeline_id) &&
@@ -3551,8 +3557,8 @@ where
         // Hacked processes can say this about a page that wasn't closed.
         self.pages_changed = true;
 
-        for search in self.searches.forget_page(pipeline_id) {
-            self.page_found(pipeline.webview_id, search, pipeline_id, None);
+        for (search, what) in self.searches.forget_page(pipeline_id) {
+            self.page_found(pipeline.webview_id, search, pipeline_id, what, None);
         }
         logins::forget_page(pipeline_id);
         pipeline.event_loop.given_loads().forget(pipeline_id);
@@ -4248,13 +4254,21 @@ where
         step: Step,
     ) {
         let mut pages = Vec::new();
-        let mut contexts = vec![BrowsingContextId::from(webview_id)];
-        while let Some(context) = contexts.pop() {
-            let context = self.browsing_contexts.get(&context);
+        let mut frames = vec![(BrowsingContextId::from(webview_id), None)];
+        while let Some((frame, around)) = frames.pop() {
+            let context = self.browsing_contexts.get(&frame);
             let page = context.and_then(|context| self.pipelines.get(&context.pipeline_id));
             if let Some(page) = page {
-                pages.push(page.id);
-                contexts.extend(page.children.iter().rev());
+                let index = pages.len();
+                pages.push(finding::Page {
+                    id: page.id,
+                    frame,
+                    around,
+                    is_hidden: false,
+                    found: None,
+                });
+                let children = page.children.iter().rev();
+                frames.extend(children.map(|frame| (*frame, Some(index))));
             }
         }
         let gone = || Err(JavaScriptEvaluationError::WebViewNotReady);
@@ -4278,12 +4292,13 @@ where
         page: PipelineId,
         find: Find,
     ) {
+        let what = Asked::from(&find);
         let message = ScriptThreadMessage::EvaluateJavaScript(webview_id, page, id, find.script());
         let pipeline = self.pipelines.get(&page);
         if pipeline.is_some_and(|pipeline| pipeline.event_loop.send(message).is_ok()) {
-            self.searches.has_asked(id, page);
+            self.searches.has_asked(id, page, what);
         } else {
-            self.page_found(webview_id, id, page, None);
+            self.page_found(webview_id, id, page, what, None);
         }
     }
 
@@ -4293,10 +4308,11 @@ where
         webview_id: WebViewId,
         id: JavaScriptEvaluationId,
         page: PipelineId,
+        what: Asked,
         found: Option<Found>,
     ) {
         let found = found.unwrap_or_default();
-        let then = self.searches.answer(webview_id, id, page, found);
+        let then = self.searches.answer(webview_id, id, page, what, found);
         if let Some((page, find)) = then.ask {
             self.ask_page(webview_id, id, page, find);
         }

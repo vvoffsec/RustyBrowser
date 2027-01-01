@@ -26,7 +26,7 @@ pub enum Step {
 /// Left, top, right and bottom, in the view of a page.
 pub type Place = [f32; 4];
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, PartialEq, Serialize)]
 pub enum Find {
     /// Without words, the marks go.
     Words(String, Step),
@@ -44,13 +44,15 @@ impl Find {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Found {
     /// Of the current one, from 1. Zero if there is none any more in the direction of the step.
     pub number: u32,
     pub count: u32,
     /// Where the page has moved to.
     pub place: Option<Place>,
+    /// The frames in the page that nobody can see.
+    pub hidden: Vec<BrowsingContextId>,
 }
 
 impl Found {

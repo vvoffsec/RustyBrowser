@@ -27,6 +27,7 @@ use webrender_api::units::LayoutVector2D;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
 use crate::dom::element::Element;
+use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::iterators::{PrePostIteration, ShadowIncluding};
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::window::scrolling_box::{ScrollAxisState, ScrollRequirement};
@@ -174,11 +175,17 @@ impl Document {
         forget(page);
         window.layout().set_needs_new_display_list();
         let wanted: Vec<char> = text.chars().map(fold).collect();
-        // A frame can be there without being shown.
-        if wanted.is_empty() || window.viewport_details().size.is_empty() {
+        if wanted.is_empty() {
             return Found::default();
         }
         window.layout_reflow(cx, QueryMsg::BoxAreas);
+        let is_hidden = |frame: &DomRoot<HTMLIFrameElement>| {
+            let area = BoxAreaType::Content;
+            let place = window.box_area_query_without_reflow(frame.upcast(), area, false);
+            place.is_none_or(|place| place.is_empty())
+        };
+        let frames = self.iframes().iter().filter(is_hidden);
+        let hidden = frames.filter_map(|frame| frame.browsing_context_id()).collect();
 
         let (target, part, mut answer) = {
             let mut text = Vec::new();
@@ -284,6 +291,7 @@ impl Document {
             all.insert(page, Arc::new(found));
             let mut answer = Found {
                 count: count as u32,
+                hidden,
                 ..Found::default()
             };
             let Some((target, part)) = target else {
