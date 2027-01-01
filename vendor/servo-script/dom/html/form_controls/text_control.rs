@@ -65,6 +65,18 @@ pub(crate) trait TextControlElement {
     }
 
     fn perform_editing_action(&self, cx: &mut JSContext, action: EditingAction) -> bool {
+        let can_change_text = match action {
+            EditingAction::MoveCursor(..) | EditingAction::EndComposition(..) => false,
+            // It submits the form.
+            EditingAction::InsertNewline | EditingAction::InsertParagraph => {
+                self.text_input().mode() == Lines::Multiple
+            },
+            _ => true,
+        };
+        if can_change_text && self.is_read_only_or_disabled() {
+            return false;
+        }
+
         let canceled = self.maybe_fire_beforeinput_event_for_editing_action(cx, &action);
         if canceled {
             return false;

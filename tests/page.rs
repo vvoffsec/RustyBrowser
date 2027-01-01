@@ -14990,7 +14990,9 @@ fn typing_copes_with_what_pages_do() {
                 main.innerHTML = `<div contenteditable>Hi <i contenteditable="false">@name</i></div>`;
                 main.firstChild.focus();
             },
-            () => main.innerHTML = `<p>one</p><div contenteditable="false">two</div><p>three</p>`,
+            () => main.innerHTML = `<p>one</p><div contenteditable="false">two</div>
+                <p>three <b style="display: inline-block">4</b> <button style="user-select: text">five</button></p><math
+                ><mi>x</mi></math><pre><i style="user-select: none">1</i>six\n<i style="user-select: none">2</i>seven</pre>`,
             () => vanish("beforeinput"),
             () => vanish("keydown"),
             () => main.textContent = "one",
@@ -15005,6 +15007,11 @@ fn typing_copes_with_what_pages_do() {
                 main.firstChild.focus();
                 getSelection().collapse(main.querySelector("i").firstChild, 2);
             },
+            () => {
+                main.textContent = "";
+                field.value = "a";
+                field.readOnly = true;
+            },
             () => {},
         ];
         let number = 0;
@@ -15018,7 +15025,7 @@ fn typing_copes_with_what_pages_do() {
         addEventListener("keydown", event => {
             if (event.key == "Insert") field.focus();
             if (event.key != "F2") return;
-            document.title = `${number}:${main.textContent}:${field.value.trim().replace(/\s+/g, "_")}`;
+            document.title = `${number}:${main.textContent.replace(/\s+/g, " ")}:${field.value.trim().replaceAll("\n\n", "\n").replaceAll("\n", "/").replaceAll(" ", "_")}`;
             setTimeout(next, 200);
         }, true);
         onload = () => { next(); say("end"); };
@@ -15035,7 +15042,7 @@ fn typing_copes_with_what_pages_do() {
             ),
             (
                 &[(CONTROL, "ac"), (&[], "⎀"), (CONTROL, "v")],
-                "2:onetwothree:one_two_three",
+                "2:onetwo three 4 fivex1six 2seven:one/two/three_4_five/x/six/seven",
             ),
             (&[(&[], "x")], "3::"),
             (&[(CONTROL, "b")], "4::"),
@@ -15045,6 +15052,7 @@ fn typing_copes_with_what_pages_do() {
             (&[(&[], "a b c d"), (CONTROL, "zzzz")], "6:-a b:"),
             // The caret was in the name.
             (&[(&[], "x")], "7:Hi @namex:"),
+            (&[(&[], "⎀x⌫")], "8::a"),
         ];
         for (number, (keys, expected)) in steps.iter().enumerate() {
             titles.wait_for(|seen| seen.contains(&format!("part{}", number + 1)));
@@ -15267,6 +15275,7 @@ fn editing_commands_keep_the_text() {
         };
         onload = () => {
             const list = "<ul><li>one</li><li>two</li></ul>", red = '#ff0000';
+            const row = "<table><tbody><tr>";
             for (const [expected, ...rest] of [
                 ["😀hix there", "😀hi|&nbsp;there", "insertText", "x"],
                 ["😀h there", "😀hi|&nbsp;there", "delete"],
@@ -15326,6 +15335,11 @@ fn editing_commands_keep_the_text() {
                     `<p>one</p><div contenteditable="false">@name</div><p>|two</p>`, "delete"],
                 ["<p>one</p><p>two</p>",
                     `<p>one|</p><div contenteditable="false">@name</div><p>two</p>`, "forwardDelete"],
+                // A table keeps its cells.
+                [`${row}<td contenteditable="false">one</td><td>two</td></tr></tbody></table>`,
+                    `${row}<td contenteditable="false">one</td><td>|two</td>`, "delete"],
+                [`${row}<td>one</td><td contenteditable="false">two</td></tr></tbody></table>`,
+                    `${row}<td>one|</td><td contenteditable="false">two</td>`, "forwardDelete"],
                 // Selected, they go with the rest.
                 ["ad", `a~b<i contenteditable="false">@name</i>c|d`, "delete"],
                 ["a", `a~b<i contenteditable="false">@name</i>|`, "delete"],
@@ -15371,8 +15385,28 @@ fn editing_commands_keep_the_text() {
                 getSelection().collapse(host, at);
                 say(`${document.execCommand("delete")}_${host.textContent}`);
             }
-            // The part that can be edited ends before the line does.
+            // What is around it stays.
+            host.insertAdjacentHTML("beforebegin", "<h1>Title</h1>");
+            host.insertAdjacentHTML("afterend", "<button>Send</button>");
+            host.innerHTML = "\n<p>one</p>\n";
+            for (const [at, command] of [[0, "delete"], [3, "forwardDelete"]]) {
+                getSelection().collapse(host.querySelector("p").firstChild, at);
+                document.execCommand(command);
+            }
+            say(`${host.textContent.trim()}_${document.querySelectorAll("h1, button").length}`);
+            // Also if it's no usual block.
             host.contentEditable = "inherit";
+            for (const text of ["<i>Name</i><br>Age: |30<br>", "<div>\n|30\n</div>", "<dl>|30</dl>"]) {
+                const [before, after] = text.split("|30");
+                const name = before == "<dl>" ? "dt" : "span";
+                host.innerHTML = `${before}<${name} contenteditable style="display: block">\n30</${name}>${after}`;
+                const around = host.querySelectorAll("*").length, [edited] = host.getElementsByTagName(name);
+                getSelection().collapse(edited.firstChild, name == "dt" ? 1 : 2);
+                document.execCommand(name == "dt" ? "delete" : "insertParagraph");
+                const added = edited.querySelectorAll("*").length;
+                say(`${host.querySelectorAll("*").length - around - added}_${edited.textContent.trim()}_${added}`);
+            }
+            // The part that can be edited ends before the line does.
             host.innerHTML = "<span contenteditable>one</span><br>";
             getSelection().collapse(host.firstChild.firstChild, 3);
             document.execCommand("forwardDelete");
@@ -15403,7 +15437,10 @@ fn editing_commands_keep_the_text() {
     let said = say_and_look("editing", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
     assert_eq!(
         said,
-        ["onwo", "onetwo", "true_on", "false_on", "onex", "2", "two"]
+        [
+            "onwo", "onetwo", "true_on", "false_on", "one_2", "0_30_1", "0_30_1", "0_30_0", "onex",
+            "2", "two"
+        ]
     );
 }
 

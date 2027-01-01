@@ -26,8 +26,6 @@ use crate::dom::execcommand::contenteditable::node::{
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
-use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
-use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
 use crate::dom::node::Node;
 use crate::dom::selection::Selection;
 use crate::dom::text::Text;
@@ -390,9 +388,7 @@ impl Selection {
             // while also providing the necessary information to the compiler to work.
             type DomRootNode = DomRoot<Node>;
             if node.can_be_deleted(cx) &&
-                !(node.is::<HTMLTableSectionElement>() ||
-                    node.is::<HTMLTableRowElement>() ||
-                    node.is::<HTMLTableCellElement>()) &&
+                !node.is_part_of_table() &&
                 node_list
                     .last()
                     .is_none_or(|last: &DomRootNode| !last.is_ancestor_of(&node))

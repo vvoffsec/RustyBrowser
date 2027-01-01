@@ -1087,11 +1087,13 @@ impl Browser {
         }
     }
 
-    /// The page ends a word where the person clicks. The system must not go on with it then.
+    /// What an input method shows stays where it is when the person clicks, and the system must not go on
+    /// with it then.
     fn end_word(&self) {
         self.rest_composer();
-        let is_left = self.composer.borrow_mut().leave();
-        if is_left {
+        let end = self.composer.borrow_mut().leave();
+        if let Some(end) = end {
+            self.page_input(InputEvent::Ime(end));
             self.window.set_ime_allowed(false);
             self.writes.set(Writes::Nobody);
             self.follow_field();

@@ -37,6 +37,9 @@ use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::html::htmlolistelement::HTMLOListElement;
+use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
+use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
+use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
 use crate::dom::html::htmlulistelement::HTMLUListElement;
 use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
@@ -998,6 +1001,17 @@ impl Node {
             .is_some_and(|element| element.ContentEditable().str() == "false") &&
             self.GetParentNode()
                 .is_some_and(|parent| parent.is_editable_or_editing_host())
+    }
+
+    pub(crate) fn is_part_of_table(&self) -> bool {
+        self.is::<HTMLTableSectionElement>() ||
+            self.is::<HTMLTableRowElement>() ||
+            self.is::<HTMLTableCellElement>()
+    }
+
+    /// Whether one key deletes nothing here, because the table would fall apart.
+    pub(crate) fn is_fixed_part_of_table(&self) -> bool {
+        self.is_fixed_part() && self.is_part_of_table()
     }
 
     /// The fixed part that this is in, if the other node isn't in it too.

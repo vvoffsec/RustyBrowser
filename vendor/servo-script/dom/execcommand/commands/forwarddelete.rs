@@ -73,10 +73,9 @@ pub(crate) fn execute_forward_delete_command(
         // Step 4.3. Otherwise, if offset is the length of node and node is an inline node, or if node is invisible,
         //           set offset to one plus the index of node, then set node to its parent.
         // Note: What's around the editing host can't be edited.
-        if node.is_editing_host() && offset == node.len() {
-            break;
-        }
-        if (offset == node.len() && node.is_inline_node(cx)) || node.is_invisible(cx) {
+        if !node.is_editing_host() &&
+            (offset == node.len() && node.is_inline_node(cx) || node.is_invisible(cx))
+        {
             offset = 1 + node.index();
             node = node
                 .GetParentNode()
@@ -92,6 +91,9 @@ pub(crate) fn execute_forward_delete_command(
             if child.is_invisible(cx) {
                 offset += 1;
                 continue;
+            }
+            if child.is_fixed_part_of_table() {
+                return true;
             }
             child.remove_and_keep_line(cx, document);
             let _ = selection.Collapse(cx, Some(&node), offset);
@@ -198,9 +200,13 @@ pub(crate) fn execute_forward_delete_command(
     }
 
     // Step 10. Repeat the following steps:
+    // Note: Without leaving the editing host, as for the delete command.
     loop {
         // Step 10.1. If end offset is the length of end node, set end offset to one plus the index of end node and then set end node to its parent.
         if end_offset == end_node.len() {
+            if end_node.is_editing_host() {
+                return true;
+            }
             // The spec doesn't account for there not being a parent, but we need to just bail in case there is none,
             // because we can't exactly walk out of the tree.
             if let Some(parent) = end_node.GetParentNode() {
@@ -287,6 +293,9 @@ pub(crate) fn execute_forward_delete_command(
     // Step 14. While end node has a child with index end offset:
     while let Some(child) = end_node.children().nth(end_offset as usize) {
         // As for the delete command.
+        if child.is_fixed_part_of_table() {
+            return true;
+        }
         if child.goes_as_a_whole(cx) {
             if child.is_inline_node(cx) {
                 break;

@@ -121,6 +121,8 @@ pub(crate) fn execute_insert_paragraph_command(
         // Step 11.2. Block-extend the active range, and let new range be the result.
         let new_range = selection.expect_active_range(cx).block_extend(cx, document);
         // Step 11.4. Append to node list the first node in tree order that is contained in new range and is an allowed child of "p", if any.
+        // Note: The range can begin before the editing host and end after it, but nothing around it may change.
+        let host = node.editing_host_of();
         let mut node_list = if let Some(eligible_node) = new_range
             .contained_children(cx.no_gc())
             .ok()
@@ -129,7 +131,7 @@ pub(crate) fn execute_insert_paragraph_command(
                     .contained_children
                     .into_iter()
                     .find(|node| {
-                        is_allowed_child(
+                        host.as_ref().is_some_and(|host| host.is_ancestor_of(node)) && is_allowed_child(
                             NodeOrString::from_node(node, cx.no_gc()),
                             NodeOrString::String("p".to_owned()),
                         )

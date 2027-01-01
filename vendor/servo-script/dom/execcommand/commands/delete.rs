@@ -84,10 +84,9 @@ pub(crate) fn execute_delete_command(
         // Step 4.3. Otherwise, if offset is zero and node is an inline node, or if node is an invisible node,
         // set offset to the index of node, then set node to its parent.
         // Note: What's around the editing host can't be edited.
-        if node.is_editing_host() && offset == 0 {
-            break;
-        }
-        if (offset == 0 && node.is_inline_node(cx)) || node.is_invisible(cx) {
+        if !node.is_editing_host() &&
+            (offset == 0 && node.is_inline_node(cx) || node.is_invisible(cx))
+        {
             offset = node.index();
             node = node.GetParentNode().expect("Must always have a parent");
             continue;
@@ -102,6 +101,9 @@ pub(crate) fn execute_delete_command(
                 // remove that child from node, preserving its descendants. Then return true.
                 if child.is_editable(cx) && child.is::<HTMLAnchorElement>() {
                     child.remove_preserving_its_descendants(cx);
+                    return true;
+                }
+                if child.is_fixed_part_of_table() {
                     return true;
                 }
                 // What has no text of its own, or can't be edited, such as the name of somebody, goes
@@ -171,7 +173,7 @@ pub(crate) fn execute_delete_command(
     }
 
     // Step 7. If node is an li or dt or dd and is the first child of its parent, and offset is zero:
-    if node_matches_local_name!(
+    if !node.is_editing_host() && node_matches_local_name!(
         node,
         local_name!("li") | local_name!("dt") | local_name!("dd")
     ) && node
@@ -217,10 +219,14 @@ pub(crate) fn execute_delete_command(
     let mut start_offset = offset;
 
     // Step 9. Repeat the following steps:
+    // Note: Without leaving the editing host, because nothing around it may change.
     loop {
         // Step 9.1. If start offset is zero,
         // set start offset to the index of start node and then set start node to its parent.
         if start_offset == 0 {
+            if start_node.is_editing_host() {
+                return true;
+            }
             // NOTE: This is not in the spec, but required in case we are traversing out of
             // an editing host and end up at the root node. Since below we start deleting
             // backwards and stop at the editing host, it's fine to stop at the root node
@@ -336,6 +342,9 @@ pub(crate) fn execute_delete_command(
         let Some(child) = child else {
             break;
         };
+        if child.is_fixed_part_of_table() {
+            return true;
+        }
         // Something that can't be edited goes as a whole, too, if it's a block. Otherwise, this block
         // comes into its line.
         if child.goes_as_a_whole(cx) {

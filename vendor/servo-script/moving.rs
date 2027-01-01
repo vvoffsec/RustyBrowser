@@ -18,6 +18,7 @@ use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use servo_base::text::{RangeAny, Utf8CodeUnits, Utf32CodeUnits};
 use servo_base::{Rope, RopeMovement};
+use style::values::specified::box_::DisplayOutside;
 use style_traits::CSSPixel;
 
 use crate::dom::characterdata::CharacterData;
@@ -81,16 +82,17 @@ fn written_places(written: &str, shown: impl Iterator<Item = char>) -> Vec<u32> 
 fn is_thing(element: &Element, is_for_copying: bool) -> bool {
     let Some(html) = element.downcast::<HTMLElement>() else {
         // A drawing or a formula.
-        return true;
+        return !is_for_copying;
     };
     let name = element.local_name();
     let names = [
-        "audio", "button", "canvas", "iframe", "meter", "object", "progress", "select", "textarea",
+        "audio", "canvas", "iframe", "meter", "object", "progress", "select", "textarea",
         "video",
     ];
     element.is_void() ||
         names.iter().any(|it| **name == **it) ||
-        !is_for_copying && &*html.ContentEditable().str() == "false"
+        !is_for_copying &&
+            (&**name == "button" || &*html.ContentEditable().str() == "false")
 }
 
 impl Piece {
@@ -158,9 +160,11 @@ impl Text {
                     if let Some(element) = node.downcast::<Element>() {
                         let style = element.style_without_reflow();
                         let style = style.filter(|style| !style.get_box().display.is_none());
-                        let is_in_line = style
-                            .as_ref()
-                            .is_none_or(|style| style.get_box().display.is_line_participant());
+                        let is_in_line = style.as_ref().is_none_or(|style| {
+                            let display = style.get_box().display;
+                            display.is_line_participant() ||
+                                **node != *root && display.outside() == DisplayOutside::Inline
+                        });
                         if !is_in_line {
                             letters.push('\n');
                         }
@@ -513,7 +517,7 @@ pub(crate) fn text_between(
             continue;
         }
         if let Some(last) = last &&
-            last.run.range.end < piece.run.range.start
+            text.letters[last.run.range.end..piece.run.range.start].contains(&'\n')
         {
             // A line break at the end of a block doesn't begin another line.
             if matches!(last.kind, Kind::LineBreak) && copied.ends_with('\n') {

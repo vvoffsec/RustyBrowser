@@ -1233,9 +1233,6 @@ impl DocumentEventHandler {
                     pointer_event_result
                 };
 
-                // What an input method shows stays where it is, and not at the place of the click.
-                self.end_composition(cx);
-
                 // Step 7. Let result = dispatch event at target
                 let result = mouse_event
                     .upcast::<Event>()
@@ -2059,8 +2056,9 @@ impl DocumentEventHandler {
         // spec: https://w3c.github.io/uievents/#compositionupdate
         // spec: https://w3c.github.io/uievents/#compositionend
         // > Event.target : focused element processing the composition
-        let focused_area = document.focus_handler().focused_area();
-        let Some(focused_element) = focused_area.element() else {
+        // Scripts of the page can move the focus meanwhile.
+        let focused_element = document.focus_handler().focused_area().element().map(DomRoot::from_ref);
+        let Some(focused_element) = focused_element else {
             // Event is only dispatched if there is a focused element.
             return Default::default();
         };
@@ -2108,8 +2106,9 @@ impl DocumentEventHandler {
 
     fn handle_ime_commit(&self, cx: &mut JSContext, text: String) -> InputEventResult {
         let document = self.window.Document();
-        let focused_area = document.focus_handler().focused_area();
-        let Some(focused_element) = focused_area.element() else {
+        // Scripts of the page can move the focus meanwhile.
+        let focused_element = document.focus_handler().focused_area().element().map(DomRoot::from_ref);
+        let Some(focused_element) = focused_element else {
             // Event is only dispatched if there is a focused element.
             return Default::default();
         };

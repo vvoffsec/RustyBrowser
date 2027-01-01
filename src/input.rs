@@ -149,14 +149,13 @@ impl Composer {
         }
     }
 
-    /// The page ends the word with what it shows. Says if there is one.
-    pub fn leave(&mut self) -> bool {
+    /// Ends the word with what the page shows, if there is one.
+    pub fn leave(&mut self) -> Option<ImeEvent> {
         self.is_taken_away = false;
-        let Some(shown) = self.shown.take() else {
-            return false;
-        };
+        let shown = self.shown.take()?;
+        let end = compose(CompositionState::End, &shown);
         self.left = Some(shown);
-        true
+        Some(end)
     }
 
     /// Nothing more comes for now, so the person has given up if nothing is there anymore.
@@ -269,9 +268,9 @@ mod tests {
         // The page has ended the word, and the system does it once more.
         let mut composer = Composer::default();
         composer.hear(&Ime::Preedit("か".into(), None));
-        assert!(composer.leave() && !composer.leave());
+        assert!(composer.leave().is_some() && composer.leave().is_none());
         composer.hear(&Ime::Preedit("か".into(), None));
-        assert!(composer.leave());
+        assert!(composer.leave().is_some());
         let late = [show(""), commit("か"), Some(Ime::Disabled), None];
         assert_eq!(write(&mut composer, &late), ("ab".into(), "".into()));
         let pieces = [commit("か"), None];
