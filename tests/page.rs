@@ -14974,6 +14974,138 @@ fn wrong_words_are_underlined_and_corrected() {
     assert_eq!(said, ["checks_true_false"]);
 }
 
+/// What gets copied and pasted keeps links, lists and bold letters, and nothing that could run.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn copied_text_keeps_its_formatting() {
+    const PAGE: &str = r##"<!DOCTYPE html><title>page</title><style>
+        body { margin: 0; background: white } .strong { font-weight: 700 } .gone { display: none }
+        pre, .lines { white-space: pre-wrap }
+        </style><main></main><div contenteditable id="host"></div><textarea></textarea>
+        <script>SAY
+        const [main, host, field] = ["main", "#host", "textarea"].map(it => document.querySelector(it));
+        // The marks are where the selection begins and ends.
+        const select = (root, html) => {
+            root.innerHTML = html;
+            const texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const ends = [];
+            while (texts.nextNode()) for (const sign of ["~", "|"]) {
+                const at = texts.currentNode.data.indexOf(sign);
+                if (at < 0) continue;
+                texts.currentNode.deleteData(at, 1);
+                ends.push(texts.currentNode, at);
+            }
+            getSelection().setBaseAndExtent(...ends, ...(ends.length == 2 ? ends : []));
+        };
+        const plain = html => html.replaceAll("&nbsp;", "_").replace(/ style=""/g, "");
+        const wrong = [];
+        // How a command of the page puts it there.
+        const insert = () => {
+            const list = "<ul><li>1</li><li>2</li></ul>";
+            for (const [expected, html, pasted] of [
+                ["<p>a<b>x</b>b</p>", "<p>a|b</p>", "<b>x</b>"],
+                ["<p>axb</p>", "<p>a|b</p>", "<p>x</p>"],
+                ["<p>ax</p><p>yb</p>", "<p>a|b</p>", "<p>x</p><p>y</p>"],
+                ["<p>ax</p><h1>y</h1><p>zb</p>", "<p>a|b</p>", "<p>x</p><h1>y</h1><p>z</p>"],
+                [`<p>a</p>${list}<p>b</p>`, "<p>a|b</p>", list],
+                [`<p>a</p>${list}`, "<p>a</p><p>|<br></p>", list],
+                [`${list}<p>b</p>`, "<p>|b</p>", list],
+                ["<p>a<b>b</b></p><p>x<b>c</b></p>", "<p>a<b>b|c</b></p>", "<p></p><p>x</p>"],
+                ["<ul><li>a1</li><li>2b</li></ul>", "<ul><li>a|b</li></ul>", list],
+                ["<ul><li>ax</li><li>yb</li></ul>", "<ul><li>a|b</li></ul>", "<p>x</p><p>y</p>"],
+                ["<div>ax</div><div>yb</div>", "a|b", "<p>x</p><p>y</p>"],
+                ["<div>one</div><div>ax</div><p>y</p><div>two</div>",
+                    "<div>one</div>a|<div>two</div>", "<p>x</p><p>y</p>"],
+                ["<p>x_y</p>", "<p>~old|</p>", "x&nbsp;y"],
+                ["<table><tbody><tr><td><div>ax</div><div>yb</div></td></tr></tbody></table>",
+                    "<table><tbody><tr><td>a|b</td></tr></tbody></table>", "<p>x</p><p>y</p>"],
+            ]) {
+                select(host, html);
+                document.execCommand("insertHTML", false, pasted);
+                document.execCommand("insertText", false, "^");
+                const is = plain(host.innerHTML);
+                if (is.replace("^", "") != expected || !is.includes("^")) wrong.push(`${pasted} in ${html}: ${is}`);
+            }
+        };
+        // What the keys copy, and then paste.
+        const cases = [
+            [`one <b>two</b> <a href="https://a.test/">three</a>`,
+                `~one <span class="strong">two</span> <a href="https://a.test" onclick="x">three</a>|`],
+            [`<h2>A</h2><ul><li>b</li><li><i>c</i></li></ul>`,
+                `<h2 id="x">~A</h2><script>1<\/script><ul>\n <li>b</li>\n <li><em style="color:red">c|</em></li></ul>`],
+            [`<table><tbody><tr><td>1</td><td></td><td>2</td></tr></tbody></table><div><br></div>`,
+                `<table><tbody><tr><td>~1</td><td></td><td>2|</td></tr></tbody></table>`],
+            [`a<br>__b`, `<div class="lines">~a\n  b|</div>`],
+            [`shown`, `~sh<i class="gone">hidden</i>own|`],
+            [`<a href="https://a.test/">in</a>`, `<a href="https://a.test/">l~in|k</a>`],
+        ];
+        // What other programs could have put there.
+        const hostile = `<!--StartFragment--><p onclick="ran()" style="color:red;font-weight:bold">x`
+            + `<img src="nothing" onerror="ran()"><img src="https://127.0.0.1:1/a.png" onload="ran()">`
+            + `<script>ran()<\/script><style>*{display:none}</style><a href="javascript:ran()">y</a>`
+            + `<iframe src="https://a.test"></iframe><svg><script>ran()<\/script></svg>`
+            + `<form action="https://a.test"><input value="z"><button>go</button></form></p><!--EndFragment-->no`;
+        cases.push([`<b>x</b><img src="https://127.0.0.1:1/a.png"><b>y</b>`, "~x|", hostile]);
+        // Without the formatting.
+        cases.push([`one two`, `~one <b>two|</b>`, null, true]);
+        // A picture by itself, which is cut from the editor the second time.
+        const picture = `<img src="data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=">`;
+        cases.push([picture, `~${picture}|`], [picture, `~${picture}|`, null, false, true]);
+        let number = -1, html = "", ran = 0;
+        globalThis.ran = () => ran++;
+        addEventListener("copy", event => {
+            const [, , other] = cases[number];
+            if (!other) return;
+            event.clipboardData.setData("text/plain", "x");
+            event.clipboardData.setData("text/html", other);
+            event.preventDefault();
+        });
+        host.addEventListener("beforeinput", event => html = event.dataTransfer?.getData("text/html"));
+        const begin = () => {
+            host.innerHTML = "";
+            select(cases[number][4] ? host : main, cases[number][1]);
+            if (cases[number][4]) host.focus();
+            document.title = `copy${number}`;
+        };
+        addEventListener("keyup", event => {
+            if (event.key == "F2") {
+                if (host.querySelector("img")) wrong.push(`${number} wasn't cut`);
+                host.focus();
+            }
+            if (event.key != "Insert") return;
+            if (number >= 0) {
+                const [expected, , , isPlain] = cases[number];
+                const is = plain(host.innerHTML);
+                if (is != expected || !html != !!isPlain) wrong.push(`${number}: ${is}, ${html}`);
+            }
+            if (++number < cases.length) return begin();
+            insert();
+            if (ran) wrong.push("it ran");
+            document.title = `done: ${wrong.join("; ")}!`;
+        });
+        onload = () => say("end");
+        </script>"##;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("formatted", pages, |browser| {
+        const BOTH: &[u8] = &[37, 50];
+        type_keys(browser, &[]);
+        let titles = Titles::new(browser);
+        write_in_front(browser, &[], "⎀");
+        for number in 0..10 {
+            titles.wait_for(|seen| seen.contains(&format!("copy{number}")));
+            write_in_front(browser, CONTROL, if number == 9 { "x" } else { "c" });
+            write_in_front(browser, &[], "②");
+            let held = if number == 7 { BOTH } else { CONTROL };
+            write_in_front(browser, held, "v");
+            write_in_front(browser, &[], "⎀");
+        }
+        let seen = titles.wait_for(|seen| seen.contains("done"));
+        let last = seen.last().unwrap();
+        assert!(last.contains("done: !"), "{last}");
+    });
+}
+
 /// A page can have parts in it that can't be edited, take an editor away while it's written in, and
 /// have very large pictures in it.
 #[test]
@@ -15235,38 +15367,26 @@ fn rich_text_can_be_written_with_the_keyboard() {
             (
                 CONTROL,
                 "v",
-                "p(b(q))p(onextwo)p(br())p(a)p(br())p(three_four.) insertFromPaste-onextwo__a__three_four-0-0!",
+                "p(b(q))p(onextwo)p(a)p(three_b(four.)) insertFromPaste-onextwo__a__three_four-0-0!",
             ),
-            (
-                CONTROL,
-                "ac",
-                "p(b(~q))p(onextwo)p(br())p(a)p(br())p(three_four.)",
-            ),
-            (
-                &[],
-                "→",
-                "p(b(q))p(onextwo)p(br())p(a)p(br())p(three_four.)",
-            ),
-            (
-                SHIFT,
-                "↑",
-                "p(b(q))p(onextwo)p(br())p(a)p(.br())p(three_four~)",
-            ),
+            (CONTROL, "ac", "p(b(~q))p(onextwo)p(a)p(three_b(four.))"),
+            (&[], "→", "p(b(q))p(onextwo)p(a)p(three_b(four.))"),
+            (SHIFT, "↑", "p(b(q))p(onextwo)p(a.)p(three_b(four~))"),
             (
                 CONTROL,
                 "b",
-                "p(b(q))p(onextwo)p(br())p(a)p(.b(br()))p(b(three_four~)) formatBold-0-10!",
+                "p(b(q))p(onextwo)p(a.)p(b(three_four~)) formatBold-1-4!",
             ),
             // The page doesn't want this.
             (
                 &[],
                 "⎀w⌫\n",
-                "p(b(q))p(onextwo)p(br())p(a)p(.b(br()))p(b(three_four~)) insertText-w-0-10 deleteContentBackward…",
+                "p(b(q))p(onextwo)p(a.)p(b(three_four~)) insertText-w-1-4 deleteContentBackward-1-4 insertParagra…",
             ),
             (
                 CONTROL,
                 "vxz",
-                "p(b(q))p(onextwo)p(br())p(a)p(.b(br()))p(b(three_four~)) insertFromPaste-q__onextwo____a____thre…",
+                "p(b(q))p(onextwo)p(a.)p(b(three_four~)) insertFromPaste-q__onextwo__a__three_four-1-4 deleteByCu…",
             ),
         ];
         for (number, (held, keys, expected)) in steps.iter().enumerate() {

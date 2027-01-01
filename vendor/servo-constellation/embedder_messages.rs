@@ -373,6 +373,9 @@ fn clipboard_action(event: &InputEvent) -> Option<ClipboardAction> {
         .shortcut(COMMAND, 'C', || Some(ClipboardAction::Copy))
         .shortcut(COMMAND, 'X', || Some(ClipboardAction::Cut))
         .shortcut(COMMAND, 'V', || Some(ClipboardAction::Paste))
+        .shortcut(COMMAND | Modifiers::SHIFT, 'V', || {
+            Some(ClipboardAction::Paste)
+        })
         .otherwise(|| None)
         .flatten()
 }

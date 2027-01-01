@@ -8,6 +8,7 @@ use indexmap::IndexMap;
 use js::context::JSContext;
 use pixels::RasterImage;
 use servo_constellation_traits::BlobImpl;
+use servo_constellation_traits::clip::Clip;
 
 use crate::dom::bindings::error::{Error, Fallible};
 use crate::dom::bindings::refcounted::Trusted;
@@ -259,6 +260,31 @@ impl DragDataStore {
 
     pub(crate) fn list_len(&self) -> usize {
         self.item_list.len()
+    }
+
+    pub(crate) fn clip(&self) -> Clip {
+        let get = |wanted: &str| {
+            let text = self.item_list.values().find_map(|item| match item {
+                Kind::Text { data, type_ } if *type_ == wanted => Some(data.to_string()),
+                _ => None,
+            });
+            text.unwrap_or_default()
+        };
+        Clip {
+            text: get("text/plain"),
+            html: get("text/html"),
+        }
+    }
+
+    pub(crate) fn add_clip(&mut self, clip: &Clip) {
+        let mut add = |type_: &str, data: &str| {
+            let (data, type_) = (data.into(), type_.into());
+            let _ = self.add(Kind::Text { data, type_ });
+        };
+        add("text/plain", &clip.text);
+        if !clip.html.is_empty() {
+            add("text/html", &clip.html);
+        }
     }
 
     pub(crate) fn iter_item_list(&self) -> indexmap::map::Values<'_, u16, Kind> {

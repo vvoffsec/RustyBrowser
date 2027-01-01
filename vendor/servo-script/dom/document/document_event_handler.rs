@@ -2516,6 +2516,8 @@ impl DocumentEventHandler {
             }
         }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
+            let is_plain = event.modifiers.contains(Modifiers::SHIFT);
+            document.pastes_plain().set(is_plain);
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {
                 return input_event_result | InputEventResult::Consumed;

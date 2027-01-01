@@ -12,6 +12,7 @@ use js::realm::CurrentRealm;
 use js::rust::HandleValue as SafeHandleValue;
 use script_bindings::reflector::reflect_dom_object;
 use servo_constellation_traits::BlobImpl;
+use servo_constellation_traits::clip::Clip;
 
 use super::clipboarditem::Representation;
 use crate::dom::bindings::codegen::Bindings::ClipboardBinding::{
@@ -188,7 +189,8 @@ impl RoutedPromiseListener<crate::DomTypeHolder, Result<String, String>> for Cli
         promise: &RootedPromise,
     ) {
         let global = self.global();
-        let text = response.unwrap_or_default();
+        let clip = response.ok().and_then(|message| Clip::from_message(&message));
+        let text = clip.unwrap_or_default().text;
 
         // Step 3.4.1 For each systemClipboardItem in data:
         // Step 3.4.1.1 For each systemClipboardRepresentation in systemClipboardItem:
@@ -270,13 +272,14 @@ fn write_blobs_and_option_to_the_clipboard(
         // Step 2.3 Let payload be the result of UTF-8 decoding item’s underlying byte sequence.
         // Step 2.4 Insert payload and presentationStyle into the system clipboard
         // using formatString as the native clipboard format.
+        let text = String::from_utf8(
+            item.get_bytes()
+                .expect("No bytes found for Blob created by caller"),
+        )
+        .expect("DOMString contained invalid bytes");
         window.send_to_embedder(EmbedderMsg::SetClipboardText(
             window.webview_id(),
-            String::from_utf8(
-                item.get_bytes()
-                    .expect("No bytes found for Blob created by caller"),
-            )
-            .expect("DOMString contained invalid bytes"),
+            Clip::plain(text).to_message(),
         ));
     }
 

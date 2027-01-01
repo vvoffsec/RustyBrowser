@@ -7,6 +7,7 @@ mod app;
 mod asks;
 mod bar;
 mod blocking;
+mod clipboard;
 mod dangers;
 mod default_browser;
 mod door;

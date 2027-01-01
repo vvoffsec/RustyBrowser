@@ -504,6 +504,8 @@ pub(crate) struct Document {
     /// Where that ends in an editing host, because the page can move the caret.
     composed_in: MutNullableDom<Node>,
     composed_up_to: Cell<u32>,
+    /// The person wants the text without its formatting.
+    pastes_plain: Cell<bool>,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -1230,6 +1232,10 @@ impl Document {
 
     pub(crate) fn undo_steps(&self) -> &DomRefCell<Vec<Steps>> {
         &self.undo_steps
+    }
+
+    pub(crate) fn pastes_plain(&self) -> &Cell<bool> {
+        &self.pastes_plain
     }
 
     pub(crate) fn composed(&self) -> &DomRefCell<Option<String>> {
@@ -4647,6 +4653,7 @@ impl Document {
             composed: Default::default(),
             composed_in: Default::default(),
             composed_up_to: Default::default(),
+            pastes_plain: Default::default(),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
             // https://dom.spec.whatwg.org/#concept-document-encoding

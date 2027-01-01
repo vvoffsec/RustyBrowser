@@ -22,6 +22,7 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::id::WebViewId;
 use servo_base::text::{AssumeUnder4GB, RangeAny, Utf8CodeUnits, Utf16CodeUnits, Utf32CodeUnits};
 use servo_base::{Rope, RopeIndex, RopeMovement, RopeSlice};
+use servo_constellation_traits::clip::Clip;
 
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::str::DOMString;
@@ -56,11 +57,13 @@ impl ClipboardProvider for EmbedderClipboardProvider {
         self.embedder_sender
             .send(EmbedderMsg::GetClipboardText(self.webview_id, callback))
             .unwrap();
-        rx.recv().unwrap()
+        let clip = Clip::from_message(&rx.recv().unwrap()?);
+        Ok(clip.unwrap_or_default().text)
     }
     fn set_text(&mut self, s: String) {
+        let message = Clip::plain(s).to_message();
         self.embedder_sender
-            .send(EmbedderMsg::SetClipboardText(self.webview_id, s))
+            .send(EmbedderMsg::SetClipboardText(self.webview_id, message))
             .unwrap();
     }
 }

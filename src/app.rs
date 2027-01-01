@@ -50,6 +50,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::asks::{self, Ask, Closing, Then};
 use crate::bar::{self, Bar, Capture, GROUP_COLORS, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
+use crate::clipboard::SystemClipboard;
 use crate::dangers::DANGERS;
 use crate::default_browser;
 use crate::door::{Door, Visit};
@@ -342,6 +343,7 @@ struct Common {
     logins: RefCell<Logins<LoginField>>,
     passkeys: RefCell<Passkeys>,
     notes: Notes,
+    clipboard: Rc<SystemClipboard>,
     finder: Finder,
     downloads: RefCell<Downloads>,
     memory: RefCell<Memory>,
@@ -610,6 +612,7 @@ impl Common {
             logins: RefCell::new(logins),
             passkeys: RefCell::new(passkeys),
             notes,
+            clipboard: Rc::default(),
             finder: Finder::new(),
             downloads: RefCell::new(downloads),
             memory: RefCell::new(memory),
@@ -890,7 +893,9 @@ impl Browser {
     }
 
     fn build(&self, page: WebViewBuilder) -> WebView {
-        let page = page.hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32));
+        let page = page
+            .hidpi_scale_factor(Scale::new(self.window.scale_factor() as f32))
+            .clipboard_delegate(self.all.clipboard.clone());
         let page = match self.this.upgrade() {
             Some(this) => page.delegate(this),
             None => page,

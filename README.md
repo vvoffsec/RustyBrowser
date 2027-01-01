@@ -58,6 +58,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 | Ctrl+Shift+O | Bookmarks |
 | Ctrl+Shift+B | Show or hide the bookmark bar |
 | Ctrl+Comma | Settings |
+| Ctrl+Shift+V | Paste the text without its links, bold letters and so on |
 | Ctrl+S | Save the page with its pictures in one file, or the PDF |
 | Ctrl+P | Print the page or the PDF |
 | Ctrl+U | Show the source of the page, as the server sends it when it's asked again |

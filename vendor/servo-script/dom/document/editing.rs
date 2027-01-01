@@ -24,6 +24,7 @@ use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
 use servo_base::generic_channel::GenericCallback;
+use servo_constellation_traits::clip::Clip;
 
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
@@ -160,7 +161,7 @@ impl Document {
                     if let Some(selection) = editing_context.selection_content(cx) {
                         self.send_to_embedder(EmbedderMsg::SetClipboardText(
                             self.webview_id(),
-                            selection,
+                            selection.to_message(),
                         ));
                     }
                     // Step 3.2. Fire a clipboard event named clipboardchange
@@ -185,7 +186,7 @@ impl Document {
                         // clipboard formats when content in a web page is selected.
                         self.send_to_embedder(EmbedderMsg::SetClipboardText(
                             self.webview_id(),
-                            selection,
+                            selection.to_message(),
                         ));
 
                         // Step 3.1.2. Remove the contents of the selection from the document
@@ -207,10 +208,10 @@ impl Document {
                 ClipboardEventType::Paste => {
                     if editing_context.has_selection_or_cursor() &&
                         editing_context.pasting_enabled(cx) &&
-                        let Some(text_content) = clipboard_event.text_content()
+                        let Some(clip) = clipboard_event.clip()
                     {
                         let canceled =
-                            editing_context.fire_paste_beforeinput_event(cx, &text_content);
+                            editing_context.fire_paste_beforeinput_event(cx, &clip.text);
                         if canceled {
                             return InputEventResult::empty();
                         }
@@ -219,12 +220,12 @@ impl Document {
                         // where pasting is enabled, then
                         // Step 3.1.1. Insert the most suitable content found on the
                         // clipboard, if any, into the context.
-                        editing_context.insert_content(cx, &text_content);
+                        editing_context.insert_content(cx, &clip);
 
                         // Step 3.1.2. Queue tasks to fire any events that should fire due to
                         // the modification, see §5.3 Integration with other scripts and
                         // events for details.
-                        editing_context.fire_paste_events(&text_content);
+                        editing_context.fire_paste_events(&clip.text);
 
                         // This is how `true` is returned from this function.
                         event.mark_as_handled();
@@ -305,10 +306,14 @@ impl Document {
                 let (callback, receiver) =
                     GenericCallback::new_blocking().expect("Could not create callback");
                 self.send_to_embedder(EmbedderMsg::GetClipboardText(self.webview_id(), callback));
-                let text_contents = receiver
+                let mut clip = receiver
                     .recv()
-                    .map(Result::unwrap_or_default)
+                    .ok()
+                    .and_then(|message| Clip::from_message(&message.ok()?))
                     .unwrap_or_default();
+                if self.pastes_plain().take() {
+                    clip.html.clear();
+                }
 
                 // Step 7.1.1
                 drag_data_store.set_mode(Mode::ReadOnly);
@@ -317,12 +322,9 @@ impl Document {
                     // Step 7.1.2.1 For each clipboard-part on the OS clipboard:
 
                     // Step 7.1.2.1.1 If clipboard-part contains plain text, then
-                    let data = DOMString::from(text_contents);
-                    let type_ = DOMString::from_static("text/plain");
-                    let _ = drag_data_store.add(Kind::Text { data, type_ });
-
                     // Step 7.1.2.1.2 TODO If clipboard-part represents file references, then for each file reference
-                    // Step 7.1.2.1.3 TODO If clipboard-part contains HTML- or XHTML-formatted text then
+                    // Step 7.1.2.1.3 If clipboard-part contains HTML- or XHTML-formatted text then
+                    drag_data_store.add_clip(&clip);
 
                     // Step 7.1.3 Update clipboard-event-data’s files to match clipboard-event-data’s items
                     // Step 7.1.4 Update clipboard-event-data’s types to match clipboard-event-data’s items
@@ -358,17 +360,14 @@ impl Document {
     fn write_content_to_the_clipboard(&self, drag_data_store: &DragDataStore) {
         // Step 1
         if drag_data_store.list_len() > 0 {
-            // Only plain text can be put there so far.
-            let text = drag_data_store.iter_item_list().find_map(|item| match item {
-                Kind::Text { data, type_ } if *type_ == "text/plain" => Some(data.to_string()),
-                _ => None,
-            });
+            // Only text and HTML can be put there so far.
+            let clip = drag_data_store.clip();
             // Step 1.1 Clear the clipboard. New text does that too, and on X11 it would get lost if
             // it came right after an order to clear.
             // Step 1.2.1.3
-            self.send_to_embedder(match text {
-                Some(text) => EmbedderMsg::SetClipboardText(self.webview_id(), text),
-                None => EmbedderMsg::ClearClipboard(self.webview_id()),
+            self.send_to_embedder(match clip == Clip::default() {
+                true => EmbedderMsg::ClearClipboard(self.webview_id()),
+                false => EmbedderMsg::SetClipboardText(self.webview_id(), clip.to_message()),
             });
         } else {
             // Step 2.1
@@ -530,16 +529,17 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn selection_content(&self, cx: &mut JSContext) -> Option<String> {
+    pub(crate) fn selection_content(&self, cx: &mut JSContext) -> Option<Clip> {
         match self {
             EditingContext::TextControl(element) => element
                 .text_control_element()
                 .text_input()
-                .selection_content(),
+                .selection_content()
+                .map(Clip::plain),
             EditingContext::Document(document) => document
                 .selection()
-                .map(|selection| selection.text_for_clipboard(cx))
-                .filter(|selection| !selection.is_empty()),
+                .map(|selection| selection.clip(cx))
+                .filter(|clip| *clip != Clip::default()),
         }
     }
 
@@ -640,14 +640,14 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn insert_content(&self, cx: &mut JSContext, text_content: &str) {
+    pub(crate) fn insert_content(&self, cx: &mut JSContext, clip: &Clip) {
         match self {
             EditingContext::TextControl(element) => {
                 element
                     .text_control_element()
-                    .insert_content(cx, text_content);
+                    .insert_content(cx, &clip.text);
             },
-            EditingContext::Document(document) => document.paste_in_host(cx, text_content),
+            EditingContext::Document(document) => document.paste_in_host(cx, clip),
         }
     }
 
@@ -751,6 +751,9 @@ pub(crate) fn editing_action_from_keyboard_event(
             Some(EditingAction::Clipboard(ClipboardAction::Cut))
         })
         .shortcut(CMD_OR_CONTROL, 'V', || {
+            Some(EditingAction::Clipboard(ClipboardAction::Paste))
+        })
+        .shortcut(CMD_OR_CONTROL | Modifiers::SHIFT, 'V', || {
             Some(EditingAction::Clipboard(ClipboardAction::Paste))
         })
         // TODO: Figure out if the bit about Option+Enter works and whether or not this

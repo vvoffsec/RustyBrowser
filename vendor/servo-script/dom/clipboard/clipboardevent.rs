@@ -8,6 +8,7 @@ use js::rust::HandleObject;
 use script_bindings::match_domstring_ascii;
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use script_bindings::str::DOMString;
+use servo_constellation_traits::clip::Clip;
 use style::Atom;
 
 use crate::dom::bindings::codegen::Bindings::ClipboardEventBinding::{
@@ -117,16 +118,12 @@ impl ClipboardEvent {
         self.clipboard_data.get()
     }
 
-    /// Returns the text content of this [`ClipboardEvent`]'s [`DataTransfer`] object if
+    /// Returns the text and the HTML of this [`ClipboardEvent`]'s [`DataTransfer`] object if
     /// any exists.
-    pub(crate) fn text_content(&self) -> Option<String> {
-        self.clipboard_data()?
-            .data_store()?
-            .iter_item_list()
-            .find_map(|item| match item {
-                Kind::Text { data, .. } if !data.is_empty() => Some(data.to_string()),
-                _ => None,
-            })
+    pub(crate) fn clip(&self) -> Option<Clip> {
+        let data = self.clipboard_data()?;
+        let clip = data.data_store()?.clip();
+        (clip != Clip::default()).then_some(clip)
     }
 }
 

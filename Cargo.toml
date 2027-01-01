@@ -17,6 +17,8 @@ test-updates = []
 [dependencies]
 # Knows from filter lists what is an ad or a tracker. The same one makes them ready in build.rs.
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver"] }
+# Servo uses it already, but only for plain text.
+arboard = { version = "3.7", default-features = false }
 # Checks who made an update, and encrypts the history and the bookmarks. Its version and features are those of rustls.
 aws-lc-rs = { version = "1.20", default-features = false }
 base64 = "0.23"

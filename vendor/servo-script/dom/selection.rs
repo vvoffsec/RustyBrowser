@@ -20,6 +20,7 @@ use script_bindings::reflector::{Reflector, reflect_dom_object};
 use servo_base::text::{
     AssumeUnder4GB, RangeAny, Utf16CodeUnits, Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset,
 };
+use servo_constellation_traits::clip::Clip;
 
 use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
@@ -47,6 +48,7 @@ use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement, ShadowRoot};
 use crate::dom::{
     CharacterData, Element, FlatTreeParent, Node, NodeDamage, NodeFlags, NodeTraits, StartOrEnd,
 };
+use crate::formatted::html_between;
 use crate::moving::text_between;
 
 /// Used value of [`user-select`](https://drafts.csswg.org/css-ui-4/#propdef-user-select):
@@ -804,13 +806,17 @@ impl Selection {
     }
 
     /// What gets copied.
-    pub(crate) fn text_for_clipboard(&self, cx: &mut JSContext) -> String {
-        if self.RangeCount() == 0 {
-            return String::new();
+    pub(crate) fn clip(&self, cx: &mut JSContext) -> Clip {
+        if self.RangeCount() == 0 || self.collapsed() {
+            return Clip::default();
         }
         let boundary = |(container, offset)| RootedSelectionBoundary { container, offset };
         let (start, end) = (self.start_boundary(cx), self.end_boundary(cx));
-        text_between(cx, &boundary(start), &boundary(end)).unwrap_or_default()
+        let (start, end) = (boundary(start), boundary(end));
+        Clip {
+            text: text_between(cx, &start, &end).unwrap_or_default(),
+            html: html_between(cx, &start, &end).unwrap_or_default(),
+        }
     }
 
     pub(crate) fn collapse_to_dom_position(

@@ -19,6 +19,7 @@ use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethod
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 use script_bindings::str::DOMString;
+use servo_constellation_traits::clip::Clip;
 
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::datatransfer::DataTransfer;
@@ -28,12 +29,15 @@ use crate::dom::event::Event;
 use crate::dom::event::inputevent::{InputEvent, InputEventFlags};
 use crate::dom::execcommand::basecommand::CommandName;
 use crate::dom::html::htmlelement::HTMLElement;
+use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::selection::Selection;
 use crate::dom::selection_range::RootedSelectionBoundary;
 use crate::dom::staticrange::StaticRange;
 use crate::dom::text::Text;
-use crate::drag::drag_data_store::{DragDataStore, Kind, Mode};
+use crate::dom::types::HTMLPreElement;
+use crate::drag::drag_data_store::{DragDataStore, Mode};
+use crate::formatted::cleaned;
 use crate::moving::{ends_of, moved, place_in_text, show_caret};
 
 /// What keys do besides Servo's `EditingAction`s.
@@ -74,7 +78,7 @@ struct Change<'a> {
     /// What gets typed.
     data: Option<&'a str>,
     /// What gets pasted.
-    pasted: Option<&'a str>,
+    pasted: Option<&'a Clip>,
     /// What gets deleted if nothing is selected.
     deletes: Option<(EditingDirection, EditingMotion)>,
 }
@@ -363,20 +367,31 @@ impl Document {
         })
     }
 
-    pub(crate) fn paste_in_host(&self, cx: &mut JSContext, text: &str) {
+    pub(crate) fn paste_in_host(&self, cx: &mut JSContext, clip: &Clip) {
         let change = Change {
-            pasted: Some(text),
+            pasted: Some(clip),
             ..Change::new("insertFromPaste")
         };
         self.change(cx, change, |document, cx| {
-            let Some((host, _)) = document.edited(cx) else {
+            let Some((host, selection)) = document.edited(cx) else {
                 return false;
             };
             let new_line = match is_plain(&host) {
                 true => CommandName::InsertLineBreak,
                 false => CommandName::InsertParagraph,
             };
-            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            // In code every space counts, and none of it is formatted.
+            let is_code = selection.focus(cx).is_some_and(|focus| {
+                let mut around = focus.container.inclusive_ancestors(ShadowIncluding::No);
+                around.any(|it| it.is::<HTMLPreElement>())
+            });
+            if !is_plain(&host) &&
+                !(is_code && !clip.text.is_empty()) &&
+                let Some(html) = cleaned(cx, document, &clip.html)
+            {
+                return document.take_action_for_command(cx, CommandName::InsertHtml, html.into());
+            }
+            let text = clip.text.replace("\r\n", "\n").replace('\r', "\n");
             for (number, line) in text.split('\n').enumerate() {
                 if number > 0 {
                     document.take_action_for_command(cx, new_line, DOMString::new());
@@ -469,10 +484,9 @@ impl Document {
             change.data.map(DOMString::from),
             change.kind.into(),
         );
-        if let Some(text) = change.pasted {
+        if let Some(clip) = change.pasted {
             let mut store = DragDataStore::new();
-            let (data, type_) = (text.into(), DOMString::from_static("text/plain"));
-            let _ = store.add(Kind::Text { data, type_ });
+            store.add_clip(clip);
             store.set_mode(Mode::ReadOnly);
             let data = DataTransfer::new(cx, window, Rc::new(RefCell::new(Some(store))));
             event.set_data_transfer(&data);

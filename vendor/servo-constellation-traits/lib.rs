@@ -9,6 +9,7 @@
 //! on other parts of Servo.
 
 pub mod calls;
+pub mod clip;
 pub mod finding;
 mod from_script_message;
 mod icon;

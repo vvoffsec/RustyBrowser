@@ -29,6 +29,7 @@ use script_bindings::root::{Dom, DomRoot};
 use servo_base::Epoch;
 use servo_base::generic_channel::{GenericCallback, GenericSend};
 use servo_constellation_traits::ScriptToConstellationMessage;
+use servo_constellation_traits::clip::Clip;
 use servo_constellation_traits::spelling::WrongWord;
 use servo_url::ServoUrl;
 use style_traits::CSSPixel;
@@ -548,7 +549,8 @@ impl ContextMenuNodes {
             if string.is_empty() {
                 return;
             }
-            window.send_to_embedder(EmbedderMsg::SetClipboardText(window.webview_id(), string));
+            let message = Clip::plain(string).to_message();
+            window.send_to_embedder(EmbedderMsg::SetClipboardText(window.webview_id(), message));
         };
 
         match action {
