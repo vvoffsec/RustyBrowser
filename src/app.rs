@@ -1414,7 +1414,8 @@ impl Browser {
                 }
             }
             (Order::Save, Some(page)) => self.save_page(&page),
-            (Order::Print, _) => self.print(),
+            (Order::Print, _) => self.print(false),
+            (Order::SavePdf, _) => self.print(true),
             (Order::Read, Some(page)) => self.read(&page),
             (Order::ShowSource, Some(page)) => self.show_source(&page),
             (Order::Search, Some(_)) => {
@@ -1529,8 +1530,8 @@ impl Browser {
         });
     }
 
-    /// Prints the page in front, once it has drawn all of its sheets.
-    fn print(&self) {
+    /// Prints the page in front or saves it as a PDF, once it has drawn all of its sheets.
+    fn print(&self, is_file: bool) {
         let Some(page) = self.page() else { return };
         if self.printing.borrow().is_some() {
             return;
@@ -1551,7 +1552,7 @@ impl Browser {
         };
         let waker = self.all.waker.clone();
         let paper = printing::default_paper();
-        let job = Job::begin(page, title, paper, move || waker.wake());
+        let job = Job::begin(page, title, paper, is_file, move || waker.wake());
         self.printing.replace(Some(job));
         self.is_changed.set(true);
         self.draw_soon();
@@ -1592,6 +1593,7 @@ impl Browser {
         let number = job.number();
         let state = job.go_on();
         let has_more = job.number() != number;
+        let (page, is_file) = (job.page.clone(), job.is_file);
         drop(printing);
         match state {
             printing::State::Working if has_more => self.draw_soon(),
@@ -1602,11 +1604,20 @@ impl Browser {
                 };
                 let (sender, waker) = (self.printed.0.clone(), self.all.waker.clone());
                 thread::spawn(move || {
-                    if let Some(document) = sheets.finish() {
-                        let _ = sender.send(Printed::Ready(document));
-                        waker.wake();
-                    }
+                    let Some(document) = sheets.finish() else {
+                        return;
+                    };
+                    let _ = sender.send(if is_file {
+                        Printed::Says(printing::save(document))
+                    } else {
+                        Printed::Ready(document)
+                    });
+                    waker.wake();
                 });
+            }
+            printing::State::IsPdf => {
+                self.end_print();
+                self.save_page(&page);
             }
             printing::State::Failed(reason) => {
                 self.end_print();
@@ -1632,7 +1643,7 @@ impl Browser {
                     && !self.is_page_held()
                     && self.printing.borrow().is_none() =>
             {
-                self.print();
+                self.print(false);
             }
             Print::Now | Print::Ask => {
                 // A page that another one wrote into has no address.
@@ -3579,7 +3590,7 @@ impl Browser {
                         self.make_up_password(&page, field);
                     }
                 }
-                Then::Print => self.print(),
+                Then::Print => self.print(false),
                 Then::OpenAnyway(host) => {
                     DANGERS.accept(host);
                     self.carry_out(Order::Reload);

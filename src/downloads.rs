@@ -549,7 +549,6 @@ fn create_new(folder: &Path, name: &str) -> io::Result<(PathBuf, File)> {
 }
 
 /// Puts a file that the browser made itself into the Downloads folder, and returns what it's called.
-#[cfg(target_os = "linux")]
 pub fn keep(title: &str, ending: &str, bytes: &[u8]) -> Result<String, &'static str> {
     let folder = known_folders::folder(Folder::Downloads);
     let folder = folder.ok_or("There is no Downloads folder")?;

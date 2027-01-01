@@ -222,7 +222,7 @@ mod tests {
 
     #[test]
     fn pictures_begin_with_the_last_row() {
-        let sheet = crate::printing::pack(1, &[1, 2, 3, 255, 4, 5, 6, 255]);
+        let sheet = crate::printing::pack(1, &[1, 2, 3, 255, 4, 5, 6, 255], Vec::new());
         assert_eq!(from_bottom(&sheet), [6, 5, 4, 0, 3, 2, 1, 0]);
     }
 }

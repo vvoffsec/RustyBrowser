@@ -505,7 +505,9 @@ impl Ask {
             let is_enabled = match order {
                 Order::Reopen => can_reopen,
                 Order::ShowVault => has_vault,
-                Order::Search | Order::Print | Order::Save | Order::ShowSource => page.is_some(),
+                Order::Search | Order::Print | Order::Save | Order::SavePdf | Order::ShowSource => {
+                    page.is_some()
+                }
                 _ => true,
             };
             Some((*text, order, is_enabled))
@@ -824,7 +826,7 @@ impl Field {
 }
 
 /// The browser's own menu. The key of a line is its place here.
-const BROWSER: [(&str, Option<Order>); 18] = [
+const BROWSER: [(&str, Option<Order>); 19] = [
     ("New tab", Some(Order::NewTab)),
     ("New window", Some(Order::OpenWindow)),
     ("New private window", Some(Order::OpenPrivate)),
@@ -840,6 +842,7 @@ const BROWSER: [(&str, Option<Order>); 18] = [
     ("Reading mode", Some(Order::Read)),
     ("Print", Some(Order::Print)),
     ("Save page", Some(Order::Save)),
+    ("Save as PDF", Some(Order::SavePdf)),
     ("Show page source", Some(Order::ShowSource)),
     ("", None),
     ("Settings", Some(Order::ShowSettings)),

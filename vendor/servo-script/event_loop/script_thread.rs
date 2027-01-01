@@ -105,7 +105,7 @@ use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
 use servo_constellation_traits::{
-    LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation, SAVE_ALL,
+    LoadData, LoadOrigin, NavigationHistoryBehavior, PRINTED_TEXT, PaintMetricEvent, RemoteFocusOperation, SAVE_ALL,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
     WindowSizeType,
@@ -170,6 +170,7 @@ use crate::messaging::{
 };
 use crate::mime::{APPLICATION, CHARSET, MimeExt, TEXT, XML};
 use crate::navigation::{InProgressLoad, NavigationListener, inherited_policy_container};
+use crate::printing::words_in_view;
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
 use crate::runtime::script_runtime::{
@@ -4772,16 +4773,25 @@ impl ScriptThread {
         let mut realm = enter_auto_realm(cx, global_scope);
         let cx = &mut realm.current_realm();
 
-        if let Some(find) = Find::read(&script) {
-            let document = window.Document();
-            let found = match find {
-                Find::Words(words, step) => document.find_text(cx, &words, step),
-                Find::Frame(frame, place) => Found {
-                    place: document.show_in_frame(cx, frame, place),
-                    ..Found::default()
-                },
-            };
-            let answer = Ok(JSValue::String(found.text()));
+        let text = if script == PRINTED_TEXT {
+            let view = window.viewport_details().size;
+            let words = words_in_view(pipeline_id, window.scroll_offset(cx), view);
+            serde_json::to_string(&words).ok()
+        } else {
+            Find::read(&script).map(|find| {
+                let document = window.Document();
+                let found = match find {
+                    Find::Words(words, step) => document.find_text(cx, &words, step),
+                    Find::Frame(frame, place) => Found {
+                        place: document.show_in_frame(cx, frame, place),
+                        ..Found::default()
+                    },
+                };
+                found.text()
+            })
+        };
+        if let Some(text) = text {
+            let answer = Ok(JSValue::String(text));
             let _ = self.senders.pipeline_to_constellation_sender.send((
                 webview_id,
                 pipeline_id,

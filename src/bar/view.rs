@@ -107,6 +107,8 @@ pub enum Order {
     /// Saves the page as a file.
     Save,
     Print,
+    /// Saves the page as it would be on paper.
+    SavePdf,
     /// Opens the text that the page is written in.
     ShowSource,
     /// Shows only the article of the page, or all of it again.

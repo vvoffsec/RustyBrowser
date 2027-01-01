@@ -22,7 +22,7 @@ A security-focused desktop web browser for Windows, macOS and Linux, written in 
 - Deleting what a website has stored, or what all have, in the settings
 - Links from other programs, which open in the window that you used last. On Windows and Linux, the settings have a button that makes RustyBrowser your default browser. Not on macOS yet.
 - PDFs, also password-protected ones and ones with forms to fill in, shown by [PDF.js](https://github.com/mozilla/pdf.js)
-- Printing pages and PDFs, in the system's own window for it
+- Printing pages and PDFs, in the system's own window for it, and saving pages as PDFs with text that can be selected
 - A menu on the right mouse button, links that open in new tabs, full screen, and a zoom that stays for each website
 - Ads and trackers are blocked on every site, with the lists of [EasyList](https://easylist.to/). Click the shield in the address bar to see how many, or to turn it off for a site if something is missing there.
 - Video and sound, also in pages that add the data piece by piece, and sound that pages make themselves. A site can only make sounds after you used it. For MP4 videos, the browser uses the decoder of Windows or macOS. On Linux, it downloads Cisco's OpenH264 the first time that a page needs it, under [Cisco's license](media/openh264-license.txt). You can turn that off in the settings.

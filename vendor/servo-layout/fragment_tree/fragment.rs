@@ -648,6 +648,42 @@ impl TextFragment {
         placed
     }
 
+    /// The words with the spaces after them, and from where to where each one goes. `letters` begins with
+    /// the first one of this fragment. Text from right to left stays in one piece, and is turned around.
+    pub(crate) fn words(&self, letters: &str) -> Vec<(String, Au, Au)> {
+        let is_rtl = self.glyphs.first().is_some_and(|slice| slice.is_rtl());
+        let mut letters = letters.chars();
+        let mut words: Vec<(String, Au, Au)> = Vec::new();
+        let mut advance = Au::zero();
+        for glyph in self.glyphs.iter().flat_map(|slice| slice.glyphs()) {
+            let start = advance;
+            advance += glyph.advance();
+            if glyph.char_is_word_separator() {
+                advance += self.justification_adjustment;
+            }
+            for _ in 0..glyph.character_count().0 {
+                let Some(letter) = letters.next() else { break };
+                match words.last_mut() {
+                    Some((word, ..))
+                        if is_rtl || letter.is_whitespace() || !word.ends_with(char::is_whitespace) =>
+                    {
+                        word.push(letter)
+                    },
+                    _ => words.push((letter.into(), start, advance)),
+                }
+            }
+            if let Some((_, _, end)) = words.last_mut() {
+                *end = advance;
+            }
+        }
+        if is_rtl {
+            for (text, ..) in &mut words {
+                *text = text.chars().rev().collect();
+            }
+        }
+        words
+    }
+
     /// Like [`Self::character_offset`], but returning the character offset in layout text (after
     /// applying white space collapse and the `text-transform` property), instead of the original DOM
     /// text.

@@ -50,6 +50,13 @@ use webrender_api::{ExternalScrollId, ImageKey};
 /// that it shows as one text. See `saving.rs` in `servo-script`.
 pub const SAVE_ALL: &str = "save:";
 
+/// What the window sends in place of a script, to get the words that can be seen of a page that is
+/// printed. The answer is a list of `PrintedWord`.
+pub const PRINTED_TEXT: &str = "printed-text";
+
+/// A word with the spaces after it, and where it is in the view.
+pub type PrintedWord = (String, finding::Place);
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]

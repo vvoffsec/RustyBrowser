@@ -9253,8 +9253,8 @@ fn pages_are_printed_with_their_styles_for_paper() {
         let pdf = std::fs::read(folder.join("sheets.pdf")).unwrap();
         let text = String::from_utf8_lossy(&pdf);
         assert!(text.contains("/Count 2 "), "{}", &text[..300]);
-        let pictures = pdf.windows(12).enumerate();
-        let pictures = pictures.filter(|(_, it)| it == b"/FlateDecode");
+        let pictures = pdf.windows(10).enumerate();
+        let pictures = pictures.filter(|(_, it)| it == b"/DeviceRGB");
         let first_dots = pictures.map(|(picture, _)| {
             let start = pdf[picture..].windows(7).position(|it| it == b"stream\n");
             let mut dot = [0; 3];
@@ -9284,6 +9284,55 @@ fn pages_are_printed_with_their_styles_for_paper() {
         last.contains("seen: before after-false before after-false"),
         "{seen:?}"
     );
+}
+
+/// The text of a PDF is what can be seen of the page, on each sheet. It's there in the letters of the
+/// person, and not only as a picture.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_saved_as_a_pdf_has_its_text() {
+    const UP: u8 = 111;
+    const ENTER: u8 = 36;
+    let pages = &[(
+        "/",
+        "Content-Type: text/html; charset=utf-8",
+        r#"<title>text</title><style>div { height: 0; overflow: hidden }</style>
+        <p>ab ä</p><div>x</div><p style="opacity: 0">y</p><p style="margin-top: 150vh">cb</p>
+        <script>SAY onload = () => say("end");</script>"#,
+    )];
+    say_and_look("save-pdf", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        type_keys(browser, &[]);
+        // The browser's menu, and the third line from its end.
+        click(browser, 776, 61);
+        std::thread::sleep(Duration::from_millis(500));
+        type_keys(browser, &[UP, UP, UP, ENTER]);
+        wait_for_files(&folder, &["text.pdf"]);
+        let pdf = std::fs::read(folder.join("text.pdf")).unwrap();
+        let streams = pdf.windows(7).enumerate();
+        let streams = streams.filter(|(at, it)| it == b"stream\n" && pdf[at - 1] == b'\n');
+        let texts = streams.filter_map(|(at, _)| {
+            let mut text = String::new();
+            let mut stream = flate2::read::ZlibDecoder::new(&pdf[at + 7..]);
+            stream.read_to_string(&mut text).ok().map(|_| text)
+        });
+        let texts: Vec<_> = texts.collect();
+        // Numbers stand for the letters in their order, from the space on.
+        let words = |text: &str| {
+            let parts = text.split('<').skip(1);
+            let parts = parts.filter_map(|part| part.split_once("> Tj"));
+            parts.map(|(word, _)| word.to_owned()).collect::<Vec<_>>()
+        };
+        let [first, second, letters] = &texts[..] else {
+            panic!("{texts:?}");
+        };
+        assert_eq!(words(first), ["010200", "04"]);
+        assert_eq!(words(second), ["0302"]);
+        let wanted =
+            "5 beginbfchar\n<00> <0020>\n<01> <0061>\n<02> <0062>\n<03> <0063>\n<04> <00E4>\n";
+        assert!(letters.contains(wanted), "{letters}");
+    });
 }
 
 /// The page behind the one that is printed keeps its size, and doesn't hear of anything.
@@ -12738,6 +12787,32 @@ fn wait_for_color(browser: &Browser, expected: [u8; 3]) {
         assert!(Instant::now() < end, "it is still {:?}", color(browser));
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A page can draw on a canvas first, and only then put it where it can be seen.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_canvas_keeps_what_was_drawn_before_it_was_shown() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>body { margin: 0 }</style><script>SAY
+        const canvas = Object.assign(document.createElement("canvas"), { width: 800, height: 600 });
+        const context = canvas.getContext("2d");
+        context.fillStyle = "blue";
+        context.fillRect(0, 0, 800, 600);
+        let passed = 0;
+        const go = () => {
+            if (++passed < 5) return requestAnimationFrame(go);
+            document.body.append(canvas);
+            say("end");
+        };
+        onload = go;</script>"#,
+    )];
+    say_and_look("canvas-later", pages, |browser| {
+        wait_for_color(browser, [255, 0, 0]);
+    });
 }
 
 #[test]

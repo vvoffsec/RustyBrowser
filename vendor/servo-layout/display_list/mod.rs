@@ -15,7 +15,7 @@ use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
 use paint_api::display_list::{PaintDisplayListInfo, SpatialTreeNodeInfo};
 use script::finding::{Marks, found_in};
-use script::printing::is_printing;
+use script::printing::{is_printing, set_text};
 use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::id::{PipelineId, ScrollTreeNodeId};
@@ -64,6 +64,8 @@ use crate::display_list::background::BackgroundPainter;
 use crate::display_list::conversions::FilterToWebRender;
 pub(crate) use crate::display_list::conversions::ToWebRender;
 use crate::display_list::paint_traversal::{PaintTraversal, PaintTraversalHandler, TraversalState};
+use crate::display_list::clip::StackingContextTreeClipStore;
+use crate::display_list::printed_text::PrintedText;
 use crate::fragment_tree::{
     BackgroundMode, BaseFragment, BoxFragment, BoxFragmentWithStyle,
     CumulativeContentRectCalculation, Fragment, FragmentFlags, FragmentStatus, FragmentTree,
@@ -85,6 +87,7 @@ mod mask;
 mod paint_timing_handler;
 mod paint_traversal;
 mod painted_region;
+mod printed_text;
 mod stacking_context;
 
 pub(crate) use caret::Caret;
@@ -185,6 +188,10 @@ pub(crate) struct DisplayListBuilder<'a> {
 
     /// The words that the person looks for.
     found: Option<Arc<Marks>>,
+
+    /// Only if the page is printed.
+    printed_text: Option<PrintedText>,
+    clips: &'a StackingContextTreeClipStore,
 
     /// The text caret in the display list before this one, and in this one.
     last_caret: Option<Caret>,
@@ -310,6 +317,8 @@ impl DisplayListBuilder<'_> {
             shell_background_color,
             frame_focused,
             found,
+            printed_text: is_printing(page).then(PrintedText::default),
+            clips: &stacking_context_tree.clip_store,
             last_caret: caret.take(),
             caret,
             now,
@@ -340,6 +349,9 @@ impl DisplayListBuilder<'_> {
 
         PaintTraversal::traverse(&stacking_context_tree.root_stacking_context, &mut builder);
         builder.paint_dom_inspector_highlight();
+        if let Some(text) = builder.printed_text.take() {
+            set_text(page, text.finish(builder.paint_info));
+        }
 
         webrender_display_list_builder.end().1
     }
@@ -1274,6 +1286,9 @@ impl Fragment {
             })
         {
             return;
+        }
+        if let Some(text) = &mut builder.printed_text {
+            text.add(fragment, rect, state, builder.paint_info, builder.clips);
         }
 
         let mut baseline_origin = rect.origin;
