@@ -153,9 +153,25 @@ fn pauses_and_gaps_keep_their_place() {
     let (_, packets) = read(&[first.data, last.data].concat());
     let times: Vec<_> = packets.iter().map(|it| it.time * 1000 / SECOND).collect();
     let (before, after) = times.split_at(10);
-    assert_eq!(before, (0..10).map(|index| index * 20).collect::<Vec<_>>());
+    let wanted: Vec<_> = (0..10).map(|index| times[0] + index * 20).collect();
+    let is_right = before.iter().zip(wanted).all(|(a, b)| a.abs_diff(b) < 2);
+    assert!(is_right, "{times:?}");
     assert!((700..2000).contains(&after[0]), "{times:?}");
     assert!((5..=6).contains(&after.len()), "{times:?}");
+}
+
+#[test]
+fn sound_that_begins_late_stays_late() {
+    let source = Source::new(Audio);
+    let track = Track::new(&source);
+    let (recording, parts) = record(&[&track], None);
+    // Shorter than what counts as a gap later.
+    thread::sleep(Duration::from_millis(350));
+    source.push_sound(&tone(0.1));
+    drop(recording);
+    let (_, packets) = read(&parts.recv_timeout(PATIENCE).unwrap().data);
+    let begin = packets[0].time * 1000 / SECOND;
+    assert!((200..2000).contains(&begin), "{begin}");
 }
 
 #[test]

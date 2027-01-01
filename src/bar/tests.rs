@@ -1195,6 +1195,11 @@ fn a_tab_with_sound_can_be_muted() {
         let orders = stage.click(place, PointerButton::Primary);
         assert_eq!(orders, [Order::MuteTab(1, is_muted)]);
     }
+    // That tab stays behind.
+    stage.shown.tabs[1].sound = Sound::Heard;
+    stage.settle();
+    let orders = stage.click(place + vec2(WIDEST_TAB, 0.0), PointerButton::Primary);
+    assert_eq!(orders, [Order::MuteTab(2, true)]);
     // Without room for it, the sign is only there to see.
     stage.shown.tabs[0].is_pinned = true;
     stage.settle();
@@ -1234,6 +1239,26 @@ fn a_folded_group_shows_what_its_tabs_use() {
     assert!(next_to_group(&mut stage) < with_sign);
     assert_eq!(Capture::all([Camera, Microphone, Camera]), Some(Both));
     assert_eq!(Capture::all([Camera, Camera]), Some(Camera));
+}
+
+#[test]
+fn a_tab_without_room_shows_that_it_listens() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs = (1..=60).map(|number| tab(number, "Tab")).collect();
+    stage.shown.tabs[39].capture = Some(super::Capture::Microphone);
+    stage.settle();
+    let sign = pos2(1000.0 - 8.0 - 32.0 - 4.0 - 42.0, 22.0);
+    let orders = stage.click(sign, PointerButton::Primary);
+    assert_eq!(orders, [Order::ShowTab(40)]);
+    // Now it has its own.
+    stage.settle();
+    let orders = stage.click(sign, PointerButton::Primary);
+    assert!(!orders.contains(&Order::ShowTab(40)), "{orders:?}");
+    // The last tab can still be closed.
+    stage.shown.front = 60;
+    stage.settle();
+    let orders = stage.click(sign + vec2(25.0, 0.0), PointerButton::Primary);
+    assert_eq!(orders, [Order::CloseTab(60)]);
 }
 
 #[test]

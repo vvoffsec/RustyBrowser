@@ -803,12 +803,37 @@ impl View {
             }
         }
         inner.set_clip_rect(shown_part.with_min_x(covered));
-        for (group, sign) in signs_at {
+        for &(group, sign) in &signs_at {
             let group = &shown.groups[group];
             let tabs = shown.tabs.iter().zip(&places);
             let tabs = tabs.filter(|(tab, _)| tab.group == Some(group.number));
             let end = tabs.map(|(_, place)| place.right()).fold(0.0, f32::max);
             show_group(&mut inner, sign, end, group, shown, orders);
+        }
+        // Everybody has to see who watches or listens, also if there is no room for that tab.
+        if hidden > 0.0 {
+            let outside = shown.tabs.iter().zip(&places).filter(|(tab, place)| {
+                let group = signs_at.iter();
+                let group = group.filter(|(group, _)| shown.groups[*group].is_folded);
+                let mut group =
+                    group.filter(|(group, _)| tab.group == Some(shown.groups[*group].number));
+                let place = group.next().map_or(**place, |(_, sign)| *sign);
+                let seen = (covered - 1.0)..=(shown_part.right() + 1.0);
+                !tab.is_pinned && !(seen.contains(&place.left()) && seen.contains(&place.right()))
+            });
+            let outside = outside.filter_map(|(tab, _)| Some((tab.number, tab.capture?)));
+            let outside: Vec<_> = outside.collect();
+            if let Some(capture) = Capture::all(outside.iter().map(|(_, capture)| *capture)) {
+                // Beside the cross of the last tab.
+                let place = pos2(shown_part.right() - 42.0, all.center().y + 2.0);
+                ui.painter().circle_filled(place, 14.0, look.side);
+                let name = format!("Show a tab that uses the {}", capture.name());
+                let sign = |painter: &Painter, at, _| capture.sign(painter, at, look.danger);
+                let id = Id::unique("outside");
+                if small_sign_button(ui, id, place, 24.0, &name, true, sign).clicked() {
+                    orders.push(Order::ShowTab(outside[0].0));
+                }
+            }
         }
         let end = start + total.min(rest);
         let place = pos2(end + 4.0 + BUTTON / 2.0, all.center().y + 2.0);
@@ -2239,7 +2264,8 @@ fn small_sign_button(
     let look = Look::of(ui);
     let rect = Rect::from_center_size(center, Vec2::splat(size));
     let sense = if is_enabled {
-        Sense::click()
+        // A tab below it would take it for a drag, and come to the front.
+        Sense::click_and_drag()
     } else {
         Sense::hover()
     };

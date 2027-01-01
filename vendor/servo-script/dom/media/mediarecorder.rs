@@ -51,12 +51,16 @@ pub(crate) struct MediaRecorder {
     number: Cell<u32>,
 }
 
-impl MediaRecorder {
-    fn has(&self, kind: MediaStreamType) -> bool {
-        let tracks = self.stream.get_tracks();
-        tracks.iter().any(|track| track.ty() == kind)
-    }
+fn has(stream: &MediaStream, kind: MediaStreamType) -> bool {
+    stream.get_tracks().iter().any(|track| track.ty() == kind)
+}
 
+fn has_pictures(stream: &MediaStream, kind: &str) -> bool {
+    let is_only_sound = kind.trim().to_ascii_lowercase().starts_with("audio/");
+    !is_only_sound && has(stream, MediaStreamType::Video)
+}
+
+impl MediaRecorder {
     fn check_active(&self) -> ErrorResult {
         if self.state.get() == RecordingState::Inactive {
             return Err(Error::InvalidState(Some("Nothing is recorded".into())));
@@ -104,14 +108,16 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         if !can_make(&kind) {
             return Err(Error::NotSupported(Some("This type can't be recorded".into())));
         }
-        // Nearly all of it is for the pictures.
-        let pictures = options.videoBitsPerSecond.or(options.bitsPerSecond);
+        // If there are pictures, nearly all of it is for them.
+        let (all, has_pictures) = (options.bitsPerSecond, has_pictures(stream, &kind));
+        let sound = options.audioBitsPerSecond.or(all.filter(|_| !has_pictures));
+        let pictures = options.videoBitsPerSecond.or(all);
         let recorder = MediaRecorder {
             eventtarget: EventTarget::new_inherited(),
             stream: Dom::from_ref(stream),
             kind: DomRefCell::new(kind),
             state: Cell::new(RecordingState::Inactive),
-            rates: Rates::new(options.audioBitsPerSecond, pictures),
+            rates: Rates::new(sound, pictures),
             recording: RefCell::new(None),
             number: Cell::new(0),
         };
@@ -128,8 +134,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         if self.state.get() != RecordingState::Inactive {
             return Err(Error::InvalidState(Some("It records already".into())));
         }
-        let is_only_sound = self.kind.borrow().trim().to_ascii_lowercase().starts_with("audio/");
-        let has_pictures = !is_only_sound && self.has(MediaStreamType::Video);
+        let has_pictures = has_pictures(&self.stream, &self.kind.borrow());
         let tracks = self.stream.get_tracks();
         let tracks: Vec<_> = tracks
             .iter()
@@ -154,7 +159,7 @@ impl MediaRecorderMethods<crate::DomTypeHolder> for MediaRecorder {
         let recording = recording.ok_or(Error::NotSupported(Some(
             "The stream has nothing that can be recorded".into(),
         )))?;
-        *self.kind.borrow_mut() = match (has_pictures, self.has(MediaStreamType::Audio)) {
+        *self.kind.borrow_mut() = match (has_pictures, has(&self.stream, MediaStreamType::Audio)) {
             (true, true) => "video/webm;codecs=vp8,opus",
             (true, false) => "video/webm;codecs=vp8",
             (false, _) => "audio/webm;codecs=opus",

@@ -56,8 +56,15 @@ static WATCHERS: Mutex<Watchers> = Mutex::new(Watchers {
 });
 
 struct Watchers {
-    all: Vec<(u64, SyncSender<Seen>)>,
+    all: Vec<Watcher>,
     is_on: bool,
+}
+
+struct Watcher {
+    number: u64,
+    /// What it has asked for.
+    size: (u32, u32),
+    sender: SyncSender<Seen>,
 }
 
 fn watchers() -> MutexGuard<'static, Watchers> {
@@ -67,9 +74,15 @@ fn watchers() -> MutexGuard<'static, Watchers> {
 impl Watchers {
     /// Who hasn't taken the last picture yet misses this one.
     fn tell(&self, seen: &Seen) {
-        for (_, watcher) in &self.all {
-            let _ = watcher.try_send(seen.clone());
+        for watcher in &self.all {
+            let _ = watcher.sender.try_send(seen.clone());
         }
+    }
+
+    /// Only those hear why who have seen nothing so far.
+    fn end(&mut self, failure: Failure) {
+        self.tell(&Err(failure));
+        self.all.clear();
     }
 }
 
@@ -78,7 +91,7 @@ pub struct Watching(u64);
 
 impl Drop for Watching {
     fn drop(&mut self) {
-        watchers().all.retain(|(number, _)| *number != self.0);
+        watchers().all.retain(|watcher| watcher.number != self.0);
     }
 }
 
@@ -114,10 +127,14 @@ pub fn watch(
     }
     let size = (width.clamp(1, LARGEST.0), height.clamp(1, LARGEST.1));
     let mut watchers = watchers();
-    watchers.all.push((number, sender));
+    watchers.all.push(Watcher {
+        number,
+        size,
+        sender,
+    });
     if !watchers.is_on {
         let camera = thread::Builder::new().name("Camera".to_owned());
-        match camera.spawn(move || look(size)) {
+        match camera.spawn(look) {
             Ok(_) => watchers.is_on = true,
             Err(error) => {
                 warn!("The camera can't be used: {error}");
@@ -129,25 +146,27 @@ pub fn watch(
 }
 
 /// Goes on until nobody looks any more.
-fn look(size: (u32, u32)) {
+fn look() {
     loop {
-        // It's off when this returns. Nobody has to wait for that.
-        let result = use_camera(size);
-        let mut watchers = watchers();
-        if let Err(failure) = result {
-            watchers.tell(&Err(failure));
-            watchers.all.clear();
-        }
-        // Somebody can have come while it was turned off.
-        if watchers.all.is_empty() {
-            watchers.is_on = false;
-            return;
-        }
+        let size = {
+            let mut watchers = watchers();
+            let Some(first) = watchers.all.first() else {
+                watchers.is_on = false;
+                return;
+            };
+            first.size
+        };
+        // It's off when this returns. Nobody has to wait for that, and who comes meanwhile gets it
+        // next.
+        use_camera(size);
     }
 }
 
-fn use_camera(size: (u32, u32)) -> Result<(), Failure> {
-    let mut camera = Camera::open(size)?;
+fn use_camera(size: (u32, u32)) {
+    let mut camera = match Camera::open(size) {
+        Ok(camera) => camera,
+        Err(failure) => return watchers().end(failure),
+    };
     let mut broken = 0;
     while !watchers().all.is_empty() {
         match camera.next() {
@@ -160,10 +179,8 @@ fn use_camera(size: (u32, u32)) -> Result<(), Failure> {
                 if let Trouble::Over(reason) = trouble {
                     warn!("The camera has stopped: {reason}");
                 }
-                // Only those hear it who have seen nothing so far.
-                return Err(Failure::Busy);
+                return watchers().end(Failure::Busy);
             }
         }
     }
-    Ok(())
 }

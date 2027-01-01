@@ -122,7 +122,8 @@ impl Listener for Inbox {
                 return;
             }
             let begin = samples_in(waiting.now()).saturating_sub(sound.len() as u64);
-            if begin > waiting.next_sample + samples_in(GAP) {
+            // The first piece says when the sound began.
+            if waiting.next_sample == 0 || begin > waiting.next_sample + samples_in(GAP) {
                 waiting.next_sample = begin;
             }
             waiting.sound.push((waiting.next_sample, sound.to_vec()));

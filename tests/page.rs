@@ -8642,7 +8642,7 @@ fn a_page_records_the_sound_that_it_makes() {
     let pages = &[(
         "/",
         "Content-Type: text/html",
-        r#"<style>html { height: 100% }</style><script>SAY
+        r#"<style>html { height: 100%; background: red }</style><script>SAY
         const pause = time => new Promise(done => setTimeout(done, time));
         onclick = async () => {
             onclick = null;
@@ -8679,14 +8679,16 @@ fn a_page_records_the_sound_that_it_makes() {
             const samples = sound.getChannelData(0).slice(sound.sampleRate * 0.3, sound.sampleRate * 0.4);
             const ups = samples.filter((value, at) => at && samples[at - 1] < 0 && value >= 0).length;
             const is_long = sound.duration > 1 && sound.duration < 3;
-            document.title = [...heard, file.type, is_long, Math.abs(ups - 50) < 3].join();
+            const rate = new MediaRecorder(end.stream, { bitsPerSecond: 32000 }).audioBitsPerSecond;
+            document.title = [...heard, file.type, is_long, Math.abs(ups - 50) < 3, rate].join();
         };
         onload = () => say("end");</script>"#,
     )];
     say_and_look("recorder", pages, |browser| {
         let titles = Titles::new(browser);
+        wait_for_color(browser, RED);
         click(browser, 100, 500);
-        let expected = "re,st,da,pa,pa,re,in,da,st,audio/webm;codecs=opus,true,true ";
+        let expected = "re,st,da,pa,pa,re,in,da,st,audio/webm;codecs=opus,true,true,32000 ";
         let seen = titles.wait_for(|seen| seen.contains(expected));
         let is_there = seen.last().is_some_and(|seen| seen.contains(expected));
         assert!(is_there, "{seen:?}");
