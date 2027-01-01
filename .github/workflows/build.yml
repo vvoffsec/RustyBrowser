@@ -128,6 +128,20 @@ jobs:
         if: ${{ !cancelled() && runner.os == 'Linux' }}
         run: xvfb-run -a -s -noreset cargo test --locked --test passkeys -- --ignored
 
+      # Pull requests from elsewhere don't get the key. GitHub keeps it out of the log, and the test never
+      # prints it.
+      - name: Ask Google about dangerous websites
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SAFE_BROWSING_KEY: ${{ secrets.SAFE_BROWSING_KEY }}
+        run: |
+          if [ -z "$SAFE_BROWSING_KEY" ]; then
+            echo "There is no key here, so nothing was checked."
+            exit 0
+          fi
+          cargo test --locked --bin rustybrowser google_warns_about -- --ignored --nocapture
+
       - name: Show what the macOS sandbox refused
         if: ${{ !cancelled() && runner.os == 'macOS' }}
         run: sudo log show --last 15m --style compact --predicate 'eventMessage CONTAINS "Sandbox" AND eventMessage CONTAINS "rustybrowser"' | sort -u -k 6 | tail -n 150

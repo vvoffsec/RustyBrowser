@@ -116,7 +116,8 @@ fn address_and_key() -> Option<(String, String)> {
     {
         return Some((address, "test".into()));
     }
-    let key = KEY.filter(|key| !key.is_empty())?;
+    // Pasting easily adds an empty line.
+    let key = KEY.map(str::trim).filter(|key| !key.is_empty())?;
     Some((GOOGLE.into(), key.into()))
 }
 
@@ -486,5 +487,61 @@ mod tests {
             kind(&[in_frames, new, phishing].join(",")),
             Some(Kind::Phishing)
         );
+    }
+
+    /// The lists and the answers come from Google, and its pages for such tests are in them. What this
+    /// prints never has the key in it.
+    #[test]
+    #[ignore = "asks Google, with the key that the browser was built with"]
+    fn google_warns_about_its_own_test_pages() {
+        let dangers: &'static Dangers = Box::leak(Box::new(Dangers {
+            source: OnceLock::new(),
+            state: Mutex::new(State {
+                is_ready: true,
+                updates: None,
+                lists: NAMES.map(|name| (name, List::default())).into(),
+                answers: BTreeMap::new(),
+                found: BTreeMap::new(),
+                accepted: BTreeSet::new(),
+            }),
+        }));
+        std::mem::forget(net::async_runtime::init_async_runtime());
+        let source = dangers
+            .source()
+            .expect("the browser was built without a key");
+        // The second time, Google only sends what has changed.
+        for _ in 0..2 {
+            let wait = source.runtime.block_on(dangers.update(source, None));
+            let wait = wait.expect("there are no lists");
+            println!("the next lists come in {wait:?}");
+            for (name, list) in &dangers.state().lists {
+                println!("{name} has {} entries", list.len());
+                assert!(list.len() > 0 && !list.version.is_empty(), "{name}");
+            }
+        }
+        dangers.state().updates = Some(source.runtime.spawn(std::future::pending()));
+
+        let tab = servo_base::id::TEST_WEBVIEW_ID;
+        let check = |page: &str| {
+            let answer = dangers.check(tab, &Url::parse(page).unwrap());
+            let is_dangerous = answer.is_some_and(|answer| source.runtime.block_on(answer));
+            let kind = dangers.found(tab).map(|danger| danger.kind);
+            assert_eq!(is_dangerous, kind.is_some(), "{page}");
+            println!("{page}: {kind:?}");
+            kind
+        };
+        let pages = [
+            "http://testsafebrowsing.appspot.com/s/phishing.html",
+            "http://testsafebrowsing.appspot.com/s/malware.html",
+            "http://testsafebrowsing.appspot.com/s/unwanted.html",
+            "https://www.rust-lang.org/",
+        ];
+        let expected = [
+            Some(Kind::Phishing),
+            Some(Kind::Malware),
+            Some(Kind::UnwantedPrograms),
+            None,
+        ];
+        assert_eq!(pages.map(check), expected);
     }
 }

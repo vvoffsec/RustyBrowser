@@ -90,6 +90,11 @@ impl Numbers {
 }
 
 impl List {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Whether an entry begins like this SHA-256.
     pub fn has(&self, start: u32) -> bool {
         self.entries.binary_search(&start).is_ok()

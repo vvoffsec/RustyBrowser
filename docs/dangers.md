@@ -37,3 +37,4 @@ The releases get it from the secret `SAFE_BROWSING_KEY` of the repository. Every
 
 - `src/dangers.rs` gets the lists, looks up pages and asks Google. `src/dangers/lists.rs` reads and keeps the lists, and `src/dangers/addresses.rs` makes the names that are looked up from an address.
 - `vendor/servo-net/blocker.rs` asks before each page, and `src/app.rs` shows the question.
+- On GitHub, one test gets Google's real lists and looks up the pages that Google has for such tests. It needs the key: `SAFE_BROWSING_KEY=... cargo test --bin rustybrowser google_warns_about -- --ignored --nocapture`.
