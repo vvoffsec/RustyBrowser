@@ -12367,9 +12367,11 @@ fn drawings_keep_their_proportions() {
     let stretched = page.replace("viewBox", r#"preserveAspectRatio="none" viewBox"#);
     let stretched = [("/", "Content-Type: text/html", &*stretched.leak())];
     let round = Vec::from(round).leak();
-    assert_eq!(say_and_look("round", round, color).1, LIME);
+    say_and_look("round", round, |browser| wait_for_color(browser, LIME));
     let stretched = Vec::from(stretched).leak();
-    assert_eq!(say_and_look("stretched", stretched, color).1, RED);
+    say_and_look("stretched", stretched, |browser| {
+        wait_for_color(browser, RED)
+    });
 }
 
 /// It asked for these steps before, and its server answers after that.
@@ -13408,9 +13410,11 @@ fn pages_can_be_left_while_their_scripts_compile() {
             r#"<!DOCTYPE html><body><script>SAY
                 let ran = 0;
                 onmessage = () => ran++;
+                // Each script has an address of its own, or it would already be compiled.
+                let number = 0;
                 const visit = kind => new Promise(done => {
                     const frame = document.createElement("iframe");
-                    frame.src = "/" + kind;
+                    frame.src = `/frame?${kind}-${number++}`;
                     frame.onload = () => { frame.remove(); done(); };
                     document.body.append(frame);
                 });
@@ -13421,7 +13425,7 @@ fn pages_can_be_left_while_their_scripts_compile() {
                         // Somewhere in between, the script has come and isn't compiled yet.
                         for (let time = 0; time < 200; time += 10) {
                             const frame = document.createElement("iframe");
-                            frame.src = "/" + kind;
+                            frame.src = `/frame?${kind}-${number++}`;
                             document.body.append(frame);
                             setTimeout(() => {
                                 if (time % 20) frame.contentWindow.stop();
@@ -13445,7 +13449,7 @@ fn pages_can_be_left_while_their_scripts_compile() {
                     await new Promise(done => script.onload = done);
                     await say(`whose-${frame.contentWindow.whose === frame.contentWindow}-${self.whose}`);
                     for (let time = 0; time < 200; time += 10) {
-                        const [frame] = add("/large");
+                        const [frame] = add(`/large?${number++}`);
                         setTimeout(() => {
                             if (time % 20) frame.contentWindow.stop();
                             else frame.remove();
@@ -13455,9 +13459,14 @@ fn pages_can_be_left_while_their_scripts_compile() {
                     say("end");
                 };</script>"#,
         ),
-        ("/now", html, "<script src=/large></script>"),
-        ("/async", html, "<script src=/large async></script>"),
-        ("/defer", html, "<script src=/large defer></script>"),
+        (
+            "/frame",
+            html,
+            r#"<script>
+                const [kind] = location.search.slice(1).split("-");
+                document.write(`<script src="/large${location.search}" ${kind}></` + "script>");
+            </script>"#,
+        ),
         (
             "/whose",
             "Content-Type: text/javascript",
@@ -13724,7 +13733,7 @@ fn kept_modules_run_like_new_ones() {
 #[ignore = "opens a browser window"]
 fn fonts_load_when_a_letter_needs_them() {
     // The first address of each font only says that it was asked for. The A of the second one is
-    // 0.6 times as wide as its size.
+    // 0.6 times as wide as its size, and a full rectangle.
     let said = say_in_order(
         "fonts",
         &[(
@@ -13735,7 +13744,7 @@ fn fonts_load_when_a_letter_needs_them() {
                 <span style="font-family: used, serif">A</span><span style="font-family: late, serif">A</span>
                 <script>SAY
                 const FONT = "data:font/ttf;base64,"#,
-                "AAEAAAAKAIAAAwAgT1MvMlvPWwwAAACsAAAAYGNtYXAAdAA8AAABDAAAADRnbHlmB3wKoAAAAUAAAABIaGVhZGFuQ6EAAAGIAAAANmhoZWEFegH4AAABwAAAACRobXR4BdwAyAAAAeQAAAAMbG9jYQASADYAAAHwAAAACG1heHAABQAFAAAB+AAAACBuYW1lBCQUdwAAAhgAAABccG9zdP+fADIAAAJ0AAAAIAAEAfQBkAAFAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAABURVNUAEAAIABBAyD/OAAAAyAAyAAAAAEAAAAAAfQCvAAAACAAAQAAAAEAAwABAAAADAAEACgAAAAGAAQAAQACACAAQf//AAAAIABB////4f/BAAEAAAAAAAAAAQBkAAAB9AK8AAMAAAEBAQEAZAAAAZAAAAAAArwAAP1EAAAAAQBkAAAB9AK8AAMAAAEBAQEAZAAAAZAAAAAAArwAAP1EAAAAAQAAAAEAAPzdGFNfDzz1AAMD6AAAAAAAAAAAAAAAAAAAAAAAZAAAAfQCvAAAAAgAAgAAAAAAAAABAAADIP84AAACWABkAGQB9AABAAAAAAAAAAAAAAAAAAAAAwJYAGQBLAAAAlgAZAAAABIAEgAkAAEAAAADAAQAAQAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAEADYAAwABBAkAAQAIAAAAAwABBAkAAgAOAAgAAwABBAkABAAIABYAAwABBAkABgAIAB4AVABpAG4AeQBSAGUAZwB1AGwAYQByAFQAaQBuAHkAVABpAG4AeQADAAAAAAAA/5wAMgAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                include_str!("font_a.txt"),
                 r#"";
                 const add = (...faces) => {
                     const style = document.createElement("style");
@@ -13793,6 +13802,38 @@ fn fonts_load_when_a_letter_needs_them() {
         "60",
     ];
     assert_eq!(said, expected);
+}
+
+/// Only drawings name the first font. Its A is a full rectangle, and that of other fonts is empty at
+/// the place that the test looks at. Both drawings keep their text while fonts come and colors change.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_text_of_drawings_gets_its_font() {
+    const PAGE: &str = concat!(
+        r#"<!DOCTYPE html><style>body { margin: 0; font-family: late } svg { display: block }
+        @font-face { font-family: drawn; src: url("data:font/ttf;base64,"#,
+        include_str!("font_a.txt"),
+        r#"") }</style>
+        <svg width="800" height="300"><text x="60" y="1516" fill="red" font-size="2000"
+            font-family="drawn, serif">A</text></svg>
+        <svg width="800" height="300"><text id="second" x="60" y="1316" fill="blue"
+            font-size="2000" font-family="drawn, serif">A</text></svg><p>A<script>SAY
+            onload = async () => {
+                await wait(700);
+                document.styleSheets[0].insertRule(
+                    document.styleSheets[0].cssRules[2].cssText.replace("drawn", "late"));
+                await wait(700);
+                second.setAttribute("fill", "lime");
+                await wait(700);
+                say("end");
+            };</script>"#
+    );
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("drawn-font", pages, |browser| {
+        wait_for_color(browser, RED);
+        assert_eq!(color_at(browser, 300, 450), LIME);
+    });
 }
 
 /// A picture that may wait loads near the view, also in a frame of another site, or without `lazy`. None

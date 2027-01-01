@@ -1104,9 +1104,17 @@ impl FontGroupFamily {
         font_context: &FontContext,
         font_descriptor: &FontDescriptor,
     ) -> impl Iterator<Item = &FontGroupFamilyTemplate> {
-        if self.members.get().is_none() &&
-            let Some(templates) =
+        // The family of a page comes before one of the system, also while it loads.
+        let is_named = self.named.get().is_some_and(|named| !named.is_empty());
+        let matching = || {
+            if is_named {
+                font_context.matching_loaded_web_fonts(font_descriptor, &self.family_descriptor)
+            } else {
                 font_context.matching_templates(font_descriptor, &self.family_descriptor)
+            }
+        };
+        if self.members.get().is_none() &&
+            let Some(templates) = matching()
         {
             let _ = self
                 .members

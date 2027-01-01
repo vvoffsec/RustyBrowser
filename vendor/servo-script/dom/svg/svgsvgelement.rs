@@ -60,6 +60,8 @@ struct DrawnWith {
     styles: Vec<Option<ServoArc<ComputedValues>>>,
     /// The size of its box, if there is no `viewBox` that fits it into any box.
     size: Option<Size2D<Au, CSSPixel>>,
+    /// Which web fonts there were for it, if it has text.
+    fonts: Option<usize>,
 }
 
 impl DrawnWith {
@@ -67,6 +69,7 @@ impl DrawnWith {
         let mut styles = self.styles.iter().zip(&other.styles).enumerate();
         self.version == other.version &&
             self.size == other.size &&
+            self.fonts == other.fonts &&
             self.styles.len() == other.styles.len() &&
             styles.all(|(index, styles)| match styles {
                 (Some(one), Some(other)) => {
@@ -150,10 +153,18 @@ impl SVGSVGElement {
         } else {
             None
         };
+        let has_text = node
+            .traverse_preorder_unrooted(cx.no_gc(), ShadowIncluding::No)
+            .any(|node| {
+                node.downcast::<Element>()
+                    .is_some_and(|element| *element.local_name() == local_name!("text"))
+            });
+        let fonts = has_text.then(|| window.font_context().version_for_drawings());
         let now = DrawnWith {
             version: node.inclusive_descendants_version(),
             styles,
             size,
+            fonts,
         };
 
         if self.cached_serialized_data_url.borrow().is_some() {
@@ -173,7 +184,7 @@ impl SVGSVGElement {
             }
         }
 
-        let source = self.serialize_subtree(cx, size);
+        let source = self.serialize_subtree(cx, size, fonts);
         *self.drawn_with.borrow_mut() = Some(now);
         let former = self
             .cached_serialized_data_url
@@ -200,6 +211,7 @@ impl SVGSVGElement {
         &self,
         cx: &mut JSContext,
         size: Option<Size2D<Au, CSSPixel>>,
+        fonts: Option<usize>,
     ) -> Result<ServoUrl, ()> {
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
@@ -239,7 +251,11 @@ impl SVGSVGElement {
             .xml_serialize(TraversalScope::IncludeNode)
             .map_err(|_| ())?;
 
-        let xml_source: String = xml_source.into();
+        let mut xml_source: String = xml_source.into();
+        if let Some(fonts) = fonts {
+            // Another source, so that it's drawn again with the new fonts.
+            xml_source.push_str(&format!("<!--{fonts}-->"));
+        }
         let base64_encoded_source = base64::engine::general_purpose::STANDARD.encode(xml_source);
         let data_url = format!("data:image/svg+xml;base64,{base64_encoded_source}");
         ServoUrl::parse(&data_url)

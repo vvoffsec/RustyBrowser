@@ -178,6 +178,10 @@ pub struct FontContext {
 
     /// The number of fonts that are currently loading.
     number_of_loading_web_fonts: AtomicUsize,
+
+    /// The families that the text of drawings has named.
+    families_of_drawings: RwLock<HashSet<LowercaseFontFamilyName>>,
+    version_for_drawings: AtomicUsize,
 }
 
 /// A callback that will be invoked on the Fetch thread if a web font download
@@ -266,6 +270,8 @@ impl FontContext {
             known_font_face_rules: Default::default(),
             font_feature_value_map: Default::default(),
             number_of_loading_web_fonts: Default::default(),
+            families_of_drawings: Default::default(),
+            version_for_drawings: Default::default(),
         }
     }
 
@@ -411,7 +417,7 @@ impl FontContext {
         font
     }
 
-    fn matching_web_font_templates(
+    fn matching_templates_in(
         &self,
         web_fonts: &RwLock<FontStore>,
         descriptor_to_match: &FontDescriptor,
@@ -445,20 +451,14 @@ impl FontContext {
 
     /// Try to find matching templates in this [`FontContext`], first looking in the list of web fonts and
     /// falling back to asking the [`super::SystemFontService`] for a matching system font. `None` if
-    /// there was no answer, or if a web font of this family still has to load.
+    /// there was no answer.
     pub fn matching_templates(
         &self,
         descriptor_to_match: &FontDescriptor,
         family_descriptor: &FontFamilyDescriptor,
     ) -> Option<Vec<FontTemplateRef>> {
-        self.matching_web_font_templates(&self.web_fonts, descriptor_to_match, family_descriptor)
+        self.matching_loaded_web_fonts(descriptor_to_match, family_descriptor)
             .or_else(|| {
-                if !self
-                    .matching_named_web_fonts(descriptor_to_match, family_descriptor)
-                    .is_empty()
-                {
-                    return None;
-                }
                 self.system_font_service_proxy.find_matching_font_templates(
                     Some(descriptor_to_match),
                     &family_descriptor.family,
@@ -472,12 +472,56 @@ impl FontContext {
         descriptor_to_match: &FontDescriptor,
         family_descriptor: &FontFamilyDescriptor,
     ) -> Vec<FontTemplateRef> {
-        self.matching_web_font_templates(
+        self.matching_templates_in(
             &self.named_web_fonts,
             descriptor_to_match,
             family_descriptor,
         )
         .unwrap_or_default()
+    }
+
+    /// The same for those whose fonts are loaded. `None` if the family has none.
+    pub(crate) fn matching_loaded_web_fonts(
+        &self,
+        descriptor_to_match: &FontDescriptor,
+        family_descriptor: &FontFamilyDescriptor,
+    ) -> Option<Vec<FontTemplateRef>> {
+        self.matching_templates_in(&self.web_fonts, descriptor_to_match, family_descriptor)
+    }
+
+    /// For the text of drawings, which doesn't say its letters here: needs the web fonts of this
+    /// family that have Latin ones.
+    pub fn need_web_fonts_for_drawing(
+        &self,
+        descriptor: &FontDescriptor,
+        family: &FontFamilyDescriptor,
+    ) {
+        // First, so that no font arrives unnoticed in between.
+        if let SingleFontFamily::FamilyName(name) = &family.family {
+            let name = name.name.clone().into();
+            self.families_of_drawings.write().insert(name);
+        }
+        for named in self.matching_named_web_fonts(descriptor, family) {
+            if let Some(rule) = named.font_face_rule() &&
+                named.char_in_unicode_range('a')
+            {
+                self.need_web_font(&rule);
+            }
+        }
+    }
+
+    /// Changes whenever drawings may get other web fonts.
+    pub fn version_for_drawings(&self) -> usize {
+        self.version_for_drawings.load(Ordering::Relaxed)
+    }
+
+    fn tell_drawings(&self, mut families: impl Iterator<Item = LowercaseFontFamilyName>) -> bool {
+        let of_drawings = self.families_of_drawings.read();
+        let is_one = families.any(|family| of_drawings.contains(&family));
+        if is_one {
+            self.version_for_drawings.fetch_add(1, Ordering::Relaxed);
+        }
+        is_one
     }
 
     /// The next [`FontContextWebFontMethods::load_needed_web_fonts`] loads the font of this rule,
@@ -598,8 +642,9 @@ impl FontContext {
         Some(font_instance_key)
     }
 
-    fn invalidate_font_groups_after_web_font_load(&self) {
+    fn invalidate_font_groups_after_web_font_load(&self, family: LowercaseFontFamilyName) {
         self.resolved_font_groups.write().clear();
+        self.tell_drawings(std::iter::once(family));
     }
 
     pub fn is_supported_web_font_source(source: &&Source) -> bool {
@@ -790,9 +835,9 @@ impl WebFontDownloadState {
                 self.font_context
                     .web_fonts
                     .write()
-                    .add_new_template(family_name, new_template);
+                    .add_new_template(family_name.clone(), new_template);
                 self.font_context
-                    .invalidate_font_groups_after_web_font_load();
+                    .invalidate_font_groups_after_web_font_load(family_name);
 
                 // Note: We intentionally do not call decrement_count_of_loading_fonts_by_one here.
                 // That is handled in the callback, which avoids document.fonts.ready being resolved
@@ -811,19 +856,15 @@ impl WebFontDownloadState {
         let family_name = self.css_font_face_descriptors.family_name.clone();
         match self.initiator {
             WebFontLoadInitiator::Stylesheet(initiator) => {
-                // The family is as if it didn't have this rule, so another one may be needed.
+                // The family is as if it didn't have this rule, so another font may be needed.
                 let mut named = self.font_context.named_web_fonts.write();
                 let was_named = self
                     .font_context
                     .remove_single_font_face_rule(&initiator.font_face_rule, &mut named);
-                let has_others = named
-                    .families
-                    .get(&family_name)
-                    .is_some_and(|family| !family.templates.is_empty());
                 drop(named);
-                if was_named && has_others {
+                if was_named {
                     self.font_context
-                        .invalidate_font_groups_after_web_font_load();
+                        .invalidate_font_groups_after_web_font_load(family_name);
                     // The page's text looks for its fonts again, as after a font that loaded.
                     (initiator.callback)(WebFontLoadEvent::LoadedSuccessfully);
                     return;
@@ -946,6 +987,8 @@ impl FontContextWebFontMethods for Arc<FontContext> {
             .read()
             .values()
             .any(|group| group.names_any_of(&added_families));
+        difference.cascade_index_of_any_rule_changed |=
+            self.tell_drawings(added_families.into_iter());
 
         if !difference.removed_font_faces.is_empty() || difference.cascade_index_of_any_rule_changed
         {
@@ -1142,8 +1185,8 @@ impl FontContext {
     ) {
         self.web_fonts
             .write()
-            .add_new_template(family_name, new_template);
-        self.invalidate_font_groups_after_web_font_load();
+            .add_new_template(family_name.clone(), new_template);
+        self.invalidate_font_groups_after_web_font_load(family_name);
     }
 
     pub fn construct_web_font_from_data(
