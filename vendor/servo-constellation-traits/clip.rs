@@ -13,8 +13,8 @@ pub struct Clip {
 }
 
 impl Clip {
-    /// In bytes. Longer HTML is left out, and the plain text stays.
-    pub const LONGEST_HTML: usize = 20_000_000;
+    /// In bytes. Longer HTML is left out, and the plain text stays. Linux can't hand over much more.
+    pub const LONGEST_HTML: usize = 16_000_000;
 
     pub fn plain(text: String) -> Self {
         let html = String::new();

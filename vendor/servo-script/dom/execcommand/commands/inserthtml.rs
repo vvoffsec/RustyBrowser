@@ -11,6 +11,7 @@ use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
 
 use crate::dom::document::Document;
+use crate::dom::documentfragment::DocumentFragment;
 use crate::dom::element::Element;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
 use crate::dom::iterators::ShadowIncluding;
@@ -31,11 +32,14 @@ fn is_simple(node: &Node) -> bool {
         !node.children().any(|it| it.is_prohibited_paragraph_child())
 }
 
+/// Whether only line breaks are in there, and elements without anything.
 fn is_empty(cx: &mut JSContext, node: &Node) -> bool {
-    !node
-        .traverse_preorder(ShadowIncluding::No)
-        .skip(1)
-        .any(|it| !it.is::<HTMLBRElement>() && it.is_visible(cx) && it.children_count() == 0)
+    !node.traverse_preorder(ShadowIncluding::No).skip(1).any(|it| {
+        !it.is::<HTMLBRElement>() &&
+            (it.shows_something() ||
+                is_named(&it, &["li", "td", "th"]) ||
+                it.children_count() == 0 && it.is_visible(cx))
+    })
 }
 
 fn append(cx: &mut JSContext, parent: &Node, nodes: impl IntoIterator<Item = DomRoot<Node>>) {
@@ -161,15 +165,10 @@ pub(crate) fn execute_insert_html_command(
         let range = selection
             .active_range(cx)
             .expect("Must always have an active range");
-        let mut before: Option<DomRoot<Node>> = None;
-        for node in nodes {
-            if let Some(before) = &before {
-                let parent = before.GetParentNode().expect("Must always have a parent");
-                let _ = parent.InsertBefore(cx, &node, before.GetNextSibling().as_deref());
-            } else if range.InsertNode(cx, &node).is_err() {
-                return true;
-            }
-            before = Some(node);
+        let all = DomRoot::upcast::<Node>(DocumentFragment::new(cx, document));
+        append(cx, &all, nodes);
+        if range.InsertNode(cx, &all).is_err() {
+            return true;
         }
         move_behind(cx, selection, &last);
         return true;
@@ -195,7 +194,9 @@ pub(crate) fn execute_insert_html_command(
                 after.remove_attribute_by_name(cx, &local_name!("id"));
             }
             append(cx, &after, [DomRoot::upcast(rest)]);
-            let parent = before.GetParentNode().expect("Must always have a parent");
+            let Some(parent) = before.GetParentNode() else {
+                return true;
+            };
             let _ = parent.InsertBefore(cx, &after, before.GetNextSibling().as_deref());
             (before, after)
         },
@@ -247,7 +248,9 @@ pub(crate) fn execute_insert_html_command(
         },
     };
 
-    let parent = before.GetParentNode().expect("Must always have a parent");
+    let Some(parent) = before.GetParentNode() else {
+        return true;
+    };
     let (begins, goes_on) = (!is_empty(cx, &before), !is_empty(cx, &after));
     let first = nodes.first().cloned().expect("There are several nodes");
     for node in &nodes {
@@ -276,7 +279,12 @@ pub(crate) fn execute_insert_html_command(
         }
         return true;
     }
-    if !goes_on && !is_named(&last, &["hr", "table"]) {
+    let is_space = |it: &Node| it.downcast::<Text>().is_some_and(|it| it.data().trim().is_empty());
+    let mut ends = std::iter::successors(Some(last.clone()), |it| {
+        it.rev_children().find(|it| !is_space(it))
+    });
+    let is_whole = last.shows_something() || ends.any(|it| is_named(&it, &["table"]));
+    if !goes_on && !is_whole {
         after.remove_self(cx);
         let (_, end) = ends_of(cx, &last);
         selection.collapse_to_dom_position(cx, &end);
@@ -292,23 +300,31 @@ pub(crate) fn execute_insert_html_command(
         let _ = selection.Collapse(cx, Some(&after), 0);
         return true;
     }
-    let (_, end) = ends_of(cx, &last);
+    let end = match is_whole {
+        true => ends_of(cx, &after).0,
+        false => ends_of(cx, &last).1,
+    };
     selection.collapse_to_dom_position(cx, &end);
     true
 }
 
 fn move_behind(cx: &mut JSContext, selection: &Selection, node: &Node) {
+    // What's inserted is selected, and if it's gone, what was behind it.
+    let _ = selection.CollapseToStart(cx);
+    if !node.is_connected() {
+        return;
+    }
     let mut node = DomRoot::from_ref(node);
     // Into the text, so that what's typed next looks the same.
-    while let Some(last) = node.GetLastChild() {
+    while !node.shows_something() &&
+        let Some(last) = node.GetLastChild()
+    {
         node = last;
     }
-    let (container, offset) = match node.is::<Text>() {
-        true => (node.clone(), node.len()),
-        false => (
-            node.GetParentNode().expect("Must always have a parent"),
-            node.index() + 1,
-        ),
+    let (container, offset) = match node.GetParentNode() {
+        _ if node.is::<Text>() => (node.clone(), node.len()),
+        Some(parent) => (parent, node.index() + 1),
+        None => return,
     };
     let _ = selection.Collapse(cx, Some(&container), offset);
     container.canonicalize_whitespace(cx, offset, false);

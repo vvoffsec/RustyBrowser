@@ -5485,6 +5485,17 @@ fn an_address_moves_nothing_outside_its_frame() {
     assert_eq!(said, ["own0"; 6]);
 }
 
+/// Other systems give it 8 MB or more.
+#[test]
+#[cfg(windows)]
+fn the_first_thread_has_as_much_room_as_the_others() {
+    let program = std::fs::read(env!("CARGO_BIN_EXE_rustybrowser")).unwrap();
+    let number = |at: usize| u32::from_le_bytes(program[at..at + 4].try_into().unwrap()) as usize;
+    // The header says how much Windows reserves.
+    let header = number(0x3C);
+    assert_eq!(number(header + 24 + 72), 16 << 20);
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn huge_gradients_and_deep_effects_can_be_drawn() {
@@ -15024,6 +15035,20 @@ fn copied_text_keeps_its_formatting() {
                 ["<p>x_y</p>", "<p>~old|</p>", "x&nbsp;y"],
                 ["<table><tbody><tr><td><div>ax</div><div>yb</div></td></tr></tbody></table>",
                     "<table><tbody><tr><td>a|b</td></tr></tbody></table>", "<p>x</p><p>y</p>"],
+                // What can be seen without any text stays.
+                ["<p><svg><path></path></svg>x</p>", "<p><svg><path></path></svg>|</p>", "x"],
+                ["<table><tbody><tr><td></td></tr></tbody></table>x",
+                    "<table><tbody><tr><td></td></tr></tbody></table>|", "x"],
+                // The caret doesn't go into these.
+                [`<p>a<i contenteditable="false">x</i>b</p>`, "<p>a|b</p>", `<i contenteditable="false">x</i>`],
+                ["<p>a</p><hr><p>b</p>", "<p>a|b</p>", "<hr>"],
+                ["<p>a</p><table><tbody><tr><td>x</td></tr></tbody></table><p>b</p>", "<p>a|b</p>",
+                    "<table><tr><td>x</td></tr></table>"],
+                // It takes itself away again.
+                ["<p>ab</p>", "<p>a|b</p>", `<iframe onload="this.remove()"></iframe>`],
+                ["<p>acb</p>", "<p>a|b</p>", `<iframe onload="this.remove()"></iframe>c`],
+                ["<p>a</p><div><table></table></div><p>b</p>", "<p>a|b</p>", "<div><table></table></div>"],
+                ["<p>ay</p><p>b</p>", "<p>a|b</p>", `<p><iframe onload="this.remove()"></iframe>y</p><p></p>`],
             ]) {
                 select(host, html);
                 document.execCommand("insertHTML", false, pasted);
@@ -15067,6 +15092,8 @@ fn copied_text_keeps_its_formatting() {
         // Long enough to be read in several parts.
         const long = `<b>${"ä&amp;ö€".repeat(5000)}</b>`;
         cases.push([long, "~x|", long]);
+        cases.push([`<b>Hello</b> <i>world</i>`, `~<b>Hello</b><span> </span><i>world|</i>`]);
+        cases.push([`<pre>\na</pre><div>x y</div>`, `<pre>\n~\na</pre><math><mi>x</mi></math> y|`]);
         let number = -1, html = "", ran = 0;
         globalThis.ran = () => ran++;
         addEventListener("copy", event => {
@@ -15126,7 +15153,7 @@ fn copied_text_keeps_its_formatting() {
         type_keys(browser, &[]);
         let titles = Titles::new(browser);
         write_in_front(browser, &[], "⎀");
-        for number in 0..15 {
+        for number in 0..17 {
             titles.wait_for(|seen| seen.contains(&format!("copy{number}")));
             write_in_front(browser, CONTROL, if number == 9 { "x" } else { "c" });
             write_in_front(browser, &[], "②");
@@ -15216,6 +15243,12 @@ fn typing_copes_with_what_pages_do() {
                 };
                 main.firstChild.focus();
             },
+            // Each line has 16 letters.
+            () => {
+                main.innerHTML = `<div contenteditable style="font: 20px monospace; width: 16.5ch;
+                    word-break: break-all">${"abcdefghijklmnop".repeat(4)}</div>`;
+                main.firstChild.focus();
+            },
             () => {},
         ];
         let number = 0;
@@ -15265,6 +15298,10 @@ fn typing_copes_with_what_pages_do() {
             (
                 &[(&[], "abc"), (CONTROL, "z"), (&[], "d"), (CONTROL, "z")],
                 "10::abcd",
+            ),
+            (
+                &[(&[], "⇲⇲1⇱⇲⇲↓2")],
+                "11:abcdefghijklmnop1abcdefghijklmnopabcdefghijklmno2pabcdefghijklmnop:",
             ),
         ];
         for (number, (keys, expected)) in steps.iter().enumerate() {
@@ -15717,6 +15754,20 @@ fn the_caret_moves_by_what_is_shown() {
             const wide = ten.repeat(12);
             check(`<p style="word-break: break-all">ab|${wide.slice(2)}</p>`, [on, "lineboundary", 50],
                 [on, "line", 100], [back, "line", 50], [back, "line", 0]);
+            check(`<p style="word-break: break-all">ab|${wide.slice(2)}</p>`, [on, "lineboundary", 50],
+                [on, "lineboundary", 50], [back, "lineboundary", 0], [on, "lineboundary", 50],
+                [on, "line", 100], [on, "lineboundary", 100], [back, "lineboundary", 50], [on, "line", 100]);
+            check(`<p style="width: 1ch; word-break: break-all">|abcd</p>`, [on, "lineboundary", 1],
+                [on, "line", 2], [on, "line", 3], [back, "line", 2], [on, "line", 3]);
+            const break_all = `style="word-break: break-all"`;
+            check(`<p ${break_all}><b>ab|${wide.slice(2, 50)}</b>${ten}</p>`, [on, "lineboundary", 50],
+                [on, "lineboundary", 50]);
+            check(`<p ${break_all}><b>ab|${wide.slice(2, 45)}</b>${ten}</p>`, [on, "lineboundary", 50]);
+            // The space between the lines isn't drawn.
+            check(`<p style="width: 5ch">one| two</p>`, [on, "lineboundary", 3], [on, "line", 7],
+                [back, "line", 3], [back, "lineboundary", 0]);
+            check(`<p style="width: 5ch">one| two</p>`, [back, "lineboundary", 0]);
+            check("<p dir=rtl>א|ב ג</p><p dir=rtl>דהו</p>", [on, "lineboundary", 4], [on, "line", 7]);
             check("<p>one| two</p><p>three</p>", [on, "lineboundary", 7], [back, "lineboundary", 0],
                 [on, "line", 7]);
             // A very long line.

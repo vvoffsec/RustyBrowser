@@ -6,6 +6,7 @@
 //! tables, pictures, headings, and letters that are bold and so on. Nothing else gets through, such as
 //! scripts, forms, frames, colors or what's hidden.
 
+use html5ever::ns;
 use js::context::{JSContext, NoGC};
 use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::inheritance::Castable;
@@ -111,13 +112,14 @@ fn tag_for(element: &Element, is_block: bool) -> Option<&'static str> {
 
 /// These have no text in them, or none that belongs to the one around them.
 fn is_left_out(element: &Element) -> bool {
-    const NAMES: [&str; 27] = [
-        "audio", "button", "canvas", "datalist", "dialog", "embed", "frame", "frameset", "head",
-        "iframe", "input", "map", "meter", "noembed", "noframes", "noscript", "object", "option",
-        "progress", "script", "select", "style", "template", "textarea", "title", "video", "xmp",
+    const NAMES: [&str; 29] = [
+        "annotation", "annotation-xml", "audio", "button", "canvas", "datalist", "dialog", "embed",
+        "frame", "frameset", "head", "iframe", "input", "map", "meter", "noembed", "noframes",
+        "noscript", "object", "option", "progress", "script", "select", "style", "template",
+        "textarea", "title", "video", "xmp",
     ];
-    // Drawings and formulas aren't HTML.
-    !element.is::<HTMLElement>() || has_name(element, &NAMES)
+    // Of a formula, only the letters stay.
+    !element.is::<HTMLElement>() && *element.namespace() != ns!(mathml) || has_name(element, &NAMES)
 }
 
 fn escape(text: &str, into: &mut String) {
@@ -315,7 +317,9 @@ impl Writer {
         }
         if is_empty && is_collapsing {
             // Around blocks it's nothing, so it may not write them.
-            if self.html.is_empty() || self.open.iter().any(|open| !open.is_written) {
+            let is_block = |open: &Open| open.tag.as_ref().is_some_and(|tag| tag.name != "a");
+            let mut new = self.open.iter().filter(|open| !open.is_written);
+            if self.html.is_empty() || new.any(is_block) {
                 return;
             }
         }
@@ -330,6 +334,10 @@ impl Writer {
                 self.html.push_str(&format!("<{tag}>"));
             }
             self.look = look;
+        }
+        if self.html.ends_with("<pre>") && text.starts_with('\n') {
+            // The first one in there isn't shown.
+            self.html.push('\n');
         }
         escape(text, &mut self.html);
     }

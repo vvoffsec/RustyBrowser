@@ -6,7 +6,7 @@
 
 use std::cmp::Ordering;
 
-use app_units::Au;
+use app_units::{Au, MAX_AU};
 use embedder_traits::{EditingDirection, EditingMotion};
 use euclid::Rect;
 use js::context::JSContext;
@@ -34,6 +34,9 @@ use crate::finding::{Run, in_page, place, scroll_to};
 
 /// Stands for a picture or a button in the text.
 const THING: char = '\u{FFFC}';
+
+/// After End, the caret stays at the ends of lines while it moves by lines.
+const LINE_END: Au = MAX_AU;
 
 type Area = Rect<Au, CSSPixel>;
 
@@ -344,22 +347,38 @@ impl Text {
             area
         };
         match piece.kind {
-            Kind::Text => {
-                let at_end = number == piece.run.range.end;
-                let letter = number - usize::from(at_end);
-                let part = piece.run.part(&(letter..letter + 1));
-                let (element, area) = place(&piece.run.node, &part)?;
-                Some(edge(in_page(cx, &element, area), at_end))
-            },
-            Kind::Thing => {
-                let area = piece.run.node.border_box(cx)?;
-                Some(edge(area, number == piece.run.range.end))
+            Kind::Text | Kind::Thing => {
+                if number < piece.run.range.end &&
+                    let Some(area) = self.letter(cx, number)
+                {
+                    return Some(edge(area, false));
+                }
+                // A space at the end of a wrapped line isn't drawn, either.
+                let before = (number > piece.run.range.start).then(|| number - 1)?;
+                Some(edge(self.letter(cx, before)?, true))
             },
             Kind::LineBreak | Kind::Empty => {
                 let area = piece.run.node.border_box(cx).filter(|it| it.size.height > Au(0));
                 let parent = || piece.run.node.GetParentNode()?.content_box(cx);
                 Some(edge(area.or_else(parent)?, false))
             },
+        }
+    }
+
+    /// Where a single letter or thing is drawn.
+    fn letter(&self, cx: &mut JSContext, number: usize) -> Option<Area> {
+        let piece = self.piece_at(number + 1)?;
+        if piece.run.range.start > number {
+            return None;
+        }
+        match piece.kind {
+            Kind::Text => {
+                let part = piece.run.part(&(number..number + 1));
+                let (element, area) = place(&piece.run.node, &part)?;
+                Some(in_page(cx, &element, area))
+            },
+            Kind::Thing => piece.run.node.border_box(cx),
+            Kind::LineBreak | Kind::Empty => None,
         }
     }
 
@@ -414,6 +433,14 @@ impl Text {
         closest.map(|(_, at)| at)
     }
 
+    /// The place behind a line that's on it up to `end`. If the line is wrapped, this place is drawn at
+    /// the start of the next one.
+    fn behind_line(&self, cx: &mut JSContext, end: usize, line: &Area) -> usize {
+        let is_wrapped = self.letters.get(end).is_some_and(|letter| !letter.is_whitespace()) &&
+            self.letter(cx, end).is_some_and(|area| is_on(line, &area));
+        end + usize::from(is_wrapped)
+    }
+
     /// Moves by lines: at least as far as `distance`, and as close to `x` as possible. After the last
     /// line, to the end of the text.
     fn by_lines(
@@ -445,6 +472,9 @@ impl Text {
         };
         let edge = self.edge_of_line(cx, at, &line, direction);
         let (start, end) = (at.min(edge), at.max(edge));
+        if x == LINE_END {
+            return Some(self.behind_line(cx, end, &line));
+        }
         // First a few places of a long line, then those around the best one.
         let stride = (end - start) / 500 + 1;
         let best = self.closest(cx, (start..=end).step_by(stride), x)?;
@@ -465,11 +495,10 @@ impl Text {
     ) -> Option<usize> {
         let line = self.area(cx, number)?;
         let end = self.edge_of_line(cx, number, &line, direction);
-        // The place at the end of a wrapped line is drawn at the start of the next one.
-        let is_wrapped = direction == EditingDirection::Forward &&
-            self.letters.get(end).is_some_and(|letter| !letter.is_whitespace()) &&
-            self.piece_at(end + 1).is_some();
-        Some(if is_wrapped { end + 1 } else { end })
+        Some(match direction {
+            EditingDirection::Forward => self.behind_line(cx, end, &line),
+            EditingDirection::Backward => end,
+        })
     }
 }
 
@@ -494,6 +523,10 @@ pub(crate) fn moved(
     let text = Text::of(cx, root);
     let number = text.number(cx, from)?;
     let wanted = x.take();
+    // Behind a line, which the letter before it is on.
+    let is_behind = wanted == Some(LINE_END) &&
+        number.checked_sub(1).is_some_and(|it| text.letters.get(it) != Some(&'\n'));
+    let on_line = number - usize::from(is_behind);
     let to = match motion {
         EditingMotion::Character => text.by_letters(number, direction, RopeMovement::Character),
         EditingMotion::Grapheme => text.by_letters(number, direction, RopeMovement::Grapheme),
@@ -511,9 +544,12 @@ pub(crate) fn moved(
                 EditingMotion::Page => shown * 3 / 4,
                 _ => Au(0),
             };
-            text.by_lines(cx, number, direction, distance, wanted)
+            text.by_lines(cx, on_line, direction, distance, wanted)
         },
-        EditingMotion::LineStartOrEnd => text.to_line_end(cx, number, direction),
+        EditingMotion::LineStartOrEnd => {
+            *x = (direction == EditingDirection::Forward).then_some(LINE_END);
+            text.to_line_end(cx, on_line, direction)
+        },
         EditingMotion::DocumentStartOrEnd => match direction {
             EditingDirection::Forward => text.up_to(text.letters.len()),
             EditingDirection::Backward => text.from(0),
