@@ -42,21 +42,15 @@ pub fn name(text: &str) -> String {
 }
 
 impl Folders {
-    /// Takes in what was in the file. The person can already have marked some pages by then.
+    /// Takes in what was in the file. Nobody marks a page before that.
     pub fn load(&mut self, pieces: &[Vec<u8>]) {
-        let new = std::mem::take(self);
         let last = pieces.last().and_then(|it| postcard::from_bytes(it).ok());
         let last: Vec<(String, String)> = last.unwrap_or_default();
         for (address, folder) in last {
             self.put(&address, &folder);
         }
-        self.has_changed = new.has_changed;
-        self.version = new.version + 1;
-        let mut new: Vec<_> = new.spots.into_iter().collect();
-        new.sort_unstable_by_key(|(_, spot)| spot.number);
-        for (address, spot) in new {
-            self.put(&address, &spot.folder);
-        }
+        self.has_changed = false;
+        self.version += 1;
     }
 
     /// Puts a bookmark at the end of this folder, unless it's in there already.
@@ -90,12 +84,12 @@ impl Folders {
         self.spots.get(address).map_or("", |spot| &spot.folder)
     }
 
-    /// What has to be written, if there is something new.
-    pub fn write(&mut self, bookmarks: &Places) -> Option<Vec<u8>> {
+    /// What has to be written, if there is something new or the file lacks something.
+    pub fn write(&mut self, bookmarks: &Places, lacks: bool) -> Option<Vec<u8>> {
         let count = self.spots.len();
         self.spots.retain(|address, _| bookmarks.has_kept(address));
         // What the person has removed mustn't stay in the file.
-        self.has_changed |= self.spots.len() < count;
+        self.has_changed |= lacks || self.spots.len() < count;
         if !std::mem::take(&mut self.has_changed) {
             return None;
         }
@@ -190,11 +184,11 @@ mod tests {
         for (address, folder) in [("a", "News"), ("b", "Work"), ("c", "News"), ("d", "")] {
             folders.put(address, folder);
         }
-        folders.write(&bookmarks);
+        folders.write(&bookmarks, false);
         let version = folders.version;
         folders.rename("News", " Read\u{202e} ");
         assert_ne!(folders.version, version);
-        assert!(folders.write(&bookmarks).is_some());
+        assert!(folders.write(&bookmarks, false).is_some());
         let expected = all(&[("Read", &["a", "c"]), ("Work", &["b"]), ("", &["d"])]);
         assert_eq!(sorted(&folders, &bookmarks), expected);
         folders.rename("Work", "Read");
@@ -210,29 +204,28 @@ mod tests {
         let mut bookmarks = bookmarks(&["a", "b", "c"]);
         let mut folders = Folders::default();
         folders.load(&[]);
-        assert_eq!(folders.write(&bookmarks), None);
+        assert_eq!(folders.write(&bookmarks, false), None);
         for (address, folder) in [("c", "Work"), ("a", "Work"), ("b", "Work")] {
             folders.put(address, folder);
         }
         bookmarks.remove("a");
-        let kept = folders.write(&bookmarks).unwrap();
-        assert_eq!(folders.write(&bookmarks), None);
+        let kept = folders.write(&bookmarks, false).unwrap();
+        assert_eq!(folders.write(&bookmarks, false), None);
         bookmarks.remove("c");
-        assert!(folders.write(&bookmarks).unwrap().len() < kept.len());
+        assert!(folders.write(&bookmarks, false).unwrap().len() < kept.len());
         bookmarks.add(Place {
             address: "c".into(),
             time: 2,
             ..Place::default()
         });
 
-        // This one was faster than the disk.
         let mut folders = Folders::default();
-        folders.put("c", "Home");
         folders.load(&[b"damaged".to_vec(), kept]);
         assert_eq!((folders.of("a"), folders.of("b")), ("", "Work"));
-        let expected = all(&[("Work", &["b"]), ("Home", &["c"]), ("", &[])]);
+        let expected = all(&[("Work", &["c", "b"]), ("", &[])]);
         assert_eq!(sorted(&folders, &bookmarks), expected);
-        assert!(folders.write(&bookmarks).is_some());
+        assert_eq!(folders.write(&bookmarks, false), None);
+        assert!(folders.write(&bookmarks, true).is_some());
 
         let mut folders = Folders::default();
         folders.load(&[b"damaged".to_vec()]);

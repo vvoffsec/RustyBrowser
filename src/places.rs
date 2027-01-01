@@ -340,8 +340,9 @@ impl Places {
         self.all.retain(|address, _| !extra.contains(address));
     }
 
-    /// Writes what is new.
-    pub fn write(&mut self, keeper: &Keeper, now: u64) {
+    /// Writes what is new, and everything if the file lacks something.
+    pub fn write(&mut self, keeper: &Keeper, now: u64, lacks: bool) {
+        self.has_less |= lacks;
         if self.changed.is_empty() && !self.has_less {
             return;
         }

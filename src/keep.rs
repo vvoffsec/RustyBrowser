@@ -39,7 +39,7 @@ const MOST_OLD: usize = 9;
 /// One file for each of these.
 const NAMES: [&str; 5] = ["history", "bookmarks", "tabs", "settings", "folders"];
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Name {
     History,
     Bookmarks,
@@ -73,11 +73,17 @@ pub struct Keeper {
 }
 
 impl Keeper {
-    /// Calls `tell` with what is there. If the system can't keep a key or another window of the
-    /// browser has the files, it says why, and nothing is kept.
-    pub fn start(tell: impl FnOnce(Result<Found, String>) + Send + 'static) -> Self {
+    /// Calls `tell` with what is there. If the system can't keep a key or another browser has the
+    /// files, it says why, and nothing is kept.
+    ///
+    /// Calls `report` with each file and whether that is now as it was told. If it isn't, only
+    /// replacing the whole file helps, or forgetting it again.
+    pub fn start(
+        tell: impl FnOnce(Result<Found, String>) + Send + 'static,
+        report: impl Fn(Name, bool) + Send + 'static,
+    ) -> Self {
         let folder = data_folder::local().map(|it| it.join("RustyBrowser").join("Places"));
-        Self::start_in(folder, system::key, tell)
+        Self::start_in(folder, system::key, tell, report)
     }
 
     /// Neither reads nor writes anything.
@@ -90,24 +96,26 @@ impl Keeper {
         folder: Option<PathBuf>,
         ask: impl FnOnce(&Path) -> Result<Key, String> + Send + 'static,
         tell: impl FnOnce(Result<Found, String>) + Send + 'static,
+        report: impl Fn(Name, bool) + Send + 'static,
     ) -> Self {
         let (orders, new_orders) = channel();
         let (is_done, done) = channel();
         let sender = orders.clone();
         thread::spawn(move || {
-            let folder = folder.ok_or("there is no folder for it".to_owned());
-            let locked = folder.and_then(|folder| {
-                let lock = lock(&folder).map_err(|error| error.to_string())?;
-                Ok((folder, lock))
-            });
-            match locked {
-                Ok((folder, _lock)) => {
+            let Some(folder) = folder else {
+                return tell(Err("there is no folder for it".into()));
+            };
+            match lock(&folder, 50) {
+                Ok(_lock) => {
                     let place = folder.clone();
                     // The person can take long to answer the system, and forget something meanwhile.
                     thread::spawn(move || sender.send(Order::Open(ask(&place))));
-                    carry_out(&folder, new_orders, tell);
+                    carry_out(&folder, new_orders, tell, report);
                 }
-                Err(reason) => tell(Err(reason)),
+                Err(error) => {
+                    tell(Err(error.to_string()));
+                    only_forget(&folder, new_orders, report);
+                }
             }
             let _ = is_done.send(());
         });
@@ -136,12 +144,44 @@ impl Keeper {
     }
 }
 
+/// What the browser deletes when the person wants it to forget everything.
+const FORGOTTEN: [Name; 2] = [Name::History, Name::Tabs];
+
+/// Another browser has the files. Once that has ended, they can still be deleted.
+fn only_forget(folder: &Path, orders: Receiver<Order>, report: impl Fn(Name, bool)) {
+    for order in orders {
+        match order {
+            Order::Forget => {
+                let lock = lock(folder, 1);
+                for name in FORGOTTEN {
+                    let path = folder.join(NAMES[name as usize]);
+                    report(name, lock.is_ok() && delete(&path).is_ok());
+                }
+            }
+            Order::End => break,
+            _ => {}
+        }
+    }
+}
+
 /// Does what it's told until the browser ends. Only for whoever has the lock.
-fn carry_out(folder: &Path, orders: Receiver<Order>, tell: impl FnOnce(Result<Found, String>)) {
+fn carry_out(
+    folder: &Path,
+    orders: Receiver<Order>,
+    tell: impl FnOnce(Result<Found, String>),
+    report: impl Fn(Name, bool),
+) {
+    // Nobody can do more about it here.
+    let report = |name, result: io::Result<()>| {
+        if let Err(error) = &result {
+            crate::app::log(&format!("Couldn't write what the browser keeps: {error}"));
+        }
+        report(name, result.is_ok());
+    };
     let mut tell = Some(tell);
     let mut files = None;
     for order in orders {
-        let result = match (order, &mut files) {
+        match (order, &mut files) {
             (Order::Open(key), _) => {
                 let opened = key.and_then(|key| open(folder, &key));
                 let found = opened.map(|(opened, found)| {
@@ -151,27 +191,43 @@ fn carry_out(folder: &Path, orders: Receiver<Order>, tell: impl FnOnce(Result<Fo
                 if let Some(tell) = tell.take() {
                     tell(found);
                 }
-                Ok(())
             }
-            (Order::Add(name, piece), Some(files)) => again(|| files[name as usize].add(&piece)),
+            (Order::Add(name, piece), Some(files)) => {
+                let file = &mut files[name as usize];
+                // Otherwise it only comes with the whole file.
+                if !file.has_failed {
+                    let result = again(|| file.add(&piece));
+                    file.has_failed = result.is_err();
+                    if file.has_failed {
+                        report(name, result);
+                    }
+                }
+            }
             (Order::Replace(name, all), Some(files)) => {
-                again(|| files[name as usize].replace(&all))
+                let file = &mut files[name as usize];
+                let result = if file.has_failed {
+                    file.replace(&all)
+                } else {
+                    again(|| file.replace(&all))
+                };
+                file.has_failed = result.is_err();
+                report(name, result);
             }
-            (Order::Add(..) | Order::Replace(..), None) => Ok(()),
+            (Order::Add(..) | Order::Replace(..), None) => {}
             (Order::Forget, files) => {
                 // One that can't be deleted doesn't keep the other.
-                let deleted = [Name::History, Name::Tabs].map(|name| {
+                for name in FORGOTTEN {
+                    let result = again(|| delete(&folder.join(NAMES[name as usize])));
                     if let Some(files) = files {
-                        (files[name as usize].count, files[name as usize].length) = (0, 0);
+                        let file = &mut files[name as usize];
+                        (file.count, file.length) = (0, 0);
+                        file.has_failed = result.is_err();
+                        file.has_old = result.is_err();
                     }
-                    again(|| delete(&folder.join(NAMES[name as usize])))
-                });
-                deleted.into_iter().collect()
+                    report(name, result);
+                }
             }
             (Order::End, _) => break,
-        };
-        if let Err(error) = result {
-            crate::app::log(&format!("Couldn't write what the browser keeps: {error}"));
         }
     }
 }
@@ -207,7 +263,11 @@ fn old(path: &Path) -> impl Iterator<Item = PathBuf> {
 
 /// Deletes a file, and the old ones with its name.
 fn delete(path: &Path) -> io::Result<()> {
-    let paths = old(path).chain([path.to_owned(), path.with_extension("new")]);
+    remove(old(path).chain([path.to_owned(), path.with_extension("new")]))
+}
+
+/// Those that aren't there are fine.
+fn remove(paths: impl Iterator<Item = PathBuf>) -> io::Result<()> {
     let deleted = paths.map(|path| match fs::remove_file(path) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -218,14 +278,14 @@ fn delete(path: &Path) -> io::Result<()> {
 
 /// Only one browser at a time can write there. One that starts again after an update waits for the
 /// other to end.
-fn lock(folder: &Path) -> io::Result<File> {
+fn lock(folder: &Path, tries: usize) -> io::Result<File> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(folder)?;
     let file = private().open(folder.join("lock"))?;
-    for _ in 0..50 {
+    for _ in 0..tries {
         match file.try_lock() {
             Ok(()) => return Ok(file),
             Err(TryLockError::WouldBlock) => thread::sleep(Duration::from_millis(100)),
@@ -272,6 +332,10 @@ struct Kept {
     length: u64,
     /// Something was there, but nothing of it opens. That stays so until something new is written.
     is_lost: bool,
+    /// The last try to write or delete it has failed.
+    has_failed: bool,
+    /// Those that were written with other keys have to go too.
+    has_old: bool,
 }
 
 impl Kept {
@@ -282,6 +346,8 @@ impl Kept {
             count: 0,
             length: 0,
             is_lost: false,
+            has_failed: false,
+            has_old: false,
         }
     }
 
@@ -375,13 +441,24 @@ impl Kept {
     fn replace(&mut self, all: &[u8]) -> io::Result<()> {
         let sealed = self.seal(all, 0)?;
         let new = self.path.with_extension("new");
-        let mut file = private().truncate(true).open(&new)?;
-        file.write_all(&sealed)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&new, &self.path)?;
+        let write = || {
+            let mut file = private().truncate(true).open(&new)?;
+            file.write_all(&sealed)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&new, &self.path)
+        };
+        if let Err(error) = write() {
+            // It would only take space, and there may be none left.
+            let _ = fs::remove_file(&new);
+            return Err(error);
+        }
         self.count = 1;
         self.length = sealed.len() as u64;
+        if self.has_old {
+            remove(old(&self.path))?;
+            self.has_old = false;
+        }
         Ok(())
     }
 }
@@ -448,6 +525,28 @@ mod tests {
         assert_eq!(kept(folder, "bookmarks", 2).read().unwrap(), [b"all"]);
     }
 
+    type Told = Receiver<Result<Found, String>>;
+
+    /// Also gives what the keeper tells and reports.
+    fn start(
+        folder: &Path,
+        ask: fn(&Path) -> Result<Key, String>,
+    ) -> (Keeper, Told, Receiver<(Name, bool)>) {
+        let (tell, told) = channel();
+        let (report, reports) = channel();
+        let keeper = Keeper::start_in(
+            Some(folder.into()),
+            ask,
+            move |found| {
+                let _ = tell.send(found);
+            },
+            move |name, is_right| {
+                let _ = report.send((name, is_right));
+            },
+        );
+        (keeper, told, reports)
+    }
+
     #[test]
     fn everything_can_be_forgotten_without_the_key() {
         let folder = tempfile::tempdir().unwrap();
@@ -464,16 +563,9 @@ mod tests {
             names.sort();
             names
         };
-        let start = |ask: fn(&Path) -> Result<Key, String>| {
-            let (tell, told) = channel();
-            let keeper = Keeper::start_in(Some(folder.into()), ask, move |found| {
-                let _ = tell.send(found.map(|_| ()));
-            });
-            (keeper, told)
-        };
         // The person has closed the question of the system.
         write();
-        let (keeper, told) = start(|_| Err("no".into()));
+        let (keeper, told, _) = start(folder, |_| Err("no".into()));
         assert_eq!(told.recv().unwrap(), Err("no".into()));
         assert_eq!(left().len(), 5);
         keeper.forget();
@@ -481,7 +573,7 @@ mod tests {
         assert_eq!(left(), ["bookmarks"]);
         // It's still there when the browser ends.
         write();
-        let (keeper, told) = start(|_| {
+        let (keeper, told, _) = start(folder, |_| {
             loop {
                 thread::park();
             }
@@ -490,14 +582,19 @@ mod tests {
         keeper.finish();
         assert!(told.try_recv().is_err());
         assert_eq!(left(), ["bookmarks"]);
-        // Another window uses the files.
+        // Another browser uses the files, and then it ends.
         write();
-        let _lock = lock(folder).unwrap();
-        let (keeper, told) = start(|_| Ok(Zeroizing::new([1; KEY_LENGTH])));
-        keeper.forget();
+        let other = lock(folder, 1).unwrap();
+        let (keeper, told, reports) = start(folder, |_| Ok(Zeroizing::new([1; KEY_LENGTH])));
         assert!(told.recv().unwrap().is_err());
-        keeper.finish();
+        keeper.forget();
+        let both = |is_right| FORGOTTEN.map(|name| (name, is_right));
+        assert_eq!([(); 2].map(|()| reports.recv().unwrap()), both(false));
         assert_eq!(left().len(), 5);
+        drop(other);
+        keeper.forget();
+        assert_eq!([(); 2].map(|()| reports.recv().unwrap()), both(true));
+        assert_eq!(left(), ["bookmarks"]);
     }
 
     #[test]
@@ -506,15 +603,33 @@ mod tests {
         let folder = folder.path();
         kept(folder, "history", 1).add(b"one").unwrap();
         let ask = |_: &Path| Ok(Zeroizing::new([1; KEY_LENGTH]));
-        let (tell, told) = channel();
-        let keeper = Keeper::start_in(Some(folder.into()), ask, move |found| {
-            let _ = tell.send(found);
-        });
+        let (keeper, told, reports) = start(folder, ask);
         assert_eq!(told.recv().unwrap().unwrap().pieces[0], [b"one"]);
         keeper.forget();
         keeper.add(Name::History, b"two".into());
+        assert_eq!(reports.recv().unwrap(), (Name::History, true));
+        assert_eq!(reports.recv().unwrap(), (Name::Tabs, true));
         keeper.finish();
         assert_eq!(kept(folder, "history", 1).read().unwrap(), [b"two"]);
+
+        // One from another key can't go, and then it can.
+        let (keeper, told, reports) = start(folder, ask);
+        assert!(told.recv().unwrap().is_ok());
+        let old = folder.join("history.old1");
+        fs::create_dir(&old).unwrap();
+        keeper.forget();
+        assert_eq!(reports.recv().unwrap(), (Name::History, false));
+        assert_eq!(reports.recv().unwrap(), (Name::Tabs, true));
+        fs::remove_dir(&old).unwrap();
+        fs::write(&old, "something").unwrap();
+        keeper.add(Name::History, b"only with the whole file".into());
+        keeper.replace(Name::History, b"three".into());
+        assert_eq!(reports.recv().unwrap(), (Name::History, true));
+        assert!(!old.exists());
+        keeper.add(Name::History, b"four".into());
+        keeper.finish();
+        let pieces = kept(folder, "history", 1).read().unwrap();
+        assert_eq!(pieces, [&b"three"[..], b"four"]);
     }
 
     #[test]

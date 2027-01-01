@@ -1,7 +1,8 @@
 //! What the browser remembers from one start to the next: the history, the bookmarks,
 //! the tabs and the settings.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ use crate::settings::{Search, Settings};
 
 /// The longest time that something new isn't on the disk yet.
 const PAUSE: Duration = Duration::from_secs(5);
+/// After an error, such as a full disk.
+const LONG_PAUSE: Duration = Duration::from_secs(30);
 /// How many closed tabs can come back.
 const MOST_CLOSED: usize = 50;
 
@@ -60,6 +63,13 @@ enum Disk {
     Private,
 }
 
+type Tell = Box<dyn FnOnce(Result<Found, String>) + Send>;
+type Report = Box<dyn Fn(Name, bool) + Send>;
+
+fn locked<T>(it: &Mutex<T>) -> MutexGuard<'_, T> {
+    it.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct Memory {
     pub history: Places,
     pub bookmarks: Places,
@@ -75,6 +85,10 @@ pub struct Memory {
     disk: Disk,
     /// What was on the disk, once it's read.
     found: Arc<Mutex<Option<Result<Found, String>>>>,
+    /// What the keeper has said about files since the last look.
+    reports: Arc<Mutex<Vec<(Name, bool)>>>,
+    /// The files that lack something, because they couldn't be written or deleted.
+    lacking: BTreeSet<Name>,
     /// The last one comes back first.
     closed: Vec<Closed>,
     /// The tabs of each window as they are now, and as they are on the disk. The window that the
@@ -88,8 +102,8 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// Calls `wake` when there is something for `load`.
-    pub fn new(wake: impl FnOnce() + Send + 'static) -> Self {
+    /// Calls `wake` when there is something for `load` or `look`.
+    pub fn new(wake: impl Fn() + Clone + Send + 'static) -> Self {
         Self::with(Keeper::start, wake)
     }
 
@@ -101,20 +115,27 @@ impl Memory {
         Self {
             settings,
             disk: Disk::Private,
-            ..Self::with(|_| Keeper::nobody(), || {})
+            ..Self::with(|_, _| Keeper::nobody(), || {})
         }
     }
 
     fn with(
-        start: impl FnOnce(Box<dyn FnOnce(Result<Found, String>) + Send>) -> Keeper,
-        wake: impl FnOnce() + Send + 'static,
+        start: impl FnOnce(Tell, Report) -> Keeper,
+        wake: impl Fn() + Clone + Send + 'static,
     ) -> Self {
         let found = Arc::<Mutex<_>>::default();
-        let place = found.clone();
-        let keeper = start(Box::new(move |found| {
-            *place.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+        let reports = Arc::<Mutex<Vec<_>>>::default();
+        let (place, news) = (found.clone(), reports.clone());
+        let wake_too = wake.clone();
+        let tell = Box::new(move |found| {
+            *locked(&place) = Some(found);
             wake();
-        }));
+        });
+        let report = Box::new(move |name, is_right| {
+            locked(&news).push((name, is_right));
+            wake_too();
+        });
+        let keeper = start(tell, report);
         Self {
             history: Places::new(Name::History),
             bookmarks: Places::new(Name::Bookmarks),
@@ -126,6 +147,8 @@ impl Memory {
             keeper,
             disk: Disk::Waits,
             found,
+            reports,
+            lacking: BTreeSet::new(),
             closed: Vec::new(),
             tabs: Vec::new(),
             kept_tabs: Vec::new(),
@@ -138,11 +161,7 @@ impl Memory {
     /// Takes in what was on the disk, once it's there. Returns the tabs that have to come back now, if
     /// there are any.
     pub fn load(&mut self) -> Option<Vec<Session>> {
-        let found = self
-            .found
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()?;
+        let found = locked(&self.found).take()?;
         let found = match found {
             Ok(found) => found,
             Err(reason) => {
@@ -226,6 +245,26 @@ impl Memory {
             Disk::Fails(reason) => Some(reason),
             _ => None,
         }
+    }
+
+    /// Takes in which files could be written. Returns whether the person has to hear that one can't.
+    pub fn look(&mut self) -> bool {
+        let was_right = self.lacking.is_empty();
+        for (name, is_right) in std::mem::take(&mut *locked(&self.reports)) {
+            if is_right {
+                self.lacking.remove(&name);
+            } else {
+                self.lacking.insert(name);
+                self.has_news = true;
+                self.next = Instant::now() + LONG_PAUSE;
+            }
+        }
+        was_right && self.lacks_something()
+    }
+
+    /// Whether the files aren't as they should be at the moment.
+    pub fn lacks_something(&self) -> bool {
+        !self.lacking.is_empty()
     }
 
     pub fn is_private(&self) -> bool {
@@ -327,7 +366,7 @@ impl Memory {
 
     /// Writes what is new, if it's time for that. Returns when it's time next.
     pub fn follow(&mut self) -> Option<Instant> {
-        if !self.has_news || !self.works() {
+        if !self.has_news || !self.works() && self.lacking.is_empty() {
             return None;
         }
         if Instant::now() < self.next {
@@ -338,12 +377,22 @@ impl Memory {
     }
 
     fn write(&mut self) {
-        self.history.write(&self.keeper, now());
-        self.bookmarks.write(&self.keeper, now());
-        if let Some(folders) = self.folders.write(&self.bookmarks) {
+        self.has_news = false;
+        self.next = Instant::now() + PAUSE;
+        if !self.works() {
+            // Nothing else is written then.
+            self.next += LONG_PAUSE;
+            return self.keeper.forget();
+        }
+        let lacks = |name| self.lacking.contains(&name);
+        self.history
+            .write(&self.keeper, now(), lacks(Name::History));
+        self.bookmarks
+            .write(&self.keeper, now(), lacks(Name::Bookmarks));
+        if let Some(folders) = self.folders.write(&self.bookmarks, lacks(Name::Folders)) {
             self.keeper.replace(Name::Folders, folders);
         }
-        let is_new = self.kept_settings.as_ref() != Some(&self.settings);
+        let is_new = self.kept_settings.as_ref() != Some(&self.settings) || lacks(Name::Settings);
         if is_new && !self.has_lost_settings {
             self.kept_settings = Some(self.settings.clone());
             self.keeper.replace(Name::Settings, self.settings.write());
@@ -352,9 +401,9 @@ impl Memory {
         if self.tabs != self.kept_tabs && !self.tabs.is_empty() {
             self.kept_tabs = self.tabs.clone();
             self.write_tabs();
+        } else if lacks(Name::Tabs) {
+            self.write_tabs();
         }
-        self.has_news = false;
-        self.next = Instant::now() + PAUSE;
     }
 
     fn write_tabs(&self) {
@@ -364,6 +413,7 @@ impl Memory {
 
     /// The browser ends. If it only starts again, the tabs come back then.
     pub fn finish(&mut self, goes_on: bool) {
+        self.look();
         if self.works() {
             if let Some(first) = self.tabs.first_mut() {
                 first.goes_on = goes_on;
@@ -422,13 +472,17 @@ mod tests {
             Ok([1; 32].into())
         };
         let memory = Memory::with(
-            |tell| Keeper::start_in(Some(folder), ask, tell),
-            move || wake.send(()).unwrap(),
+            |tell, report| Keeper::start_in(Some(folder), ask, tell, report),
+            move || {
+                let _ = wake.send(());
+            },
         );
         let read = move |memory: &mut Memory| {
             open.send(()).unwrap();
-            woken.recv().unwrap();
-            assert!(memory.load().is_some());
+            // It also wakes up for what was written.
+            while memory.load().is_none() {
+                woken.recv().unwrap();
+            }
         };
         (memory, read)
     }
@@ -483,6 +537,60 @@ mod tests {
         };
         assert_eq!(memory.settings, expected);
         assert_eq!(memory.history.list("").len(), 1);
+    }
+
+    /// Waits for the keeper, and lets the next try come now.
+    fn look_until(memory: &mut Memory, is_it: impl Fn(&Memory) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !is_it(memory) {
+            assert!(Instant::now() < end, "it never got there");
+            std::thread::sleep(Duration::from_millis(10));
+            memory.look();
+        }
+        memory.next = Instant::now();
+    }
+
+    #[test]
+    fn what_could_not_be_written_comes_later() {
+        let folder = tempfile::tempdir().unwrap();
+        let files = [Name::History, Name::Bookmarks, Name::Settings];
+        let paths = ["history", "bookmarks", "settings"].map(|name| folder.path().join(name));
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        visit(&mut memory, "https://gone.test/");
+        memory.follow();
+        look_until(&mut memory, |_| paths[0].exists());
+
+        // A folder in the place of a file can't be written, as if the disk was full.
+        fs::remove_file(&paths[0]).unwrap();
+        paths.iter().for_each(|path| fs::create_dir(path).unwrap());
+        visit(&mut memory, "https://first.test/");
+        let marked = Url::parse("https://marked.test/").unwrap();
+        memory.bookmarks.visit(&marked, "", now(), Cause::Person);
+        change(&mut memory, |settings| settings.zoom = 90);
+        memory.follow();
+        look_until(&mut memory, |it| it.lacking == files.into());
+
+        visit(&mut memory, "https://second.test/");
+        memory.history.remove("https://gone.test/");
+        paths.iter().for_each(|path| fs::remove_dir(path).unwrap());
+        memory.follow();
+        look_until(&mut memory, |it| !it.lacks_something());
+        visit(&mut memory, "https://third.test/");
+        memory.finish(false);
+
+        let (mut memory, read) = start(folder.path());
+        read(&mut memory);
+        let mut visited: Vec<_> = memory.history.iter().map(|it| &*it.address).collect();
+        visited.sort_unstable();
+        let expected = [
+            "https://first.test/",
+            "https://second.test/",
+            "https://third.test/",
+        ];
+        assert_eq!(visited, expected);
+        assert!(memory.bookmarks.has(&marked));
+        assert_eq!(memory.settings.zoom, 90);
     }
 
     #[test]

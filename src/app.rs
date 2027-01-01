@@ -242,6 +242,9 @@ const PRIVATE_START: [&str; 2] = [
 ];
 const PRIVATE_LIST: &str = "This window is private. It doesn't show what your other windows keep, \
      and what you change here is gone once it closes.";
+const NOT_WRITTEN: &str = "RustyBrowser can't change its files at the moment. What you add to your \
+     history, bookmarks and settings may not last, and what you remove may come back. Is the disk \
+     full, or another RustyBrowser open? This one keeps trying.";
 /// How long the mouse has to be over something before its tooltip comes.
 const HOVER: Duration = Duration::from_millis(600);
 
@@ -1005,6 +1008,8 @@ impl Browser {
     /// The window closes, and others stay.
     fn leave(&self) {
         self.has_moved.set(true);
+        // A name that the person has just typed there counts.
+        self.close_lists();
         self.remember();
         let session = self.session.take();
         self.all.memory.borrow_mut().close_window(session);
@@ -2310,7 +2315,11 @@ impl Browser {
         if self.is_private() {
             return Some(PRIVATE_LIST.into());
         }
-        self.all.memory.borrow().problem().map(|reason| {
+        let memory = self.all.memory.borrow();
+        if memory.lacks_something() {
+            return Some(NOT_WRITTEN.into());
+        }
+        memory.problem().map(|reason| {
             format!(
                 "This is gone once RustyBrowser closes, because it can't be kept safely: {reason}."
             )
@@ -2669,6 +2678,11 @@ impl Browser {
         let Some((address, url)) = url.and_then(|url| Some((places::whole(&url)?, url))) else {
             return;
         };
+        // It may be one of them already, with a name and a folder.
+        if !self.all.memory.borrow().is_ready() {
+            let text = "Your bookmarks aren't there yet. Please try again in a moment.";
+            return self.tell(text.into(), LONG);
+        }
         let title = page.page_title().filter(|title| !title.starts_with(FAILED));
         let title = title.unwrap_or_default();
         let is_new = {
@@ -4233,6 +4247,9 @@ impl Browser {
         self.look_at_default();
         self.look_at_dates();
         self.look_at_permissions();
+        if self.all.memory.borrow_mut().look() {
+            self.tell(NOT_WRITTEN.into(), LONG * 3);
+        }
         let found = self.all.memory.borrow_mut().load();
         // Before that, nobody knows whether the person wants it.
         if self.all.memory.borrow().is_ready() {
@@ -4726,6 +4743,8 @@ impl ApplicationHandler<Wake> for App {
             door.close();
         }
         for window in &self.windows {
+            // A name that the person has just typed there counts.
+            window.close_lists();
             // A file can wait for an answer, which won't come any more.
             drop(window.asks.take());
             window.remember();

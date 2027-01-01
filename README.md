@@ -82,7 +82,7 @@ The settings have the colors, the size of pages, the search engine, what comes b
 - Connections use post-quantum encryption (ML-KEM together with an older method) with every website that supports it, so that nobody can record them now and read them with a quantum computer later. Websites still prove who they are with older signatures.
 - Only the browser itself draws the tabs and the address, and what you type there never reaches a page.
 - Cookies and site data are kept only until you close the browser, and the web cache is never written to disk. Only the vault keeps sign-ins longer, encrypted.
-- The history, the bookmarks, the settings and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept. If the settings are damaged, RustyBrowser asks whether to keep a history, and keeps none until you answer.
+- The history, the bookmarks, the settings and the addresses of your tabs are encrypted (AES-256) with a key that the system keeps for your account, so a copied disk or backup reveals nothing. Programs that run as you can still read them. On Linux this needs a keyring, such as the one of GNOME or KDE. Without one, nothing is kept. If the files can't be written, for example because the disk is full, RustyBrowser says so and keeps trying. If the settings are damaged, RustyBrowser asks whether to keep a history, and keeps none until you answer.
 - Page processes end with the browser, even if it crashes.
 
 ## Build and run
