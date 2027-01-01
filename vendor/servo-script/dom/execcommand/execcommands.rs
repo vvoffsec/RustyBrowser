@@ -64,6 +64,22 @@ fn bump_selection_out_of_invalid_node(cx: &mut JSContext, selection: &Selection)
     Ok(())
 }
 
+impl Document {
+    /// Runs a command without telling the page about it. Returns whether it did anything.
+    pub(crate) fn take_action_for_command(
+        &self,
+        cx: &mut JSContext,
+        command: CommandName,
+        value: DOMString,
+    ) -> bool {
+        let Some(selection) = self.selection_if_command_is_enabled(cx, command) else {
+            return false;
+        };
+        bump_selection_out_of_invalid_node(cx, &selection).is_ok() &&
+            command.execute(cx, self, &selection, value)
+    }
+}
+
 /// <https://w3c.github.io/editing/docs/execCommand/#dfn-map-an-edit-command-to-input-type-value>
 fn mapped_value_of_command(command: CommandName) -> DOMString {
     match command {

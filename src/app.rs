@@ -544,6 +544,7 @@ impl Common {
                 dom_credential_management_enabled: true,
                 dom_notification_enabled: true,
                 dom_exec_command_enabled: true,
+                dom_composition_event_enabled: true,
                 dom_geolocation_enabled: position::IS_THERE,
                 dom_permissions_enabled: true,
                 dom_webrtc_enabled: true,

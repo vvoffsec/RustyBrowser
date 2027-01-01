@@ -1268,6 +1268,9 @@ impl TextControlElement for HTMLInputElement {
     }
 
     fn handle_text_content_changed(&self, cx: &mut JSContext) {
+        if self.is_password_field() {
+            self.text_input_mut().forget_steps();
+        }
         *self.internal_value.safe_borrow_mut(cx.no_gc()) =
             self.text_input.borrow().get_content().traced();
         self.update_placeholder_shown_state(cx.no_gc());

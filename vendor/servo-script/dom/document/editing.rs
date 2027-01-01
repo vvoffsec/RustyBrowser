@@ -27,7 +27,6 @@ use servo_base::generic_channel::GenericCallback;
 
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
-use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
 use crate::dom::text_control::TextControlElement;
@@ -42,6 +41,7 @@ use crate::drag::document_selection_drag::{
 };
 use crate::drag::drag_data_store::{DragDataStore, Kind, Mode};
 use crate::drag::drag_gesture::{DragGesture, DragHandler};
+use crate::moving::ends_of;
 
 #[cfg(target_os = "macos")]
 pub(crate) const CMD_OR_CONTROL: Modifiers = Modifiers::META;
@@ -52,6 +52,16 @@ pub(crate) const CMD_OR_CONTROL: Modifiers = Modifiers::CONTROL;
 pub(crate) const ALT_OR_CONTROL: Modifiers = Modifiers::ALT;
 #[cfg(not(target_os = "macos"))]
 pub(crate) const ALT_OR_CONTROL: Modifiers = Modifiers::CONTROL;
+
+/// With `CMD_OR_CONTROL`, these move to the start and the end of the whole text.
+#[cfg(target_os = "macos")]
+const TO_START: Key = Key::Named(NamedKey::ArrowUp);
+#[cfg(target_os = "macos")]
+const TO_END: Key = Key::Named(NamedKey::ArrowDown);
+#[cfg(not(target_os = "macos"))]
+const TO_START: Key = Key::Named(NamedKey::Home);
+#[cfg(not(target_os = "macos"))]
+const TO_END: Key = Key::Named(NamedKey::End);
 
 /// A selection action to use when handling mouse button events.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -161,7 +171,7 @@ impl Document {
                 },
                 ClipboardEventType::Cut => {
                     if let Some(selection) = editing_context.selection_content(cx) &&
-                        editing_context.cutting_enabled()
+                        editing_context.cutting_enabled(cx)
                     {
                         let canceled = editing_context.fire_cut_beforeinput_event(cx);
                         if canceled {
@@ -196,7 +206,7 @@ impl Document {
                 },
                 ClipboardEventType::Paste => {
                     if editing_context.has_selection_or_cursor() &&
-                        editing_context.pasting_enabled() &&
+                        editing_context.pasting_enabled(cx) &&
                         let Some(text_content) = clipboard_event.text_content()
                     {
                         let canceled =
@@ -371,73 +381,6 @@ impl Document {
         }
     }
 
-    /// <https://w3c.github.io/editing/docs/execCommand/#additional-requirements>
-    ///
-    /// This function does not do any checks for whether or not we are actually inside an
-    /// editing host, since those checks are performed by exec_command_for_command_id
-    /// either way.
-    pub(crate) fn perform_editing_action(
-        &self,
-        cx: &mut JSContext,
-        editing_action: &EditingAction,
-    ) -> bool {
-        if !servo_config::pref!(dom_exec_command_enabled) {
-            return false;
-        }
-
-        // This function does not do any checks for whether or not we are actually inside an
-        // editing host, since those checks are performed by exec_command_for_command_id either way.
-        let (command, argument) = match editing_action {
-            // What an input method composes is only inserted once it's finished.
-            EditingAction::MoveCursor(..) |
-            EditingAction::StartComposition |
-            EditingAction::InsertCompositionText(..) => return false,
-            EditingAction::EndComposition(text) if text.is_empty() => return false,
-            EditingAction::SelectAll | EditingAction::Clipboard(_) => {
-                unreachable!("Should have been handled before this point.")
-            },
-            EditingAction::InsertNewline => {
-                // > When the user instructs the user agent to insert a line break inside an
-                // > editing host without breaking out of the current block, such as by
-                // > pressing Shift-Enter or Option-Enter while the cursor is in an editable
-                // > node, the user agent must call execCommand("insertlinebreak") on the
-                // > relevant document.
-                (DOMString::from_static("insertlinebreak"), DOMString::new())
-            },
-            EditingAction::InsertParagraph => {
-                // > When the user instructs the user agent to insert a line break inside an
-                // > editing host, such as by pressing the Enter key while the cursor is in an
-                // > editable node, the user agent must call execCommand("insertparagraph") on
-                // > the relevant document.
-                (DOMString::from_static("insertparagraph"), DOMString::new())
-            },
-            // > When the user instructs the user agent to delete the previous character inside an
-            // > editing host, such as by pressing the Backspace key while the cursor is in an
-            // > editable node, the user agent must call execCommand("delete") on the relevant
-            // > document.
-            //
-            // TODO: Handle other types of motions here.
-            EditingAction::Backspace(..) => (DOMString::from_static("delete"), DOMString::new()),
-            // > When the user instructs the user agent to delete the next character inside an
-            // > editing host, such as by pressing the Delete key while the cursor is in an
-            // > editable node, the user agent must call execCommand("forwarddelete") on the
-            // > relevant document
-            EditingAction::Delete => (DOMString::from_static("forwarddelete"), DOMString::new()),
-            // > When the user instructs the user agent to insert text inside an editing host, such
-            // > as by typing on the keyboard while the cursor is in an editable node, the user
-            // > agent must call execCommand("inserttext", false, value) on the relevant document,
-            // > with value equal to the text the user provided. If the user inserts multiple
-            // > characters at once or in quick succession, this specification does not define
-            // > whether it is treated as one insertion or several consecutive insertions.
-            EditingAction::InsertText(text) | EditingAction::EndComposition(text) => (
-                DOMString::from_static("inserttext"),
-                DOMString::from(text.as_str()),
-            ),
-        };
-
-        self.exec_command_for_command_id(cx, command, argument)
-    }
-
     fn handle_mousedown_event(
         &self,
         cx: &mut JSContext,
@@ -517,7 +460,7 @@ pub(crate) enum TextControlElementEditingContext {
 }
 
 impl TextControlElementEditingContext {
-    fn text_control_element(&self) -> &dyn TextControlElement {
+    pub(crate) fn text_control_element(&self) -> &dyn TextControlElement {
         match self {
             TextControlElementEditingContext::TextArea(text_area) => &**text_area,
             TextControlElementEditingContext::Input(input) => &**input,
@@ -595,7 +538,7 @@ impl EditingContext {
                 .selection_content(),
             EditingContext::Document(document) => document
                 .selection()
-                .map(|selection| selection.Stringifier(cx).to_string())
+                .map(|selection| selection.text_for_clipboard(cx))
                 .filter(|selection| !selection.is_empty()),
         }
     }
@@ -638,21 +581,18 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn cutting_enabled(&self) -> bool {
+    pub(crate) fn cutting_enabled(&self, cx: &mut JSContext) -> bool {
         // `pasting_enabled` ensures that the editable content can be modified, which is necessary
         // for cutting text.
-        self.copying_enabled() && self.pasting_enabled()
+        self.copying_enabled() && self.pasting_enabled(cx)
     }
 
-    pub(crate) fn pasting_enabled(&self) -> bool {
+    pub(crate) fn pasting_enabled(&self, cx: &mut JSContext) -> bool {
         match self {
             EditingContext::TextControl(element) => {
                 !element.text_control_element().is_read_only_or_disabled()
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-                false
-            },
+            EditingContext::Document(document) => document.is_editing(cx),
         }
     }
 
@@ -663,8 +603,8 @@ impl EditingContext {
                     .text_control_element()
                     .remove_the_contents_of_the_selection(cx);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            EditingContext::Document(document) => {
+                document.cut_in_host(cx);
             },
         }
     }
@@ -707,9 +647,7 @@ impl EditingContext {
                     .text_control_element()
                     .insert_content(cx, text_content);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-            },
+            EditingContext::Document(document) => document.paste_in_host(cx, text_content),
         }
     }
 
@@ -729,6 +667,11 @@ impl EditingContext {
         match self {
             EditingContext::TextControl(element) => element.text_control_element().select_all(),
             EditingContext::Document(document) => {
+                if let Some((host, selection)) = document.edited(cx) {
+                    let (start, end) = ends_of(cx, &host);
+                    selection.set_anchor_and_focus(cx, &start, &end);
+                    return;
+                }
                 let Some(selection) = document.GetSelection(cx) else {
                     return;
                 };
@@ -903,6 +846,20 @@ pub(crate) fn editing_action_from_keyboard_event(
                 update_selection,
             ))
         })
+        .shortcut(CMD_OR_CONTROL, TO_START, || {
+            Some(EditingAction::MoveCursor(
+                EditingDirection::Backward,
+                EditingMotion::DocumentStartOrEnd,
+                update_selection,
+            ))
+        })
+        .shortcut(CMD_OR_CONTROL, TO_END, || {
+            Some(EditingAction::MoveCursor(
+                EditingDirection::Forward,
+                EditingMotion::DocumentStartOrEnd,
+                update_selection,
+            ))
+        })
         .shortcut(Modifiers::empty(), Key::Named(NamedKey::End), || {
             Some(EditingAction::MoveCursor(
                 EditingDirection::Forward,
@@ -912,7 +869,7 @@ pub(crate) fn editing_action_from_keyboard_event(
         })
         .optional_shortcut(cfg!(target_os = "macos"), Modifiers::CONTROL, 'E', || {
             Some(EditingAction::MoveCursor(
-                EditingDirection::Backward,
+                EditingDirection::Forward,
                 EditingMotion::LineStartOrEnd,
                 update_selection,
             ))

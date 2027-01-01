@@ -33,6 +33,7 @@ use crate::dom::text_control::TextControlElement;
 use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement};
 use crate::dom::{Element, NodeTraits};
 use crate::drag::drag_gesture::{DragGesture, DragHandler};
+use crate::undoing::STEPS;
 
 /// A trait which abstracts access to the embedder's clipboard in order to allow unit
 /// testing clipboard-dependent parts of `script`.
@@ -120,6 +121,42 @@ pub(crate) struct SelectionState {
     direction: SelectionDirection,
 }
 
+/// One change of the text.
+#[derive(MallocSizeOf)]
+struct Step {
+    /// Where it was, in bytes.
+    start: Utf8CodeUnits,
+    removed: String,
+    added: String,
+}
+
+impl Step {
+    /// Adds what was typed or deleted right after this. Words stay steps of their own.
+    fn join(&mut self, next: &Step) -> bool {
+        let end = |at: Utf8CodeUnits, text: &str| at + Utf8CodeUnits(text.len() as u32);
+        if self.added.is_empty() && next.added.is_empty() {
+            if next.start == self.start {
+                self.removed.push_str(&next.removed);
+                return true;
+            }
+            if end(next.start, &next.removed) == self.start {
+                self.removed.insert_str(0, &next.removed);
+                self.start = next.start;
+                return true;
+            }
+        }
+        let is_typed = !self.added.is_empty() &&
+            next.removed.is_empty() &&
+            next.added.chars().nth(1).is_none() &&
+            !next.added.starts_with(char::is_whitespace) &&
+            next.start == end(self.start, &self.added);
+        if is_typed {
+            self.added.push_str(&next.added);
+        }
+        is_typed
+    }
+}
+
 /// Encapsulated state for handling keyboard input in a single or multiline text input control.
 #[derive(JSTraceable, MallocSizeOf)]
 pub struct TextInput<T: ClipboardProvider> {
@@ -157,6 +194,12 @@ pub struct TextInput<T: ClipboardProvider> {
     /// Counts the changes.
     version: u64,
 
+    /// What the person can take back, and what they can do again after that.
+    #[no_trace]
+    undo: Vec<Step>,
+    #[no_trace]
+    redo: Vec<Step>,
+
     #[no_trace]
     pub(crate) previous_selection_range: Range<RopeIndex>,
     #[no_trace]
@@ -174,6 +217,9 @@ pub enum InputEventType {
     DeleteByCut,
     DeleteContentBackward,
     DeleteContentForward,
+    DeleteWordForward,
+    HistoryUndo,
+    HistoryRedo,
 }
 
 impl InputEventType {
@@ -187,6 +233,9 @@ impl InputEventType {
             Self::DeleteByCut => "deleteByCut",
             Self::DeleteContentBackward => "deleteContentBackward",
             Self::DeleteContentForward => "deleteContentForward",
+            Self::DeleteWordForward => "deleteWordForward",
+            Self::HistoryUndo => "historyUndo",
+            Self::HistoryRedo => "historyRedo",
         }
     }
 
@@ -223,6 +272,8 @@ impl<T: ClipboardProvider> TextInput<T> {
             selection_direction: SelectionDirection::None,
             was_last_change_by_set_content: true,
             version: 0,
+            undo: Vec::new(),
+            redo: Vec::new(),
             previous_selection_range: Default::default(),
             selection_for_layout: None,
         }
@@ -439,6 +490,19 @@ impl<T: ClipboardProvider> TextInput<T> {
 
         let start = self.selection_start();
         let end = self.selection_end();
+        let step = Step {
+            start: self.selection_start_offset(),
+            removed: self.selection_slice().into(),
+            added: string_to_insert.to_string(),
+        };
+        if !step.removed.is_empty() || !step.added.is_empty() {
+            self.redo.clear();
+            if !self.undo.last_mut().is_some_and(|last| last.join(&step)) {
+                self.undo.push(step);
+                let too_many = self.undo.len().saturating_sub(STEPS);
+                self.undo.drain(..too_many);
+            }
+        }
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);
 
         self.was_last_change_by_set_content = false;
@@ -469,6 +533,39 @@ impl<T: ClipboardProvider> TextInput<T> {
         };
         self.clear_selection();
         self.edit_point = new_edit_point;
+    }
+
+    /// Takes the last change back, or does it again. Returns whether there was one.
+    pub(crate) fn undo(&mut self, again: bool) -> bool {
+        let steps = if again { &mut self.redo } else { &mut self.undo };
+        let Some(Step {
+            start,
+            removed,
+            added,
+        }) = steps.pop()
+        else {
+            return false;
+        };
+        let (old, new) = if again { (&removed, &added) } else { (&added, &removed) };
+        let index = |at| self.rope.utf8_offset_to_rope_index(at);
+        let range = index(start)..index(start + Utf8CodeUnits(old.len() as u32));
+        self.edit_point = self.rope.replace_range(range, new);
+        self.clear_selection();
+        self.was_last_change_by_set_content = false;
+        self.version += 1;
+        let other = if again { &mut self.undo } else { &mut self.redo };
+        other.push(Step {
+            start,
+            removed,
+            added,
+        });
+        true
+    }
+
+    /// What was deleted from a password shouldn't stay in memory.
+    pub(crate) fn forget_steps(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
     }
 
     pub fn modify_selection(&mut self, amount: isize, movement: RopeMovement) {
@@ -733,7 +830,12 @@ impl<T: ClipboardProvider> TextInput<T> {
     /// Newline stripping only happens for incremental updates to the [`Rope`] as `<input>`
     /// elements currently need to store unsanitized values while being created.
     pub fn set_content(&mut self, content: DOMString) {
-        self.rope = Rope::new(content.str().replace("\r\n", "\n").replace("\r", "\n"));
+        let content = content.str().replace("\r\n", "\n").replace("\r", "\n");
+        // Some websites set the same text again after each letter.
+        if content != self.rope.contents() {
+            self.forget_steps();
+        }
+        self.rope = Rope::new(content);
         self.was_last_change_by_set_content = true;
         self.version += 1;
 

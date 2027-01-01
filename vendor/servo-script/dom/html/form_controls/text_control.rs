@@ -10,12 +10,13 @@
 use std::cell::Ref;
 
 use atomic_refcell::{AtomicRef, AtomicRefMut};
-use embedder_traits::EditingAction;
+use embedder_traits::{EditingAction, EditingDirection};
 use js::context::JSContext;
 use layout_api::QueryMsg;
 use script_bindings::domstring::TracedDOMString;
 use script_bindings::inheritance::Castable;
 use script_bindings::refcounted::Trusted;
+use servo_base::RopeMovement;
 use servo_base::text::Utf16CodeUnits;
 
 use crate::dom::bindings::codegen::Bindings::HTMLFormElementBinding::SelectionMode;
@@ -32,6 +33,7 @@ use crate::dom::node::focus::FocusTrigger;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::text_input::{EmbedderClipboardProvider, InputEventType, KeyReaction};
 use crate::dom::{Element, Event};
+use crate::typing::MoreActions;
 
 pub(crate) trait TextControlElement {
     fn as_element(&self) -> &Element;
@@ -75,6 +77,34 @@ pub(crate) trait TextControlElement {
 
         self.handle_key_reaction(cx, key_reaction);
         true // TODO: Return true if the action can have any effect.
+    }
+
+    fn perform_more_actions(&self, cx: &mut JSContext, action: MoreActions) -> bool {
+        if self.is_read_only_or_disabled() {
+            return false;
+        }
+        let kind = match action {
+            MoreActions::Undo => InputEventType::HistoryUndo,
+            MoreActions::Redo => InputEventType::HistoryRedo,
+            MoreActions::DeleteWord => InputEventType::DeleteWordForward,
+            MoreActions::Bold | MoreActions::Italic | MoreActions::Underline => return false,
+        };
+        if self.fire_beforeinput_event(cx, None, kind) {
+            return true;
+        }
+        let has_changed = {
+            let mut text = self.text_input_mut();
+            match action {
+                MoreActions::DeleteWord => {
+                    text.delete_unit_or_selection(RopeMovement::Word, EditingDirection::Forward)
+                },
+                _ => text.undo(action == MoreActions::Redo),
+            }
+        };
+        if has_changed {
+            self.handle_key_reaction(cx, KeyReaction::DispatchInput(None, kind));
+        }
+        true
     }
 
     /// Returns true if and only if the editing action should be canceled.

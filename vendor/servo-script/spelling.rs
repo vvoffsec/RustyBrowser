@@ -461,7 +461,7 @@ impl Document {
         } else if let Some(selection) = self.GetSelection(cx) &&
             selection.SetBaseAndExtent(cx, first, start, last, end).is_ok()
         {
-            self.exec_command_for_command_id(cx, "insertText".into(), new.as_str().into());
+            self.correct_in_host(cx, new);
         }
     }
 }

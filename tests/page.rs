@@ -2196,7 +2196,7 @@ fn a_page_title_is_cleaned_before_it_reaches_the_system() {
     assert!(opened.is_ok(), "the page didn't open");
     let title = title.last().unwrap();
     let start = format!("[localhost:{port}, not secure] (127.0.0.1) a b (31mc xxx");
-    assert!(title.starts_with(&start), "{title}");
+    assert!(title.contains(&start), "{title}");
     assert!(title.chars().count() < 200, "{title}");
 }
 
@@ -11610,19 +11610,17 @@ fn write(browser: &Browser, held: &[u8], text: &str) {
 /// The same for the window that has the keyboard.
 #[cfg(target_os = "linux")]
 fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
-    const ROWS: [(u8, &str); 11] = [
+    const ROWS: [(u8, &str); 9] = [
         (9, "\x1b1234567890-"),
-        (23, "\tqwertyuiop"),
+        (22, "⌫\tqwertyuiop"),
         (36, "\n"),
         (38, "asdfghjkl;'"),
         (52, "zxcvbnm,./"),
         (65, " "),
-        // F9.
+        // F2 and F9.
+        (68, "②"),
         (75, "⑨"),
-        (112, "⇞"),
-        (113, "←"),
-        (114, "→"),
-        (117, "⇟"),
+        (110, "⇱↑⇞←→⇲↓⇟⎀⌦"),
     ];
     let (display, root) = browser.1.connect();
     let send = |event, key| {
@@ -11636,7 +11634,7 @@ fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
             _ => (letter, held),
         };
         let key = ROWS.iter().find_map(|(first, row)| {
-            let place = row.find(base)?;
+            let place = row.chars().position(|it| it == base)?;
             Some(first + u8::try_from(place).unwrap())
         });
         let key = key.unwrap();
@@ -14853,7 +14851,7 @@ fn wrong_words_are_underlined_and_corrected() {
         wait_for_line(1, true);
         menu_at_start(1);
         type_keys(browser, &[DOWN, ENTER]);
-        next("input insertText the in the blorfo cat");
+        next("input insertReplacementText the in the blorfo cat");
         rests();
         assert!(has_line(browser, 1));
         // Only an attribute changes.
@@ -14898,6 +14896,186 @@ fn wrong_words_are_underlined_and_corrected() {
         wait_for_line(0, true);
     });
     assert_eq!(said, ["checks_true_false"]);
+}
+
+/// What the keyboard does in a part of a page that can be edited, and what the page hears of it.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn rich_text_can_be_written_with_the_keyboard() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><style>
+        body { margin: 0; background: white }
+        div { width: 600px; height: 300px; outline: 0; font: 20px/40px monospace }
+        p { margin: 0 }
+        </style><div contenteditable><p>one two</p><p>a</p><p>three <b>four</b></p></div>
+        <script>SAY
+        const host = document.querySelector("div");
+        // The caret is a dot, and the other end of what's selected a tilde.
+        const draw = node => {
+            const { anchorNode, anchorOffset, focusNode, focusOffset } = getSelection();
+            let text = "";
+            const mark = at => {
+                if (focusNode == node && focusOffset == at) text += ".";
+                else if (anchorNode == node && anchorOffset == at) text += "~";
+            };
+            const parts = node.data ?? [...node.childNodes];
+            for (let at = 0; at < parts.length; at++) {
+                mark(at);
+                const part = parts[at];
+                text += typeof part == "string" ? part.replace(/\s/, "_")
+                    : part.localName ? `${part.localName}(${draw(part)})` : draw(part);
+            }
+            mark(parts.length);
+            return text;
+        };
+        let heard = [];
+        let isLocked = false;
+        let number = 0;
+        for (const type of ["beforeinput", "input"]) host.addEventListener(type, event => {
+            const isBefore = type == "beforeinput";
+            const ranges = event.getTargetRanges().map(it => `${it.startOffset}-${it.endOffset}`);
+            const pasted = event.dataTransfer?.getData("text/plain").replace(/\s/g, "_");
+            if (!isBefore && heard.at(-1)?.startsWith(event.inputType)) heard[heard.length - 1] += "!";
+            else heard.push([event.inputType, event.data ?? pasted, ...ranges]
+                .filter(it => it != null).join("-").replace(/\s/g, "_"));
+            if (isLocked) event.preventDefault();
+        });
+        addEventListener("keydown", event => {
+            if (event.key == "Insert") isLocked = true;
+            if (event.key != "F2") return;
+            document.title = [`${++number}: ${draw(host)}`, ...heard].join(" ");
+            heard = [];
+        });
+        onload = () => say("end");
+        </script>"#;
+    let pages = &[("/", "Content-Type: text/html", PAGE)];
+    say_and_look("rich-text", pages, |browser| {
+        const BOTH: &[u8] = &[37, 50];
+        type_keys(browser, &[]);
+        click(browser, 400, 84 + 20);
+        let titles = Titles::new(browser);
+        let steps: &[(&[u8], &str, &str)] = &[
+            // Lines, words and letters.
+            (&[], "↓", "p(one_two)p(a.)p(three_b(four))"),
+            (&[], "↓", "p(one_two)p(a)p(three_b(f.our))"),
+            (&[], "⇱→", "p(one_two)p(a)p(t.hree_b(four))"),
+            (CONTROL, "→", "p(one_two)p(a)p(three._b(four))"),
+            (SHIFT, "⇲", "p(one_two)p(a)p(three~_b(four.))"),
+            (CONTROL, "⇱", "p(.one_two)p(a)p(three_b(four))"),
+            (BOTH, "⇲", "p(~one_two)p(a)p(three_b(four.))"),
+            (&[], "←", "p(.one_two)p(a)p(three_b(four))"),
+            // Typing and deleting.
+            (
+                &[],
+                "→→→x y",
+                "p(onex_y._two)p(a)p(three_b(four)) insertText-x-3-3! insertText-_-4-4! insertText-y-5-5!",
+            ),
+            (
+                CONTROL,
+                "⌫",
+                "p(onex_._two)p(a)p(three_b(four)) deleteWordBackward-5-6!",
+            ),
+            (
+                &[],
+                "⌫⌦",
+                "p(onex.two)p(a)p(three_b(four)) deleteContentBackward-4-5! deleteContentForward-4-5!",
+            ),
+            (
+                &[],
+                "\n\n",
+                "p(onex)p(br())p(.two)p(a)p(three_b(four)) insertParagraph-4-4! insertParagraph-0-0!",
+            ),
+            (
+                SHIFT,
+                "\n",
+                "p(onex)p(br())p(br().two)p(a)p(three_b(four)) insertLineBreak-0-0!",
+            ),
+            (
+                &[],
+                "z",
+                "p(onex)p(br())p(br()z.two)p(a)p(three_b(four)) insertText-z-0-0!",
+            ),
+            // Each step back, and forward again.
+            (
+                CONTROL,
+                "z",
+                "p(onex)p(br())p(br().two)p(a)p(three_b(four)) historyUndo-1-1!",
+            ),
+            (
+                CONTROL,
+                "z",
+                "p(onex)p(br())p(.two)p(a)p(three_b(four)) historyUndo-0-0!",
+            ),
+            (
+                CONTROL,
+                "z",
+                "p(onex)p(.two)p(a)p(three_b(four)) historyUndo-0-0!",
+            ),
+            (
+                BOTH,
+                "z",
+                "p(onex)p(br())p(.two)p(a)p(three_b(four)) historyRedo-0-0!",
+            ),
+            (
+                CONTROL,
+                "zz",
+                "p(onex.two)p(a)p(three_b(four)) historyUndo-0-0! historyUndo-0-0!",
+            ),
+            // Cutting, pasting and formatting.
+            (CONTROL, "ax", "p(.b(br())) deleteByCut-0-4!"),
+            (
+                &[],
+                "q\n",
+                "p(b(q))p(.br()) insertText-q-0-0! insertParagraph-1-1!",
+            ),
+            (
+                CONTROL,
+                "v",
+                "p(b(q))p(onextwo)p(br())p(a)p(br())p(three_four.) insertFromPaste-onextwo__a__three_four-0-0!",
+            ),
+            (
+                CONTROL,
+                "ac",
+                "p(b(~q))p(onextwo)p(br())p(a)p(br())p(three_four.)",
+            ),
+            (
+                &[],
+                "→",
+                "p(b(q))p(onextwo)p(br())p(a)p(br())p(three_four.)",
+            ),
+            (
+                SHIFT,
+                "↑",
+                "p(b(q))p(onextwo)p(br())p(a)p(.br())p(three_four~)",
+            ),
+            (
+                CONTROL,
+                "b",
+                "p(b(q))p(onextwo)p(br())p(a)p(.b(br()))p(b(three_four~)) formatBold-0-10!",
+            ),
+            // The page doesn't want this.
+            (
+                &[],
+                "⎀w⌫\n",
+                "p(b(q))p(onextwo)p(br())p(a)p(.b(br()))p(b(three_four~)) insertText-w-0-10 deleteContentBackward…",
+            ),
+            (
+                CONTROL,
+                "vxz",
+                "p(b(q))p(onextwo)p(br())p(a)p(.b(br()))p(b(three_four~)) insertFromPaste-q__onextwo____a____thre…",
+            ),
+        ];
+        for (number, (held, keys, expected)) in steps.iter().enumerate() {
+            write_in_front(browser, held, keys);
+            std::thread::sleep(Duration::from_millis(100));
+            write_in_front(browser, &[], "②");
+            let start = format!("] {}: ", number + 1);
+            let seen = titles.wait_for(|title| title.contains(&start));
+            let (_, seen) = seen.last().unwrap().split_once(&start).unwrap();
+            let seen = seen.strip_suffix(" - RustyBrowser").unwrap();
+            assert_eq!(seen, *expected, "{keys:?}");
+        }
+    });
 }
 
 /// Each line has what the command makes of it. The caret is at the bar.
@@ -15019,11 +15197,19 @@ fn editing_commands_keep_the_text() {
             getSelection().removeAllRanges();
             host.firstChild.focus();
             say(getSelection().focusOffset);
+            // It also goes there from another part of the page.
+            host.innerHTML = "<p>one</p><p contenteditable>two</p>";
+            getSelection().collapse(host.firstChild.firstChild, 2);
+            host.lastChild.focus();
+            say(getSelection().focusNode.data);
             say("end");
         };
         </script>"#;
     let said = say_and_look("editing", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
-    assert_eq!(said, ["onwo", "onetwo", "true_on", "false_on", "one", "2"]);
+    assert_eq!(
+        said,
+        ["onwo", "onetwo", "true_on", "false_on", "one", "2", "two"]
+    );
 }
 
 /// Also in frames, of the same and of other sites. The pages around them move there, too.

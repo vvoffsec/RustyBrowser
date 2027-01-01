@@ -190,13 +190,13 @@ impl HTMLElement {
         // is lost and regained, but selection was changed beforehand. In that
         // case, we should maintain the selection as it were, by not creating
         // a new range.
-        if selection
-            .active_range(cx)
-            .is_some_and(|active| active == range)
-        {
+        // The same counts for a selection that a click or the page has already put into it.
+        let node = self.upcast::<Node>();
+        if selection.active_range(cx).is_some_and(|active| {
+            active == range || node.is_inclusive_ancestor_of(&active.start_container())
+        }) {
             return;
         }
-        let node = self.upcast::<Node>();
         let mut selected_node = DomRoot::from_ref(node);
         let mut previous_eligible_node = DomRoot::from_ref(node);
         let mut previous_node = DomRoot::from_ref(node);
@@ -265,6 +265,7 @@ impl HTMLElement {
         }
         let _ = range.SetStart(cx.no_gc(), &selected_node, selected_offset);
         let _ = range.SetEnd(cx.no_gc(), &selected_node, selected_offset);
+        selection.RemoveAllRanges(cx.no_gc());
         selection.AddRange(cx.no_gc(), &range);
     }
 }

@@ -52,12 +52,6 @@ pub struct Marks {
     current: Option<(OpaqueNode, Utf32CodeUnits)>,
 }
 
-/// Only if it can't be seen yet.
-const TO_THE_MIDDLE: ScrollAxisState = ScrollAxisState {
-    position: ScrollLogicalPosition::Center,
-    requirement: ScrollRequirement::IfNotVisible,
-};
-
 fn in_view(place: Rect<Au, CSSPixel>) -> Place {
     [place.min_x(), place.min_y(), place.max_x(), place.max_y()].map(|it| it.to_f32_px())
 }
@@ -175,6 +169,41 @@ pub(crate) fn in_page(
     let own = own.filter(|own| !own.is_viewport() && own.node() == node);
     let scrolled = own.map_or(LayoutVector2D::zero(), |own| own.scroll_position(cx));
     place.translate(origin - scrolled.map(Au::from_f32_px).cast_unit())
+}
+
+/// Scrolls to a place in this element, given as the page sees it, unless it can be seen already.
+/// Returns where the page sees it then.
+pub(crate) fn scroll_to(
+    cx: &mut JSContext,
+    element: &Element,
+    mut place: Rect<Au, CSSPixel>,
+    position: ScrollLogicalPosition,
+) -> Rect<Au, CSSPixel> {
+    let axis = ScrollAxisState {
+        position,
+        requirement: ScrollRequirement::IfNotVisible,
+    };
+    let node = element.upcast::<Node>();
+    // What the element scrolls itself moves in it, and the standard only knows its edges.
+    let own = element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive);
+    if let Some(own) = own.filter(|own| !own.is_viewport() && own.node() == node) {
+        let before = own.scroll_position(cx);
+        let to = own.determine_scroll_into_view_position(cx, axis, axis, place);
+        own.scroll_to(cx, to, ScrollBehavior::Instant);
+        let moved = before - own.scroll_position(cx);
+        place = place.translate(moved.map(Au::from_f32_px).cast_unit());
+    }
+    let origin = |cx: &mut JSContext| node.content_box(cx).unwrap_or_default().origin.to_vector();
+    let place = place.translate(-origin(cx));
+    element.scroll_into_view_with_options(
+        cx,
+        ScrollBehavior::Instant,
+        axis,
+        axis,
+        None,
+        Some(place),
+    );
+    place.translate(origin(cx))
 }
 
 /// What this node and everything in it show, with a new line around each block, and which parts of it
@@ -349,29 +378,10 @@ impl Document {
             (target, part, answer)
         };
 
-        if let Some((element, mut place)) = place(&target, &part) {
-            let axis = TO_THE_MIDDLE;
-            // What the element scrolls itself moves in it, and the standard only knows its edges.
-            let own = element.scrolling_box(cx, ScrollContainerQueryFlags::Inclusive);
-            let node = element.upcast::<Node>();
-            if let Some(own) = own.filter(|own| !own.is_viewport() && own.node() == node) {
-                let moved = |offset: LayoutVector2D| -offset.map(Au::from_f32_px).cast_unit();
-                let origin = node.content_box(cx).unwrap_or_default().origin.to_vector();
-                let shown = place.translate(origin + moved(own.scroll_position(cx)));
-                let to = own.determine_scroll_into_view_position(cx, axis, axis, shown);
-                own.scroll_to(cx, to, ScrollBehavior::Instant);
-                place = place.translate(moved(own.scroll_position(cx)));
-            }
-            element.scroll_into_view_with_options(
-                cx,
-                ScrollBehavior::Instant,
-                axis,
-                axis,
-                None,
-                Some(place),
-            );
-            let origin = node.content_box(cx).unwrap_or_default().origin.to_vector();
-            answer.place = Some(in_view(place.translate(origin)));
+        if let Some((element, place)) = place(&target, &part) {
+            let place = in_page(cx, &element, place);
+            let position = ScrollLogicalPosition::Center;
+            answer.place = Some(in_view(scroll_to(cx, &element, place, position)));
         }
         answer
     }
@@ -392,15 +402,9 @@ impl Document {
             Point2D::new(x.min(size.width).max(zero), y.min(size.height).max(zero))
         };
         let place = Box2D::new(corner(left, top), corner(right, bottom)).to_rect();
-        element.scroll_into_view_with_options(
-            cx,
-            ScrollBehavior::Instant,
-            TO_THE_MIDDLE,
-            TO_THE_MIDDLE,
-            None,
-            Some(place),
-        );
         let origin = element.upcast::<Node>().content_box(cx)?.origin;
-        Some(in_view(place.translate(origin.to_vector())))
+        let place = place.translate(origin.to_vector());
+        let position = ScrollLogicalPosition::Center;
+        Some(in_view(scroll_to(cx, element, place, position)))
     }
 }

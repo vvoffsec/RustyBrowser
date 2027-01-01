@@ -254,6 +254,7 @@ use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::spelling::Spelling;
 use crate::tasks::task_manager::TaskManager;
 use crate::tasks::task_source::TaskSourceName;
+use crate::undoing::Steps;
 use crate::xpath::parse_expression;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -495,6 +496,10 @@ pub(crate) struct Document {
     embedder_controls: DocumentEmbedderControls,
     /// The field where the person writes.
     spelling: Spelling,
+    /// What the person can take back in the parts of the page that they can edit.
+    undo_steps: DomRefCell<Vec<Steps>>,
+    /// What an input method shows there until the person has chosen the final text.
+    composed: DomRefCell<String>,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -1217,6 +1222,14 @@ impl Document {
     #[inline]
     pub(crate) fn current_rendering_epoch(&self) -> Epoch {
         self.current_rendering_epoch.get()
+    }
+
+    pub(crate) fn undo_steps(&self) -> &DomRefCell<Vec<Steps>> {
+        &self.undo_steps
+    }
+
+    pub(crate) fn composed(&self) -> &DomRefCell<String> {
+        &self.composed
     }
 
     /// Get the [`Selection`] instance for this [`Document`] if there is one or `None`.
@@ -4614,6 +4627,8 @@ impl Document {
             overlay_handler: Default::default(),
             embedder_controls: DocumentEmbedderControls::new(window),
             spelling: Default::default(),
+            undo_steps: Default::default(),
+            composed: Default::default(),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
             // https://dom.spec.whatwg.org/#concept-document-encoding

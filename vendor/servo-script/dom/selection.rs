@@ -5,9 +5,11 @@
 use std::cell::{Cell, LazyCell};
 use std::cmp::Ordering;
 
+use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell};
 use bitflags::bitflags;
 use dom_struct::dom_struct;
+use embedder_traits::{EditingDirection, EditingMotion};
 use js::context::{JSContext, NoGC};
 use layout_api::QueryMsg;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -21,6 +23,7 @@ use servo_base::text::{
 
 use crate::dom::abstractrange::bp_position;
 use crate::dom::bindings::cell::AtomicSafeBorrowMut;
+use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::{GetRootNodeOptions, NodeMethods};
 use crate::dom::bindings::codegen::Bindings::RangeBinding::RangeMethods;
 use crate::dom::bindings::codegen::Bindings::SelectionBinding::{
@@ -44,6 +47,7 @@ use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement, ShadowRoot};
 use crate::dom::{
     CharacterData, Element, FlatTreeParent, Node, NodeDamage, NodeFlags, NodeTraits, StartOrEnd,
 };
+use crate::moving::text_between;
 
 /// Used value of [`user-select`](https://drafts.csswg.org/css-ui-4/#propdef-user-select):
 /// like the computed value but excludes `auto`.
@@ -89,9 +93,20 @@ pub(crate) struct Selection {
     /// Whether or not this [`Selection`] needs to remark DOM nodes with selection flags
     /// after a change to its underlying [`Range`].
     visible_selection_dirty: Cell<bool>,
+    /// How far to the right the caret stays when it moves through shorter lines.
+    #[no_trace]
+    wished_x: Cell<Option<Au>>,
 }
 
 impl Selection {
+    pub(crate) fn wished_x(&self) -> Option<Au> {
+        self.wished_x.get()
+    }
+
+    pub(crate) fn set_wished_x(&self, x: Option<Au>) {
+        self.wished_x.set(x);
+    }
+
     fn new_inherited(document: &Document) -> Selection {
         Selection {
             reflector_: Reflector::new(),
@@ -103,6 +118,7 @@ impl Selection {
             direction: Cell::new(Direction::Directionless),
             has_scheduled_selectionchange_event: Cell::new(false),
             visible_selection_dirty: Cell::new(false),
+            wished_x: Cell::new(None),
         }
     }
 
@@ -389,6 +405,7 @@ impl Selection {
 
     /// <https://w3c.github.io/selection-api/#dfn-schedule-a-selectionchange-event>
     pub(crate) fn queue_selectionchange_task(&self) {
+        self.wished_x.set(None);
         // Step 1. If target's has scheduled selectionchange event is true, abort these steps.
         if self.has_scheduled_selectionchange_event.get() {
             return;
@@ -786,6 +803,13 @@ impl Selection {
         }
     }
 
+    /// What gets copied.
+    pub(crate) fn text_for_clipboard(&self, cx: &mut JSContext) -> String {
+        let boundary = |(container, offset)| RootedSelectionBoundary { container, offset };
+        let (start, end) = (self.start_boundary(cx), self.end_boundary(cx));
+        text_between(cx, &boundary(start), &boundary(end)).unwrap_or_default()
+    }
+
     pub(crate) fn collapse_to_dom_position(
         &self,
         cx: &mut JSContext,
@@ -980,6 +1004,41 @@ impl SelectionMethods<crate::DomTypeHolder> for Selection {
         // > The method must make this empty by disassociating its range if this has an
         // > associated range.
         self.set_range(no_gc, None);
+    }
+
+    /// <https://w3c.github.io/selection-api/#dom-selection-modify>
+    fn Modify(
+        &self,
+        cx: &mut JSContext,
+        alter: DOMString,
+        direction: DOMString,
+        granularity: DOMString,
+    ) {
+        let selects = match &*alter.str().to_ascii_lowercase() {
+            "extend" => true,
+            "move" => false,
+            _ => return,
+        };
+        // TODO: left is forward in text that goes from right to left.
+        let direction = match &*direction.str().to_ascii_lowercase() {
+            "forward" | "right" => EditingDirection::Forward,
+            "backward" | "left" => EditingDirection::Backward,
+            _ => return,
+        };
+        // TODO: sentences and paragraphs.
+        let motion = match &*granularity.str().to_ascii_lowercase() {
+            "character" => EditingMotion::Grapheme,
+            "word" => EditingMotion::Word,
+            "line" => EditingMotion::Line,
+            "lineboundary" => EditingMotion::LineStartOrEnd,
+            "documentboundary" => EditingMotion::DocumentStartOrEnd,
+            _ => return,
+        };
+        let root = self.GetFocusNode(cx).and_then(|it| it.editing_host_of());
+        let body = || self.document.GetBody().map(DomRoot::upcast);
+        if let Some(root) = root.or_else(body) {
+            self.move_in(cx, &root, direction, motion, selects);
+        }
     }
 
     /// <https://w3c.github.io/selection-api/#dom-selection-empty>

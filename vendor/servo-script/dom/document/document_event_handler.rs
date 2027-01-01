@@ -91,6 +91,7 @@ use crate::dom::window::windowproxy::WindowOpenType;
 use crate::drag::drag_gesture::DragGesture;
 use crate::navigation::navigate;
 use crate::realms::enter_auto_realm;
+use crate::typing::{do_more, more_actions};
 
 /// A data structure used for tracking the state of a particular mouse button's clicks.
 /// This is used to determine when to fire click events and for click counting. Click
@@ -2474,6 +2475,12 @@ impl DocumentEventHandler {
             .unwrap_or_else(|| document.upcast());
 
         let event = &event.event;
+        if let Some(action) = more_actions(event) {
+            let context = document.editing_context(cx.no_gc(), node);
+            if do_more(cx, &context, action) {
+                return input_event_result | InputEventResult::Consumed;
+            }
+        }
         if let Some(editing_action) = editing_action_from_keyboard_event(event) {
             let editing_host = document.editing_context(cx.no_gc(), node);
             if editing_host.perform_editing_action(cx, editing_action) {
