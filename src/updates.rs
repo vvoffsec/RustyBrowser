@@ -31,7 +31,7 @@ mod signed;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-/// The public key for all releases, from `sign-updates`. While it's empty, nothing is updated.
+/// The public key for all releases, from `sign-updates`.
 const KEY: &[u8] = include_bytes!("updates/public-key");
 
 const RELEASES: &str = "https://github.com/vvoffsec/RustyBrowser/releases";
@@ -70,7 +70,7 @@ struct Source {
 impl Source {
     #[cfg(not(feature = "test-updates"))]
     fn new() -> Option<Self> {
-        (!KEY.is_empty()).then(|| Self {
+        Some(Self {
             releases: RELEASES.into(),
             key: KEY.into(),
         })

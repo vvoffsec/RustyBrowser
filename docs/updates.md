@@ -68,7 +68,7 @@ It's in `vault/target/release` then. On a Mac, it also needs `codesign --force -
 sign-updates make KEY src/updates/public-key
 ```
 
-`KEY` is where the secret key goes, outside of this folder. Commit the public key. While that file is empty, the browser doesn't look for updates. If the secret key is lost, `restore` instead of `make` brings it back from the 24 words. Without those, no browser that people have can ever be updated again.
+`KEY` is where the secret key goes, outside of this folder. Commit the public key. If the secret key is lost, `restore` instead of `make` brings it back from the 24 words. Without those, no browser that people have can ever be updated again.
 
 ### For each release
 
