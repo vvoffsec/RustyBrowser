@@ -223,6 +223,11 @@ opt-level = 3
 [profile.release]
 overflow-checks = true
 
+# Draws everything on Windows. build.rs takes the files of either copy, and would otherwise get one
+# without any optimization.
+[profile.release.package.mozangle]
+opt-level = 3
+
 # Draws SVG images, and would take five times as long.
 [profile.release.package."tiny-skia@0.12.0"]
 overflow-checks = false

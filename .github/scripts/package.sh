@@ -25,6 +25,12 @@ cp "$built/start$end" "$programs/RustyBrowser$end"
 cp "$built/rustybrowser$end" "$built/rustybrowser-vault$end" "$programs/files"
 if [ "$RUNNER_OS" = Windows ]; then
   cp "$built/libEGL.dll" "$built/libGLESv2.dll" "$programs/files"
+  # Without optimization it's almost twice as large, and the browser slow.
+  size=$(wc -c < "$programs/files/libGLESv2.dll")
+  if [ "$size" -gt 9000000 ]; then
+    echo "libGLESv2.dll has $size bytes, so it wasn't optimized." >&2
+    exit 1
+  fi
   # Not every computer has Microsoft's C++ runtime. Microsoft allows to pass these files on.
   runtime=$(ls -d "/c/Program Files/Microsoft Visual Studio"/*/*/VC/Redist/MSVC/14*/x64/Microsoft.VC*.CRT | sort -V | tail -1)
   cp "$runtime/msvcp140.dll" "$runtime/vcruntime140.dll" "$runtime/vcruntime140_1.dll" "$programs/files"
