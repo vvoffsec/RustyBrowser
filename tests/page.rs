@@ -9496,11 +9496,15 @@ fn a_page_saved_as_a_pdf_has_its_text() {
         r#"<title>text</title><style>div { height: 0; overflow: hidden }</style>
         <p style="position: sticky; top: 0">ab ä</p><div>x</div><p style="opacity: 0">y</p>
         <p style="color: transparent">z</p><p style="margin-top: 150vh">cb</p>
+        <input type="password" value="served">
+        <input type="password" style="position: fixed; top: 0; left: 0">
         <script>SAY onload = () => { scrollTo(0, 9999); say("end"); };</script>"#,
     )];
     say_and_look("save-pdf", pages, |browser| {
         let folder = browser.2.join("downloads");
         type_keys(browser, &[]);
+        click(browser, 20, 84 + 10);
+        write(browser, &[], "typed");
         // The browser's menu, and the third line from its end.
         click(browser, 776, 61);
         std::thread::sleep(Duration::from_millis(500));
@@ -9524,10 +9528,10 @@ fn a_page_saved_as_a_pdf_has_its_text() {
         let [first, second, letters] = &texts[..] else {
             panic!("{texts:?}");
         };
-        assert_eq!(words(first), ["010200", "04"]);
-        assert_eq!(words(second), ["0302"]);
-        let wanted =
-            "5 beginbfchar\n<00> <0020>\n<01> <0061>\n<02> <0062>\n<03> <0063>\n<04> <00E4>\n";
+        // The passwords are only dots.
+        assert_eq!(words(first), ["010200", "04", "0505050505"]);
+        assert_eq!(words(second), ["0302", "050505050505"]);
+        let wanted = "6 beginbfchar\n<00> <0020>\n<01> <0061>\n<02> <0062>\n<03> <0063>\n<04> <00E4>\n<05> <25CF>\n";
         assert!(letters.contains(wanted), "{letters}");
     });
 }
@@ -9686,7 +9690,9 @@ fn a_saved_page_has_everything_in_one_file() {
             <link rel="stylesheet" href="FAR/secret"><img src="FAR/secret">
             <style id="filled"></style><p id="host"></p><p style="mask: url(/own.svg)">kept</p>
             <picture><source srcset="/wide.svg 2x"><img src="/narrow.svg"></picture>
-            <a href="next">next</a><a href="#here">here</a><input type="password" value="typed">
+            <a href="next">next</a><a href="#here">here</a><input type="password" value="served">
+            <input type="password" style="position: fixed; top: 0; left: 0"
+                oninput="id = 'changed'">
             <canvas width="2" height="2" style="mask: url(/own.svg)"></canvas><img src="/missing.svg">
             <script>SAY
             filled.sheet.insertRule("p { color: rgb(1, 2, 3) }");
@@ -9716,6 +9722,8 @@ fn a_saved_page_has_everything_in_one_file() {
         let folder = browser.2.join("downloads");
         Titles::new(browser).wait_for(|title| title.contains("Notes"));
         type_keys(browser, &[]);
+        click(browser, 20, 84 + 10);
+        write(browser, &[], "typed");
         press_with_control(browser, KEY_S);
         wait_for_files(&folder, &["Notes 1_2.html"]);
         let saved = std::fs::read_to_string(folder.join("Notes 1_2.html")).unwrap();
@@ -9737,7 +9745,7 @@ fn a_saved_page_has_everything_in_one_file() {
         has("background:&#32;url(&#34;data:image/png;base64,");
         has("/missing.svg\">");
         has("/unused.woff2");
-        ["<script", "<source", "typed", "top: 2px"]
+        ["<script", "<source", "served", "typed", "top: 2px"]
             .into_iter()
             .for_each(lacks);
         lacks(&BASE64_STANDARD.encode(SECRET));
