@@ -60,22 +60,18 @@ pub(crate) struct Text {
     pieces: Vec<Piece>,
 }
 
-/// Where each letter of the shown text is in the written one, which can have more white space, and
-/// where it ends. Counted in UTF-16, as scripts do.
-fn written_places(written: &str, shown: impl Iterator<Item = char>) -> Vec<u32> {
-    let mut written = written.chars().peekable();
-    let mut place = 0;
-    let mut places = Vec::new();
-    for wanted in shown {
-        while let Some(letter) = written.next_if(|it| it.is_whitespace() && !wanted.is_whitespace())
-        {
-            place += letter.len_utf16() as u32;
+/// The first number up to `end` that this is true for. It stays true for all after it.
+fn first(end: usize, is_true: impl Fn(usize) -> bool) -> usize {
+    let (mut low, mut high) = (0, end);
+    while low < high {
+        let middle = (low + high) / 2;
+        if is_true(middle) {
+            high = middle;
+        } else {
+            low = middle + 1;
         }
-        places.push(place);
-        place += written.next().map_or(0, char::len_utf16) as u32;
     }
-    places.push(place);
-    places
+    low
 }
 
 /// Whether the caret can't get into this element. What can't be edited still has text to copy.
@@ -123,10 +119,31 @@ impl Piece {
         }
     }
 
-    fn written_places(&self, letters: &[char]) -> Vec<u32> {
+    /// How many letters are shown of the first `written` ones. White space can collapse, and a
+    /// letter can become two in capitals.
+    fn shown(&self, written: usize) -> usize {
         let data = self.run.node.downcast::<CharacterData>();
-        let shown = letters[self.run.range.clone()].iter().copied();
-        data.map_or_else(Vec::new, |data| written_places(&data.data(), shown))
+        let range = RangeAny::new(None, Some(Utf32CodeUnits(written as u32)));
+        let shown = data.and_then(|data| data.rendered_text(range));
+        shown.map_or(0, |shown| shown.chars().count())
+    }
+
+    /// Where a shown letter is in the written text, counted in UTF-16, as scripts do. In the middle
+    /// of a letter that became two, it's the end of that letter or its start.
+    fn written(&self, shown: usize, is_forward: bool) -> u32 {
+        let Some(data) = self.run.node.downcast::<CharacterData>() else {
+            return 0;
+        };
+        let data = data.data();
+        let end = data.chars().count();
+        let letters = if shown == self.run.range.len() {
+            first(end, |it| self.shown(it) >= shown)
+        } else {
+            let next = first(end, |it| self.shown(it) > shown);
+            let is_inside = next > 0 && self.shown(next - 1) < shown;
+            if is_inside && is_forward { next } else { next.saturating_sub(1) }
+        };
+        data.chars().take(letters).map(|it| it.len_utf16() as u32).sum()
     }
 }
 
@@ -232,9 +249,14 @@ impl Text {
             matches!(piece.kind, Kind::Text) && piece.run.node == place.container
         };
         if let Some(piece) = self.pieces.iter().find(own) {
-            let places = piece.written_places(&self.letters);
-            let letter = places.partition_point(|it| *it < place.offset);
-            return Some(piece.run.range.start + letter.min(places.len() - 1));
+            let data = place.container.downcast::<CharacterData>()?.data();
+            let mut units = 0;
+            let is_before = |letter: &char| {
+                units += letter.len_utf16() as u32;
+                units <= place.offset
+            };
+            let letters = data.chars().take_while(is_before).count();
+            return Some(piece.run.range.start + piece.shown(letters));
         }
         let is_before = |piece: &Piece| piece.start().cmp(no_gc, place) == Ordering::Less;
         let next = self.pieces.partition_point(is_before);
@@ -254,12 +276,12 @@ impl Text {
         (piece.run.range.start <= number).then_some(piece)
     }
 
-    fn place(&self, number: usize) -> Option<RootedSelectionBoundary> {
+    fn place(&self, number: usize, is_forward: bool) -> Option<RootedSelectionBoundary> {
         let piece = self.piece_at(number)?;
         Some(match piece.kind {
             Kind::Text => RootedSelectionBoundary {
                 container: piece.run.node.clone(),
-                offset: piece.written_places(&self.letters)[number - piece.run.range.start],
+                offset: piece.written(number - piece.run.range.start, is_forward),
             },
             Kind::Thing => piece.beside((number - piece.run.range.start) as u32),
             Kind::LineBreak | Kind::Empty => piece.start(),
@@ -341,6 +363,57 @@ impl Text {
         }
     }
 
+    /// The last place in this direction that's on the same line, which has this area.
+    fn edge_of_line(
+        &self,
+        cx: &mut JSContext,
+        number: usize,
+        line: &Area,
+        direction: EditingDirection,
+    ) -> usize {
+        let is_new_line = |letter: &char| *letter == '\n';
+        let (before, after) = self.letters.split_at(number);
+        // Blocks can stand side by side.
+        let (mut same, mut far) = match direction {
+            EditingDirection::Forward => {
+                let more = after.iter().position(is_new_line).unwrap_or(after.len());
+                (number, self.up_to(number + more).unwrap_or(number))
+            },
+            EditingDirection::Backward => {
+                let start = before.iter().rposition(is_new_line).map_or(0, |it| it + 1);
+                (number, self.from(start).unwrap_or(number))
+            },
+        };
+        // A line can have a million letters, so look at a few only.
+        while same != far {
+            let middle = match direction {
+                EditingDirection::Forward => (same + far).div_ceil(2),
+                EditingDirection::Backward => (same + far) / 2,
+            };
+            if self.area(cx, middle).is_some_and(|area| is_on(line, &area)) {
+                same = middle;
+            } else {
+                far = match direction {
+                    EditingDirection::Forward => middle - 1,
+                    EditingDirection::Backward => middle + 1,
+                };
+            }
+        }
+        same
+    }
+
+    /// The place closest to `x` among these.
+    fn closest(
+        &self,
+        cx: &mut JSContext,
+        places: impl Iterator<Item = usize>,
+        x: Au,
+    ) -> Option<usize> {
+        let away = |it| Some(((self.area(cx, it)?.origin.x - x).abs(), it));
+        let closest = places.filter_map(away).min_by_key(|(away, _)| *away);
+        closest.map(|(_, at)| at)
+    }
+
     /// Moves by lines: at least as far as `distance`, and as close to `x` as possible. After the last
     /// line, to the end of the text.
     fn by_lines(
@@ -351,35 +424,37 @@ impl Text {
         distance: Au,
         x: Au,
     ) -> Option<usize> {
-        let middle = |area: &Area| area.origin.y + area.size.height / 2;
         let from = middle(&self.area(cx, number)?);
         let is_forward = direction == EditingDirection::Forward;
         let mut at = number;
-        let mut line: Option<Area> = None;
-        let mut best = None;
-        while let Some(next) = self.step(at, direction) {
-            at = next;
-            let Some(area) = self.area(cx, at) else {
-                continue;
-            };
-            let is_there = match &line {
-                Some(line) => middle(&area) >= line.min_y() && middle(&area) <= line.max_y(),
-                None if is_forward => area.min_y() >= from + distance,
-                None => area.max_y() <= from - distance,
-            };
-            if !is_there {
-                if line.is_some() {
-                    break;
+        let line = loop {
+            if let Some(area) = self.area(cx, at) {
+                let is_there = match is_forward {
+                    true => area.min_y() >= from + distance,
+                    false => area.max_y() <= from - distance,
+                };
+                if is_there {
+                    break area;
                 }
-                continue;
+                at = self.edge_of_line(cx, at, &area, direction);
             }
-            line.get_or_insert(area);
-            let away = (area.origin.x - x).abs();
-            if best.is_none_or(|(_, least)| away < least) {
-                best = Some((at, away));
-            }
-        }
-        Some(best.map_or(at, |(at, _)| at))
+            let Some(next) = self.step(at, direction) else {
+                return Some(at);
+            };
+            at = next;
+        };
+        let edge = self.edge_of_line(cx, at, &line, direction);
+        let (start, end) = (at.min(edge), at.max(edge));
+        // First a few places of a long line, then those around the best one.
+        let stride = (end - start) / 500 + 1;
+        let best = self.closest(cx, (start..=end).step_by(stride), x)?;
+        let around = best.saturating_sub(stride).max(start)..=(best + stride).min(end);
+        let best = self.closest(cx, around, x)?;
+        // Letters can belong together, such as those of a flag.
+        let grapheme = |from, direction| self.by_letters(from, direction, RopeMovement::Grapheme);
+        let before = grapheme(best, EditingDirection::Backward).filter(|it| *it >= start);
+        let after = before.and_then(|it| grapheme(it, EditingDirection::Forward));
+        Some(if after > Some(best) { before? } else { best })
     }
 
     fn to_line_end(
@@ -389,27 +464,21 @@ impl Text {
         direction: EditingDirection,
     ) -> Option<usize> {
         let line = self.area(cx, number)?;
-        let mut end = number;
-        while let Some(next) = self.step(end, direction) {
-            let is_same = self.area(cx, next).is_some_and(|area| {
-                let middle = area.origin.y + area.size.height / 2;
-                middle >= line.min_y() && middle <= line.max_y()
-            });
-            // Blocks can stand side by side.
-            let between = &self.letters[end.min(next)..end.max(next)];
-            if is_same && !between.contains(&'\n') {
-                end = next;
-                continue;
-            }
-            // The place at the end of a wrapped line is drawn at the start of the next one.
-            let is_wrapped = direction == EditingDirection::Forward && !between.contains(&'\n');
-            if is_wrapped && end > number && !self.letters[end].is_whitespace() {
-                return Some(end);
-            }
-            break;
-        }
-        Some(end)
+        let end = self.edge_of_line(cx, number, &line, direction);
+        // The place at the end of a wrapped line is drawn at the start of the next one.
+        let is_wrapped = direction == EditingDirection::Forward &&
+            self.letters.get(end).is_some_and(|letter| !letter.is_whitespace()) &&
+            self.piece_at(end + 1).is_some();
+        Some(if is_wrapped { end + 1 } else { end })
     }
+}
+
+fn middle(area: &Area) -> Au {
+    area.origin.y + area.size.height / 2
+}
+
+fn is_on(line: &Area, area: &Area) -> bool {
+    middle(area) >= line.min_y() && middle(area) <= line.max_y()
 }
 
 /// Where the caret comes to from here. `x` is where it was before it moved by lines, and stays the
@@ -450,7 +519,7 @@ pub(crate) fn moved(
             EditingDirection::Backward => text.from(0),
         },
     };
-    text.place(to.unwrap_or(number))
+    text.place(to.unwrap_or(number), direction == EditingDirection::Forward)
 }
 
 /// The place in the text that belongs to this one, which may be between two elements.
@@ -461,7 +530,7 @@ pub(crate) fn place_in_text(
 ) -> RootedSelectionBoundary {
     let text = Text::of(cx, root);
     let number = text.number(cx, &place);
-    number.and_then(|it| text.place(it)).unwrap_or(place)
+    number.and_then(|it| text.place(it, false)).unwrap_or(place)
 }
 
 /// Scrolls so that the caret can be seen.
@@ -488,7 +557,7 @@ pub(crate) fn ends_of(
 ) -> (RootedSelectionBoundary, RootedSelectionBoundary) {
     let text = Text::of(cx, root);
     let place = |number: Option<usize>| {
-        let place = number.and_then(|number| text.place(number));
+        let place = number.and_then(|number| text.place(number, false));
         place.unwrap_or_else(|| RootedSelectionBoundary::start_of(root))
     };
     (place(text.from(0)), place(text.up_to(text.letters.len())))

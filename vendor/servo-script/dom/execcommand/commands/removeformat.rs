@@ -70,8 +70,9 @@ pub(crate) fn execute_removeformat_command(
         .active_range(cx)
         .expect("Must always have an active range");
     let mut elements = vec![];
-    active_range.for_each_effectively_contained_child(cx, |_cx, node| {
-        if let Some(html_element) = node.downcast::<HTMLElement>() &&
+    active_range.for_each_effectively_contained_child(cx, |cx, node| {
+        if node.is_editable(cx) &&
+            let Some(html_element) = node.downcast::<HTMLElement>() &&
             is_remove_format_candidate(html_element.upcast())
         {
             elements.push(DomRoot::from_ref(node));

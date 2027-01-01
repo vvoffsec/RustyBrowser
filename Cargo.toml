@@ -113,6 +113,8 @@ zbus = { version = "6.11", default-features = false, features = ["default-rt", "
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 x11rb = { version = "0.13", features = ["xtest"] }
+# A made-up input method. Newer versions need another version of x11rb.
+xim = { version = "0.5", default-features = false, features = ["x11rb-server"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

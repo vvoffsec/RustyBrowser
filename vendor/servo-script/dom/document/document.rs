@@ -225,6 +225,7 @@ use crate::dom::range::Range;
 use crate::dom::resizeobserver::{ResizeObservationDepth, ResizeObserver};
 use crate::dom::sanitizer::Sanitizer;
 use crate::dom::selection::Selection;
+use crate::dom::selection_range::RootedSelectionBoundary;
 use crate::dom::servoparser::ServoParser;
 use crate::dom::shadowroot::shadowroot::ShadowRoot;
 use crate::dom::storageevent::StorageEvent;
@@ -500,6 +501,9 @@ pub(crate) struct Document {
     undo_steps: DomRefCell<Vec<Steps>>,
     /// What an input method shows in the focused element until the person has chosen the final text.
     composed: DomRefCell<Option<String>>,
+    /// Where that ends in an editing host, because the page can move the caret.
+    composed_in: MutNullableDom<Node>,
+    composed_up_to: Cell<u32>,
     id_map: TreeOrderedIndexMap,
     name_map: TreeOrderedIndexMap,
     tag_map: DomRefCell<HashMapTracedValues<LocalName, Dom<HTMLCollection>, FxBuildHasher>>,
@@ -1230,6 +1234,18 @@ impl Document {
 
     pub(crate) fn composed(&self) -> &DomRefCell<Option<String>> {
         &self.composed
+    }
+
+    pub(crate) fn end_of_composed(&self) -> Option<RootedSelectionBoundary> {
+        Some(RootedSelectionBoundary {
+            container: self.composed_in.get()?,
+            offset: self.composed_up_to.get(),
+        })
+    }
+
+    pub(crate) fn set_end_of_composed(&self, end: Option<RootedSelectionBoundary>) {
+        self.composed_up_to.set(end.as_ref().map_or(0, |end| end.offset));
+        self.composed_in.set(end.as_ref().map(|end| &*end.container));
     }
 
     /// Get the [`Selection`] instance for this [`Document`] if there is one or `None`.
@@ -4629,6 +4645,8 @@ impl Document {
             spelling: Default::default(),
             undo_steps: Default::default(),
             composed: Default::default(),
+            composed_in: Default::default(),
+            composed_up_to: Default::default(),
             id_map: TreeOrderedIndexMap::id(),
             name_map: TreeOrderedIndexMap::name(),
             // https://dom.spec.whatwg.org/#concept-document-encoding

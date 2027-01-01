@@ -117,14 +117,8 @@ impl Selection {
         })
     }
 
-    /// Selects this text, if it's the one before the caret.
-    fn select_before(&self, cx: &mut JSContext, text: &str) -> bool {
-        if text.is_empty() {
-            return true;
-        }
-        let Some(end) = self.focus(cx).filter(|_| self.collapsed()) else {
-            return false;
-        };
+    /// Selects this text, if it ends here.
+    fn select_before(&self, cx: &mut JSContext, text: &str, end: &RootedSelectionBoundary) -> bool {
         // Editing can make other spaces of them.
         let units = |text: &str| -> Vec<u16> {
             text.replace('\u{a0}', " ").encode_utf16().collect()
@@ -140,7 +134,7 @@ impl Selection {
                 container: end.container.clone(),
                 offset: end.offset - wanted.len() as u32,
             };
-            self.set_anchor_and_focus(cx, &start, &end);
+            self.set_anchor_and_focus(cx, &start, end);
         }
         is_it
     }
@@ -260,7 +254,7 @@ impl Document {
             EditingAction::StartComposition => return true,
             EditingAction::InsertCompositionText(text) => {
                 selection.move_into_text(cx, &host);
-                self.compose(cx, &selection, text);
+                self.compose(cx, &host, &selection, text);
                 return true;
             },
             EditingAction::InsertText(text) => {
@@ -299,11 +293,22 @@ impl Document {
     }
 
     /// Puts what an input method shows now in the place of what it showed before.
-    fn compose(&self, cx: &mut JSContext, selection: &Selection, text: &str) {
+    fn compose(&self, cx: &mut JSContext, host: &Node, selection: &Selection, text: &str) {
         let last = self.composed_text();
-        // If the page has changed it in the meantime, it stays as the page wants it.
-        if text == last || !selection.select_before(cx, &last) {
+        if text == last {
             return;
+        }
+        if !last.is_empty() {
+            let caret = selection.focus(cx).filter(|_| selection.collapsed());
+            let ends = [self.end_of_composed(), caret];
+            let is_found = ends.iter().flatten().any(|end| {
+                host.is_inclusive_ancestor_of(&end.container) &&
+                    selection.select_before(cx, &last, end)
+            });
+            // If the page has changed it in the meantime, it stays as the page wants it.
+            if !is_found {
+                return;
+            }
         }
         let command = match text.is_empty() {
             true => CommandName::Delete,
@@ -311,7 +316,11 @@ impl Document {
         };
         let change = Change::writing("insertCompositionText", text);
         self.change(cx, change, |document, cx| {
-            document.take_action_for_command(cx, command, text.into())
+            let is_done = document.take_action_for_command(cx, command, text.into());
+            // Before the page hears of it and can move the caret.
+            let end = document.selection().and_then(|selection| selection.focus(cx));
+            document.set_end_of_composed(end);
+            is_done
         });
     }
 

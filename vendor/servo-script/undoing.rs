@@ -28,7 +28,7 @@ const HOSTS: usize = 4;
 pub(crate) const STEPS: usize = 100;
 /// All steps together have at most this many bytes, or a large picture in a mail would fill the memory
 /// with its copies. The last step always stays.
-const MOST: usize = 20_000_000;
+pub(crate) const MOST: usize = 20_000_000;
 
 /// A place, as the number of the child in each element on the way there.
 #[derive(Clone, Default, JSTraceable, MallocSizeOf, PartialEq)]

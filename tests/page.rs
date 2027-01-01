@@ -28,7 +28,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
     AtomEnum, AutoRepeatMode, BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT, ChangeKeyboardControlAux,
     ClientMessageEvent, ConfigureWindowAux, ConnectionExt, CreateWindowAux, EventMask,
-    GetPropertyReply, ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    GetPropertyReply, ImageFormat, InputFocus, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, KeyPressEvent,
     MOTION_NOTIFY_EVENT, PropMode, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, StackMode,
     WindowClass,
 };
@@ -1031,6 +1031,9 @@ impl Browser {
     #[cfg(target_os = "linux")]
     fn start(command: &mut Command) -> Self {
         let screen = Screen::new();
+        if command.get_envs().any(|(name, _)| name == "XMODIFIERS") {
+            InputMethod::start(&screen);
+        }
         command.env_remove("WAYLAND_DISPLAY");
         // Nor does the desktop show its own windows, such as the one for printing.
         command.env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/dev/null");
@@ -3583,6 +3586,9 @@ fn say_in_order(name: &str, pages: &'static [(&str, &str, &str)]) -> Vec<String>
     say_and_look(name, pages, |_| ()).0
 }
 
+/// This test needs one.
+const INPUT_METHOD: &str = "input-method";
+
 /// Also looks at the browser just before it's closed.
 fn say_and_look<T>(
     name: &str,
@@ -3710,6 +3716,9 @@ fn say_and_look<T>(
     #[cfg(target_os = "linux")]
     if pages.iter().any(|page| page.2.contains("getUserMedia")) {
         command.env("ALSA_CONFIG_PATH", made_up_microphone(&temporary));
+    }
+    if name == INPUT_METHOD {
+        command.envs([("XMODIFIERS", "@im=input-method"), ("LC_ALL", "C.UTF-8")]);
     }
     let browser = Browser::start(&mut command);
     let mut said = Vec::new();
@@ -11684,9 +11693,9 @@ fn write_in_front(browser: &Browser, held: &[u8], text: &str) {
         (38, "asdfghjkl;'"),
         (52, "zxcvbnm,./"),
         (65, " "),
-        // F2 and F9.
+        // F2 and F7 to F9.
         (68, "②"),
-        (75, "⑨"),
+        (73, "⑦⑧⑨"),
         (110, "⇱↑⇞←→⇲↓⇟⎀⌦"),
     ];
     let (display, root) = browser.1.connect();
@@ -15012,6 +15021,21 @@ fn typing_copes_with_what_pages_do() {
                 field.value = "a";
                 field.readOnly = true;
             },
+            () => {
+                field.value = "";
+                field.readOnly = false;
+                main.innerHTML = `<p style="text-transform: uppercase">  Die  große Straße</p>`;
+                const text = main.firstChild.firstChild;
+                getSelection().setBaseAndExtent(text, 10, text, 17);
+            },
+            // A password that was shown is hidden again before it's taken back.
+            () => {
+                main.innerHTML = "<input>";
+                main.firstChild.onkeydown = ({ key, target }) => {
+                    if (key == "Control") target.type = "password";
+                };
+                main.firstChild.focus();
+            },
             () => {},
         ];
         let number = 0;
@@ -15025,7 +15049,7 @@ fn typing_copes_with_what_pages_do() {
         addEventListener("keydown", event => {
             if (event.key == "Insert") field.focus();
             if (event.key != "F2") return;
-            document.title = `${number}:${main.textContent.replace(/\s+/g, " ")}:${field.value.trim().replaceAll("\n\n", "\n").replaceAll("\n", "/").replaceAll(" ", "_")}`;
+            document.title = `${number}:${main.textContent.replace(/\s+/g, " ")}:${(main.querySelector("input") ?? field).value.trim().replaceAll("\n\n", "\n").replaceAll("\n", "/").replaceAll(" ", "_")}`;
             setTimeout(next, 200);
         }, true);
         onload = () => { next(); say("end"); };
@@ -15053,6 +15077,15 @@ fn typing_copes_with_what_pages_do() {
             // The caret was in the name.
             (&[(&[], "x")], "7:Hi @namex:"),
             (&[(&[], "⎀x⌫")], "8::a"),
+            // A letter can be two in capitals.
+            (
+                &[(CONTROL, "c"), (&[], "⎀"), (CONTROL, "v")],
+                "9: Die große Straße:SSE_STRA",
+            ),
+            (
+                &[(&[], "abc"), (CONTROL, "z"), (&[], "d"), (CONTROL, "z")],
+                "10::abcd",
+            ),
         ];
         for (number, (keys, expected)) in steps.iter().enumerate() {
             titles.wait_for(|seen| seen.contains(&format!("part{}", number + 1)));
@@ -15249,6 +15282,289 @@ fn rich_text_can_be_written_with_the_keyboard() {
     });
 }
 
+/// An input method that shows two previews for F7, and then writes two letters for F8.
+#[cfg(target_os = "linux")]
+struct InputMethod(bool);
+
+#[cfg(target_os = "linux")]
+impl<S: xim::Server<XEvent = KeyPressEvent>> xim::ServerHandler<S> for InputMethod {
+    type InputContextData = ();
+    type InputStyleArray = [xim::InputStyle; 2];
+
+    fn new_ic_data(&mut self, _: &mut S, _: xim::InputStyle) -> Result<(), xim::ServerError> {
+        Ok(())
+    }
+
+    fn input_styles(&self) -> Self::InputStyleArray {
+        use xim::InputStyle as Style;
+        [
+            Style::PREEDIT_CALLBACKS | Style::STATUS_NOTHING,
+            Style::PREEDIT_NOTHING | Style::STATUS_NOTHING,
+        ]
+    }
+
+    fn filter_events(&self) -> u32 {
+        1
+    }
+
+    fn handle_connect(&mut self, _: &mut S) -> Result<(), xim::ServerError> {
+        Ok(())
+    }
+
+    fn handle_create_ic(
+        &mut self,
+        server: &mut S,
+        context: &mut xim::UserInputContext<()>,
+    ) -> Result<(), xim::ServerError> {
+        server.set_event_mask(&context.ic, 1, 0)
+    }
+
+    fn handle_destroy_ic(
+        &mut self,
+        _: &mut S,
+        _: xim::UserInputContext<()>,
+    ) -> Result<(), xim::ServerError> {
+        Ok(())
+    }
+
+    fn handle_reset_ic(
+        &mut self,
+        _: &mut S,
+        _: &mut xim::UserInputContext<()>,
+    ) -> Result<String, xim::ServerError> {
+        Ok(String::new())
+    }
+
+    fn handle_set_focus(
+        &mut self,
+        _: &mut S,
+        _: &mut xim::UserInputContext<()>,
+    ) -> Result<(), xim::ServerError> {
+        Ok(())
+    }
+
+    fn handle_unset_focus(
+        &mut self,
+        _: &mut S,
+        _: &mut xim::UserInputContext<()>,
+    ) -> Result<(), xim::ServerError> {
+        Ok(())
+    }
+
+    fn handle_set_ic_values(
+        &mut self,
+        _: &mut S,
+        _: &mut xim::UserInputContext<()>,
+    ) -> Result<(), xim::ServerError> {
+        Ok(())
+    }
+
+    fn handle_forward_event(
+        &mut self,
+        server: &mut S,
+        context: &mut xim::UserInputContext<()>,
+        event: &KeyPressEvent,
+    ) -> Result<bool, xim::ServerError> {
+        match event.detail {
+            73 => {
+                self.0 = !self.0;
+                server.preedit_draw(&mut context.ic, if self.0 { "k" } else { "かな" })?;
+            }
+            74 => {
+                server.preedit_draw(&mut context.ic, "")?;
+                server.commit(&context.ic, "漢字")?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl InputMethod {
+    fn start(screen: &Screen) {
+        let (ready, is_ready) = channel();
+        let name = screen.name.clone();
+        std::thread::spawn(move || {
+            let (display, screen) = x11rb::connect(Some(&name)).unwrap();
+            let locales = xim::ALL_LOCALES;
+            let server = xim::x11rb::X11rbServer::init(&display, screen, INPUT_METHOD, locales);
+            let mut server = server.unwrap();
+            ready.send(()).unwrap();
+            let (mut connections, mut method) = (xim::XimConnections::new(), Self(false));
+            while let Ok(event) = display.wait_for_event() {
+                let _ = server.filter_event(&event, &mut connections, &mut method);
+            }
+        });
+        is_ready.recv().unwrap();
+    }
+}
+
+/// Words come to where they were begun, whatever the page does with its editor meanwhile.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn input_methods_write_into_editors() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><main></main><textarea></textarea>
+        <script>SAY
+        const main = document.querySelector("main"), field = document.querySelector("textarea");
+        let heard = [], keys = 0;
+        const edit = (html, change = () => {}) => {
+            main.innerHTML = `<div contenteditable>${html}</div>`;
+            const [host] = main.children;
+            for (const type of ["compositionstart", "compositionend", "input"]) {
+                host.addEventListener(type, event => {
+                    heard.push(`${type[11] ?? "i"}${event.data ?? ""}${event.isComposing ? "" : "!"}`);
+                    if (type == "input") change(host);
+                });
+            }
+            host.focus();
+            getSelection().selectAllChildren(host);
+            getSelection().collapseToEnd();
+        };
+        const parts = [
+            () => edit("ab"),
+            // The page moves the caret away.
+            () => edit("ab", () => getSelection().collapse(main.firstChild, 0)),
+            // It makes everything again, as some editors do.
+            () => edit("<p>ab</p>", host => {
+                host.innerHTML = `<p><b>${host.textContent}</b></p>`;
+                getSelection().collapse(host.querySelector("b").firstChild, host.textContent.length);
+            }),
+            // It writes something else, and that stays.
+            () => edit("ab", host => {
+                if (heard.length > 2) return;
+                host.textContent = "other";
+                getSelection().collapse(host.firstChild, 5);
+            }),
+            // It takes the editor away from the person in the middle of a word.
+            () => edit("ab", host => {
+                host.contentEditable = "false";
+                host.blur();
+            }),
+            () => { main.textContent = ""; field.focus(); },
+        ];
+        let number = -1;
+        const next = () => {
+            [heard, keys, field.value] = [[], 0, ""];
+            parts[++number]?.();
+            setTimeout(() => document.title = `part${number}`, 200);
+        };
+        addEventListener("keydown", event => {
+            if (["F7", "F8"].includes(event.key)) keys++;
+            if (event.key == "Insert") next();
+            if (event.key != "F2") return;
+            document.title = `${number}: ${main.innerHTML.replace(/<.?div.*?>/g, "")}${field.value} ${heard.join()} ${keys}.`;
+        }, true);
+        onload = () => say("end");
+        </script>"#;
+    say_and_look(
+        INPUT_METHOD,
+        &[("/", "Content-Type: text/html", PAGE)],
+        |browser| {
+            type_keys(browser, &[]);
+            let titles = Titles::new(browser);
+            let whole = "s!,ik,iかな,i漢字,e漢字!,i漢字!";
+            let steps = [
+                format!("ab漢字 {whole} 0"),
+                format!("ab漢字 {whole} 0"),
+                format!("<p><b>ab漢字</b></p> {whole} 0"),
+                "other s!,ik,e漢字!,i漢字! 0".to_owned(),
+                // The page gets the other two keys itself.
+                "abk s!,ik,e! 2".to_owned(),
+                "漢字 0".to_owned(),
+            ];
+            for (number, expected) in steps.iter().enumerate() {
+                write_in_front(browser, &[], "⎀");
+                titles.wait_for(|seen| seen.contains(&format!("part{number}")));
+                for key in ["⑦", "⑦", "⑧", "②"] {
+                    write_in_front(browser, &[], key);
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                let seen = titles.wait_for(|seen| seen.contains(&format!("] {number}: ")));
+                let seen = seen.last().unwrap();
+                assert!(seen.contains(&format!("{number}: {expected}.")), "{seen}");
+                // One step back takes the whole word away, in a text field, too.
+                if number == 0 || number == 5 {
+                    write_in_front(browser, CONTROL, "z");
+                    write_in_front(browser, &[], "②");
+                    let expected = ["] 0: ab s", "] 5: 0"][number / 5];
+                    let seen = titles.wait_for(|seen| seen.contains(expected));
+                    assert!(seen.last().unwrap().contains(expected), "{seen:?}");
+                }
+            }
+        },
+    );
+}
+
+/// The caret stops at each letter, and finds its way through lines of any length.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn the_caret_moves_by_what_is_shown() {
+    const PAGE: &str = r#"<!DOCTYPE html><title>page</title><style>
+        body { margin: 0; font: 20px/40px monospace } div { width: 600px; outline: 0 } p { margin: 0 }
+        </style><div contenteditable></div>
+        <script>SAY
+        const host = document.querySelector("div");
+        const show = () => {
+            const { focusNode, focusOffset } = getSelection();
+            const range = new Range();
+            range.setStart(host, 0);
+            range.setEnd(focusNode, focusOffset);
+            return range.toString().length;
+        };
+        // Starts at the bar, and then has where the caret is after each step.
+        const wrong = [];
+        const check = (html, ...steps) => {
+            host.innerHTML = html;
+            const texts = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+            while (texts.nextNode()) {
+                const at = texts.currentNode.data.indexOf("|");
+                if (at < 0) continue;
+                texts.currentNode.deleteData(at, 1);
+                getSelection().collapse(texts.currentNode, at);
+            }
+            const is = [];
+            for (const [direction, by] of steps) {
+                getSelection().modify("move", direction, by);
+                is.push(show());
+            }
+            const wanted = steps.map(it => it[2]);
+            if (is.join() != wanted.join()) wrong.push(`${html.slice(0, 60)}: ${is} instead of ${wanted}`);
+        };
+        onload = () => {
+            const [on, back] = ["forward", "backward"];
+            const all = (direction, ...places) => places.map(it => [direction, "character", it]);
+            const big = text => `<p style="text-transform: uppercase">${text}</p>`;
+            check(big("|aßb"), ...all(on, 1, 2, 3), ...all(back, 2, 1, 0));
+            check(big("  |ßﬁ  ß"), ...all(on, 3, 4, 6, 7), ...all(back, 6, 4, 3, 2));
+            check(big("große |Straße"), [on, "word", 12], [back, "word", 6], [back, "word", 0]);
+            // Up and down, but not into the middle of a letter.
+            check("<p>abcdefgh</p><p>abc|</p>", [back, "line", 3], [on, "line", 11]);
+            check("<p>👩‍👧👩‍👧👩‍👧</p><p>a|bc</p>", [back, "line", 0]);
+            check("<p>👩‍👧👩‍👧👩‍👧</p><p>abc|</p>", [back, "line", 5]);
+            // To the ends of lines, also of those that break without a space: 50 letters fit.
+            const ten = "abcdefghij";
+            const wide = ten.repeat(12);
+            check(`<p style="word-break: break-all">ab|${wide.slice(2)}</p>`, [on, "lineboundary", 50],
+                [on, "line", 100], [back, "line", 50], [back, "line", 0]);
+            check("<p>one| two</p><p>three</p>", [on, "lineboundary", 7], [back, "lineboundary", 0],
+                [on, "line", 7]);
+            // A very long line.
+            const start = performance.now();
+            check(`<p style="white-space: nowrap">${ten.repeat(20000)}</p><p>a|b</p>`, [back, "line", 1],
+                [on, "lineboundary", 200000], [on, "line", 200002], [back, "line", 200000],
+                [back, "lineboundary", 0], [on, "character", 1]);
+            say(wrong.join("; "));
+            say(performance.now() - start < 10000 ? "soon" : `${performance.now() - start} ms`);
+            say("end");
+        };
+        </script>"#;
+    let said = say_and_look("caret", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
+    assert_eq!(said, ["", "soon"]);
+}
+
 /// Each line has what the command makes of it. The caret is at the bar.
 #[test]
 #[ignore = "opens a browser window"]
@@ -15340,6 +15656,31 @@ fn editing_commands_keep_the_text() {
                     `${row}<td contenteditable="false">one</td><td>|two</td>`, "delete"],
                 [`${row}<td>one</td><td contenteditable="false">two</td></tr></tbody></table>`,
                     `${row}<td>one|</td><td contenteditable="false">two</td>`, "forwardDelete"],
+                [`<table><colgroup><col><col></colgroup><tbody><tr><td>one</td></tr></tbody></table>`,
+                    `<table><colgroup><col><col></colgroup><tr><td>|one</td></tr></table>`, "delete"],
+                [`<table><caption>one</caption><colgroup><col></colgroup></table>`,
+                    `<table><caption>one|</caption><colgroup><col></colgroup></table>`, "forwardDelete"],
+                [`${row}<td><p>onetwo</p></td></tr></tbody></table>`,
+                    `${row}<td><p>one</p><p contenteditable="false" hidden>x</p><p>|two</p></td>`, "delete"],
+                [`${row}<td>one</td><td hidden="" contenteditable="false">x</td><td>two</td></tr></tbody></table>`,
+                    `${row}<td>one</td><td hidden contenteditable="false">x</td><td>|two</td>`, "delete"],
+                [`${row}<td>one</td><td hidden="" contenteditable="false">x</td><td>two</td></tr></tbody></table>`,
+                    `${row}<td>one|</td><td hidden contenteditable="false">x</td><td>two</td>`, "forwardDelete"],
+                [`${row}<td>one</td><td>two</td></tr></tbody></table>`,
+                    `${row}<td>one|</td><td>two</td>`, "forwardDelete"],
+                // Hidden blocks that can't be edited don't keep paragraphs apart.
+                ["<p>onetwo</p>",
+                    `<p>one</p><div contenteditable="false" hidden>x</div><p>|two</p>`, "delete"],
+                ["<p>onetwo</p>",
+                    `<p>one|</p><div contenteditable="false" hidden>x</div><p>two</p>`, "forwardDelete"],
+                // An empty line in bold goes with one key.
+                ["<p>one</p><p>two</p>", "<p>one</p><p><b>|<br></b></p><p>two</p>", "forwardDelete"],
+                ["<p>one</p><p>two</p>", "<p>one</p><p><b>|<br></b></p><p>two</p>", "delete"],
+                ["one<br><b></b>two", "one<br><b>|<br></b>two", "forwardDelete"],
+                // A drawing goes with the selection.
+                ["ad", "a~b<svg></svg>c|d", "delete"],
+                ["ad", "a~b<math><mi>x</mi></math>c|d", "delete"],
+                ["ab", "a<svg></svg>|b", "delete"],
                 // Selected, they go with the rest.
                 ["ad", `a~b<i contenteditable="false">@name</i>c|d`, "delete"],
                 ["a", `a~b<i contenteditable="false">@name</i>|`, "delete"],
@@ -15406,6 +15747,11 @@ fn editing_commands_keep_the_text() {
                 const added = edited.querySelectorAll("*").length;
                 say(`${host.querySelectorAll("*").length - around - added}_${edited.textContent.trim()}_${added}`);
             }
+            // Nor does a page lose the editor itself with its formatting.
+            host.innerHTML = "<p>a<span contenteditable><b>one</b></span>b</p>";
+            getSelection().selectAllChildren(host.querySelector("span"));
+            document.execCommand("removeFormat");
+            say(host.querySelectorAll("span, b").length + host.textContent);
             // The part that can be edited ends before the line does.
             host.innerHTML = "<span contenteditable>one</span><br>";
             getSelection().collapse(host.firstChild.firstChild, 3);
@@ -15438,8 +15784,8 @@ fn editing_commands_keep_the_text() {
     assert_eq!(
         said,
         [
-            "onwo", "onetwo", "true_on", "false_on", "one_2", "0_30_1", "0_30_1", "0_30_0", "onex",
-            "2", "two"
+            "onwo", "onetwo", "true_on", "false_on", "one_2", "0_30_1", "0_30_1", "0_30_0",
+            "1aoneb", "onex", "2", "two"
         ]
     );
 }

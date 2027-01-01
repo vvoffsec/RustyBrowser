@@ -101,6 +101,17 @@ pub(crate) fn execute_forward_delete_command(
             return true;
         }
 
+        // The line break of an empty line can be in bold text, and the line ends behind both.
+        if !node.is_editing_host() &&
+            node.is_inline_node(cx) &&
+            let Some(child) = node.children().nth(offset as usize) &&
+            child.is_collapsed_block_prop(cx)
+        {
+            offset = 1 + node.index();
+            node = node.GetParentNode().expect("Node should always have a parent.");
+            continue;
+        }
+
         // Step 4.4. Otherwise, if node has a child with index offset and that child is neither a block node nor a br
         //           nor an img nor a collapsed block prop, set node to that child, then set offset to zero.
         if let Some(child) = node.children().nth(offset as usize) &&
@@ -191,12 +202,15 @@ pub(crate) fn execute_forward_delete_command(
     // Step 8. Let end node equal node and let end offset equal offset.
     let mut end_node = node.clone();
     let mut end_offset = offset;
+    // The same offset, but before what is hidden.
+    let mut before = offset;
 
     // Step 9. If end node has a child with index end offset, and that child is a collapsed block prop, add one to end offset.
     if let Some(child) = end_node.children().nth(end_offset as usize) &&
         child.is_collapsed_block_prop(cx)
     {
         end_offset += 1;
+        before += 1;
     }
 
     // Step 10. Repeat the following steps:
@@ -211,6 +225,7 @@ pub(crate) fn execute_forward_delete_command(
             // because we can't exactly walk out of the tree.
             if let Some(parent) = end_node.GetParentNode() {
                 end_offset = 1 + end_node.index();
+                before = end_offset;
                 end_node = parent;
             } else {
                 break;
@@ -219,11 +234,16 @@ pub(crate) fn execute_forward_delete_command(
         }
 
         // Step 10.2. Otherwise, if end node has an editable invisible child with index end offset, remove it from end node.
-        if let Some(child) = end_node.children().nth(end_offset as usize) &&
+        let child = end_node.children().nth(end_offset as usize);
+        if let Some(child) = &child &&
             child.is_editable(cx) &&
             child.is_invisible(cx)
         {
             child.remove_self(cx);
+            continue;
+        }
+        if child.is_some_and(|child| child.is_hidden_fixed_part(cx)) {
+            end_offset += 1;
             continue;
         }
 
@@ -232,8 +252,8 @@ pub(crate) fn execute_forward_delete_command(
     }
 
     // Step 11. If the child of end node with index end offset minus one is a table, return true.
-    if end_offset > 0 &&
-        let Some(child) = end_node.children().nth((end_offset - 1) as usize) &&
+    if before > 0 &&
+        let Some(child) = end_node.children().nth((before - 1) as usize) &&
         child.is::<HTMLTableElement>()
     {
         return true;
@@ -293,6 +313,10 @@ pub(crate) fn execute_forward_delete_command(
     // Step 14. While end node has a child with index end offset:
     while let Some(child) = end_node.children().nth(end_offset as usize) {
         // As for the delete command.
+        if child.is_hidden_fixed_part(cx) {
+            end_offset += 1;
+            continue;
+        }
         if child.is_fixed_part_of_table() {
             return true;
         }

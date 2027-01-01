@@ -33,7 +33,7 @@ use crate::dom::text_control::TextControlElement;
 use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement};
 use crate::dom::{Element, NodeTraits};
 use crate::drag::drag_gesture::{DragGesture, DragHandler};
-use crate::undoing::STEPS;
+use crate::undoing::{MOST, STEPS};
 
 /// A trait which abstracts access to the embedder's clipboard in order to allow unit
 /// testing clipboard-dependent parts of `script`.
@@ -518,8 +518,14 @@ impl<T: ClipboardProvider> TextInput<T> {
             self.is_composing = is_composing;
             if !is_known {
                 self.undo.push(step);
-                let too_many = self.undo.len().saturating_sub(STEPS);
-                self.undo.drain(..too_many);
+                let mut size = 0;
+                let is_kept = |step: &&Step| {
+                    let is_last = size == 0;
+                    size += step.removed.len() + step.added.len();
+                    is_last || size <= MOST
+                };
+                let kept = self.undo.iter().rev().take(STEPS).take_while(is_kept).count();
+                self.undo.drain(..self.undo.len() - kept);
             }
         }
         let end_index_of_insertion = self.rope.replace_range(start..end, string_to_insert);

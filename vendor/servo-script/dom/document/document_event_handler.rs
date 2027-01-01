@@ -2050,7 +2050,10 @@ impl DocumentEventHandler {
             // It belongs to a field that the person has left.
             _ if composed.borrow().is_none() => return Default::default(),
             CompositionState::Update => {},
-            CompositionState::End => *composed.borrow_mut() = None,
+            CompositionState::End => {
+                *composed.borrow_mut() = None;
+                document.set_end_of_composed(None);
+            },
         }
         // spec: https://w3c.github.io/uievents/#compositionstart
         // spec: https://w3c.github.io/uievents/#compositionupdate

@@ -38,6 +38,7 @@ use crate::dom::html::htmlimageelement::HTMLImageElement;
 use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::html::htmlolistelement::HTMLOListElement;
 use crate::dom::html::htmltablecellelement::HTMLTableCellElement;
+use crate::dom::html::htmltablecolelement::HTMLTableColElement;
 use crate::dom::html::htmltablerowelement::HTMLTableRowElement;
 use crate::dom::html::htmltablesectionelement::HTMLTableSectionElement;
 use crate::dom::html::htmlulistelement::HTMLUListElement;
@@ -985,7 +986,8 @@ impl Node {
                 !self.is_editable_or_editing_host() ||
                 matches!(
                     name,
-                    "audio" | "button" | "canvas" | "iframe" | "object" | "select" | "svg" | "textarea" | "video"
+                    "audio" | "button" | "canvas" | "iframe" | "math" | "object" | "select" | "svg" |
+                        "textarea" | "video"
                 )
         })
     }
@@ -1003,15 +1005,21 @@ impl Node {
                 .is_some_and(|parent| parent.is_editable_or_editing_host())
     }
 
+    /// Whether this can't be edited and isn't shown either, so that a key looks further.
+    pub(crate) fn is_hidden_fixed_part(&self, cx: &mut JSContext) -> bool {
+        self.is_fixed_part() && self.is_invisible(cx)
+    }
+
     pub(crate) fn is_part_of_table(&self) -> bool {
-        self.is::<HTMLTableSectionElement>() ||
+        self.is::<HTMLTableColElement>() ||
+            self.is::<HTMLTableSectionElement>() ||
             self.is::<HTMLTableRowElement>() ||
             self.is::<HTMLTableCellElement>()
     }
 
     /// Whether one key deletes nothing here, because the table would fall apart.
     pub(crate) fn is_fixed_part_of_table(&self) -> bool {
-        self.is_fixed_part() && self.is_part_of_table()
+        self.is::<HTMLTableColElement>() || self.is_fixed_part() && self.is_part_of_table()
     }
 
     /// The fixed part that this is in, if the other node isn't in it too.

@@ -1100,9 +1100,18 @@ impl Browser {
         }
     }
 
+    /// Returns when to look again.
+    fn follow_composer(&self) -> Option<Instant> {
+        let given_up = self.composer.borrow().given_up_at()?;
+        if given_up > Instant::now() {
+            return Some(given_up);
+        }
+        self.rest_composer();
+        None
+    }
+
     /// Returns when this window has something to do again.
     fn prepare_to_wait(&self) -> Option<Instant> {
-        self.rest_composer();
         // The person can also end it with the button of the system.
         if cfg!(target_os = "macos")
             && self.is_page_full.get()
@@ -1116,6 +1125,7 @@ impl Browser {
             self.gets_small.set(self.window.fullscreen().is_some());
         }
         let ends = [
+            self.follow_composer(),
             self.follow_files(),
             self.end_saving(),
             self.end_notice(),
@@ -5199,7 +5209,12 @@ impl ApplicationHandler<Wake> for App {
                     browser.held.borrow_mut().insert(key.physical_key);
                 }
             }
-            WindowEvent::KeyboardInput { event: key, .. } => browser.hear_key(&event, key),
+            WindowEvent::KeyboardInput { event: key, .. } => {
+                if key.state == ElementState::Pressed {
+                    browser.rest_composer();
+                }
+                browser.hear_key(&event, key);
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let to = DevicePoint::new(position.x as f32, position.y as f32);
                 browser.move_pointer(&event, to);

@@ -99,3 +99,21 @@ fn a_word_that_is_too_long_takes_nothing_else_along() {
     compose(&mut field, &["xyz", "uvw"]);
     assert_eq!(field.get_content().to_string(), "abucd");
 }
+
+#[test]
+fn large_steps_are_forgotten() {
+    let mut field = field("");
+    for letter in ["a", "b", "c"] {
+        field.perform_editing_action(EditingAction::InsertText(letter.repeat(9_000_000)));
+    }
+    let length = |field: &TextInput<NoClipboard>| field.get_content().to_string().len();
+    for left in [18_000_000, 9_000_000] {
+        assert!(field.undo(false));
+        assert_eq!(length(&field), left);
+    }
+    assert!(!field.undo(false));
+    // The last one always stays.
+    field.perform_editing_action(EditingAction::InsertText("d".repeat(30_000_000)));
+    assert!(field.undo(false));
+    assert_eq!(length(&field), 9_000_000);
+}

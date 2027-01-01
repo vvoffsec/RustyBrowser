@@ -1,6 +1,7 @@
 //! Converts winit's input types to Servo's.
 
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use servo::{
     Code, CompositionEvent, CompositionState, Cursor, ImeEvent, Key, KeyState, KeyboardEvent,
@@ -114,21 +115,24 @@ pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
 pub struct Composer {
     /// What it shows in the page now, until the person has chosen the final text.
     shown: Option<String>,
-    /// winit takes that away just before the final text, but also if the person gives up.
-    is_taken_away: bool,
+    /// winit takes that away just before the final text, but also if the person gives up. This is when.
+    taken_away: Option<Instant>,
     /// What the page has already kept, which the system may still call the final text.
     left: Option<String>,
 }
+
+/// On Linux, the final text is a message of its own.
+const PATIENCE: Duration = Duration::from_millis(50);
 
 impl Composer {
     pub fn hear(&mut self, event: &Ime) -> Vec<ImeEvent> {
         match event {
             Ime::Preedit(text, _) if text.is_empty() => {
-                self.is_taken_away = self.shown.is_some();
+                self.taken_away = self.shown.is_some().then(Instant::now);
                 vec![]
             }
             Ime::Preedit(text, _) => {
-                self.is_taken_away = false;
+                self.taken_away = None;
                 self.left = None;
                 let is_new = self.shown.replace(text.clone()).is_none();
                 let start = is_new.then(|| compose(CompositionState::Start, ""));
@@ -151,16 +155,21 @@ impl Composer {
 
     /// Ends the word with what the page shows, if there is one.
     pub fn leave(&mut self) -> Option<ImeEvent> {
-        self.is_taken_away = false;
+        self.taken_away = None;
         let shown = self.shown.take()?;
         let end = compose(CompositionState::End, &shown);
         self.left = Some(shown);
         Some(end)
     }
 
-    /// Nothing more comes for now, so the person has given up if nothing is there anymore.
+    /// When the person has given up, if the final text doesn't come until then.
+    pub fn given_up_at(&self) -> Option<Instant> {
+        self.taken_away.map(|at| at + PATIENCE)
+    }
+
+    /// Nothing more comes, so the person has given up if nothing is there anymore.
     pub fn rest(&mut self) -> Vec<ImeEvent> {
-        if self.is_taken_away {
+        if self.taken_away.is_some() {
             self.end("")
         } else {
             vec![]

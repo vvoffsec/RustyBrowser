@@ -217,6 +217,8 @@ pub(crate) fn execute_delete_command(
     // Step 8. Let start node equal node and let start offset equal offset.
     let mut start_node = node.clone();
     let mut start_offset = offset;
+    // The same offset, but behind what is hidden.
+    let mut behind = offset;
 
     // Step 9. Repeat the following steps:
     // Note: Without leaving the editing host, because nothing around it may change.
@@ -235,6 +237,7 @@ pub(crate) fn execute_delete_command(
                 break;
             };
             start_offset = start_node.index();
+            behind = start_offset;
             start_node = parent;
             continue;
         }
@@ -248,11 +251,16 @@ pub(crate) fn execute_delete_command(
             .children_unrooted(cx.no_gc())
             .nth(start_offset as usize - 1)
             .map(|node| node.as_rooted());
-        if let Some(child) = child &&
+        if let Some(child) = &child &&
             child.is_editable(cx) &&
             child.is_invisible(cx)
         {
             child.remove_self(cx);
+            start_offset -= 1;
+            behind -= 1;
+            continue;
+        }
+        if child.is_some_and(|child| child.is_hidden_fixed_part(cx)) {
             start_offset -= 1;
             continue;
         }
@@ -266,7 +274,7 @@ pub(crate) fn execute_delete_command(
     // Step 11. If the child of start node with index start offset is a table, return true.
     if start_node
         .children_unrooted(cx.no_gc())
-        .nth(start_offset as usize)
+        .nth(behind as usize)
         .is_some_and(|child| child.is::<HTMLTableElement>())
     {
         return true;
@@ -342,6 +350,10 @@ pub(crate) fn execute_delete_command(
         let Some(child) = child else {
             break;
         };
+        if child.is_hidden_fixed_part(cx) {
+            start_offset -= 1;
+            continue;
+        }
         if child.is_fixed_part_of_table() {
             return true;
         }

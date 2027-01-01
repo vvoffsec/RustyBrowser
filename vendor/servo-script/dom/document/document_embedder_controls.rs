@@ -176,8 +176,15 @@ impl DocumentEmbedderControls {
         if is_host && !is_shown {
             self.show_input_method_for_host(cx, element);
         } else if is_shown && !is_host {
-            self.hide_embedder_control_for_element(element);
+            self.hide_input_method_for_host(element);
         }
+    }
+
+    /// Also if it isn't an editing host anymore.
+    pub(crate) fn hide_input_method_for_host(&self, element: &Element) {
+        self.hide_embedder_controls_given(|control| {
+            !matches!(control, ControlElement::Ime(_)) || control.node() != element.upcast()
+        })
     }
 
     fn send_embedder_control_request(

@@ -2901,6 +2901,10 @@ impl VirtualMethods for HTMLInputElement {
                         } else {
                             element.set_read_write_state(cx.no_gc(), false);
                         }
+                        // The password was shown, and is hidden again.
+                        if self.is_password_field() {
+                            self.text_input_mut().forget_steps();
+                        }
 
                         let new_value_mode = self.value_mode();
                         match (&old_value_mode, old_idl_value.is_empty(), new_value_mode) {
