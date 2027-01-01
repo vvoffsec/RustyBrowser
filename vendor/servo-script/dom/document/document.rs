@@ -37,7 +37,9 @@ use hyper_serde::Serde;
 use indexmap::IndexSet;
 use jiff::ZonedDateTime;
 use js::context::{JSContext, NoGC};
-use js::jsapi::JSObject;
+use js::jsapi::{
+    AbortCollectingDelazifications, AbortCollectingDelazifications1, Heap, JSObject, JSScript,
+};
 use js::realm::CurrentRealm;
 use js::rust::{HandleObject, HandleValue};
 use js::typedarray::HeapUint8Array;
@@ -247,6 +249,7 @@ use crate::fetch::network_listener::FetchResponseListener;
 use crate::mime::{APPLICATION, CHARSET};
 use crate::navigation::navigate;
 use crate::runtime::script_runtime::compute_size;
+use crate::scripting::script_execution::measure_compiled_scripts;
 use crate::scripting::script_module::{ModuleRequest, ModuleStatus};
 use crate::tasks::task_manager::TaskManager;
 use crate::tasks::task_source::TaskSourceName;
@@ -548,6 +551,11 @@ pub(crate) struct Document {
     /// Whether rules inside of style sheets changed since the last reflow.
     style_rules_changed: Cell<bool>,
     idle_callbacks: IdleCallbacks,
+    /// Scripts and modules that share the functions that the engine compiles with the next page.
+    #[ignore_malloc_size_of = "mozjs"]
+    sharing_scripts: DomRefCell<Vec<Box<Heap<*mut JSScript>>>>,
+    #[ignore_malloc_size_of = "mozjs"]
+    sharing_modules: DomRefCell<Vec<Box<Heap<*mut JSObject>>>>,
     /// Tracks all outstanding loads related to this document.
     loader: DomRefCell<DocumentLoader>,
     /// The current active HTML parser, to allow resuming after interruptions.
@@ -1389,6 +1397,34 @@ impl Document {
 
     pub(crate) fn take_style_rules_changed(&self) -> bool {
         self.style_rules_changed.take()
+    }
+
+    #[expect(unsafe_code)]
+    pub(crate) fn add_sharing_script(&self, script: *mut JSScript) {
+        // The list keeps them alive, and some pages load new scripts all the time.
+        const MOST: usize = 200;
+        let mut scripts = self.sharing_scripts.borrow_mut();
+        if scripts.len() == MOST {
+            unsafe { AbortCollectingDelazifications(scripts.remove(0).get()) };
+        }
+        scripts.push(Heap::boxed(script));
+    }
+
+    /// Modules stay as long as the page anyway.
+    pub(crate) fn add_sharing_module(&self, module: *mut JSObject) {
+        self.sharing_modules.borrow_mut().push(Heap::boxed(module));
+    }
+
+    /// While a script shares its functions, it holds on to the whole compiled form, even when that
+    /// isn't kept for the next page anymore.
+    #[expect(unsafe_code)]
+    pub(crate) fn stop_sharing_functions(&self) {
+        for script in self.sharing_scripts.take() {
+            unsafe { AbortCollectingDelazifications(script.get()) };
+        }
+        for module in self.sharing_modules.take() {
+            unsafe { AbortCollectingDelazifications1(module.get()) };
+        }
     }
 
     pub(crate) fn stylesheets_changed_since_last_reflow(&self) -> bool {
@@ -2796,6 +2832,8 @@ impl Document {
 
                 // Step 9.12. Completely finish loading the Document.
                 document.completely_finish_loading();
+                document.stop_sharing_functions();
+                measure_compiled_scripts();
 
                 // Step 9.13. Queue the navigation timing entry for the Document.
                 document.global().performance(cx).queue_navigation_entry();
@@ -4605,6 +4643,8 @@ impl Document {
             reported_animations: Cell::default(),
             style_rules_changed: Cell::new(false),
             idle_callbacks: IdleCallbacks::new(),
+            sharing_scripts: Default::default(),
+            sharing_modules: Default::default(),
             loader: DomRefCell::new(doc_loader),
             current_parser: Default::default(),
             base_element: Default::default(),

@@ -2958,7 +2958,12 @@ impl ScriptThread {
     fn handle_set_throttled_msg(&self, pipeline_id: PipelineId, throttled: bool) {
         let window = self.documents.borrow().find_window(pipeline_id);
         match window {
-            Some(window) => window.set_throttled(throttled),
+            Some(window) => {
+                window.set_throttled(throttled);
+                if throttled {
+                    window.Document().stop_sharing_functions();
+                }
+            },
             None => {
                 let mut loads = self.incomplete_loads.borrow_mut();
                 if let Some(ref mut load) = loads

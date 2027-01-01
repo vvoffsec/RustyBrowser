@@ -6759,10 +6759,13 @@ onload = () => {
 
     let last = deep;
     for (let i = 0; i < 300; i++) last = last.appendChild(document.createElement("div"));
-    const start = performance.now();
-    for (let i = 0; i < 1000; i++) getComputedStyle(last).color;
-    const time = performance.now() - start;
-    say(time < 500 ? "quick" : `${time} ms`);
+    const ask = element => {
+        const start = performance.now();
+        for (let i = 0; i < 1000; i++) getComputedStyle(element).color;
+        return performance.now() - start;
+    };
+    const [one, many] = [ask(deep), ask(last)];
+    say(many < 5 * one ? "quick" : `${one} and ${many} ms`);
     say("end");
 };
 </script>"#,
@@ -14903,6 +14906,56 @@ fn compiled_scripts_are_kept_apart() {
     assert_eq!(said, expected);
 }
 
+/// Their text is far below the limit. The functions, which are compiled later, are far above it.
+#[test]
+#[ignore = "opens a browser window"]
+fn compiled_functions_count_for_the_limit() {
+    const PAGES: [&str; 2] = [
+        r#"<head></head><script>SAY LOAD
+            onload = async () => {
+                for (let i = 1; i <= 28; i++) await load(i);
+                location = "/next";
+            };</script>"#,
+        r#"<head></head><script>SAY LOAD
+            onload = async () => {
+                await wait(100);
+                // The quickest of three, because the computer may be busy for a while.
+                let [last, unknown, first] = [Infinity, Infinity, Infinity];
+                for (let i = 0; i < 3; i++) {
+                    last = Math.min(last, await load(28 - i));
+                    unknown = Math.min(unknown, await load(29 + i));
+                    first = Math.min(first, await load(1 + i));
+                }
+                const right = 2 * last < unknown && 2 * first > unknown;
+                await say(right ? "right" : `${last}, ${unknown}, ${first}`);
+                say("end");
+            };</script>"#,
+    ];
+    const LOAD: &str = r#"const load = number => new Promise(done => {
+            const start = performance.now();
+            const script = document.createElement("script");
+            script.src = `/script-${number}`;
+            script.onload = () => done(performance.now() - start);
+            document.head.append(script);
+        });"#;
+    let [first, next] = PAGES.map(|page| -> &str { Box::leak(page.replace("LOAD", LOAD).into()) });
+    let html = "Content-Type: text/html";
+    let mut pages = vec![("/", html, first), ("/next", html, next)];
+    for i in 1..=31 {
+        let names: String = (100_000..137_500)
+            .map(|n| format!("x{n}='{i}y{n}';"))
+            .collect();
+        let script = format!("function late() {{ if (self.never) {{ {names} }} }}\nlate();");
+        pages.push((
+            Box::leak(format!("/script-{i}").into()),
+            "Content-Type: text/javascript",
+            Box::leak(script.into()),
+        ));
+    }
+    let said = say_in_order("compiled-functions", Box::leak(pages.into_boxed_slice()));
+    assert_eq!(said, ["right"]);
+}
+
 /// The second page gets the modules from memory. They must run as if they were new.
 #[test]
 #[ignore = "opens a browser window"]
@@ -14940,7 +14993,7 @@ fn kept_modules_run_like_new_ones() {
     let large: &str = Box::leak(
         format!(
             "function late() {{ if (self.never) {{ {} }} }}\nlate();",
-            "self.x = self.x * 3 + 1; ".repeat(300_000)
+            "self.x = self.x * 3 + 1; ".repeat(200_000)
         )
         .into_boxed_str(),
     );

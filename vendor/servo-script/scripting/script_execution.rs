@@ -22,6 +22,7 @@ use js::jsapi::{
 use js::jsval::{JSVal, PrivateValue, UndefinedValue};
 use js::offthread::CompilationResult;
 use js::panic::maybe_resume_unwind;
+use js::realm::CurrentRealm;
 use js::rust::wrappers2::{
     Compile1, ConvertFrontendErrorsToRuntimeErrors, InstantiateGlobalStencil,
     JS_ClearPendingException, JS_ExecuteScript, JS_GetScriptPrivate, ModuleEvaluate,
@@ -108,19 +109,22 @@ pub(crate) struct CompiledScript {
 }
 
 impl CompiledScript {
-    /// In bytes of text. Short scripts need some memory too.
+    /// In bytes. The engine has its own copy of the text. It doesn't tell the size of the bytecode,
+    /// so that is taken to be as long as the text. Short scripts need some memory too.
     fn size(&self) -> usize {
-        self.source.len() + self.key.url.as_str().len() + 1024
+        3 * self.source.len() + self.stencil.size() + self.key.url.as_str().len() + 1024
     }
 }
 
-/// For all pages of a thread.
-const LARGEST_COMPILED_SCRIPTS: usize = 32 * 1024 * 1024;
+/// For all pages of a thread. The size of the bytecode in it is an estimate. Only counts what is
+/// kept here. A page also holds on to the compiled form of a script while the script shares its
+/// functions.
+const LARGEST_COMPILED_SCRIPTS: usize = 72 * 1024 * 1024;
 
 thread_local! {
-    /// External scripts for the next time that they load, with the last used at the end. They have
-    /// passed all checks again by then.
-    static COMPILED_SCRIPTS: RefCell<VecDeque<CompiledScript>> = const { RefCell::new(VecDeque::new()) };
+    /// External scripts for the next time that they load and their sizes, with the last used at the
+    /// end. They have passed all checks again by then.
+    static COMPILED_SCRIPTS: RefCell<VecDeque<(CompiledScript, usize)>> = const { RefCell::new(VecDeque::new()) };
 }
 
 pub(crate) fn forget_compiled_scripts() {
@@ -135,9 +139,9 @@ pub(crate) fn find_compiled_script(
     COMPILED_SCRIPTS.with_borrow_mut(|scripts| {
         let place = scripts
             .iter()
-            .position(|kept| kept.key == *key && *kept.source == source)?;
+            .position(|(kept, _)| kept.key == *key && *kept.source == source)?;
         let script = scripts.remove(place)?;
-        let found = (script.stencil.clone(), script.options);
+        let found = (script.0.stencil.clone(), script.0.options);
         scripts.push_back(script);
         Some(found)
     })
@@ -146,13 +150,28 @@ pub(crate) fn find_compiled_script(
 pub(crate) fn keep_compiled_script(script: CompiledScript) {
     COMPILED_SCRIPTS.with_borrow_mut(|scripts| {
         // A server can have a new version at the same address.
-        scripts.retain(|kept| kept.key != script.key);
-        scripts.push_back(script);
-        let mut size: usize = scripts.iter().map(CompiledScript::size).sum();
-        while size > LARGEST_COMPILED_SCRIPTS {
-            size -= scripts.pop_front().map_or(size, |script| script.size());
-        }
+        scripts.retain(|(kept, _)| kept.key != script.key);
+        let size = script.size();
+        scripts.push_back((script, size));
+        drop_oldest_scripts(scripts);
     });
+}
+
+/// Scripts grow while pages call their functions, so they are measured again when a page has loaded.
+pub(crate) fn measure_compiled_scripts() {
+    COMPILED_SCRIPTS.with_borrow_mut(|scripts| {
+        for (script, size) in scripts.iter_mut() {
+            *size = script.size();
+        }
+        drop_oldest_scripts(scripts);
+    });
+}
+
+fn drop_oldest_scripts(scripts: &mut VecDeque<(CompiledScript, usize)>) {
+    let mut total: usize = scripts.iter().map(|(_, size)| size).sum();
+    while total > LARGEST_COMPILED_SCRIPTS {
+        total -= scripts.pop_front().map_or(total, |(_, size)| size);
+    }
 }
 
 /// <https://html.spec.whatwg.org/multipage/#classic-script>
@@ -214,18 +233,27 @@ impl ClassicScript {
     }
 
     /// The engine compiles most functions when they are first called. From here on, it adds those
-    /// to the stencil too, until this script is gone. They only depend on the text of the script.
+    /// to the stencil too, until the page has loaded or is hidden. They only depend on the text of
+    /// the script.
     #[expect(unsafe_code)]
     fn keep_functions(&self, cx: &mut JSContext, stencil: &Stencil) {
         let Some(script) = self.record() else {
             return;
         };
+        let global = GlobalScope::from_current_realm(&mut CurrentRealm::assert(cx));
+        let Some(window) = global
+            .downcast::<Window>()
+            .filter(|window| !window.throttled())
+        else {
+            return;
+        };
         let mut result = CollectDelazificationsResult::NotSupported;
         unsafe {
             if !StartCollectingDelazifications(cx, script, **stencil, &mut result) {
-                JS_ClearPendingException(cx);
+                return JS_ClearPendingException(cx);
             }
         }
+        window.Document().add_sharing_script(script.get());
     }
 
     #[expect(unsafe_code)]

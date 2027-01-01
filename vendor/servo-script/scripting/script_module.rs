@@ -36,9 +36,7 @@ use js::rust::wrappers2::{
     JS_DefineProperty4, JS_GetModulePrivate, JS_GetPendingException, JS_NewStringCopyN,
     StartCollectingDelazifications1,
 };
-use js::rust::{
-    Handle, HandleValue, ToString, instantiate_options, transform_str_to_source_text,
-};
+use js::rust::{Handle, HandleValue, ToString, instantiate_options, transform_str_to_source_text};
 use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::mime_classifier::MimeClassifier;
@@ -56,6 +54,7 @@ use servo_url::ServoUrl;
 use crate::dom::bindings::codegen::Bindings::CSSStyleSheetBinding::{
     CSSStyleSheetInit, CSSStyleSheetMethods,
 };
+use crate::dom::bindings::codegen::Bindings::WindowBinding::WindowMethods;
 use crate::dom::bindings::codegen::UnionTypes::MediaListOrString;
 use crate::dom::bindings::error::{ErrorToJsval, throw_dom_exception};
 use crate::dom::bindings::inheritance::Castable;
@@ -280,11 +279,16 @@ impl ModuleTree {
             // Step 9. Set script's record to result.
             module.set_record(module_script.handle());
 
-            if key.is_some() {
+            if key.is_some() &&
+                let Some(window) = global.downcast::<Window>() &&
+                !window.throttled()
+            {
                 // As for classic scripts.
                 let mut result = CollectDelazificationsResult::NotSupported;
                 let module = module_script.handle();
-                if !StartCollectingDelazifications1(cx, module, **stencil, &mut result) {
+                if StartCollectingDelazifications1(cx, module, **stencil, &mut result) {
+                    window.Document().add_sharing_module(module.get());
+                } else {
                     JS_ClearPendingException(cx);
                 }
             }

@@ -63,7 +63,7 @@ use crate::jsapi::{JS_SetGCParameter, JS_SetNativeStackQuota};
 use crate::jsapi::{JS_StackCapture_AllFrames, JS_StackCapture_MaxFrames};
 use crate::jsapi::{PersistentRootedObjectVector, ReadOnlyCompileOptions, RootingContext};
 use crate::jsapi::{RootedObject, RootedValue, ToWindowProxyIfWindowSlow};
-use crate::jsapi::{SetWarningReporter, SourceText, ToBooleanSlow};
+use crate::jsapi::{SetWarningReporter, SizeOfStencil, SourceText, ToBooleanSlow};
 use crate::jsval::{JSVal, ObjectValue, UndefinedValue};
 use crate::offthread::FrontendContext;
 use crate::panic::maybe_resume_unwind;
@@ -669,6 +669,27 @@ impl Stencil {
 
     pub unsafe fn from_raw(inner: already_AddRefed<InitialStencilAndDelazifications>) -> Self {
         Self { inner }
+    }
+
+    /// In bytes, with the functions that the engine has added, but without text and bytecode.
+    pub fn size(&self) -> usize {
+        unsafe extern "C" fn size_of_allocation(pointer: *const c_void) -> usize {
+            if pointer.is_null() {
+                return 0;
+            }
+            // The engine uses the system's malloc, as in jsglue.cpp of mozjs_sys.
+            #[cfg(windows)]
+            let size = libc::_msize(pointer.cast_mut());
+            #[cfg(target_vendor = "apple")]
+            let size = libc::malloc_size(pointer);
+            #[cfg(not(any(windows, target_vendor = "apple")))]
+            let size = libc::malloc_usable_size(pointer.cast_mut());
+            size
+        }
+        if self.is_null() {
+            return 0;
+        }
+        unsafe { SizeOfStencil(**self, Some(size_of_allocation)) }
     }
 }
 
