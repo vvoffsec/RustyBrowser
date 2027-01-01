@@ -18,6 +18,7 @@ use base64::prelude::BASE64_STANDARD;
 use bytes::Bytes;
 use embedder_traits::{JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId};
 use encoding_rs::{Encoding, UTF_8};
+use html5ever::ns;
 use js::context::JSContext;
 use net_traits::request::{CorsSettings, Destination, RequestId};
 use net_traits::{FetchMetadata, NetworkError, ResourceFetchTiming};
@@ -28,10 +29,22 @@ use servo_base::id::{PipelineId, WebViewId};
 use servo_constellation_traits::ScriptToConstellationMessage;
 use servo_url::ServoUrl;
 use timers::TimerEventRequest;
+use uuid::Uuid;
 
 use self::addresses::Kind;
+use crate::dom::bindings::codegen::Bindings::DOMParserBinding::{DOMParserMethods, SupportedType};
+use crate::dom::bindings::codegen::Bindings::HTMLTemplateElementBinding::HTMLTemplateElementMethods;
+use crate::dom::bindings::codegen::UnionTypes::TrustedHTMLOrString;
+use crate::dom::bindings::root::DomRoot;
+use crate::dom::bindings::str::DOMString;
 use crate::dom::csp::Violation;
+use crate::dom::domparser::DOMParser;
+use crate::dom::element::Element;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::html::htmltemplateelement::HTMLTemplateElement;
+use crate::dom::iterators::ShadowIncluding;
+use crate::dom::node::Node;
+use crate::dom::trustedtypes::trustedhtml::TrustedHTML;
 use crate::dom::window::Window;
 use crate::fetch::fetch::{RequestWithGlobalScope, create_a_potential_cors_request};
 use crate::fetch::network_listener::FetchResponseListener;
@@ -43,23 +56,43 @@ const MOST_BYTES: usize = 100 << 20;
 const DEEPEST: usize = 4;
 const PATIENCE: Duration = Duration::from_secs(20);
 
+/// Comes first in each file, whatever the page says. The text around what belongs to other sites is
+/// the page's own, and may not send any of it away when the file is opened. Frames and videos are still
+/// loaded, because their addresses can't have such a part in them. See `place_of`.
+const RULES: &str = "default-src 'none'; img-src data:; style-src 'unsafe-inline' data:; \
+    font-src data:; media-src data: http: https:; frame-src http: https:; base-uri 'none'";
+
+/// What the script says about the page.
+#[derive(Deserialize)]
+struct Said {
+    /// What stands in the `<!DOCTYPE>`, if there is one.
+    doctype: Option<String>,
+    parts: Vec<Part>,
+}
+
 /// A part of the file, as the script sends it.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Part {
     Text(String),
-    /// Belongs in an attribute.
     Image {
         image: ServoUrl,
     },
-    /// Belongs in a `<style>`.
     Link {
         link: ServoUrl,
     },
     Rules {
         sheet: Sheet,
-        in_attribute: bool,
     },
+}
+
+/// Where a part stands that isn't the page's own text. Each needs its own way to write it.
+#[derive(Clone, Copy)]
+enum Place {
+    Attribute,
+    Style,
+    /// Nothing but the name is special about a `<style>` in an `<svg>`.
+    Foreign,
 }
 
 type Key = (ServoUrl, Kind);
@@ -100,7 +133,10 @@ impl Answer {
 struct Saving {
     /// None once it's sent.
     answer: Option<Answer>,
+    start: String,
     parts: Vec<Part>,
+    /// For each part that isn't a text.
+    places: HashMap<usize, Place>,
     /// All that are in the page. A font for other ones isn't needed.
     letters: BTreeSet<u32>,
     /// None as long as one hasn't come.
@@ -120,9 +156,19 @@ impl Drop for Saving {
 
 /// Begins with what the script has said. The answer comes once everything is there, or after a while
 /// without the rest.
-pub(crate) fn start(window: &Window, said: &str, answer: Answer) {
-    let Ok(mut parts) = serde_json::from_str::<Vec<Part>>(said) else {
-        return answer.send(Err(JavaScriptEvaluationError::InternalError));
+pub(crate) fn start(cx: &mut JSContext, window: &Window, said: &str, answer: Answer) {
+    let fail = |answer: Answer| answer.send(Err(JavaScriptEvaluationError::InternalError));
+    let Ok(Said { doctype, mut parts }) = serde_json::from_str(said) else {
+        return fail(answer);
+    };
+    let doctype = doctype.filter(|doctype| !doctype.contains(['<', '>']));
+    let doctype = doctype.map_or_else(String::new, |it| format!("<!DOCTYPE {it}>\n"));
+    let start = format!(
+        "{doctype}<meta charset=\"utf-8\">\
+        <meta http-equiv=\"Content-Security-Policy\" content=\"{RULES}\">"
+    );
+    let Some(places) = find_places(cx, window, &start, &parts) else {
+        return fail(answer);
     };
     let letters = said.chars().map(u32::from).collect();
     let mut wanted = Vec::new();
@@ -131,12 +177,14 @@ pub(crate) fn start(window: &Window, said: &str, answer: Answer) {
             Part::Text(_) => {},
             Part::Image { image } => wanted.push((image.clone(), Kind::Image)),
             Part::Link { link } => wanted.push((link.clone(), Kind::Style)),
-            Part::Rules { sheet, .. } => wanted.extend(sheet.read(&letters)),
+            Part::Rules { sheet } => wanted.extend(sheet.read(&letters)),
         }
     }
     let saving = Arc::new(Mutex::new(Saving {
         answer: Some(answer),
+        start,
         parts,
+        places,
         letters,
         files: HashMap::new(),
         arriving: 0,
@@ -153,6 +201,87 @@ pub(crate) fn start(window: &Window, said: &str, answer: Answer) {
         duration: PATIENCE,
     });
     load(global, &saving, wanted);
+}
+
+/// Where the parts stand, once the file is read as a browser does it. None if one of them isn't alone in
+/// its place. Otherwise the page could make it a part of an address, for example.
+fn find_places(
+    cx: &mut JSContext,
+    window: &Window,
+    start: &str,
+    parts: &[Part],
+) -> Option<HashMap<usize, Place>> {
+    // The page can't know it.
+    let mark = format!("part{}x", Uuid::new_v4().simple());
+    let mut text = start.to_owned();
+    let mut missing = 0;
+    for (index, part) in parts.iter().enumerate() {
+        match part {
+            Part::Text(part) => text += part,
+            _ => {
+                text += &format!("{mark}{index}x");
+                missing += 1;
+            },
+        }
+    }
+    let text = TrustedHTML::new(cx, DOMString::from(text), window.upcast());
+    let parser = DOMParser::new(cx, window, None);
+    let text = TrustedHTMLOrString::TrustedHTML(text);
+    // Nothing in it loads or runs, and the page doesn't see it.
+    let document = parser
+        .ParseFromString(cx, text, SupportedType::Text_html)
+        .ok()?;
+
+    let mut places = HashMap::new();
+    let mut roots = vec![DomRoot::upcast::<Node>(document)];
+    while let Some(root) = roots.pop() {
+        for node in root.traverse_preorder(ShadowIncluding::Yes) {
+            if let Some(template) = node.downcast::<HTMLTemplateElement>() {
+                roots.push(DomRoot::upcast(template.Content(cx)));
+            }
+            let Some(element) = node.downcast::<Element>() else {
+                continue;
+            };
+            // It can be read in two ways.
+            if &**element.local_name() == "noscript" {
+                return None;
+            }
+            for attribute in element.attrs().borrow().iter() {
+                let value = &**attribute.value();
+                if let Some(index) = value.strip_prefix(&*mark) {
+                    let index = place_of(attribute.local_name(), index)?;
+                    places.insert(index, Place::Attribute);
+                }
+            }
+            if &**element.local_name() == "style" {
+                let text = node.child_text_content();
+                let text = text.str();
+                if let Some(index) = text.strip_prefix(&*mark) {
+                    let is_html = *element.namespace() == ns!(html);
+                    let place = if is_html { Place::Style } else { Place::Foreign };
+                    places.insert(number(index)?, place);
+                }
+            }
+        }
+    }
+    (places.len() == missing).then_some(places)
+}
+
+/// The number of the part that an attribute has, without the mark before it. None if that isn't all.
+fn place_of(name: &str, rest: &str) -> Option<usize> {
+    match name {
+        "background" | "href" | "poster" | "src" | "style" | "xlink:href" => number(rest),
+        "srcset" => {
+            let (index, density) = rest.split_once(' ')?;
+            let is_density = |letter: char| letter.is_ascii_alphanumeric() || ".+-".contains(letter);
+            number(index).filter(|_| density.chars().all(is_density))
+        },
+        _ => None,
+    }
+}
+
+fn number(rest: &str) -> Option<usize> {
+    rest.strip_suffix('x')?.parse().ok()
 }
 
 fn lock(saving: &Mutex<Saving>) -> std::sync::MutexGuard<'_, Saving> {
@@ -214,27 +343,27 @@ impl Saving {
             return;
         };
         let mut room = MOST_BYTES;
-        let mut text = String::new();
-        for part in &self.parts {
-            match part {
-                Part::Text(part) => text += part,
-                Part::Image { image } => {
-                    text += &in_attribute(&self.address(image, Some(Kind::Image), 0, &mut room));
+        let mut text = std::mem::take(&mut self.start);
+        for (index, part) in self.parts.iter().enumerate() {
+            let content = match part {
+                Part::Text(part) => {
+                    text += part;
+                    continue;
                 },
-                Part::Rules {
-                    sheet,
-                    in_attribute: true,
-                } => text += &in_attribute(&self.sheet(sheet, 0, &mut room)),
-                Part::Rules { sheet, .. } => text += &in_style(&self.sheet(sheet, 0, &mut room)),
+                Part::Image { image } => self.address(image, Some(Kind::Image), 0, &mut room),
+                Part::Rules { sheet } => self.sheet(sheet, 0, &mut room),
                 Part::Link { link } => {
                     let key = (without_fragment(link.clone()), Kind::Style);
-                    text += &match self.files.get(&key) {
-                        Some(Some(File::Sheet(sheet))) => {
-                            in_style(&self.sheet(sheet, 0, &mut room))
-                        },
+                    match self.files.get(&key) {
+                        Some(Some(File::Sheet(sheet))) => self.sheet(sheet, 0, &mut room),
                         _ => format!("@import {};", in_sheet(link.as_str())),
-                    };
+                    }
                 },
+            };
+            match self.places[&index] {
+                // Nothing in it may end the element.
+                Place::Style => text += &content.replace("</", "<\\/"),
+                Place::Attribute | Place::Foreign => escape(&content, &mut text),
             }
         }
         answer.send(Ok(text));
@@ -277,13 +406,15 @@ impl Saving {
     }
 }
 
-fn in_attribute(text: &str) -> String {
-    text.replace('&', "&amp;").replace('"', "&quot;")
-}
-
-/// Nothing in it may end the element.
-fn in_style(text: &str) -> String {
-    text.replace("</", "<\\/")
+/// Nothing in it may end an attribute, with quotes around it or without.
+fn escape(content: &str, text: &mut String) {
+    for letter in content.chars() {
+        if letter.is_ascii_whitespace() || "&\"'<>`".contains(letter) {
+            *text += &format!("&#{};", u32::from(letter));
+        } else {
+            text.push(letter);
+        }
+    }
 }
 
 fn in_sheet(address: &str) -> String {

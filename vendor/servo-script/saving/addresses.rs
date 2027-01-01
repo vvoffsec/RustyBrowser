@@ -4,6 +4,7 @@
 
 //! Finds the addresses in a style sheet.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
 
@@ -27,13 +28,20 @@ pub(crate) struct Place {
 /// `letters` are all that the page has.
 pub(crate) fn find(text: &str, letters: &BTreeSet<u32>) -> Vec<Place> {
     let mut places = Vec::new();
-    let reader = Reader { letters };
+    let reader = Reader {
+        letters,
+        depth: Cell::new(0),
+    };
     reader.read(&mut Parser::new(text), Kind::Image, false, &mut places);
     places
 }
 
+/// How many brackets can be inside each other.
+const DEEPEST: usize = 100;
+
 struct Reader<'a> {
     letters: &'a BTreeSet<u32>,
+    depth: Cell<usize>,
 }
 
 impl Reader<'_> {
@@ -111,10 +119,15 @@ impl Reader<'_> {
     }
 
     fn nested(&self, input: &mut Parser, read: impl FnOnce(&mut Parser)) {
+        if self.depth.get() == DEEPEST {
+            return;
+        }
+        self.depth.update(|depth| depth + 1);
         let _ = input.parse_nested_block(|input| {
             read(input);
             Ok::<_, ParseError<()>>(())
         });
+        self.depth.update(|depth| depth - 1);
     }
 
     /// A font often comes in several formats and in parts for some letters. Only what the page needs is
@@ -184,6 +197,13 @@ mod tests {
                 ("url(../f.png)", "../f.png".into(), image),
             ]
         );
+    }
+
+    #[test]
+    fn many_brackets_are_no_problem() {
+        let many = 1_000_000;
+        let text = format!("{}{} url(a.png)", "(".repeat(many), ")".repeat(many));
+        assert_eq!(places(&text).len(), 1);
     }
 
     #[test]

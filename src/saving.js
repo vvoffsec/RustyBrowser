@@ -9,6 +9,7 @@ if (!/html/.test(document.contentType) || root.querySelector(":scope > rustybrow
 
 const DROPPED = ["base", "noscript", "script", "template"];
 const ADDRESSES = ["action", "formaction", "href", "src", "xlink:href"];
+// `saving.rs` only accepts a part that is all there is in an attribute or a style sheet.
 const mark = `part${Math.random().toString(36).slice(2)}x`;
 const parts = [];
 const part = it => `${mark}${parts.push(it) - 1}:`;
@@ -33,7 +34,7 @@ const style = (content, media) => {
     made.textContent = part(content);
     return made;
 };
-const sheet = (text, base, in_attribute = false) => ({ sheet: { text, base }, in_attribute });
+const sheet = (text, base) => ({ sheet: { text, base } });
 const addStyles = (from, to) => {
     for (const each of from.adoptedStyleSheets ?? []) {
         if (!each.disabled) to.append(style(sheet(rulesOf(each), document.baseURI), each.media.mediaText));
@@ -65,7 +66,7 @@ const fixImage = (node, made) => {
     if (!address) return;
     const around = node.parentNode?.localName === "picture" ? node.parentNode.querySelectorAll("source") : [];
     const choices = [...around, node].map(it => it.getAttribute("srcset") ?? "").join(", ");
-    const chosen = [...choices.matchAll(/(\S*[^\s,])\s+([\d.]+)([xw])/g)]
+    const chosen = [...choices.matchAll(/(?<=^|[\s,])(\S*[^\s,])\s+([\d.]+)([xw])/g)]
         .find(([, choice]) => absolute(choice, node) === address);
     const density = chosen ? chosen[2] / (chosen[3] === "x" ? 1 : node.naturalWidth) : 1;
     if (density === 1 || !Number.isFinite(density)) {
@@ -107,7 +108,7 @@ const copy = node => {
     }
     const styles = made.getAttribute("style");
     if (styles && /url\(|image-set\(/i.test(styles)) {
-        made.setAttribute("style", part(sheet(styles, node.baseURI, true)));
+        made.setAttribute("style", part(sheet(styles, node.baseURI)));
     }
     for (const attribute of ["background", "poster"]) {
         if (made.hasAttribute(attribute)) {
@@ -147,17 +148,10 @@ const fill = (from, to) => {
 const made = copy(root);
 const head = made.querySelector("head") ?? made;
 addStyles(document, head);
-const charset = other.createElement("meta");
-charset.setAttribute("charset", "utf-8");
-// Scripts would load the page again, or change what was saved.
-const rules = other.createElement("meta");
-rules.setAttribute("http-equiv", "Content-Security-Policy");
-rules.setAttribute("content", "script-src 'none'");
-head.prepend(charset, rules);
 
 const type = document.doctype;
 // The others only matter for which mode the page is shown in.
 const publicId = type?.publicId && ` PUBLIC "${type.publicId}" "${type.systemId}"`;
-const start = type ? `<!DOCTYPE ${type.name}${publicId}>\n` : "";
-const pieces = (start + made.outerHTML).split(new RegExp(`${mark}(\\d+):`));
-return JSON.stringify(pieces.map((piece, index) => (index % 2 ? parts[piece] : piece)));
+const doctype = type && `${type.name}${publicId}`;
+const pieces = made.outerHTML.split(new RegExp(`${mark}(\\d+):`));
+return JSON.stringify({ doctype, parts: pieces.map((piece, index) => (index % 2 ? parts[piece] : piece)) });

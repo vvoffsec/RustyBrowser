@@ -37,7 +37,7 @@ impl DOMParser {
         }
     }
 
-    fn new(
+    pub(crate) fn new(
         cx: &mut js::context::JSContext,
         window: &Window,
         proto: Option<HandleObject>,

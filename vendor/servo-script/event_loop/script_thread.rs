@@ -99,8 +99,8 @@ use servo_base::{Epoch, generic_channel};
 use servo_canvas_traits::webgl::WebGLPipeline;
 use servo_config::opts::{self, DiagnosticsLoggingOption};
 use servo_config::{pref, prefs};
-#[cfg(feature = "devtools")]
 use servo_constellation_traits::finding::{Find, Found};
+#[cfg(feature = "devtools")]
 use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
@@ -4828,7 +4828,7 @@ impl ScriptThread {
                 id: evaluation_id,
                 sender: self.senders.pipeline_to_constellation_sender.clone(),
             };
-            return saving::start(&window, said, answer);
+            return saving::start(cx, &window, said, answer);
         }
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,

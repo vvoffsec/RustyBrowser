@@ -9487,10 +9487,10 @@ fn a_saved_page_has_everything_in_one_file() {
         let has = |text: &str| assert!(saved.contains(text), "no {text} in {saved}");
         let lacks = |text: &str| assert!(!saved.contains(text), "{text} in {saved}");
         let svg = format!("data:image/svg+xml;base64,{}", BASE64_STANDARD.encode(SVG));
-        has("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">");
-        has("script-src 'none'");
+        has("<!DOCTYPE html>\n<meta charset=\"utf-8\">");
+        has("content=\"default-src 'none';");
         has(&format!("<img srcset=\"{svg} 2x\">"));
-        has(&format!("mask: url(&quot;{svg}&quot;)"));
+        has(&format!("mask:&#32;url(&#34;{svg}&#34;)"));
         has("color: rgb(1, 2, 3)");
         has("<template shadowrootmode=\"open\"><b>inside</b></template>");
         has("i { top: 1px }");
@@ -9503,6 +9503,46 @@ fn a_saved_page_has_everything_in_one_file() {
         let import = import.last().unwrap().split('"').next().unwrap();
         let import = String::from_utf8(BASE64_STANDARD.decode(import).unwrap()).unwrap();
         assert_eq!(import, format!("u {{ background: url(\"{svg}#part\") }}"));
+    });
+}
+
+/// The page has a say in the text of the file, but not in where the parts of other sites stand. Then
+/// the server is asked for the page instead.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_page_cannot_choose_where_saved_parts_stand() {
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r#"<!DOCTYPE html><title>Notes</title><img src="FAR/picture.svg"><script>SAY
+            const { stringify } = JSON;
+            JSON.stringify = it => stringify(it).replace('<img src=', '<img alt=');
+            onload = () => say("end");</script>"#,
+        ),
+        (
+            "/picture.svg",
+            "Content-Type: image/svg+xml",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#,
+        ),
+    ];
+    say_and_look("save-moved", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        Titles::new(browser).wait_for(|title| title.contains("Notes"));
+        type_keys(browser, &[]);
+        press_with_control(browser, KEY_S);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let saved = loop {
+            let files = std::fs::read_dir(&folder).into_iter().flatten().flatten();
+            let texts = files.filter_map(|file| std::fs::read_to_string(file.path()).ok());
+            if let Some(text) = { texts }.find(|text| text.contains("onload")) {
+                break text;
+            }
+            assert!(Instant::now() < deadline, "nothing was saved");
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        assert!(!saved.contains("base64"), "{saved}");
     });
 }
 
@@ -13734,6 +13774,49 @@ fn words_can_be_found_in_frames() {
         ] {
             write(browser, held, "\n");
             next(place);
+        }
+    });
+}
+
+/// A frame that has hung, or a page that takes its time, doesn't keep the others from being searched.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn words_are_found_around_a_frame_that_has_hung() {
+    const HTML: &str = "Content-Type: text/html";
+    let pages = &[
+        (
+            "/",
+            HTML,
+            r#"<!DOCTYPE html><title>page</title><p>A word</p><iframe src="FAR/busy"></iframe>
+            <div style="height: 3000px"></div><p>word</p><script>SAY
+            let number = 0;
+            onmessage = () => setTimeout(() => {
+                onscroll = () => {
+                    document.title = `${++number}: ${scrollY == 0 ? "top" : "end"}`;
+                };
+                say("end");
+            }, 500);</script>"#,
+        ),
+        (
+            "/busy",
+            HTML,
+            r#"<script>parent.postMessage("", "*"); setTimeout(() => { for (;;); }, 200)</script>"#,
+        ),
+    ];
+    say_and_look("found-around-hung", pages, |browser| {
+        let titles = Titles::new(browser);
+        type_keys(browser, &[]);
+        write(browser, CONTROL, "f");
+        rest(browser);
+        write(browser, &[], "word");
+        std::thread::sleep(Duration::from_secs(1));
+        for place in ["1: end", "2: top"] {
+            write(browser, &[], "\n");
+            let seen = titles.wait_for(|title| title.contains(place));
+            let last = seen.last().filter(|title| title.contains(place));
+            assert!(last.is_some(), "no {place} in {seen:?}");
+            std::thread::sleep(Duration::from_secs(1));
         }
     });
 }

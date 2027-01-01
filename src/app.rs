@@ -4583,7 +4583,6 @@ fn connection(tab: &Tab<WebView>) -> Option<Connection> {
     (answered.as_url().origin() == shown.origin()).then_some(connection)
 }
 
-/// What a page says about the words that the person looks for, such as "1/4".
 fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
     let title = tab.page.as_ref().and_then(WebView::page_title);
     let title = shown_text::clean(&title.unwrap_or_default(), 100);

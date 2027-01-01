@@ -1452,6 +1452,11 @@ where
         let next_end = self.end_unused_processes();
         #[cfg(not(feature = "multiprocess"))]
         let next_end = None;
+        let (late, next_late) = self.searches.late(Instant::now());
+        for (webview_id, id, page) in late {
+            self.page_found(webview_id, id, page, None);
+        }
+        let next_end = next_end.into_iter().chain(next_late).min();
 
         // Get one incoming request.
         // This is one of the few places where `Paint` is
@@ -2429,7 +2434,7 @@ where
                     .send(mem::ProfilerMsg::Report(sender));
             },
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, result) => {
-                if !self.searches.waits_for(evaluation_id, source_pipeline_id) {
+                if !self.searches.has_answered(evaluation_id, source_pipeline_id) {
                     return self.handle_finish_javascript_evaluation(evaluation_id, result);
                 }
                 let found = match result {
@@ -3546,7 +3551,7 @@ where
         // Hacked processes can say this about a page that wasn't closed.
         self.pages_changed = true;
 
-        for search in self.searches.waiting_for(pipeline_id) {
+        for search in self.searches.forget_page(pipeline_id) {
             self.page_found(pipeline.webview_id, search, pipeline_id, None);
         }
         logins::forget_page(pipeline_id);
@@ -4273,15 +4278,16 @@ where
         page: PipelineId,
         find: Find,
     ) {
-        self.searches.has_asked(id, page);
         let message = ScriptThreadMessage::EvaluateJavaScript(webview_id, page, id, find.script());
         let pipeline = self.pipelines.get(&page);
-        if pipeline.is_none_or(|pipeline| pipeline.event_loop.send(message).is_err()) {
+        if pipeline.is_some_and(|pipeline| pipeline.event_loop.send(message).is_ok()) {
+            self.searches.has_asked(id, page);
+        } else {
             self.page_found(webview_id, id, page, None);
         }
     }
 
-    /// A page has answered, or it's gone.
+    /// A page has answered, or it's gone or too slow.
     fn page_found(
         &mut self,
         webview_id: WebViewId,
