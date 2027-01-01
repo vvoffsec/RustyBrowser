@@ -120,9 +120,9 @@ impl MediaStream {
         self.global()
             .task_manager()
             .media_element_task_source()
-            .queue(task!(change_tracks: move |_cx| {
+            .queue(task!(change_tracks: move |cx| {
                 for player in this.root().players() {
-                    player.follow_stream();
+                    player.follow_stream(cx);
                 }
             }));
     }

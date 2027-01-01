@@ -3,10 +3,12 @@
 use std::str::FromStr;
 
 use servo::{
-    Code, Cursor, Key, KeyState, KeyboardEvent, Location, Modifiers, MouseButton, NamedKey,
-    WheelDelta, WheelMode,
+    Code, CompositionEvent, CompositionState, Cursor, ImeEvent, Key, KeyState, KeyboardEvent,
+    Location, Modifiers, MouseButton, NamedKey, WheelDelta, WheelMode,
 };
-use winit::event::{ElementState, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta};
+use winit::event::{
+    ElementState, Ime, KeyEvent, MouseButton as WinitMouseButton, MouseScrollDelta,
+};
 use winit::keyboard::{Key as WinitKey, KeyLocation, ModifiersState, PhysicalKey};
 use winit::window::CursorIcon;
 
@@ -104,5 +106,151 @@ pub fn cursor_icon(cursor: Cursor) -> CursorIcon {
             CursorIcon::NsResize
         }
         _ => CursorIcon::Default,
+    }
+}
+
+/// Turns what an input method writes, such as for Japanese, into what pages expect.
+#[derive(Default)]
+pub struct Composer {
+    /// What it shows in the page now, until the person has chosen the final text.
+    shown: Option<String>,
+    /// winit takes that away just before the final text, but also if the person gives up.
+    is_taken_away: bool,
+}
+
+impl Composer {
+    pub fn hear(&mut self, event: &Ime) -> Vec<ImeEvent> {
+        match event {
+            Ime::Preedit(text, _) if text.is_empty() => {
+                self.is_taken_away = self.shown.is_some();
+                vec![]
+            }
+            Ime::Preedit(text, _) => {
+                self.is_taken_away = false;
+                let is_new = self.shown.replace(text.clone()).is_none();
+                let start = is_new.then(|| compose(CompositionState::Start, ""));
+                let update = compose(CompositionState::Update, text);
+                start.into_iter().chain([update]).collect()
+            }
+            Ime::Commit(text) if self.shown.is_some() => self.end(text),
+            Ime::Commit(text) => vec![ImeEvent::Commit(text.clone())],
+            Ime::Disabled => {
+                let rest = self.rest();
+                let Some(text) = self.shown.take() else {
+                    return rest;
+                };
+                vec![compose(CompositionState::End, &text)]
+            }
+            Ime::Enabled => vec![],
+        }
+    }
+
+    /// Nothing more comes for now, so the person has given up if nothing is there anymore.
+    pub fn rest(&mut self) -> Vec<ImeEvent> {
+        if self.is_taken_away {
+            self.end("")
+        } else {
+            vec![]
+        }
+    }
+
+    /// Pages expect that the field has the final text before they hear of the end.
+    fn end(&mut self, text: &str) -> Vec<ImeEvent> {
+        *self = Self::default();
+        vec![
+            compose(CompositionState::Update, text),
+            compose(CompositionState::End, text),
+        ]
+    }
+}
+
+fn compose(state: CompositionState, text: &str) -> ImeEvent {
+    let data = text.into();
+    ImeEvent::Composition(CompositionEvent { state, data })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a field with "ab" has in it after these, if the person writes at its end, and what the page
+    /// hears. None stands for a moment without anything new.
+    fn write(composer: &mut Composer, pieces: &[Option<Ime>]) -> (String, String) {
+        let (mut written, mut shown, mut heard) = (String::from("ab"), None, String::new());
+        for piece in pieces {
+            let events = match piece {
+                Some(piece) => composer.hear(piece),
+                None => composer.rest(),
+            };
+            for event in events {
+                match event {
+                    ImeEvent::Commit(text) => {
+                        heard += &format!("+{text} ");
+                        written += &text;
+                    }
+                    ImeEvent::Composition(event) => match event.state {
+                        CompositionState::Start => {
+                            heard += "( ";
+                            assert!(shown.replace(String::new()).is_none());
+                        }
+                        CompositionState::Update => {
+                            heard += &format!("{} ", event.data);
+                            assert!(shown.replace(event.data).is_some());
+                        }
+                        // The field only keeps what it has.
+                        CompositionState::End => {
+                            heard += ") ";
+                            assert_eq!(shown.as_ref(), Some(&event.data));
+                            written += &shown.take().unwrap();
+                        }
+                    },
+                    ImeEvent::Dismissed => unreachable!(),
+                }
+            }
+        }
+        assert!(shown.is_none());
+        (written, heard)
+    }
+
+    #[test]
+    fn the_text_of_an_input_method_stays() {
+        let show = |text: &str| Some(Ime::Preedit(text.into(), None));
+        let commit = |text: &str| Some(Ime::Commit(text.into()));
+        let composer = &mut Composer::default();
+        let mut check = |pieces: &[_], written: &str, heard: &str| {
+            assert_eq!(write(composer, pieces), (written.into(), heard.into()));
+        };
+        let pieces = [
+            Some(Ime::Enabled),
+            show("k"),
+            None,
+            show("か"),
+            show(""),
+            commit("蚊"),
+            None,
+        ];
+        check(&pieces, "ab蚊", "( k か 蚊 ) ");
+        check(&[show("か"), commit("か"), None], "abか", "( か か ) ");
+        // Without anything to show, as for a letter with an accent.
+        check(&[show(""), commit("é"), None], "abé", "+é ");
+        // The system can take it away a moment before.
+        check(
+            &[show("か"), show(""), None, commit("か")],
+            "abか",
+            "( か  ) +か ",
+        );
+        // The person gives up.
+        check(
+            &[show("か"), show(""), None, Some(Ime::Disabled)],
+            "ab",
+            "( か  ) ",
+        );
+        check(
+            &[show("か"), show(""), Some(Ime::Disabled)],
+            "ab",
+            "( か  ) ",
+        );
+        // They go somewhere else.
+        check(&[show("か"), Some(Ime::Disabled), None], "abか", "( か ) ");
     }
 }

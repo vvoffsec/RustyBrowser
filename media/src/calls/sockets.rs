@@ -526,9 +526,8 @@ impl Shared {
         }
         self.waiting.fetch_add(1, Ordering::Relaxed);
         let data = data.to_vec();
-        if self.to_page.send(FromNetwork::Data { from, data }).is_err() {
-            self.end();
-        }
+        // If the page doesn't listen anymore, it can still have sent that it leaves.
+        let _ = self.to_page.send(FromNetwork::Data { from, data });
     }
 
     fn hear(&self, socket: &UdpSocket) {

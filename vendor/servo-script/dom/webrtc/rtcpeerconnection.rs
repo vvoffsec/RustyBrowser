@@ -712,7 +712,9 @@ impl RTCPeerConnection {
                 for stream in old.iter().flatten().filter(|it| !streams.contains(it)) {
                     stream.change_track(cx, receiver.track(), false);
                 }
-                for stream in &streams {
+                // The page can have removed the track from one where it was before.
+                let was_there = |it: &DomRoot<_>| old.as_ref().is_some_and(|old| old.contains(it));
+                for stream in streams.iter().filter(|it| !was_there(it)) {
                     stream.change_track(cx, receiver.track(), true);
                 }
                 if old.is_none() {

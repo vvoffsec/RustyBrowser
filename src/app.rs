@@ -28,13 +28,13 @@ use http::HeaderValue;
 use net::sign_ins;
 use net_traits::pub_domains::registered_domain_name;
 use servo::{
-    AuthenticationRequest, CompositionEvent, CompositionState, CreateNewWebViewRequest, Cursor,
-    DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
-    ImeEvent, InputEvent, InputEventId, InputEventResult, JSValue, LoadStatus, MouseButton,
-    MouseButtonAction, MouseButtonEvent, MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest,
-    OffscreenRenderingContext, Opts, PermissionRequest, Preferences, RenderingContext, Servo,
-    ServoBuilder, SiteData, StorageType, Theme, UrlRequest, WebView, WebViewBuilder,
-    WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
+    AuthenticationRequest, CreateNewWebViewRequest, Cursor, DeviceIntRect, DevicePoint,
+    EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker, InputEvent, InputEventId,
+    InputEventResult, JSValue, LoadStatus, MouseButton, MouseButtonAction, MouseButtonEvent,
+    MouseLeftViewportEvent, MouseMoveEvent, NavigationRequest, OffscreenRenderingContext, Opts,
+    PermissionRequest, Preferences, RenderingContext, Servo, ServoBuilder, SiteData, StorageType,
+    Theme, UrlRequest, WebView, WebViewBuilder, WebViewDelegate, WebViewId, WheelEvent,
+    WindowRenderingContext,
 };
 use servo_constellation_traits::finding::{Find, Found, Step};
 use servo_constellation_traits::{Permission, SAVE_ALL};
@@ -58,6 +58,7 @@ use crate::drag::{self, Drag};
 use crate::folders::Sorted;
 use crate::frame::{self, Frame};
 use crate::import;
+use crate::input::{self, Composer};
 use crate::logins::{self, Logins};
 use crate::memory::{Closed, Grouped, Memory, Session};
 use crate::notes::{News, Notes};
@@ -79,7 +80,7 @@ use crate::start::{self, StartPage};
 use crate::tabs::{Files, Group, Tab, Tabs, Verdict};
 use crate::updates::Updates;
 use crate::vault::Vault;
-use crate::{input, lifetime, policy};
+use crate::{lifetime, policy};
 
 /// Sent to the window's event loop when Servo has work to do there, or the next picture is due.
 #[derive(Debug)]
@@ -421,8 +422,8 @@ struct Browser {
     /// A closed page ends only if nothing here keeps it, so this only has its id.
     field: RefCell<Option<Field>>,
     writes: Cell<Writes>,
-    /// An input method has begun a word in the page.
-    is_composing: Cell<bool>,
+    /// What an input method writes in the page.
+    composer: RefCell<Composer>,
     /// The page whose question the person answered, without doing anything in a page since.
     answered: Cell<Option<WebViewId>>,
     /// The key that saves or prints the page, unless the page does something else with it, as editors
@@ -818,7 +819,7 @@ impl Browser {
             closed_list: Cell::new(None),
             field: RefCell::default(),
             writes: Cell::new(Writes::Nobody),
-            is_composing: Cell::new(false),
+            composer: RefCell::default(),
             answered: Cell::new(None),
             asked_to: RefCell::default(),
             is_page_full: Cell::new(false),
@@ -1080,6 +1081,10 @@ impl Browser {
 
     /// Returns when this window has something to do again.
     fn prepare_to_wait(&self) -> Option<Instant> {
+        let events = self.composer.borrow_mut().rest();
+        for event in events {
+            self.page_input(InputEvent::Ime(event));
+        }
         // The person can also end it with the button of the system.
         if cfg!(target_os = "macos")
             && self.is_page_full.get()
@@ -3575,6 +3580,8 @@ impl Browser {
             );
             self.window
                 .set_ime_cursor_area(PhysicalPosition::new(place.min.x, top), size);
+        } else {
+            self.composer.take();
         }
     }
 
@@ -3586,25 +3593,9 @@ impl Browser {
                 self.hear_bar(whole)
             };
         }
-        let send = |state, text: &str| {
-            let data = text.into();
-            let event = CompositionEvent { state, data };
-            self.page_input(InputEvent::Ime(ImeEvent::Composition(event)));
-        };
-        match event {
-            Ime::Preedit(text, _) if text.is_empty() && !self.is_composing.get() => {}
-            Ime::Preedit(text, _) => {
-                if !self.is_composing.replace(true) {
-                    send(CompositionState::Start, "");
-                }
-                send(CompositionState::Update, text);
-            }
-            Ime::Commit(text) if self.is_composing.take() => send(CompositionState::End, text),
-            Ime::Commit(text) => {
-                self.page_input(InputEvent::Ime(ImeEvent::Commit(text.clone())));
-            }
-            Ime::Disabled if self.is_composing.take() => send(CompositionState::End, ""),
-            Ime::Enabled | Ime::Disabled => {}
+        let events = self.composer.borrow_mut().hear(event);
+        for event in events {
+            self.page_input(InputEvent::Ime(event));
         }
     }
 
@@ -4913,6 +4904,8 @@ impl WebViewDelegate for Browser {
             }
             EmbedderControl::FilePicker(picker) => return self.pick_files(page, picker, asker),
             EmbedderControl::InputMethod(field) => {
+                // It can be one of another website, which must not get a word that was begun before.
+                self.composer.take();
                 self.field.replace(Some(Field {
                     id,
                     asker,

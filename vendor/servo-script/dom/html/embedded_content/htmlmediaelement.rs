@@ -58,6 +58,7 @@ use crate::dom::bindings::codegen::Bindings::MediaErrorBinding::MediaErrorMethod
 use crate::dom::bindings::codegen::Bindings::MediaSourceBinding::{
     EndOfStreamError, MediaSourceMethods,
 };
+use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
 use crate::dom::bindings::codegen::Bindings::NavigatorBinding::Navigator_Binding::NavigatorMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::Node_Binding::NodeMethods;
 use crate::dom::bindings::codegen::Bindings::TextTrackBinding::{
@@ -222,6 +223,8 @@ pub(crate) struct HTMLMediaElement {
     playback_rate: Cell<f64>,
     /// <https://html.spec.whatwg.org/multipage/#attr-media-autoplay>
     autoplaying: Cell<bool>,
+    /// Whether all tracks of the stream that it plays have ended.
+    stream_has_ended: Cell<bool>,
     /// <https://html.spec.whatwg.org/multipage/#delaying-the-load-event-flag>
     delaying_the_load_event_flag: DomRefCell<Option<LoadBlocker>>,
     /// <https://html.spec.whatwg.org/multipage/#list-of-pending-play-promises>
@@ -452,6 +455,7 @@ impl HTMLMediaElement {
             current_source_child: Default::default(),
             // FIXME(nox): Why is this initialised to true?
             autoplaying: Cell::new(true),
+            stream_has_ended: Cell::new(false),
             delaying_the_load_event_flag: Default::default(),
             pending_play_promises: Default::default(),
             in_flight_play_promises_queue: Default::default(),
@@ -889,7 +893,8 @@ impl HTMLMediaElement {
         // seek back to start in case loop was set after playback ended.
         // <https://github.com/whatwg/html/issues/4487>
         if self.ended_playback(LoopCondition::Ignored) &&
-            self.direction_of_playback() == PlaybackDirection::Forwards
+            self.direction_of_playback() == PlaybackDirection::Forwards &&
+            !self.plays_stream()
         {
             self.seek(
                 self.earliest_possible_position(),
@@ -1822,7 +1827,8 @@ impl HTMLMediaElement {
                         },
                         SrcObject::MediaStream(stream) => {
                             stream.add_player(self);
-                            self.follow_stream();
+                            self.stream_has_ended.set(false);
+                            self.send_tracks();
                         },
                         // This is a kind of resource of its own.
                         SrcObject::MediaSource(_) => {},
@@ -1842,8 +1848,24 @@ impl HTMLMediaElement {
         matches!(&*self.src_object.borrow(), Some(SrcObject::MediaStream(it)) if **it == *stream)
     }
 
+    fn plays_stream(&self) -> bool {
+        matches!(&*self.src_object.borrow(), Some(SrcObject::MediaStream(_)))
+    }
+
     /// Plays the tracks that its stream has now.
-    pub(crate) fn follow_stream(&self) {
+    pub(crate) fn follow_stream(&self, cx: &mut JSContext) {
+        self.send_tracks();
+        let goes_on = matches!(&*self.src_object.borrow(),
+            Some(SrcObject::MediaStream(stream)) if stream.Active());
+        if goes_on && self.stream_has_ended.replace(false) {
+            if self.ready_state.get() == ReadyState::HaveCurrentData {
+                self.change_ready_state(cx, ReadyState::HaveEnoughData);
+            }
+            self.update_keep_alive();
+        }
+    }
+
+    fn send_tracks(&self) {
         let (src_object, player) = (self.src_object.borrow(), self.player.borrow());
         let (Some(SrcObject::MediaStream(stream)), Some(player)) = (&*src_object, &*player) else {
             return;
@@ -2664,6 +2686,11 @@ impl HTMLMediaElement {
             return false;
         }
 
+        // <https://w3c.github.io/mediacapture-main/#mediastreams-in-media-elements>
+        if self.plays_stream() {
+            return self.stream_has_ended.get();
+        }
+
         let playback_position = self.current_playback_position.get();
 
         match self.direction_of_playback() {
@@ -2687,7 +2714,7 @@ impl HTMLMediaElement {
 
         // Step 1. If the media element has a loop attribute specified, then seek to the earliest
         // posible position of the media resource and return.
-        if self.Loop() {
+        if self.Loop() && !self.plays_stream() {
             self.seek(
                 self.earliest_possible_position(),
                 /* approximate_for_speed */ false,
@@ -2721,6 +2748,8 @@ impl HTMLMediaElement {
                     !this.Paused() {
                     // Step 3.2.1. Set the paused attribute to true.
                     this.paused.set(true);
+                    // With the autoplay attribute, a stream goes on with its next track.
+                    this.autoplaying.set(this.plays_stream());
 
                     // Step 3.2.2. Fire an event named pause at the media element.
                     this.upcast::<EventTarget>().fire_event(cx, atom!("pause"));
@@ -2757,6 +2786,14 @@ impl HTMLMediaElement {
         // Abort the following steps of the end of playback if seeking is in progress.
         if self.seeking.get() {
             return;
+        }
+
+        if let Some(SrcObject::MediaStream(stream)) = &*self.src_object.borrow() {
+            // The page can have given it another track since.
+            if stream.Active() {
+                return;
+            }
+            self.stream_has_ended.set(true);
         }
 
         match self.direction_of_playback() {

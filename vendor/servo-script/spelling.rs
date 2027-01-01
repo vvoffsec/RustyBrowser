@@ -116,12 +116,8 @@ impl Spelling {
     }
 }
 
-/// The own words come last, so that a page can't find out by the time which ones of the dictionary
-/// are among them.
-fn is_right(word: &str, own_words: &BTreeSet<String>) -> bool {
-    ENGLISH.as_ref().is_none_or(|english| english.check(word)) ||
-        own_words.contains(word) ||
-        own_words.contains(&word.to_lowercase())
+fn is_english(word: &str) -> bool {
+    ENGLISH.as_ref().is_none_or(|english| english.check(word))
 }
 
 /// Changes with the text of a field.
@@ -203,11 +199,9 @@ impl Document {
         let window = self.window();
         let mut all = WRONG.lock().unwrap_or_else(PoisonError::into_inner);
         let page = window.pipeline_id();
-        let is_same = all.get(&page).map_or(marks.is_empty(), |last| **last == marks);
-        if is_same {
-            return;
-        }
         all.insert(page, Arc::new(marks));
+        // Also if nothing is new. Otherwise, a page could find out the person's own words by the time
+        // that this takes.
         window.layout().set_needs_new_display_list();
     }
 
@@ -283,6 +277,8 @@ impl Document {
         });
         let words = words_in(&text);
         let count = words.len();
+        // By the dictionary alone: that a text has no marks must say nothing about their own words.
+        let mut foreign = 0;
         let mut known = HashMap::new();
         let wrong: Vec<(String, Range<usize>)> = words
             .into_iter()
@@ -290,15 +286,18 @@ impl Document {
             .map(|word| (text[word.clone()].iter().collect::<String>(), word))
             .filter(|(word, _)| {
                 // Each one only once. Repeated words would make the time easier to measure.
-                let is_known = known.get(word).copied();
-                !is_known.unwrap_or_else(|| {
-                    let is_right = is_right(word, &own_words);
-                    known.insert(word.clone(), is_right);
-                    is_right
-                })
+                let (is_english, is_right) = known.get(word).copied().unwrap_or_else(|| {
+                    let is_english = is_english(word);
+                    let is_own = own_words.contains(word) || own_words.contains(&word.to_lowercase());
+                    let found = (is_english, is_english || is_own);
+                    known.insert(word.clone(), found);
+                    found
+                });
+                foreign += usize::from(!is_english);
+                !is_right
             })
             .collect();
-        if count >= ENOUGH_WORDS && wrong.len() * 2 > count {
+        if count >= ENOUGH_WORDS && foreign * 2 > count {
             return Vec::new();
         }
         wrong

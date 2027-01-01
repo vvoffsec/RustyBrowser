@@ -9222,6 +9222,14 @@ fn two_sides_of_a_call_hear_each_other() {
             await agree();
             await ends;
             note([track.readyState, other.getTransceivers().length].join());
+            // What the page takes out of a stream stays out.
+            const again = next(other, "track");
+            one.addTrack(play(1000).getTracks()[0], mine);
+            await agree();
+            const [stream] = (await again).streams;
+            stream.removeTrack(stream.getTracks()[0]);
+            await agree();
+            note(stream.getTracks().length);
             note("end");
         };</script>"#,
     )];
@@ -9231,7 +9239,7 @@ fn two_sides_of_a_call_hear_each_other() {
         click(browser, 100, 500);
         let seen = titles.wait_for(|seen| seen.contains(" end") || seen.contains("Error"));
         let expected =
-            "true,true,audio sendrecv,1 true,true 111111 true true,true,live,0 ended,0 end";
+            "true,true,audio sendrecv,1 true,true 111111 true true,true,live,0 ended,0 0 end";
         let is_right = seen.last().is_some_and(|seen| seen.contains(expected));
         assert!(is_right, "{seen:?}");
     });
@@ -9247,7 +9255,10 @@ fn a_media_element_plays_tracks_that_come_later() {
         "Content-Type: text/html",
         r#"<style>html { height: 100%; background: red }</style><script>SAY
         const all = [];
-        const note = text => { all.push(text); document.title = all.join(" "); };
+        const note = (...values) => {
+            all.push(values.map(it => it.at ? it : Number(it)).join(""));
+            document.title = all.join(" ");
+        };
         onload = () => say("end");
         onclick = async () => {
             onclick = null;
@@ -9267,14 +9278,34 @@ fn a_media_element_plays_tracks_that_come_later() {
                 await wait(700);
                 return player.currentTime > time;
             };
-            note([player.readyState, await moves()].join());
+            note(player.readyState, await moves());
             stream.addTrack(track);
             await plays;
-            note([player.readyState > 0, await moves()].join());
+            note(player.readyState > 0, await moves());
             stream.removeTrack(track);
             note(await moves());
             stream.addTrack(track.clone());
-            note([await moves(), player.paused].join());
+            note(await moves(), player.paused);
+            // It ends with all of its tracks. With autoplay, it goes on by itself.
+            for (const autoplay of [false, true]) {
+                player.autoplay = autoplay;
+                const ends = new Promise(done => player.onended = done);
+                stream.getTracks().forEach(track => track.stop());
+                await ends;
+                note(player.ended, player.paused);
+                stream.addTrack(track.clone());
+                if (!autoplay) {
+                    await wait(100);
+                    note(player.ended, player.paused);
+                    await player.play();
+                }
+                note(await moves(), player.ended, player.paused);
+            }
+            // Nobody notices if there is a new one at once, such as from another camera.
+            player.onended = () => note("ended");
+            stream.getTracks().forEach(track => track.stop());
+            stream.addTrack(track.clone());
+            note(await moves(), player.paused);
             note("end");
         };</script>"#,
     )];
@@ -9283,8 +9314,8 @@ fn a_media_element_plays_tracks_that_come_later() {
         wait_for_color(browser, RED);
         click(browser, 100, 500);
         let seen = titles.wait_for(|seen| seen.contains(" end"));
-        let is_right = (seen.last())
-            .is_some_and(|seen| seen.contains("0,false true,true false true,false end"));
+        let expected = "00 11 0 10 11 01 100 11 100 10 end";
+        let is_right = (seen.last()).is_some_and(|seen| seen.contains(expected));
         assert!(is_right, "{seen:?}");
     });
 }

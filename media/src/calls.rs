@@ -25,7 +25,7 @@ pub use str0m::media::Direction;
 use str0m::media::{KeyframeRequestKind, MediaKind, MediaTime, Mid};
 use str0m::net::{Protocol, Receive};
 use str0m::stats::{MediaEgressStats, MediaIngressStats, PeerStats};
-use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Rtc};
+use str0m::{Candidate, Event as RtcEvent, IceConnectionState, Input, Output, Reason, Rtc};
 
 pub use self::flow::{Count, Flow, Sending};
 use self::flow::{Ear, Sender, share};
@@ -517,6 +517,7 @@ impl State {
 
     /// Takes out what has to be sent and what has happened. str0m wants this after each change.
     fn drain(&mut self) {
+        let mut is_settled = false;
         loop {
             match self.rtc.poll_output() {
                 Ok(Output::Transmit(data)) => {
@@ -530,8 +531,22 @@ impl State {
                 }
                 Ok(Output::Event(event)) => self.take(event),
                 Ok(Output::Timeout(next)) => {
+                    let now = Instant::now();
+                    let is_for_channels =
+                        next <= now && self.rtc.last_timeout_reason() == Reason::Channel;
+                    if is_for_channels && !std::mem::replace(&mut is_settled, true) {
+                        // New channels get their ids this way, before the page can choose the same.
+                        if let Err(error) = self.rtc.handle_input(Input::Timeout(now)) {
+                            debug!("A call can't go on right away: {error}");
+                        }
+                        continue;
+                    }
+                    self.find_open_channels();
+                    // If no id is free, str0m would try it again and again.
+                    let soon = now + Duration::from_millis(10);
+                    let next = if is_for_channels { soon } else { next };
                     // It can also be far in the future.
-                    let next = next.min(Instant::now() + Duration::from_secs(1));
+                    let next = next.min(now + Duration::from_secs(1));
                     self.next = self.search.next().map_or(next, |it| it.min(next));
                     return;
                 }
@@ -588,6 +603,29 @@ impl State {
         id < FIRST_UNUSED
             && !self.channels.iter().any(is_used)
             && (self.rtc.direct_api().channel_id_by_sctp_stream_id(id)).is_none()
+    }
+
+    fn opened(&mut self, number: usize, id: ChannelId, stream: u16) {
+        let channel = &mut self.channels[number];
+        channel.is_open = true;
+        if channel.is_closed {
+            return self.rtc.direct_api().close_data_channel(id);
+        }
+        self.events.push_back(Event::ChannelOpen(number, stream));
+    }
+
+    /// str0m doesn't say so if the other side has already sent something over one that the page then
+    /// makes with the same id.
+    fn find_open_channels(&mut self) {
+        for number in 0..self.channels.len() {
+            let channel = &self.channels[number];
+            if let (Some(stream), Some(id), false) =
+                (channel.config.negotiated, channel.id, channel.is_open)
+                && self.rtc.channel(id).is_some()
+            {
+                self.opened(number, id, stream);
+            }
+        }
     }
 
     fn channel(&mut self, number: usize) -> Option<str0m::channel::Channel<'_>> {
@@ -651,13 +689,7 @@ impl State {
                     return;
                 }
                 if let Some(number) = self.number(id) {
-                    let channel = &mut self.channels[number];
-                    channel.is_open = true;
-                    if channel.is_closed {
-                        return self.rtc.direct_api().close_data_channel(id);
-                    }
-                    self.events.push_back(Event::ChannelOpen(number, stream));
-                    return;
+                    return self.opened(number, id, stream);
                 }
                 let config = self.rtc.channel(id).and_then(|it| it.config().cloned());
                 let config = config.unwrap_or(ChannelConfig {
@@ -829,21 +861,24 @@ impl State {
         if !self.has_messages {
             return;
         }
-        for (number, channel) in self.channels.iter_mut().enumerate() {
-            // The others get a free id, which is only certain once those with an id are there.
+        // Those with an id first, or the others could get it.
+        let mut channels: Vec<_> = self.channels.iter_mut().enumerate().collect();
+        channels.sort_by_key(|(_, channel)| channel.config.negotiated.is_none());
+        for (number, channel) in channels {
+            // The others get a free id, which is only certain once both sides have their roles.
             let is_ready = self.is_encrypted || channel.config.negotiated.is_some();
             if channel.id.is_none() && !channel.is_closed && is_ready {
                 // The other side can take the one that the page has chosen before both have agreed.
                 let chosen = channel.config.negotiated;
-                let api = self.rtc.direct_api();
+                let mut api = self.rtc.direct_api();
                 if chosen.is_some_and(|id| api.channel_id_by_sctp_stream_id(id).is_some()) {
                     channel.is_closed = true;
                     self.events.push_back(Event::ChannelClosed(number));
                     continue;
                 }
-                let mut changes = self.rtc.sdp_api();
-                channel.id = Some(changes.add_channel_with_config(channel.config.clone()));
-                changes.apply();
+                // Not through the changes for the other side, or an offer that waits for its answer
+                // would be too old.
+                channel.id = Some(api.create_data_channel(channel.config.clone()));
             }
         }
     }

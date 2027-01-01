@@ -371,9 +371,8 @@ impl ServoCookie {
     ) -> bool {
         if log_enabled!(Level::Debug) {
             debug!(
-                " === SENT COOKIE : {} {} {:?} {:?}",
+                " === SENT COOKIE : {} {:?} {:?}",
                 self.cookie.name(),
-                self.cookie.value(),
                 self.cookie.domain(),
                 self.cookie.path()
             );

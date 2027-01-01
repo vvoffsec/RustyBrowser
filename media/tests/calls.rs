@@ -1,5 +1,7 @@
 //! Two calls of this browser talk to each other.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -79,6 +81,8 @@ impl Routers {
 struct Side {
     call: Call,
     events: Receiver<Event>,
+    /// What came while it waited for the candidates.
+    early: RefCell<VecDeque<Event>>,
     _sockets: Option<Sockets>,
 }
 
@@ -102,29 +106,35 @@ impl Side {
         Self {
             call,
             events,
+            early: RefCell::default(),
             _sockets: opened,
         }
     }
 
     fn wait<T>(&self, mut wanted: impl FnMut(Event) -> Option<T>) -> T {
         loop {
-            let event = self.events.recv_timeout(Duration::from_secs(10));
-            if let Some(found) = wanted(event.expect("nothing happened")) {
+            let early = self.early.borrow_mut().pop_front();
+            let event = early.unwrap_or_else(|| {
+                let event = self.events.recv_timeout(Duration::from_secs(10));
+                event.expect("nothing happened")
+            });
+            if let Some(found) = wanted(event) {
                 return found;
             }
         }
     }
 
     fn candidates(&self) -> Vec<String> {
-        let mut all = vec![];
-        self.wait(|event| match event {
-            Event::Candidate(Some(candidate)) => {
-                all.push(candidate);
-                None
+        let (mut all, mut others) = (vec![], VecDeque::new());
+        self.wait(|event| {
+            match event {
+                Event::Candidate(Some(candidate)) => all.push(candidate),
+                Event::Candidate(None) => return Some(()),
+                _ => others.push_back(event),
             }
-            Event::Candidate(None) => Some(()),
-            _ => None,
+            None
         });
+        self.early.borrow_mut().append(&mut others);
         all
     }
 }
@@ -460,6 +470,118 @@ fn messages_that_the_other_side_refuses_arent_offered_again() {
     one.call.add_channel(ChannelConfig::default()).unwrap();
     assert!(one.call.wants_messages());
     one.call.create_offer(&mut wishes, false).unwrap();
+}
+
+/// The ids of a side's channels, once `count` of them are open.
+fn ids(side: &Side, count: usize) -> Vec<(usize, u16)> {
+    let mut open = vec![];
+    side.wait(|event| {
+        if let Event::ChannelOpen(number, id) = event {
+            open.push((number, id));
+        }
+        (open.len() == count).then_some(())
+    });
+    open.sort();
+    open
+}
+
+fn with_id(id: u16) -> ChannelConfig {
+    ChannelConfig {
+        negotiated: Some(id),
+        ..ChannelConfig::default()
+    }
+}
+
+#[test]
+fn a_channel_with_an_id_opens_late() {
+    let sides = [Call::default(), Call::default()];
+    for side in &sides {
+        side.add_channel(with_id(0)).unwrap();
+    }
+    let [one, other] = sides;
+    let (one, other) = connect(one, other, &mut [], None);
+    assert_eq!(ids(&one, 1), [(0, 0)]);
+    assert_eq!(ids(&other, 1), [(0, 0)]);
+    one.call.add_channel(with_id(9)).unwrap();
+    assert_eq!(ids(&one, 1), [(1, 9)]);
+    // Nobody hears this one.
+    assert!(one.call.send(1, true, b"early"));
+    assert!(one.call.send(0, true, b"first"));
+    other.wait(|event| matches!(event, Event::Message { .. }).then_some(()));
+    other.call.add_channel(with_id(9)).unwrap();
+    assert_eq!(ids(&other, 1), [(1, 9)]);
+    assert!(one.call.send(1, true, b"late"));
+    let heard = other.wait(|event| match event {
+        Event::Message { channel, data, .. } => Some((channel, data)),
+        _ => None,
+    });
+    assert_eq!(heard, (1, b"late".to_vec()));
+}
+
+/// Both sides have begun with sound alone, and want messages later.
+#[test]
+fn channels_get_different_ids_during_a_call() {
+    let mut wishes = [Wish {
+        mid: None,
+        is_sound: true,
+        direction: Direction::SendRecv,
+        streams: vec![],
+        track: "voice".into(),
+        is_stopped: false,
+    }];
+    let (one, other) = connect(Call::default(), Call::default(), &mut wishes, None);
+    for side in [&one, &other] {
+        side.wait(|event| matches!(event, Event::Encrypted).then_some(()));
+    }
+    // The first gets one that is free, and that is neither of the others.
+    for id in [None, Some(0), Some(1)] {
+        let config = ChannelConfig {
+            negotiated: id,
+            ..ChannelConfig::default()
+        };
+        one.call.add_channel(config).unwrap();
+    }
+    let offer = one.call.create_offer(&mut wishes, false).unwrap();
+    other.call.take_offer(&offer).unwrap();
+    let answer = other.call.create_answer(&wishes).unwrap();
+    other.call.answered();
+    one.call.take_answer(&answer).unwrap();
+    let open = ids(&one, 3);
+    assert_eq!(open[1..], [(1, 0), (2, 1)]);
+    assert!(open[0].1 > 1, "{open:?}");
+}
+
+/// The way for messages opens while the other side still thinks about the next offer.
+#[test]
+fn an_offer_stays_good_while_channels_open() {
+    let sides = [Call::default(), Call::default()];
+    let mut wishes = [Wish {
+        mid: None,
+        is_sound: true,
+        direction: Direction::SendRecv,
+        streams: vec![],
+        track: "voice".into(),
+        is_stopped: false,
+    }];
+    let [one, other] = sides;
+    one.add_channel(ChannelConfig::default()).unwrap();
+    let offer = one.create_offer(&mut [], false).unwrap();
+    let one = Side::start(one, None);
+    other.take_offer(&offer).unwrap();
+    let answer = other.create_answer(&[]).unwrap();
+    other.answered();
+    let other = Side::start(other, None);
+    one.call.take_answer(&answer).unwrap();
+    let offer = one.call.create_offer(&mut wishes, false).unwrap();
+    for (from, to) in [(&one, &other), (&other, &one)] {
+        for candidate in from.candidates() {
+            to.call.add_candidate(&candidate).unwrap();
+        }
+    }
+    assert_eq!(ids(&one, 1).len(), 1);
+    other.call.take_offer(&offer).unwrap();
+    let answer = other.call.create_answer(&wishes).unwrap();
+    one.call.take_answer(&answer).unwrap();
 }
 
 #[test]
