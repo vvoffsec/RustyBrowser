@@ -239,6 +239,8 @@ pub struct Question {
     pub no: Option<&'static str>,
     /// Whether the person wants no more questions. Nothing if that isn't a choice yet.
     pub is_last: Option<bool>,
+    /// What the box for that says, if it's something else.
+    pub box_name: Option<&'static str>,
     /// A yes can do harm, so the Enter key alone isn't one.
     pub is_risky: bool,
     /// Where there is more about it, each with its address.
@@ -572,7 +574,8 @@ impl Question {
         }
         if let Some(is_last) = &mut self.is_last {
             ui.add_space(2.0);
-            look::checkbox(ui, is_last, "Don't let this page ask again");
+            let name = self.box_name.unwrap_or("Don't let this page ask again");
+            look::checkbox(ui, is_last, name);
         }
         ui.add_space(4.0);
         ui.with_layout(Layout::right_to_left(egui::Align::Min), |ui| {
@@ -978,6 +981,8 @@ impl Choices {
                     let name = match permission {
                         Permission::Location => "location",
                         Permission::Notifications => "notifications",
+                        Permission::Camera => "camera",
+                        Permission::Microphone => "microphone",
                     };
                     let answer = if *is_allowed { "allowed" } else { "blocked" };
                     ui.horizontal(|ui| {

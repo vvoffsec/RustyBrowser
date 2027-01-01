@@ -321,7 +321,7 @@ impl NotificationMethods<crate::DomTypeHolder> for Notification {
         if let Some(callback) = permission_callback {
             global.add_notification_permission_request_callback(uuid.clone(), callback);
         }
-        request_permission_to_use(PermissionName::Notifications, global, move |cx, state| {
+        request_permission_to_use(&[PermissionName::Notifications], global, move |cx, state| {
             let promise = trusted_promise.root(cx);
             let global = promise.global();
             let state = notification_permission(state);

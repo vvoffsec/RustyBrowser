@@ -12,6 +12,7 @@ use js::rust::HandleObject;
 use rustc_hash::FxHashMap;
 use script_bindings::cell::DomRefCell;
 use script_bindings::reflector::reflect_weak_referenceable_dom_object_with_proto;
+use rustybrowser_media::live::{Source, Track};
 use servo_media::ServoMedia;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
@@ -263,7 +264,8 @@ impl RTCPeerConnection {
         if self.closed.get() {
             return;
         }
-        let track = MediaStreamTrack::new(cx, &self.global(), id, ty);
+        let track = Track::by_id(&id).unwrap_or_else(|| Track::new(&Source::new(ty)));
+        let track = MediaStreamTrack::new(cx, &self.global(), track, "");
         let event = RTCTrackEvent::new(
             cx,
             self.global().as_window(),

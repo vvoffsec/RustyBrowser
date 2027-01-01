@@ -14,6 +14,7 @@ mod blob_tokens;
 mod broadcastchannel;
 mod browsingcontext;
 mod canvases;
+pub mod captures;
 mod claims;
 pub mod connections;
 pub mod downloads;

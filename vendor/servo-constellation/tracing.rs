@@ -206,6 +206,7 @@ mod from_script {
                 Self::AskForDate(..) => target!("AskForDate"),
                 Self::GetPermission(..) => target!("GetPermission"),
                 Self::AskForPermission(..) => target!("AskForPermission"),
+                Self::Capture(..) => target!("Capture"),
                 Self::GetPosition(..) => target!("GetPosition"),
                 Self::TellPerson(..) => target!("TellPerson"),
                 Self::IFrameSizes(..) => target!("IFrameSizes"),

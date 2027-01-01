@@ -4,7 +4,7 @@
 
 //! Messages send from the ScriptThread to the Constellation.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -952,8 +952,11 @@ pub enum ScriptToConstellationMessage {
     /// What the person has answered for this website. Nothing if that's still open.
     GetPermission(Permission, GenericSender<Option<bool>>),
     /// The page wants the person to decide, and gets the answer with this. Nothing if it's still open
-    /// then. The browser process knows itself which page it is.
-    AskForPermission(Permission, GenericCallback<Option<bool>>),
+    /// then. The browser process knows itself which page it is. Only the camera and the microphone can
+    /// be asked for together.
+    AskForPermission(BTreeSet<Permission>, GenericCallback<Option<bool>>),
+    /// Wants what this device hears or sees from now on. It ends when the page drops the other end.
+    Capture(Device, GenericSender<Captured>),
     /// Asks where the computer is, and whether that should be as exact as possible.
     GetPosition(bool, GenericCallback<GeolocationResult>),
     /// Tells the person something outside of the page.
@@ -965,6 +968,39 @@ pub enum ScriptToConstellationMessage {
 pub enum Permission {
     Location,
     Notifications,
+    Camera,
+    Microphone,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub enum Device {
+    Microphone,
+}
+
+impl Device {
+    pub fn permission(self) -> Permission {
+        match self {
+            Self::Microphone => Permission::Microphone,
+        }
+    }
+}
+
+/// What comes from a device. The first one says whether it works.
+#[derive(Debug, Deserialize, Serialize)]
+pub enum Captured {
+    Started,
+    Failed(CaptureError),
+    /// For one ear, 48,000 times per second.
+    Sound(Vec<f32>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum CaptureError {
+    NotAllowed,
+    /// There is no such device.
+    Missing,
+    /// It's there, but can't be used.
+    Busy,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

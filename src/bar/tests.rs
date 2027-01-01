@@ -39,6 +39,7 @@ fn tab(number: u64, name: &str) -> Tab {
         icon: None,
         is_pinned: false,
         sound: Sound::None,
+        capture: None,
         group: None,
     }
 }
@@ -1199,6 +1200,23 @@ fn a_tab_with_sound_can_be_muted() {
     stage.settle();
     let orders = stage.click(pos2(28.0, 22.0), PointerButton::Primary);
     assert!(!orders.contains(&Order::MuteTab(1, false)));
+}
+
+#[test]
+fn a_tab_that_listens_can_be_stopped() {
+    let mut stage = Stage::new("https://example.com/");
+    stage.shown.tabs[0].capture = Some(super::Capture::Both);
+    let first = pos2(8.0 + WIDEST_TAB - 38.0, 22.0);
+    // With sound, that has the first place.
+    for (sound, place) in [
+        (Sound::None, first),
+        (Sound::Heard, first - vec2(22.0, 0.0)),
+    ] {
+        stage.shown.tabs[0].sound = sound;
+        stage.settle();
+        let orders = stage.click(place, PointerButton::Primary);
+        assert_eq!(orders, [Order::StopCaptures(1)]);
+    }
 }
 
 #[test]

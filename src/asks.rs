@@ -98,6 +98,8 @@ pub enum Then {
     Print,
     /// The person has decided what a website may do.
     Permit(Asked, bool),
+    /// Only while the tab shows the page that has asked.
+    PermitForNow(Asked),
     /// The person wants to see a website although it may be dangerous.
     OpenAnyway(String),
     Leave,
@@ -357,17 +359,39 @@ impl Ask {
     }
 
     /// A website wants to do something that the person has to allow. A no only counts for now, unless
-    /// they want to hear no more of it.
-    pub fn permission(number: u64, page: WebView, asked: Asked, site: &str) -> Self {
-        let (title, text) = match asked.permission {
-            Permission::Location => (
+    /// they want to hear no more of it. For the camera and the microphone, a yes is the same.
+    pub fn permission(
+        number: u64,
+        page: WebView,
+        asked: Asked,
+        site: &str,
+        is_private: bool,
+    ) -> Self {
+        let is_capture = is_capture(&asked);
+        let (title, text) = match asked.permissions.iter().collect::<Vec<_>>()[..] {
+            [Permission::Camera] => (
+                format!("Let {site} use your camera?"),
+                "It can see you until you leave the page, also while you do something else. A sign \
+                 in the tab shows when it does. Click it to turn the camera off.",
+            ),
+            [Permission::Microphone] => (
+                format!("Let {site} use your microphone?"),
+                "It can hear you until you leave the page, also while you do something else. A sign \
+                 in the tab shows when it does. Click it to turn the microphone off.",
+            ),
+            [Permission::Location] => (
                 format!("Tell {site} where you are?"),
                 "It gets the position that your system knows, each time that it asks for it.",
             ),
-            Permission::Notifications => (
+            [Permission::Notifications] => (
                 format!("Show notifications of {site}?"),
                 "Your system shows them while a page of this website is open, also when you do \
                  something else.",
+            ),
+            _ => (
+                format!("Let {site} use your camera and microphone?"),
+                "It can see and hear you until you leave the page, also while you do something \
+                 else. A sign in the tab shows when it does. Click it to turn them off.",
             ),
         };
         let question = Question {
@@ -375,7 +399,9 @@ impl Ask {
             text: text.into(),
             yes: "Allow",
             no: Some("Not now"),
-            is_last: Some(false),
+            // Nothing of a private window is kept.
+            is_last: (!is_capture || !is_private).then_some(false),
+            box_name: is_capture.then_some("Remember this for this website"),
             is_risky: true,
             ..Question::default()
         };
@@ -792,7 +818,14 @@ impl Ask {
                 };
             }
             (From::File(_, keep), _, Answer::Yes) => keep.yes(),
-            (From::Permission(asked), _, Answer::Yes) => return Then::Permit(asked, true),
+            (From::Permission(asked), What::Question(question), Answer::Yes) => {
+                let is_for_now = is_capture(&asked) && question.is_last != Some(true);
+                return if is_for_now {
+                    Then::PermitForNow(asked)
+                } else {
+                    Then::Permit(asked, true)
+                };
+            }
             (From::Permission(asked), What::Question(question), _)
                 if question.is_last == Some(true) =>
             {
@@ -814,6 +847,12 @@ impl Ask {
         }
         Then::Nothing
     }
+}
+
+/// Whether it's about the camera or the microphone.
+fn is_capture(asked: &Asked) -> bool {
+    let captures = [Permission::Camera, Permission::Microphone];
+    captures.iter().any(|it| asked.permissions.contains(it))
 }
 
 impl Field {

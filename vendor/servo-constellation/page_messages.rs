@@ -5,7 +5,7 @@
 //! Checks on what page processes tell the constellation, and page loads that move to another
 //! process. This is a part of the constellation module, so that it can use its private fields.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,7 +27,7 @@ use paint_api::CrossProcessPaintApi;
 use script_traits::{
     DiscardBrowsingContext, DocumentActivity, NewPipelineInfo, ScriptThreadMessage,
 };
-use servo_base::generic_channel::{self, GenericCallback, SendError};
+use servo_base::generic_channel::{self, GenericCallback, GenericSender, SendError};
 use servo_base::id::{
     BrowsingContextId, PipelineId, PipelineNamespaceId, PipelineNamespaceRequest,
     ScriptEventLoopId, WebViewId,
@@ -35,7 +35,7 @@ use servo_base::id::{
 use servo_config::pref;
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, HistoryTraversalSource, IFrameLoadInfoWithData, LoadData, LoadOrigin, Login, LoginPlaces, LoginToFill, NavigationHistoryBehavior,
-    DateRequest, Icon, PasskeyAnswer, PasskeyRequest, Permission,
+    CaptureError, Captured, DateRequest, Device, Icon, PasskeyAnswer, PasskeyRequest, Permission,
     ScriptToConstellationMessage, WebsiteNote,
     ServiceWorkerManagerFactory, TargetSnapshotParams,
 };
@@ -45,6 +45,7 @@ use super::{Constellation, NeedsToReload, SessionHistoryChange, is_page_sandboxe
 use crate::FAILED;
 use crate::blob_tokens;
 use crate::browsingcontext::BrowsingContext;
+use crate::captures;
 use crate::constellation_webview::ConstellationWebView;
 use crate::display_lists::can_exist;
 use crate::embedder::ConstellationToEmbedderMsg;
@@ -454,6 +455,9 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     pub(super) fn note_shown_page(&mut self, tab: WebViewId) {
         let shown = self.browsing_contexts.get(&BrowsingContextId::from(tab));
         let last = questions::show(tab, shown.map(|context| context.pipeline_id));
+        if let Some(last) = last {
+            permissions::forget_page(last);
+        }
         if let Some(last) = last.and_then(|last| self.pipelines.get(&last)) {
             self.person_input.left(last.event_loop.id());
         }
@@ -883,6 +887,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             | ScriptToConstellationMessage::LoginSent(_)
             | ScriptToConstellationMessage::AskForPasskey(..)
             | ScriptToConstellationMessage::AskForPermission(..)
+            | ScriptToConstellationMessage::Capture(..)
             | ScriptToConstellationMessage::GetPosition(..)
             | ScriptToConstellationMessage::TellPerson(_)
             | ScriptToConstellationMessage::AskForDate(..) => Some(source),
@@ -1105,6 +1110,13 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
             ScriptToConstellationMessage::TellPerson(note) => {
                 ensure(note.fits(), "no notification is that long")
             },
+            ScriptToConstellationMessage::AskForPermission(permissions, _) => {
+                let together = [Permission::Camera, Permission::Microphone].into();
+                ensure(
+                    permissions.len() == 1 || *permissions == together,
+                    "these can't be asked for together",
+                )
+            },
             ScriptToConstellationMessage::AskForDate(request, _) => {
                 ensure(request.fits(), "no field has such a date")
             },
@@ -1296,15 +1308,20 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
     pub(super) fn handle_ask_for_permission(
         &mut self,
         page: PipelineId,
-        permission: Permission,
+        mut permissions: BTreeSet<Permission>,
         answer: GenericCallback<Option<bool>>,
     ) {
         let answer = permissions::Reply::new(answer);
         let Some((tab, origin)) = self.origin_for_permission(page) else {
             return answer.send(false);
         };
-        if let Some(is_allowed) = permissions::of(&origin, permission) {
-            return answer.send(is_allowed);
+        let of = |permission| permissions::of(tab, &origin, permission);
+        if permissions.iter().any(|it| of(*it) == Some(false)) {
+            return answer.send(false);
+        }
+        permissions.retain(|it| of(*it).is_none());
+        if permissions.is_empty() {
+            return answer.send(true);
         }
         let Some(process) = self.pipelines.get(&page).map(|page| page.event_loop.id()) else {
             return;
@@ -1317,10 +1334,35 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
                 tab,
                 asker,
                 origin,
-                permission,
+                permissions,
                 answer,
             });
         }
+    }
+
+    pub(super) fn handle_capture(
+        &mut self,
+        page: PipelineId,
+        device: Device,
+        sender: GenericSender<Captured>,
+    ) {
+        if let Some((tab, origin)) = self.origin_for_permission(page)
+            && permissions::of(tab, &origin, device.permission()) == Some(true)
+        {
+            captures::begin(tab, page, origin, device, sender);
+        } else {
+            captures::fail(sender, CaptureError::NotAllowed);
+        }
+    }
+
+    /// Ends what was begun by pages that have left since then, or that have others around them now.
+    pub(super) fn look_at_captures(&self) {
+        captures::keep(|capture| {
+            self.get_activity(capture.page) == DocumentActivity::FullyActive
+                && (self.origin_for_permission(capture.page))
+                    .is_some_and(|(tab, origin)| tab == capture.tab && origin == capture.origin)
+                && permissions::of(capture.tab, &capture.origin, capture.permission) == Some(true)
+        });
     }
 
     pub(super) fn handle_get_position(
@@ -1330,7 +1372,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
         answer: GenericCallback<GeolocationResult>,
     ) {
         let is_allowed = (self.origin_for_permission(page))
-            .and_then(|(_, origin)| permissions::of(&origin, Permission::Location));
+            .and_then(|(tab, origin)| permissions::of(tab, &origin, Permission::Location));
         let wish = permissions::PositionWish { is_exact, answer };
         if is_allowed == Some(true) {
             permissions::find(wish);
@@ -1341,7 +1383,7 @@ impl<STF: ScriptThreadFactory, SWF: ServiceWorkerManagerFactory> Constellation<S
 
     pub(super) fn handle_tell_person(&mut self, page: PipelineId, note: WebsiteNote) {
         if let Some((tab, origin)) = self.origin_for_permission(page)
-            && permissions::of(&origin, Permission::Notifications) == Some(true)
+            && permissions::of(tab, &origin, Permission::Notifications) == Some(true)
         {
             permissions::tell(permissions::Note { tab, origin, note });
         }

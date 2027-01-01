@@ -3707,6 +3707,10 @@ fn say_and_look<T>(
     if pages.iter().any(|page| page.0.starts_with("/v5/")) {
         command.env("TEST_SAFE_BROWSING", format!("http://127.0.0.1:{other}"));
     }
+    #[cfg(target_os = "linux")]
+    if pages.iter().any(|page| page.2.contains("getUserMedia")) {
+        command.env("ALSA_CONFIG_PATH", made_up_microphone(&temporary));
+    }
     let browser = Browser::start(&mut command);
     let mut said = Vec::new();
     // Some pages never stop.
@@ -8469,7 +8473,7 @@ fn websites_only_do_what_the_person_allows() {
             type_keys(browser, keys);
             wait(false);
         };
-        wait_for(&["prompt,prompt,denied|", "default", "frame denied"]);
+        wait_for(&["prompt,prompt,prompt|", "default", "frame denied"]);
         wait_for_color(browser, RED);
         give_keyboard(browser);
         // Escape decides nothing.
@@ -8479,14 +8483,147 @@ fn websites_only_do_what_the_person_allows() {
         // Two times Tab, and Space.
         click(browser, 100, 500);
         answer(&[23, 23, 65]);
-        wait_for(&["granted,prompt,denied|", "default,granted|"]);
+        wait_for(&["granted,prompt,prompt|", "default,granted|"]);
         // The box, and Escape.
         click(browser, 500, 500);
         answer(&[23, 65, 9]);
-        wait_for(&["granted,denied,denied|", "granted,1|"]);
+        wait_for(&["granted,denied,prompt|", "granted,1|"]);
         // Nobody is asked now.
         click(browser, 500, 500);
         wait_for(&["granted,1,1|"]);
+    });
+}
+
+/// Writes settings for the system's sound library, in which the microphone is a pipe called `voice`.
+#[cfg(target_os = "linux")]
+fn made_up_microphone(temporary: &Path) -> PathBuf {
+    let voice = temporary.join("voice");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&voice)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let settings = temporary.join("asound.conf");
+    let text = format!(
+        r#"pcm.!default {{ type asym capture.pcm {{ type plug slave {{
+            format S16_LE channels 1 rate 48000
+            pcm {{ type file slave.pcm {{ type null }} file "/dev/null" infile "{}" format raw }}
+        }} }} }}"#,
+        voice.display()
+    );
+    std::fs::write(&settings, text).unwrap();
+    settings
+}
+
+/// Hums into the microphone whenever it's on, and says whether it is.
+#[cfg(target_os = "linux")]
+fn hum(temporary: &Path) -> Arc<AtomicBool> {
+    let is_on = Arc::new(AtomicBool::new(false));
+    let (told, voice) = (is_on.clone(), temporary.join("voice"));
+    std::thread::spawn(move || {
+        // This waits for somebody who listens, and the test ends the thread.
+        while let Ok(mut voice) = std::fs::OpenOptions::new().write(true).open(&voice) {
+            told.store(true, Ordering::Relaxed);
+            let wave: Vec<u8> = (0..4800)
+                .flat_map(|i| if i / 50 % 2 == 0 { 20000i16 } else { -20000 }.to_le_bytes())
+                .collect();
+            while voice.write_all(&wave).is_ok() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            told.store(false, Ordering::Relaxed);
+        }
+    });
+    is_on
+}
+
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_website_hears_the_person_only_while_they_allow_it() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<style>* { margin: 0 } html { background: red }</style><script>SAY
+        const heard = [];
+        let level = "silent", plays = "", state;
+        const listen = async () => {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            const [track] = stream.getTracks();
+            track.onended = () => { heard.push("ended " + stream.active); level = "silent"; };
+            const context = new AudioContext(), analyser = context.createAnalyser();
+            context.createMediaStreamSource(stream).connect(analyser);
+            const wave = new Uint8Array(analyser.fftSize);
+            setInterval(() => {
+                if (track.readyState !== "live") return;
+                analyser.getByteTimeDomainData(wave);
+                if (Math.max(...wave) > 180) level = "loud";
+            }, 50);
+            const sound = new Audio();
+            sound.srcObject = stream;
+            // Or the tab shows a sign for that, too.
+            sound.muted = true;
+            sound.ontimeupdate = () => plays = sound.currentTime > 0 ? "plays" : "";
+            sound.play();
+            heard.push("on");
+        };
+        onclick = () => listen().catch(error => heard.push(error.name));
+        setInterval(async () => {
+            state = (await navigator.permissions.query({ name: "microphone" })).state;
+            const [device] = await navigator.mediaDevices.enumerateDevices();
+            document.title = `${state}|${device.label}|${heard}|${level}|${plays}|`;
+        }, 50);
+        onload = () => say("end");</script>"#,
+    )];
+    say_and_look("microphone", pages, |browser| {
+        let is_on = hum(&browser.2);
+        let titles = Titles::new(browser);
+        let wait_for = |expected: &str| {
+            let seen = titles.wait_for(|seen| seen.contains(expected));
+            let is_there = seen.last().is_some_and(|seen| seen.contains(expected));
+            assert!(is_there, "{expected} never came: {seen:?}");
+        };
+        let wait_until = |what: &str, is_it: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while !is_it() {
+                assert!(Instant::now() < end, "{what}: it never got there");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let is_asked = || color_at(browser, 400, 100) != RED;
+        let answer = |keys: &[u8]| {
+            wait_until("a question", &is_asked);
+            rest(browser);
+            type_keys(browser, keys);
+            wait_until("an answer", &|| !is_asked());
+        };
+        wait_for("prompt|||silent||");
+        wait_for_color(browser, RED);
+        give_keyboard(browser);
+        // Escape.
+        click(browser, 100, 500);
+        answer(&[9]);
+        wait_for("prompt||NotAllowedError|silent||");
+        assert!(!is_on.load(Ordering::Relaxed));
+        // Two times Tab, and Space.
+        click(browser, 100, 500);
+        answer(&[23, 23, 65]);
+        wait_for("granted|Microphone|NotAllowedError,on|loud|plays|");
+        assert!(is_on.load(Ordering::Relaxed));
+        // The sign in the tab. The website has to ask again after that.
+        click(browser, 190, 22);
+        wait_for("prompt||NotAllowedError,on,ended false|silent|");
+        wait_until("silence", &|| !is_on.load(Ordering::Relaxed));
+        // With the box. The answer stays for the next page, but it doesn't listen by itself.
+        click(browser, 100, 500);
+        answer(&[23, 65, 23, 65]);
+        wait_for("granted|Microphone|NotAllowedError,on,ended false,on|loud|");
+        press_with_control(browser, KEY_R);
+        wait_for("granted|Microphone||silent||");
+        wait_until("silence", &|| !is_on.load(Ordering::Relaxed));
+        click(browser, 100, 500);
+        wait_for("granted|Microphone|on|loud|");
     });
 }
 
@@ -9136,6 +9273,8 @@ fn make_taller(browser: &Browser) {
     change.check().unwrap();
 }
 
+#[cfg(target_os = "linux")]
+const KEY_R: u8 = 27;
 #[cfg(target_os = "linux")]
 const KEY_S: u8 = 39;
 

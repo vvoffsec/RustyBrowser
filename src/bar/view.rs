@@ -73,6 +73,8 @@ pub enum Order {
     ShowTabMenu(u64, i32),
     PinTab(u64, bool),
     MuteTab(u64, bool),
+    /// Turns off the camera and the microphone that it uses.
+    StopCaptures(u64),
     /// Begins a group with this tab, and shows its form so far from the left.
     BeginGroup(u64, i32),
     /// Puts a tab in a group, or takes it out of its own.
@@ -242,6 +244,7 @@ pub struct Tab {
     pub icon: Option<Arc<SiteIcon>>,
     pub is_pinned: bool,
     pub sound: Sound,
+    pub capture: Option<Capture>,
     /// The number of its group.
     pub group: Option<u64>,
 }
@@ -277,6 +280,32 @@ pub enum Sound {
     Heard,
     /// The person has turned it off, whether there is any or not.
     Muted,
+}
+
+/// What the pages in a tab use now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    Microphone,
+    Camera,
+    Both,
+}
+
+impl Capture {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Microphone => "microphone",
+            Self::Camera => "camera",
+            Self::Both => "camera and microphone",
+        }
+    }
+
+    fn sign(self, painter: &Painter, center: Pos2, ink: Color32) {
+        if self == Self::Microphone {
+            microphone(painter, center, ink);
+        } else {
+            camera(painter, center, ink);
+        }
+    }
 }
 
 /// The person moves a tab or a group with the mouse.
@@ -1974,14 +2003,17 @@ fn show_tab(
     // Without room for its own place, the sign is where the icon is, and only the menu mutes the tab.
     let is_small = tab.is_pinned || rect.width() < 90.0;
     let left = match icon {
-        _ if has_sound && is_small => {
+        _ if (has_sound || tab.capture.is_some()) && is_small => {
             let place = if tab.is_pinned {
                 rect.width() / 2.0
             } else {
                 16.0
             };
             let place = pos2(rect.left() + place, middle);
-            speaker(&painter, place, look.text, tab.sound == Sound::Muted);
+            match tab.capture {
+                Some(capture) => capture.sign(&painter, place, look.danger),
+                None => speaker(&painter, place, look.text, tab.sound == Sound::Muted),
+            }
             28.0
         }
         // It fades while the next page is on its way.
@@ -2012,6 +2044,11 @@ fn show_tab(
     let speaker_at = rect.right() - right - 8.0;
     let has_speaker = has_sound && !is_small;
     if has_speaker {
+        right += 22.0;
+    }
+    let capture_at = rect.right() - right - 8.0;
+    let capture = tab.capture.filter(|_| !is_small);
+    if capture.is_some() {
         right += 22.0;
     }
     let text = Rect::from_min_max(
@@ -2058,6 +2095,18 @@ fn show_tab(
         let button = small_sign_button(ui, id.with("sound"), place, 20.0, &name, true, sign);
         if button.clicked() {
             orders.push(Order::MuteTab(tab.number, !is_muted));
+        }
+        closes |= button.middle_clicked();
+        wants_menu |= button.secondary_clicked();
+    }
+    if let Some(capture) = capture {
+        let name = format!("Turn off {}: {}", capture.name(), tab.name);
+        let place = pos2(capture_at, middle);
+        // In the color that it also has in a small tab, whether the mouse is there or not.
+        let sign = |painter: &Painter, center, _| capture.sign(painter, center, look.danger);
+        let button = small_sign_button(ui, id.with("capture"), place, 20.0, &name, true, sign);
+        if button.clicked() {
+            orders.push(Order::StopCaptures(tab.number));
         }
         closes |= button.middle_clicked();
         wants_menu |= button.secondary_clicked();
@@ -2255,6 +2304,29 @@ fn speaker(painter: &Painter, center: Pos2, ink: Color32, is_muted: bool) {
         ]
     };
     draw_lines(painter, center, ink, &[&body, sides[0], sides[1]]);
+}
+
+fn microphone(painter: &Painter, center: Pos2, ink: Color32) {
+    let head = Rect::from_center_size(center - vec2(0.0, 2.0), vec2(5.0, 9.0));
+    painter.rect_filled(head, 2.5, ink);
+    let holder = [
+        (-5.0, -1.5),
+        (-4.3, 1.8),
+        (-2.5, 3.7),
+        (0.0, 4.4),
+        (2.5, 3.7),
+        (4.3, 1.8),
+        (5.0, -1.5),
+    ];
+    draw_lines(painter, center, ink, &[&holder, &[(0.0, 4.4), (0.0, 7.0)]]);
+}
+
+fn camera(painter: &Painter, center: Pos2, ink: Color32) {
+    let body = Rect::from_center_size(center - vec2(2.0, 0.0), vec2(10.0, 9.0));
+    painter.rect_filled(body, 2.0, ink);
+    let lens = [(4.0, 0.0), (7.0, -3.5), (7.0, 3.5)];
+    let lens = lens.map(|(x, y)| center + vec2(x, y));
+    painter.add(egui::Shape::convex_polygon(lens.into(), ink, Stroke::NONE));
 }
 
 /// [`Icon::Back`] the other way around.

@@ -5,19 +5,18 @@
 // https://w3c.github.io/mediacapture-main/#dom-mediadevices
 
 [Exposed=Window,
-SecureContext, Pref="dom_webrtc_enabled"]
+SecureContext]
 interface MediaDevices : EventTarget {
-    //                attribute EventHandler ondevicechange;
+                    attribute EventHandler ondevicechange;
     Promise<sequence<MediaDeviceInfo>> enumerateDevices();
 };
 
 partial interface Navigator {
-    // [SameObject, SecureContext]
-    [Pref="dom_webrtc_enabled"] readonly        attribute MediaDevices mediaDevices;
+    [SameObject, SecureContext] readonly attribute MediaDevices mediaDevices;
 };
 
 partial interface MediaDevices {
-    // MediaTrackSupportedConstraints getSupportedConstraints();
+    MediaTrackSupportedConstraints getSupportedConstraints();
     Promise<MediaStream> getUserMedia(optional MediaStreamConstraints constraints = {});
 };
 
@@ -25,6 +24,12 @@ partial interface MediaDevices {
 dictionary MediaStreamConstraints {
         (boolean or MediaTrackConstraints) video = false;
         (boolean or MediaTrackConstraints) audio = false;
+};
+
+dictionary MediaTrackSupportedConstraints {
+             boolean width = true;
+             boolean height = true;
+             boolean frameRate = true;
 };
 
 dictionary DoubleRange {

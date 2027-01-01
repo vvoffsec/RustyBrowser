@@ -17,7 +17,7 @@ use picture::Picture;
 use raster::{Canvas, Textures};
 use view::View;
 pub use view::{
-    GROUP_COLORS, Mark, Order, SUGGESTIONS, Shown, Sound, Suggestion, Tab, group_color,
+    Capture, GROUP_COLORS, Mark, Order, SUGGESTIONS, Shown, Sound, Suggestion, Tab, group_color,
 };
 
 // The vault's window has the same look, and more in it.

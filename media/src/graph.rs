@@ -23,8 +23,10 @@ use servo_media::streams::registry::MediaStreamId;
 
 use crate::demux::{Event, Step, seconds};
 use crate::files;
+use crate::live::{Ear, Socket, Track};
 use crate::loading::Loading;
 use crate::sound::{self, Converter, Samples};
+use crate::sounds;
 use crate::voice::{self, Voice};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -41,21 +43,19 @@ impl AudioBackend for Graph {
     }
 
     fn make_sink() -> Result<Output, AudioSinkError> {
-        Ok(Output(RefCell::new(None)))
+        Ok(Output(RefCell::new(End::Nowhere)))
     }
 
-    /// The only streams are the wires below, because microphones and calls aren't supported.
+    /// Reads from one of the wires below, or else from a live track.
     fn make_streamreader(
         id: MediaStreamId,
-        _: f32,
+        rate: f32,
     ) -> Result<Box<dyn AudioStreamReader + Send>, AudioSinkError> {
         let wire = lock(&WIRES).remove(&id).and_then(|wire| wire.upgrade());
-        let wire = wire.ok_or_else(|| AudioSinkError::Backend("there's no such stream".into()))?;
-        Ok(Box::new(Wire {
-            id,
-            ends: wire,
-            turn: 0,
-        }))
+        Ok(match wire {
+            Some(ends) => Box::new(Wire { id, ends, turn: 0 }),
+            None => Box::new(Ear::new(&id, rate)),
+        })
     }
 }
 
@@ -73,9 +73,45 @@ thread_local! {
     static DELAY: Cell<Duration> = const { Cell::new(Duration::ZERO) };
 }
 
-/// Where the sound of an `AudioContext` goes. Empty for one that is for a stream, which nobody can
-/// listen to.
-pub struct Output(RefCell<Option<Speaking>>);
+/// Where the sound of an `AudioContext`, or of a node that makes a stream, goes.
+pub struct Output(RefCell<End>);
+
+enum End {
+    Nowhere,
+    Speakers(Box<Speaking>),
+    Track(Arc<Track>, Converter, u32),
+}
+
+impl Output {
+    fn with_speakers<T>(&self, action: impl FnOnce(&mut Speaking) -> T) -> Option<T> {
+        match &mut *self.0.borrow_mut() {
+            End::Speakers(speaking) => Some(action(speaking)),
+            _ => None,
+        }
+    }
+}
+
+/// An empty block means silence.
+fn samples(chunk: Chunk, rate: u32) -> Samples {
+    let block = chunk.blocks.into_iter().next();
+    let mut samples = match block.filter(|block| !block.is_empty()) {
+        Some(mut block) => Samples {
+            channels: block.chan_count().into(),
+            values: block.interleave(),
+            rate,
+        },
+        None => Samples {
+            channels: 1,
+            values: vec![0.; FRAMES_PER_BLOCK_USIZE],
+            rate,
+        },
+    };
+    // A page can get such numbers by dividing by zero. The converter would keep them.
+    for value in samples.values.iter_mut().filter(|value| !value.is_finite()) {
+        *value = 0.;
+    }
+    samples
+}
 
 struct Speaking {
     voice: Box<dyn Voice>,
@@ -154,28 +190,7 @@ impl Speaking {
     }
 
     fn push(&mut self, chunk: Chunk) {
-        // An empty block means silence.
-        let block = chunk
-            .blocks
-            .into_iter()
-            .next()
-            .filter(|block| !block.is_empty());
-        let mut samples = match block {
-            Some(mut block) => Samples {
-                channels: block.chan_count().into(),
-                values: block.interleave(),
-                rate: self.rate,
-            },
-            None => Samples {
-                channels: 1,
-                values: vec![0.; FRAMES_PER_BLOCK_USIZE],
-                rate: self.rate,
-            },
-        };
-        // A page can get such numbers by dividing by zero. The converter would keep them.
-        for value in samples.values.iter_mut().filter(|value| !value.is_finite()) {
-            *value = 0.;
-        }
+        let samples = samples(chunk, self.rate);
         self.samples.append(&mut self.converter.convert(&samples));
     }
 }
@@ -184,39 +199,50 @@ impl AudioSink for Output {
     fn init(&self, rate: f32, wakes: Sender<AudioRenderThreadMsg>) -> Result<(), AudioSinkError> {
         let speaking = Speaking::new(rate, wakes);
         let speaking = speaking.map_err(|error| AudioSinkError::Backend(error.to_string()))?;
-        *self.0.borrow_mut() = Some(speaking);
+        *self.0.borrow_mut() = End::Speakers(Box::new(speaking));
         Ok(())
     }
 
-    fn init_stream(&self, _: u8, _: f32, _: Box<dyn MediaSocket>) -> Result<(), AudioSinkError> {
+    fn init_stream(
+        &self,
+        _: u8,
+        rate: f32,
+        socket: Box<dyn MediaSocket>,
+    ) -> Result<(), AudioSinkError> {
+        if let Some(Socket(track)) = socket.as_any().downcast_ref() {
+            let converter = Converter::new(sounds::RATE);
+            let rate = rate.round() as u32;
+            *self.0.borrow_mut() = End::Track(track.clone(), converter, rate);
+        }
         Ok(())
     }
 
     fn play(&self) -> Result<(), AudioSinkError> {
-        if let Some(speaking) = &mut *self.0.borrow_mut() {
-            speaking.is_starting = true;
-        }
+        self.with_speakers(|speaking| speaking.is_starting = true);
         Ok(())
     }
 
     fn stop(&self) -> Result<(), AudioSinkError> {
-        if let Some(speaking) = &mut *self.0.borrow_mut() {
+        self.with_speakers(|speaking| {
             speaking.is_starting = false;
             speaking.voice.play(false);
-        }
+        });
         Ok(())
     }
 
     fn has_enough_data(&self) -> bool {
-        self.0
-            .borrow_mut()
-            .as_mut()
-            .is_none_or(Speaking::has_enough)
+        self.with_speakers(Speaking::has_enough).unwrap_or(true)
     }
 
     fn push_data(&self, chunk: Chunk) -> Result<(), AudioSinkError> {
-        if let Some(speaking) = &mut *self.0.borrow_mut() {
-            speaking.push(chunk);
+        match &mut *self.0.borrow_mut() {
+            End::Nowhere => {}
+            End::Speakers(speaking) => speaking.push(chunk),
+            End::Track(track, converter, rate) => {
+                if let Some(source) = track.source() {
+                    source.push_sound(&converter.convert(&samples(chunk, *rate)));
+                }
+            }
         }
         Ok(())
     }

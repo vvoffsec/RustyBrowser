@@ -40,6 +40,7 @@ if [ "$RUNNER_OS" = macOS ]; then
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>NSMicrophoneUsageDescription</key><string>Websites can hear you if you allow it.</string>
 </dict></plist>
 END
   # Without Apple's paid account, this only says that the files belong together.

@@ -23,7 +23,7 @@ use crate::loading::{Loading, Need};
 use crate::pictures::{Picture, Show};
 use crate::sound::{Converter, Stretcher};
 use crate::voice::{self, Route, Voice};
-use crate::{files, pictures, sound};
+use crate::{files, live, pictures, sound};
 
 /// How much of the file is read ahead.
 const AHEAD: Time = 3 * SECOND;
@@ -42,7 +42,7 @@ const MOST_BROKEN: usize = 30;
 /// How often the page hears where it is.
 const REPORT: Duration = Duration::from_millis(40);
 
-type Renderer = Arc<Mutex<dyn VideoFrameRenderer>>;
+pub type Renderer = Arc<Mutex<dyn VideoFrameRenderer>>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -849,10 +849,9 @@ impl Shared {
     }
 
     fn render(&self, picture: Picture) {
-        let (width, height) = (picture.width as i32, picture.height as i32);
-        let pixels = Pixels(Arc::new(picture.pixels));
+        let frame = video_frame(picture.width, picture.height, Arc::new(picture.pixels));
         if let Some(renderer) = &self.renderer
-            && let Some(frame) = VideoFrame::new(width, height, Arc::new(pixels))
+            && let Some(frame) = frame
         {
             let mut renderer = renderer.lock().unwrap_or_else(PoisonError::into_inner);
             // The next player has the same renderer. The page looks at that only after it has closed
@@ -871,6 +870,10 @@ impl Shared {
 /// `None` if there are too many threads already.
 fn spawn(action: impl FnOnce() + Send + 'static) -> Option<thread::JoinHandle<()>> {
     thread::Builder::new().spawn(action).ok()
+}
+
+pub(crate) fn video_frame(width: u32, height: u32, pixels: Arc<Vec<u8>>) -> Option<VideoFrame> {
+    VideoFrame::new(width as i32, height as i32, Arc::new(Pixels(pixels)))
 }
 
 struct Pixels(Arc<Vec<u8>>);
@@ -948,6 +951,7 @@ pub fn suspend_all(page: ClientContextId, is_suspended: bool) {
             player.change(|state| state.is_suspended = is_suspended);
         }
     }
+    live::suspend_all(page, is_suspended);
 }
 
 /// Leads the sound of a player somewhere else from now on. The number is its `get_id`.
@@ -963,6 +967,8 @@ pub fn connect(id: usize, wire: Wire) {
             player.voice.change(Box::new(wire.take_over()));
             state.position
         });
+    } else {
+        live::connect(id, &wire);
     }
 }
 

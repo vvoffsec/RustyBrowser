@@ -387,7 +387,7 @@ impl Geolocation {
         // Step 7. In parallel, set permission to request permission to use descriptor.
         let this = Trusted::new(self);
         request_permission_to_use(
-            PermissionName::Geolocation,
+            &[PermissionName::Geolocation],
             &self.global(),
             move |_, state| this.root().handle_permission_state(request_id, state),
         );

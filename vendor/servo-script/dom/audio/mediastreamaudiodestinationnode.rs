@@ -6,6 +6,7 @@ use dom_struct::dom_struct;
 use js::context::JSContext;
 use js::rust::HandleObject;
 use script_bindings::reflector::reflect_dom_object_with_proto;
+use rustybrowser_media::live::Track;
 use servo_media::ServoMedia;
 use servo_media::audio::audio_node::AudioNodeInit;
 use servo_media::audio::graph::NodeId;
@@ -65,7 +66,8 @@ impl MediaStreamAudioDestinationNodeMethods<crate::DomTypeHolder>
     ) -> Fallible<DomRoot<MediaStreamAudioDestinationNode>> {
         let media = ServoMedia::get();
         let (socket, id) = media.create_stream_and_socket(MediaStreamType::Audio);
-        let stream = MediaStream::new_single(cx, &context.global(), id, MediaStreamType::Audio);
+        let track = Track::by_id(&id).expect("the socket keeps it");
+        let stream = MediaStream::new_single(cx, &context.global(), track);
         let node_options = options.unwrap_or(
             2,
             ChannelCountMode::Explicit,

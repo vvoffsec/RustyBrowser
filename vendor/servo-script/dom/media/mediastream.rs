@@ -2,14 +2,18 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::sync::Arc;
+
 use dom_struct::dom_struct;
 use js::rust::HandleObject;
+use rustybrowser_media::live::Track;
 use script_bindings::cell::{DomRefCell, Ref};
 use script_bindings::reflector::reflect_dom_object_with_proto;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
 
 use crate::dom::bindings::codegen::Bindings::MediaStreamBinding::MediaStreamMethods;
+use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
 use crate::dom::bindings::error::Fallible;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -22,6 +26,8 @@ use crate::dom::window::Window;
 #[dom_struct]
 pub(crate) struct MediaStream {
     eventtarget: EventTarget,
+    #[no_trace]
+    id: MediaStreamId,
     tracks: DomRefCell<Vec<Dom<MediaStreamTrack>>>,
 }
 
@@ -29,6 +35,7 @@ impl MediaStream {
     pub(crate) fn new_inherited() -> MediaStream {
         MediaStream {
             eventtarget: EventTarget::new_inherited(),
+            id: MediaStreamId::new(),
             tracks: DomRefCell::new(vec![]),
         }
     }
@@ -51,11 +58,10 @@ impl MediaStream {
     pub(crate) fn new_single(
         cx: &mut js::context::JSContext,
         global: &GlobalScope,
-        id: MediaStreamId,
-        ty: MediaStreamType,
+        track: Arc<Track>,
     ) -> DomRoot<MediaStream> {
         let this = Self::new(cx, global);
-        let track = MediaStreamTrack::new(cx, global, id, ty);
+        let track = MediaStreamTrack::new(cx, global, track, "");
         this.AddTrack(&track);
         this
     }
@@ -104,6 +110,22 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
         }
         Ok(new)
     }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-id>
+    fn Id(&self) -> DOMString {
+        self.id.id().to_string().into()
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-active>
+    fn Active(&self) -> bool {
+        self.tracks.borrow().iter().any(|track| !track.track().has_stopped())
+    }
+
+    // https://w3c.github.io/mediacapture-main/#dom-mediastream-onaddtrack
+    event_handler!(addtrack, GetOnaddtrack, SetOnaddtrack);
+
+    // https://w3c.github.io/mediacapture-main/#dom-mediastream-onremovetrack
+    event_handler!(removetrack, GetOnremovetrack, SetOnremovetrack);
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-gettracks>
     fn GetTracks(&self) -> Vec<DomRoot<MediaStreamTrack>> {
@@ -160,7 +182,11 @@ impl MediaStreamMethods<crate::DomTypeHolder> for MediaStream {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastream-clone>
     fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStream> {
-        self.clone_with_proto(cx, None)
+        let new = MediaStream::new(cx, &self.global());
+        for track in self.GetTracks() {
+            new.add_track(&track.Clone(cx));
+        }
+        new
     }
 }
 

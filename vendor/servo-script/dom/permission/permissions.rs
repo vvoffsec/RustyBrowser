@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::collections::BTreeSet;
+
 use dom_struct::dom_struct;
 use embedder_traits::{self, PermissionFeature, WakeLockType};
 use js::context::JSContext;
@@ -310,6 +312,8 @@ fn permission_of(feature: PermissionName) -> Option<Permission> {
     match feature {
         PermissionName::Geolocation => Some(Permission::Location),
         PermissionName::Notifications => Some(Permission::Notifications),
+        PermissionName::Camera => Some(Permission::Camera),
+        PermissionName::Microphone => Some(Permission::Microphone),
         _ => None,
     }
 }
@@ -325,9 +329,9 @@ fn state_of(answer: Option<bool>) -> PermissionState {
 /// <https://w3c.github.io/permissions/#request-permission-to-use>
 ///
 /// `answer` runs once, in a task of its own. The state is still "prompt" there if the person hasn't
-/// decided.
+/// decided. Only the camera and the microphone can be asked for together.
 pub(crate) fn request_permission_to_use(
-    name: PermissionName,
+    names: &[PermissionName],
     global_scope: &GlobalScope,
     answer: impl FnOnce(&mut JSContext, PermissionState) + Send + 'static,
 ) {
@@ -337,10 +341,17 @@ pub(crate) fn request_permission_to_use(
     let tell = move |state: PermissionState| {
         tasks.queue(task!(answer_about_permission: move |cx| { answer(cx, state) }));
     };
-    let state = descriptor_permission_state(name, Some(global_scope));
-    let Some(permission) = permission_of(name).filter(|_| state == PermissionState::Prompt) else {
-        return tell(state);
-    };
+    let mut open = BTreeSet::new();
+    for name in names {
+        match descriptor_permission_state(*name, Some(global_scope)) {
+            PermissionState::Granted => {},
+            PermissionState::Denied => return tell(PermissionState::Denied),
+            PermissionState::Prompt => open.extend(permission_of(*name)),
+        }
+    }
+    if open.is_empty() {
+        return tell(PermissionState::Granted);
+    }
     let mut tell = Some(tell);
     let callback = GenericCallback::new(move |answer: Result<Option<bool>, _>| {
         if let Some(tell) = tell.take() {
@@ -349,7 +360,7 @@ pub(crate) fn request_permission_to_use(
     });
     if let Ok(callback) = callback {
         let _ = (global_scope.script_to_constellation_chan()).send(
-            ScriptToConstellationMessage::AskForPermission(permission, callback),
+            ScriptToConstellationMessage::AskForPermission(open, callback),
         );
     }
 }

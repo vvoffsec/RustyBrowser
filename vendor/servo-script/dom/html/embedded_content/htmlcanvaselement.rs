@@ -24,6 +24,7 @@ use servo_canvas_traits::webgl::{GLContextAttributes, WebGLVersion};
 use servo_constellation_traits::BlobImpl;
 #[cfg(feature = "webgpu")]
 use servo_constellation_traits::ScriptToConstellationMessage;
+use rustybrowser_media::live::{Source, Track};
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
 use style::attr::AttrValue;
@@ -702,8 +703,8 @@ impl HTMLCanvasElementMethods<crate::DomTypeHolder> for HTMLCanvasElement {
     ) -> DomRoot<MediaStream> {
         let global = self.global();
         let stream = MediaStream::new(cx, &global);
-        let track =
-            MediaStreamTrack::new(cx, &global, MediaStreamId::new(), MediaStreamType::Video);
+        let track = Track::new(&Source::new(MediaStreamType::Video));
+        let track = MediaStreamTrack::new(cx, &global, track, "");
         stream.AddTrack(&track);
         stream
     }

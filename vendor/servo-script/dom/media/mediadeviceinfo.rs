@@ -80,13 +80,3 @@ impl MediaDeviceInfoMethods<crate::DomTypeHolder> for MediaDeviceInfo {
         self.group_id.clone().root()
     }
 }
-
-impl Convert<MediaDeviceKind> for ServoMediaDeviceKind {
-    fn convert(self) -> MediaDeviceKind {
-        match self {
-            ServoMediaDeviceKind::AudioInput => MediaDeviceKind::Audioinput,
-            ServoMediaDeviceKind::AudioOutput => MediaDeviceKind::Audiooutput,
-            ServoMediaDeviceKind::VideoInput => MediaDeviceKind::Videoinput,
-        }
-    }
-}

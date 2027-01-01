@@ -2,62 +2,103 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+use std::sync::Arc;
+
 use dom_struct::dom_struct;
+use js::context::JSContext;
+use js::realm::CurrentRealm;
+use rustybrowser_media::live::Track;
+use rustybrowser_media::sounds::RATE;
 use script_bindings::reflector::reflect_dom_object;
 use servo_media::streams::MediaStreamType;
 use servo_media::streams::registry::MediaStreamId;
+use stylo_atoms::atom;
 
-use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::MediaStreamTrackMethods;
+use crate::dom::bindings::codegen::Bindings::MediaDevicesBinding::MediaTrackConstraints;
+use crate::dom::bindings::codegen::Bindings::MediaStreamTrackBinding::{
+    MediaStreamTrackMethods, MediaStreamTrackState, MediaTrackSettings,
+};
+use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
+use crate::dom::promise::{Promise, RootedPromise};
 
 #[dom_struct]
 pub(crate) struct MediaStreamTrack {
     eventtarget: EventTarget,
     #[no_trace]
-    id: MediaStreamId,
-    #[no_trace]
-    ty: MediaStreamType,
+    #[ignore_malloc_size_of = "Only says where sound and pictures go"]
+    track: Arc<Track>,
+    /// The name of its device. Empty if it isn't from one.
+    label: &'static str,
+    /// The page did it. Otherwise it hears of the end.
+    was_stopped: Cell<bool>,
 }
 
 impl MediaStreamTrack {
-    pub(crate) fn new_inherited(id: MediaStreamId, ty: MediaStreamType) -> MediaStreamTrack {
+    fn new_inherited(track: Arc<Track>, label: &'static str) -> MediaStreamTrack {
         MediaStreamTrack {
             eventtarget: EventTarget::new_inherited(),
-            id,
-            ty,
+            track,
+            label,
+            was_stopped: Cell::new(false),
         }
     }
 
     pub(crate) fn new(
-        cx: &mut js::context::JSContext,
+        cx: &mut JSContext,
         global: &GlobalScope,
-        id: MediaStreamId,
-        ty: MediaStreamType,
+        track: Arc<Track>,
+        label: &'static str,
     ) -> DomRoot<MediaStreamTrack> {
-        reflect_dom_object(
+        let source = track.source();
+        let this = reflect_dom_object(
             cx,
-            Box::new(MediaStreamTrack::new_inherited(id, ty)),
+            Box::new(MediaStreamTrack::new_inherited(track, label)),
             global,
-        )
+        );
+        // The browser process ends what comes from a device when the page is left, so this can't keep
+        // the track forever.
+        if let Some(source) = source.filter(|_| !label.is_empty()) {
+            let trusted = Trusted::new(&*this);
+            let tasks = global
+                .task_manager()
+                .dom_manipulation_task_source()
+                .to_sendable();
+            source.on_end(move || {
+                tasks.queue(task!(end_track: move |cx| {
+                    let this = trusted.root();
+                    if !this.was_stopped.get() {
+                        this.upcast::<EventTarget>().fire_event(cx, atom!("ended"));
+                    }
+                }));
+            });
+        }
+        this
     }
 
     pub(crate) fn id(&self) -> MediaStreamId {
-        self.id
+        self.track.id()
     }
 
     pub(crate) fn ty(&self) -> MediaStreamType {
-        self.ty
+        self.track.kind()
+    }
+
+    pub(crate) fn track(&self) -> &Track {
+        &self.track
     }
 }
 
 impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-kind>
     fn Kind(&self) -> DOMString {
-        match self.ty {
+        match self.ty() {
             MediaStreamType::Video => DOMString::from_static("video"),
             MediaStreamType::Audio => DOMString::from_static("audio"),
         }
@@ -65,11 +106,82 @@ impl MediaStreamTrackMethods<crate::DomTypeHolder> for MediaStreamTrack {
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-id>
     fn Id(&self) -> DOMString {
-        self.id.id().to_string().into()
+        self.id().id().to_string().into()
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-label>
+    fn Label(&self) -> DOMString {
+        DOMString::from_static(self.label)
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-enabled>
+    fn Enabled(&self) -> bool {
+        self.track.is_enabled()
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-enabled>
+    fn SetEnabled(&self, is_enabled: bool) {
+        self.track.enable(is_enabled);
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-muted>
+    fn Muted(&self) -> bool {
+        false
+    }
+
+    // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-onmute
+    event_handler!(mute, GetOnmute, SetOnmute);
+
+    // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-onunmute
+    event_handler!(unmute, GetOnunmute, SetOnunmute);
+
+    // https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-onended
+    event_handler!(ended, GetOnended, SetOnended);
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-readystate>
+    fn ReadyState(&self) -> MediaStreamTrackState {
+        if self.track.has_stopped() {
+            MediaStreamTrackState::Ended
+        } else {
+            MediaStreamTrackState::Live
+        }
     }
 
     /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-clone>
-    fn Clone(&self, cx: &mut js::context::JSContext) -> DomRoot<MediaStreamTrack> {
-        MediaStreamTrack::new(cx, &self.global(), self.id, self.ty)
+    fn Clone(&self, cx: &mut JSContext) -> DomRoot<MediaStreamTrack> {
+        MediaStreamTrack::new(cx, &self.global(), self.track.fork(), self.label)
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-mediastreamtrack-stop>
+    fn Stop(&self) {
+        self.was_stopped.set(true);
+        self.track.stop();
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-constrainablepattern-getconstraints>
+    fn GetConstraints(&self) -> MediaTrackConstraints {
+        MediaTrackConstraints::empty()
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-constrainablepattern-getsettings>
+    fn GetSettings(&self) -> MediaTrackSettings {
+        let mut settings = MediaTrackSettings::empty();
+        if !self.label.is_empty() {
+            settings.deviceId = Some(DOMString::from_static("default"));
+            settings.groupId = Some(DOMString::new());
+        }
+        if self.ty() == MediaStreamType::Audio {
+            settings.sampleRate = Some(RATE);
+            settings.channelCount = Some(1);
+        }
+        settings
+    }
+
+    /// <https://w3c.github.io/mediacapture-main/#dom-constrainablepattern-applyconstraints>
+    fn ApplyConstraints(&self, cx: &mut CurrentRealm, _: &MediaTrackConstraints) -> RootedPromise {
+        // All of them are only wishes, and a device stays as it began.
+        let promise = Promise::new_in_realm(cx);
+        promise.resolve_native(cx, &());
+        promise
     }
 }

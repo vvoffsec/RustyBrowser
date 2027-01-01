@@ -29,6 +29,7 @@ use net_traits::{CoreResourceThread, FetchMetadata, Metadata, NetworkError, Reso
 use pixels::{CorsStatus, RasterImage};
 use rustybrowser_media::buffers::Buffers;
 use rustybrowser_media::graph::Wire;
+use rustybrowser_media::live::Player as LivePlayer;
 use rustybrowser_media::player::{self, Counts, Player as PagePlayer};
 use script_bindings::assert::assert_in_script;
 use script_bindings::cell::DomRefCell;
@@ -2533,10 +2534,18 @@ impl HTMLMediaElement {
         })
         .unwrap();
         let wire = self.wire.borrow().clone();
-        let player =
-            PagePlayer::new(client_context_id, action_callback, video_renderer, buffers, wire);
-        self.counts.replace(player.counts());
-        let player = Arc::new(Mutex::new(player));
+        let is_live = matches!(*self.src_object.borrow(), Some(SrcObject::MediaStream(_)));
+        let player: Arc<Mutex<dyn Player>> = if is_live {
+            let player =
+                LivePlayer::new(client_context_id, action_callback, video_renderer, wire);
+            self.counts.replace(player.counts());
+            Arc::new(Mutex::new(player))
+        } else {
+            let player =
+                PagePlayer::new(client_context_id, action_callback, video_renderer, buffers, wire);
+            self.counts.replace(player.counts());
+            Arc::new(Mutex::new(player))
+        };
 
         let player_id = {
             let player_guard = player.lock().unwrap();

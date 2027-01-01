@@ -8,7 +8,9 @@ pub mod demux;
 pub mod files;
 pub mod graph;
 pub mod kinds;
+pub mod live;
 pub mod loading;
+pub mod microphone;
 pub mod mp4;
 #[cfg(target_os = "linux")]
 pub mod openh264;
@@ -72,7 +74,8 @@ pub fn init() {
     ServoMedia::get();
 }
 
-/// Cameras, microphones and calls aren't supported.
+/// Calls aren't supported. Pages get microphones from `live` and not from here, because the browser
+/// process has to allow it.
 impl Backend for RustBackend {
     fn create_player(
         &self,
@@ -108,7 +111,9 @@ impl Backend for RustBackend {
         &self,
         kind: MediaStreamType,
     ) -> (Box<dyn MediaSocket>, MediaStreamId) {
-        DummyBackend.create_stream_and_socket(kind)
+        let track = live::Track::new(&live::Source::new(kind));
+        let id = track.id();
+        (Box::new(live::Socket(track)), id)
     }
 
     fn create_audioinput_stream(&self, _: MediaTrackConstraintSet) -> Option<MediaStreamId> {

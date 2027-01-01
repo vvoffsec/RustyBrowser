@@ -14,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use constellation::FAILED;
+use constellation::captures;
 use constellation::connections::{self, Connection};
 use constellation::dates;
 use constellation::downloads::{End, NewFile, Part as FilePart};
@@ -47,7 +48,7 @@ use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::asks::{self, Ask, Then};
-use crate::bar::{self, Bar, GROUP_COLORS, Mark, Order, Shown, Sound};
+use crate::bar::{self, Bar, Capture, GROUP_COLORS, Mark, Order, Shown, Sound};
 use crate::blocking::{self, BLOCKING};
 use crate::dangers::DANGERS;
 use crate::default_browser;
@@ -565,6 +566,8 @@ impl Common {
         let wake = waker.clone();
         sounds::listen(move || wake.wake());
         let wake = waker.clone();
+        captures::CHANGED.listen(move || wake.wake());
+        let wake = waker.clone();
         vault.listen_for_questions(move || wake.wake());
         let new_files = Arc::<Mutex<Vec<NewFile>>>::default();
         let (files, wake) = (new_files.clone(), waker.clone());
@@ -689,7 +692,8 @@ impl Common {
         // All look, so that nothing stays behind.
         let has_icon = icons::CHANGED.take().is_some();
         let has_sound = sounds::CHANGED.take().is_some();
-        if has_update || has_icon || has_sound {
+        let has_capture = captures::CHANGED.take().is_some();
+        if has_update || has_icon || has_sound || has_capture {
             self.show_changes();
         }
     }
@@ -1200,6 +1204,7 @@ impl Browser {
                 self.arrange(|tabs| tabs.pin(number, is_pinned));
             }
             (Order::MuteTab(number, is_muted), _) => self.mute(number, is_muted),
+            (Order::StopCaptures(number), _) => self.stop_captures(number),
             (Order::BeginGroup(tab, left), _) => {
                 let mut group = None;
                 self.arrange(|tabs| group = tabs.begin_group(tab, GROUP_COLORS.len()));
@@ -2222,6 +2227,8 @@ impl Browser {
         let can_move = address.as_ref().is_some_and(policy::may_open);
         let can_close = |only_after| !tabs.others(number, only_after).is_empty();
         let pin = if is_pinned { "Unpin tab" } else { "Pin tab" };
+        let capture = (tab.page.as_ref()).and_then(|page| capture_in(page.id()));
+        let capture = capture.map(|capture| format!("Turn off {}", capture.name()));
         let is_muted = tab.is_muted;
         let mute = if is_muted { "Unmute tab" } else { "Mute tab" };
         let mut lines = vec![
@@ -2234,6 +2241,9 @@ impl Browser {
             )),
             Some((pin, Order::PinTab(number, !is_pinned), true)),
             Some((mute, Order::MuteTab(number, !is_muted), true)),
+            capture
+                .as_ref()
+                .map(|line| (&**line, Order::StopCaptures(number), true)),
             None,
             Some(("Close tab", Order::CloseTab(number), true)),
             Some((
@@ -2590,6 +2600,10 @@ impl Browser {
                     title: shown.name,
                     about: match shown.sound {
                         _ if is_here && tab.number == front => "In front",
+                        _ if let Some(capture) = shown.capture => match capture {
+                            Capture::Microphone => "Listens",
+                            Capture::Camera | Capture::Both => "Uses the camera",
+                        },
                         Sound::Heard => "Plays sound",
                         Sound::Muted => "Muted",
                         Sound::None if is_here => "",
@@ -2614,6 +2628,17 @@ impl Browser {
         }
         self.is_changed.set(true);
         self.draw_soon();
+    }
+
+    fn stop_captures(&self, number: u64) {
+        let page = {
+            let tabs = self.tabs.borrow();
+            let tab = tabs.iter().find(|tab| tab.number == number);
+            tab.and_then(|tab| tab.page.clone())
+        };
+        if let Some(page) = page {
+            permissions::stop_captures(page.id());
+        }
     }
 
     fn do_with_place(self: &Rc<Self>, wish: Wish) {
@@ -3297,13 +3322,15 @@ impl Browser {
                 page.id() == asked.tab && questions::is_shown(asked.tab, &asked.asker)
             };
             // The system may keep what it has shown, so private windows have no notifications.
-            let is_kept = self.is_private() && asked.permission == Permission::Notifications;
+            let is_kept =
+                self.is_private() && asked.permissions.contains(&Permission::Notifications);
             if let Some(page) = self.page().filter(is_seen)
                 && !is_kept
                 && !self.shown_question()
                 && let Some(site) = website(&asked.origin)
             {
-                self.ask(Ask::permission(self.next_ask(), page, asked, &site));
+                let ask = Ask::permission(self.next_ask(), page, asked, &site, self.is_private());
+                self.ask(ask);
             }
         }
         for wish in permissions::take_position_wishes() {
@@ -3331,7 +3358,9 @@ impl Browser {
 
     fn permit(&self, asked: Asked, is_allowed: bool) {
         let mut settings = self.all.memory.borrow().settings.clone();
-        settings.permit(asked.origin, asked.permission, is_allowed);
+        for permission in asked.permissions {
+            settings.permit(asked.origin.clone(), permission, is_allowed);
+        }
         // The page can use it as soon as it has the answer.
         self.set(settings);
         asked.answer.send(is_allowed);
@@ -3650,6 +3679,7 @@ impl Browser {
                 }
                 Then::Leave => self.leave_danger(),
                 Then::Permit(asked, is_allowed) => self.permit(asked, is_allowed),
+                Then::PermitForNow(asked) => permissions::allow_for_now(asked),
                 Then::ForgetData(site) => self.forget_data(site),
                 Then::Close { updates } => self.end(updates),
                 Then::KeepHistory(is_wanted) => self.all.memory.borrow_mut().go_on_with(is_wanted),
@@ -4636,6 +4666,17 @@ fn connection(tab: &Tab<WebView>) -> Option<Connection> {
     (answered.as_url().origin() == shown.origin()).then_some(connection)
 }
 
+fn capture_in(tab: WebViewId) -> Option<Capture> {
+    let used = captures::of(tab);
+    let has = |permission| used.contains(&permission);
+    match (has(Permission::Camera), has(Permission::Microphone)) {
+        (true, true) => Some(Capture::Both),
+        (true, false) => Some(Capture::Camera),
+        (false, true) => Some(Capture::Microphone),
+        (false, false) => None,
+    }
+}
+
 fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
     let title = tab.page.as_ref().and_then(WebView::page_title);
     let title = shown_text::clean(&title.unwrap_or_default(), 100);
@@ -4660,6 +4701,7 @@ fn shown_tab(tab: &Tab<WebView>) -> bar::Tab {
             Some(page) if sounds::is_heard(page.id()) => Sound::Heard,
             _ => Sound::None,
         },
+        capture: tab.page.as_ref().and_then(|page| capture_in(page.id())),
         icon: (tab.page.as_ref()).and_then(|page| icons::icon_in(page.id())),
         is_loading: tab.is_waiting || tab.page.as_ref().is_some_and(|page| !is_done(page)),
     }

@@ -1452,6 +1452,7 @@ where
         let next_end = self.end_unused_processes();
         #[cfg(not(feature = "multiprocess"))]
         let next_end = None;
+        self.look_at_captures();
         let next_late = loop {
             let (late, next) = self.searches.late(Instant::now());
             if late.is_empty() {
@@ -2407,13 +2408,16 @@ where
             ScriptToConstellationMessage::GetPermission(permission, answer) => {
                 let origin = self.origin_for_permission(source_pipeline_id);
                 let is_allowed = match origin {
-                    Some((_, origin)) => permissions::of(&origin, permission),
+                    Some((tab, origin)) => permissions::of(tab, &origin, permission),
                     None => Some(false),
                 };
                 let _ = answer.send(is_allowed);
             },
             ScriptToConstellationMessage::AskForPermission(permission, answer) => {
                 self.handle_ask_for_permission(source_pipeline_id, permission, answer);
+            },
+            ScriptToConstellationMessage::Capture(device, sender) => {
+                self.handle_capture(source_pipeline_id, device, sender);
             },
             ScriptToConstellationMessage::GetPosition(is_exact, answer) => {
                 self.handle_get_position(source_pipeline_id, is_exact, answer);
