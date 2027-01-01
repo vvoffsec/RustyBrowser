@@ -14908,7 +14908,8 @@ fn editing_commands_keep_the_text() {
     const PAGE: &str = r#"<!DOCTYPE html><title>page</title><div contenteditable></div>
         <script>SAY
         const host = document.querySelector("div");
-        const edit = (html, command, value) => {
+        // Each letter of the last one is a further command: delete, or write an x.
+        const edit = (html, command, value, more = "") => {
             host.innerHTML = html;
             const texts = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
             const ends = [];
@@ -14920,6 +14921,7 @@ fn editing_commands_keep_the_text() {
             }
             getSelection().setBaseAndExtent(...ends, ...(ends.length == 2 ? ends : []));
             document.execCommand(command, false, value);
+            for (const key of more) document.execCommand(key == "d" ? "delete" : "insertText", false, "x");
             return host.innerHTML.replaceAll("&nbsp;", "_");
         };
         onload = () => {
@@ -14945,6 +14947,26 @@ fn editing_commands_keep_the_text() {
                 ["a _ b", "a&nbsp; |b", "insertText", " "],
                 ["a_ b", `a <i contenteditable="false">@name</i>| b`, "delete"],
                 ["a_ b", `a |<i contenteditable="false">@name</i> b`, "forwardDelete"],
+                // An empty line stays, and what is no text counts.
+                ["one<br><br>", "one<br>t|", "delete"],
+                ["one<br><b><br></b>", "one<br><b>t|</b>", "delete"],
+                ["one<br><b>x</b>", "one<br><b>t|</b>", "delete", "", "x"],
+                ["one<br><b>x</b>", "one<br><b>~two|</b>", "insertText", "x"],
+                ["one<br>", "one<br>t|", "delete", "", "d"],
+                ["on<br>", "one<br>t|", "delete", "", "dd"],
+                ["one<br>x<br>", "one<br>t|", "delete", "", "x"],
+                ["one<br><br>", "one<br>\nt|", "delete"],
+                ["one<br><br>", "one<br>\n t|\n", "delete"],
+                ["<p>one<br></p><br>", `<p>one<br></p><i contenteditable="false">@name</i>|`, "delete"],
+                ["one<br><br>three", "one<br>~two|<br>three", "delete"],
+                ["one<br>", "one<br>|<br>", "delete"],
+                ["<p>one</p><p><br></p>",
+                    `<p>one</p><p><i contenteditable="false">@name</i>|</p>`, "delete"],
+                ["<p>one</p><p><br></p>",
+                    `<p>one</p><p>|<i contenteditable="false">@name</i></p>`, "forwardDelete"],
+                [`one<input>`, `one<br>|<input>`, "delete"],
+                ["one", `one<input>|`, "delete"],
+                ["one", `|<input>one`, "forwardDelete"],
                 // Sizes stay.
                 [`<b><font size="5">one</font></b>`, `<font size="5">~one|</font>`, "bold"],
                 [`<font size="5"><font color="${red}">one</font></font>`,

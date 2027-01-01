@@ -11,6 +11,7 @@ use servo_base::{Rope, RopeMovement};
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
+use crate::dom::bindings::root::DomRoot;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::element::Element;
 use crate::dom::html::htmlbrelement::HTMLBRElement;
@@ -47,8 +48,12 @@ impl Text {
 
     /// <https://w3c.github.io/editing/docs/execCommand/#whitespace-node>
     pub(crate) fn is_whitespace_node(&self, cx: &mut JSContext) -> bool {
+        self.is_whitespace(cx, &self.data())
+    }
+
+    /// Whether this would be a whitespace node if it only had this part of its data.
+    fn is_whitespace(&self, cx: &mut JSContext, data: &str) -> bool {
         // > A whitespace node is either a Text node whose data is the empty string;
-        let data = self.data();
         if data.is_empty() {
             return true;
         }
@@ -79,6 +84,32 @@ impl Text {
             // Note that for "pre-line", the longhand "white-space-collapse: preserve-breaks" applies
             // https://www.w3.org/TR/css-text-4/#white-space-property
             white_space_collapse == WhiteSpaceCollapse::PreserveBreaks
+    }
+
+    /// Whether only whitespace that isn't shown is between the start of a line and this offset.
+    pub(crate) fn begins_line_at(&self, cx: &mut JSContext, offset: u32) -> bool {
+        let sibling = self.upcast::<Node>().GetPreviousSibling();
+        // Whitespace has one code unit for each byte.
+        let is_hidden = (self.data().get(..offset as usize))
+            .is_some_and(|before| self.is_whitespace(cx, before));
+        is_hidden && self.is_at_edge(cx, sibling)
+    }
+
+    /// The same for the end of a line.
+    pub(crate) fn ends_line_at(&self, cx: &mut JSContext, offset: u32) -> bool {
+        let sibling = self.upcast::<Node>().GetNextSibling();
+        let after = self.data().encode_utf16().skip(offset as usize).collect::<Vec<_>>();
+        let is_hidden =
+            String::from_utf16(&after).is_ok_and(|after| self.is_whitespace(cx, &after));
+        is_hidden && self.is_at_edge(cx, sibling)
+    }
+
+    fn is_at_edge(&self, cx: &mut JSContext, sibling: Option<DomRoot<Node>>) -> bool {
+        match sibling {
+            Some(sibling) => sibling.is::<HTMLBRElement>(),
+            None => (self.upcast::<Node>().GetParentNode())
+                .is_some_and(|parent| parent.is_block_node(cx)),
+        }
     }
 
     /// <https://w3c.github.io/editing/docs/execCommand/#collapsed-whitespace-node>

@@ -210,7 +210,11 @@ impl Selection {
 
         // Step 7. If start node is a Text node and start offset is 0, set start offset to the index of start node,
         // then set start node to its parent.
-        if start_node.is::<Text>() && start_offset == 0 {
+        //
+        // Also if only whitespace is before it, which nobody sees at the start of a line.
+        if let Some(text) = start_node.downcast::<Text>() &&
+            (start_offset == 0 || text.begins_line_at(cx, start_offset))
+        {
             start_offset = start_node.index();
             start_node = start_node
                 .GetParentNode()
@@ -219,7 +223,11 @@ impl Selection {
 
         // Step 8. If end node is a Text node and end offset is its length, set end offset to one plus the index of end node,
         // then set end node to its parent.
-        if end_node.is::<Text>() && end_offset == end_node.len() {
+        //
+        // In the same way, whitespace after it can be at the end of a line.
+        if let Some(text) = end_node.downcast::<Text>() &&
+            (end_offset == end_node.len() || text.ends_line_at(cx, end_offset))
+        {
             end_offset = end_node.index() + 1;
             end_node = end_node.GetParentNode().expect("Must always have a parent");
         }
@@ -386,22 +394,10 @@ impl Selection {
         // Step 25. For each node in node list:
         for node in node_list.iter() {
             // Step 25.1. Let parent be the parent of node.
-            let parent = node.GetParentNode().expect("Must always have a parent");
             // Step 25.2. Remove node from parent.
-            assert!(node.has_parent());
-            node.remove_self(cx);
             // Step 25.3. If the block node of parent has no visible children, and parent is editable or an editing host,
             // call createElement("br") on the context object and append the result as the last child of parent.
-            if parent
-                .block_node_of(cx)
-                .is_some_and(|block_node| block_node.children().all(|child| child.is_invisible(cx))) &&
-                parent.is_editable_or_editing_host()
-            {
-                let br = context_object.create_element(cx, "br");
-                if parent.AppendChild(cx, br.upcast()).is_err() {
-                    warn!("Must always be able to append");
-                }
-            }
+            let parent = node.remove_and_keep_line(cx, context_object);
             // Step 25.4. If strip wrappers is true or parent is not an inclusive ancestor of start node,
             // while parent is an editable inline node with length 0, let grandparent be the parent of parent,
             // then remove parent from grandparent, then set parent to grandparent.

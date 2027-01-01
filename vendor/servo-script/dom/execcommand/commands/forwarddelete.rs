@@ -82,10 +82,11 @@ pub(crate) fn execute_forward_delete_command(
 
         // As for the delete command.
         if let Some(child) = node.children().nth(offset as usize) &&
-            !child.is_editable_or_editing_host() &&
+            child.shows_something() &&
+            !child.is::<HTMLBRElement>() &&
             node.is_editable_or_editing_host()
         {
-            child.remove_self(cx);
+            child.remove_and_keep_line(cx, document);
             let _ = selection.Collapse(cx, Some(&node), offset);
             node.canonicalize_whitespace(cx, offset, false);
             return true;

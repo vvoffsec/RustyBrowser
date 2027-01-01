@@ -943,7 +943,7 @@ impl HTMLBRElement {
             node.ancestors().find(|ancestor| ancestor.is_block_node(cx))
         };
         let is_content = |cx: &mut JSContext, node: &Node| {
-            node.is::<HTMLImageElement>() ||
+            node.shows_something() ||
                 node.downcast::<Text>()
                     .is_some_and(|text| !text.is_whitespace_node(cx))
         };
@@ -971,6 +971,55 @@ impl HTMLBRElement {
 }
 
 impl Node {
+    /// Whether this element has something to see without any text in it. The person can't write in
+    /// what isn't editable, so it counts, too.
+    pub(crate) fn shows_something(&self) -> bool {
+        self.downcast::<Element>().is_some_and(|element| {
+            element.is_void() ||
+                !self.is_editable_or_editing_host() ||
+                matches!(
+                    &**element.local_name(),
+                    "audio" | "button" | "canvas" | "iframe" | "object" | "select" | "svg" | "textarea" | "video"
+                )
+        })
+    }
+
+    /// Removes this from its parent, and returns that. If nothing is left in its line, the line gets a
+    /// line break, or it would be gone and the person couldn't go on there.
+    pub(crate) fn remove_and_keep_line(
+        &self,
+        cx: &mut JSContext,
+        document: &Document,
+    ) -> DomRoot<Node> {
+        let parent = self.GetParentNode().expect("Must always have a parent");
+        let next = self.GetNextSibling();
+        let block = parent.block_node_of(cx);
+        let is_shown = |cx: &mut JSContext, node: &Node| {
+            !node.is_ancestor_of(self) &&
+                node.downcast::<Text>()
+                    .is_none_or(|text| !text.is_whitespace_node(cx))
+        };
+        let before = (block.as_ref())
+            .filter(|_| !self.is::<HTMLBRElement>())
+            .and_then(|block| {
+                self.preceding_nodes(block)
+                    .find(|node| is_shown(cx, node))
+            })
+            .and_then(DomRoot::downcast::<HTMLBRElement>);
+        self.remove_self(cx);
+        let is_empty =
+            block.is_some_and(|block| block.children().all(|child| child.is_invisible(cx)));
+        if parent.is_editable_or_editing_host() &&
+            (is_empty || before.is_some_and(|br| br.is_extraneous_line_break(cx)))
+        {
+            let br = document.create_element(cx, "br");
+            if parent.InsertBefore(cx, br.upcast(), next.as_deref()).is_err() {
+                warn!("Must always be able to insert");
+            }
+        }
+        parent
+    }
+
     /// <https://w3c.github.io/editing/docs/execCommand/#push-down-values>
     pub(crate) fn push_down_values(
         &self,
@@ -1588,7 +1637,7 @@ impl Node {
             return true;
         }
         // > or an img, or a br that is not an extraneous line break, or any node with a visible descendant;
-        if self.is::<HTMLImageElement>() {
+        if self.shows_something() && !self.is::<HTMLBRElement>() {
             return true;
         }
         if self
@@ -2532,15 +2581,15 @@ impl Node {
             }
 
             // This is checking if we have nodes like comments, which we should not consider for this algorithm
-            let Some(element) = following.downcast::<Element>() else {
+            if !following.is::<Element>() {
                 continue;
-            };
+            }
 
             if following.is_block_node(cx) {
                 return true;
             }
 
-            if element.is_void() {
+            if following.shows_something() {
                 return false;
             }
         }

@@ -100,10 +100,13 @@ pub(crate) fn execute_delete_command(
                     child.remove_preserving_its_descendants(cx);
                     return true;
                 }
-                // What can't be edited, such as the name of somebody, goes as a whole. The
-                // specification would put the caret into it.
-                if !child.is_editable_or_editing_host() && node.is_editable_or_editing_host() {
-                    child.remove_self(cx);
+                // What has no text of its own, or can't be edited, such as the name of somebody, goes
+                // as a whole. The specification would put the caret into it.
+                if child.shows_something() &&
+                    !child.is::<HTMLBRElement>() &&
+                    node.is_editable_or_editing_host()
+                {
+                    child.remove_and_keep_line(cx, document);
                     let _ = selection.Collapse(cx, Some(&node), offset - 1);
                     node.canonicalize_whitespace(cx, offset - 1, false);
                     return true;
