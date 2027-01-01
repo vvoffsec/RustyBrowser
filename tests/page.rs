@@ -2263,37 +2263,40 @@ fn page_processes_get_little_from_the_browser_and_end_with_it() {
             .stdout(Stdio::piped()),
     );
     let opened = reports.recv_timeout(Duration::from_secs(120));
-    let children = Command::new("pgrep")
-        .args(["-P", &browser.0.id().to_string()])
-        .output()
-        .unwrap();
-    let children = String::from_utf8(children.stdout).unwrap();
-    let details: Vec<_> = children
-        .lines()
-        .map(|id| {
-            let link = |name: &str| std::fs::read_link(format!("/proc/{id}/{name}")).unwrap();
-            let log = std::fs::read_link(format!("/proc/{}/fd/2", browser.0.id())).unwrap();
-            let environment = std::fs::read(format!("/proc/{id}/environ")).unwrap();
-            (
-                [link("fd/0"), link("fd/1")],
-                link("fd/2") == log,
-                String::from_utf8_lossy(&environment).contains("PROBE_SECRET"),
-                most_open_files(id),
-            )
-        })
-        .collect();
+    let log = std::fs::read_link(format!("/proc/{}/fd/2", browser.0.id())).unwrap();
+    let look = |id: &String| {
+        let link = |name: &str| std::fs::read_link(format!("/proc/{id}/{name}"));
+        let environment = std::fs::read(format!("/proc/{id}/environ"))?;
+        Ok((
+            [link("fd/0")?, link("fd/1")?],
+            link("fd/2")? == log,
+            String::from_utf8_lossy(&environment).contains("PROBE_SECRET"),
+            most_open_files(id),
+        ))
+    };
+    // The process of the empty page before this one can end meanwhile.
+    let end = Instant::now() + Duration::from_secs(20);
+    let (children, details) = loop {
+        let children = page_processes(&browser);
+        let details: std::io::Result<Vec<_>> = children.iter().map(look).collect();
+        match details {
+            Ok(details) => break (children, details),
+            Err(error) => assert!(Instant::now() < end, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
     let [most_of_browser, most_of_system] = most_open_files(&browser.0.id().to_string());
     // A stopped process can't do anything itself to end.
-    for id in children.lines() {
-        assert!(send("-STOP", id));
+    for id in &children {
+        send("-STOP", id);
     }
     browser.0.kill().unwrap();
     browser.0.wait().unwrap();
     let end = Instant::now() + Duration::from_secs(60);
-    while Instant::now() < end && children.lines().any(|id| send("-0", id)) {
+    while Instant::now() < end && children.iter().any(|id| send("-0", id)) {
         std::thread::sleep(Duration::from_millis(50));
     }
-    let still_there: Vec<_> = children.lines().filter(|id| send("-KILL", id)).collect();
+    let still_there: Vec<_> = children.iter().filter(|id| send("-KILL", id)).collect();
     drop(browser);
     let _ = std::fs::remove_dir_all(&temporary);
 
