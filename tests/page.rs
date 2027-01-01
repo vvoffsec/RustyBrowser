@@ -15064,6 +15064,9 @@ fn copied_text_keeps_its_formatting() {
         cases.push(["x", "~x|", "<div>".repeat(100000) + "y"]);
         // A picture in a field, which keeps what is selected there.
         cases.push(["old", `~${picture}|`, null, true, false, true]);
+        // Long enough to be read in several parts.
+        const long = `<b>${"ä&amp;ö€".repeat(5000)}</b>`;
+        cases.push([long, "~x|", long]);
         let number = -1, html = "", ran = 0;
         globalThis.ran = () => ran++;
         addEventListener("copy", event => {
@@ -15123,7 +15126,7 @@ fn copied_text_keeps_its_formatting() {
         type_keys(browser, &[]);
         let titles = Titles::new(browser);
         write_in_front(browser, &[], "⎀");
-        for number in 0..14 {
+        for number in 0..15 {
             titles.wait_for(|seen| seen.contains(&format!("copy{number}")));
             write_in_front(browser, CONTROL, if number == 9 { "x" } else { "c" });
             write_in_front(browser, &[], "②");

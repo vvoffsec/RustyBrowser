@@ -70,9 +70,8 @@ impl SystemClipboard {
 
 impl ClipboardDelegate for SystemClipboard {
     fn clear(&self, _: WebView) {
-        if self.with(|it| it.clear()).is_none() {
-            self.own.take();
-        }
+        self.with(|it| it.clear());
+        self.own.take();
     }
 
     fn get_text(&self, _: WebView, request: StringRequest) {
