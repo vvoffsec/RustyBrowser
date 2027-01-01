@@ -6016,6 +6016,74 @@ fn boxes_over_the_limit_still_fade_and_move() {
     assert_eq!(said, ["400"]);
 }
 
+/// Looking for the element at a point skips boxes that don't reach there. Their contents may stick
+/// out of them on all sides, move later, or be scrolled.
+#[test]
+#[ignore = "opens a browser window"]
+fn elements_outside_of_their_parents_are_found() {
+    let said = say_in_order(
+        "elements-outside",
+        &[(
+            "/",
+            "Content-Type: text/html",
+            r#"<style>
+            body { margin: 0; height: 3000px }
+            section { position: absolute; left: 200px; width: 50px; height: 50px }
+            section * { width: 20px; height: 20px }
+            div { height: 0 }
+            @keyframes away { to { transform: translate(8000px, 100px) rotate(90deg) } }
+            </style>
+            <section style="top: 100px"><div><p id="left" style="margin: 0 0 0 -100px"></p></div></section>
+            <section style="top: 200px"><div><p id="above" style="margin: -60px 0 0"></p></div></section>
+            <section style="top: 300px"><div><p id="float" style="float: left; margin: 90px"></p></div></section>
+            <section style="top: 500px"><div><b id="inline" style="margin-left: 150px">text</b></div></section>
+            <section style="top: 600px"><div><b><i id="block" style="display: inline-block;
+                margin-left: -90px"></i></b></div></section>
+            <section style="top: 700px"><div><p id="relative" style="position: relative; left: 300px;
+                margin: 0"></p></div></section>
+            <section style="top: 800px; overflow: auto"><div style="height: 900px"></div>
+                <p id="scrolled" style="margin: 0"></p></section>
+            <section style="top: 900px"><div><p id="moved" style="margin: 0"></p></div></section>
+            <section style="top: 1000px; overflow: hidden"><p id="cut" style="margin: 0 0 0 100px"></p>
+            </section>
+            <section style="top: 1100px"><div style="overflow: hidden">
+                <p id="absolute" style="position: absolute; left: 120px; margin: 0"></p>
+                <p id="fixed" style="position: fixed; left: 500px; top: 20px; margin: 0"></p></div></section>
+            <section style="top: 1200px"><div><p id="turned" style="margin: 0;
+                transform: rotate(45deg) translate(150px)"></p></div></section>
+            <section style="top: 1400px"><div style="perspective: 200px"><p id="deep" style="margin: 0;
+                transform: translate3d(150px, 0, -90px) rotateY(40deg)"></p></div></section>
+            <section style="top: 1500px"><div><div id="animated" style="animation: away 20s linear">
+                <p id="inside" style="margin: 0 0 0 60px"></p></div></div></section>
+            <section style="top: 1600px"><div id="spacer"></div><div>
+                <p id="pushed" style="margin: 0"></p></div></section><script>SAY
+            const found = id => {
+                const element = document.getElementById(id);
+                const { left, top, width, height } = element.getBoundingClientRect();
+                return document.elementFromPoint(left + width / 2, top + height / 2) === element;
+            };
+            onload = async () => {
+                const ids = ["left", "above", "float", "inline", "block", "relative", "moved", "cut",
+                    "absolute", "fixed", "turned", "deep", "inside", "pushed"];
+                document.getElementById("scrolled").parentNode.scrollTop = 900;
+                const all = () => [...ids, "scrolled"].filter(id => {
+                    scrollTo(0, document.getElementById(id).getBoundingClientRect().top + scrollY - 200);
+                    return !found(id);
+                }).join();
+                await say(all());
+                await wait(300);
+                document.getElementById("moved").style.marginLeft = "-150px";
+                document.getElementById("left").style.marginLeft = "150px";
+                document.getElementById("spacer").style.height = "300px";
+                await say(all());
+                say("end");
+            };
+            </script>"#,
+        )],
+    );
+    assert_eq!(said, ["cut", "cut"]);
+}
+
 /// While only animations change something, there's no new layout. Scripts still get the places of
 /// this moment: of the box itself, of what's in it, and of what scrolls because of it.
 #[test]

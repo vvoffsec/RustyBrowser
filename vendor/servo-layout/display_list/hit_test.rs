@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use app_units::Au;
+use app_units::{Au, MAX_AU};
 use embedder_traits::Cursor;
 use euclid::{Box2D, Point2D, Vector2D};
 use kurbo::{Ellipse, Shape};
@@ -203,6 +203,22 @@ impl PaintTraversalHandler for HitTest<'_> {
         if pushed_reference_frame_clip {
             self.collected_reference_frame_clips.pop();
         }
+    }
+
+    fn can_skip_contents(
+        &mut self,
+        state: &TraversalState,
+        fragment: &BoxFragmentWithStyle<'_>,
+    ) -> bool {
+        let reach = fragment.reach();
+        // Such a size may have been cut off.
+        if reach.size.width >= MAX_AU || reach.size.height >= MAX_AU {
+            return false;
+        }
+        let reach = reach.translate(state.origin.to_vector()).to_webrender();
+        // One pixel more, because both are rounded.
+        self.location_in_spatial_node(state.spatial_id)
+            .is_none_or(|(point, _)| !reach.inflate(1.0, 1.0).contains(point))
     }
 
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {

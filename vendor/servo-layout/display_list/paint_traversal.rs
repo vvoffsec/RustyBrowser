@@ -119,6 +119,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         state: &TraversalState,
         root: &BoxFragmentWithStyle<'_>,
     ) {
+        if self.handler.can_skip_contents(state, root) {
+            return;
+        }
+
         let old_float_length = self.floats.len();
         let mut saw_inline_level_or_replaced = root.is_replaced();
 
@@ -262,6 +266,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     return true;
                 }
 
+                if self.handler.can_skip_contents(state, box_fragment) {
+                    return saw_inline_level_or_replaced;
+                }
+
                 let state_for_children = state.push_box_fragment(box_fragment);
                 for child in box_fragment.children.iter() {
                     saw_inline_level_or_replaced |= self
@@ -311,6 +319,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         fragment: &BoxFragmentWithStyle<'_>,
         at_root_of_stacking_context: bool,
     ) {
+        if self.handler.can_skip_contents(state, fragment) {
+            return;
+        }
+
         let is_flex_or_grid = fragment.is_flex_or_grid_item();
         if fragment.is_replaced() {
             if is_flex_or_grid {
@@ -542,6 +554,10 @@ pub(crate) trait PaintTraversalHandler {
         stacking_context_state: Self::StackingContextState,
     );
 
+    /// Whether nothing in this box matters, apart from stacking contexts, which have their own turn.
+    fn can_skip_contents(&mut self, _: &TraversalState, _: &BoxFragmentWithStyle<'_>) -> bool {
+        false
+    }
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>);
     fn visit_iframe(&mut self, _state: &TraversalState, _fragment: &Arc<IFrameFragment>) {}
     fn visit_image(

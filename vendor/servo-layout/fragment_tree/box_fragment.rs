@@ -201,6 +201,10 @@ pub(crate) struct BoxFragment {
     scrollable_overflow: SyncPhysicalRectAu,
     scrollable_overflow_is_up_to_date: AtomicBool,
 
+    /// See [`Self::reach`].
+    reach: SyncPhysicalRectAu,
+    reach_is_up_to_date: AtomicBool,
+
     pub background_mode: BackgroundMode,
 
     /// Rare data that not all kinds of [`BoxFragment`] would have.
@@ -214,6 +218,25 @@ pub(crate) struct BoxFragment {
     /// used to for determining final viewport size and position of this node and will
     /// also be used in the future for hit testing.
     pub spatial_tree_node: AtomicOptionScrollTreeNodeId,
+}
+
+fn reach_of(own: PhysicalRect<Au>, children: &[Fragment]) -> PhysicalRect<Au> {
+    children
+        .iter()
+        .fold(own, |reach, child| reach.union(&reach_of_fragment(child)))
+}
+
+fn reach_of_fragment(fragment: &Fragment) -> PhysicalRect<Au> {
+    match fragment {
+        Fragment::LayoutRoot(layout_root) => reach_of_fragment(&layout_root.inner()),
+        Fragment::Box(fragment) | Fragment::Float(fragment) => fragment.reach(),
+        Fragment::Positioning(fragment) => {
+            let rect = fragment.base.rect();
+            let origin = rect.origin.to_vector();
+            reach_of(rect.translate(-origin), &fragment.children).translate(origin)
+        },
+        _ => fragment.base().map(|base| base.rect()).unwrap_or_default(),
+    }
 }
 
 impl BoxFragment {
@@ -261,6 +284,8 @@ impl BoxFragment {
             baselines: Baselines::default(),
             scrollable_overflow: Default::default(),
             scrollable_overflow_is_up_to_date: AtomicBool::new(false),
+            reach: Default::default(),
+            reach_is_up_to_date: AtomicBool::new(false),
             background_mode: BackgroundMode::Normal,
             rare_data,
             block_level_layout_info: None,
@@ -401,6 +426,23 @@ impl BoxFragment {
     pub(crate) fn clear_scrollable_overflow(&self) {
         self.scrollable_overflow_is_up_to_date
             .store(false, Ordering::Release);
+        self.reach_is_up_to_date.store(false, Ordering::Release);
+    }
+
+    /// The border box of this fragment together with those of everything in it, before any scrolling,
+    /// clipping or transforms, in the coordinates of [`Self::content_rect`]. Unlike the scrollable
+    /// overflow, it also has the parts that nobody can scroll to.
+    pub(crate) fn reach(&self) -> PhysicalRect<Au> {
+        let origin = self.content_rect().origin.to_vector();
+        if !self.reach_is_up_to_date.load(Ordering::Acquire) {
+            // Relative to this fragment, because its parent can move it without a new layout of it.
+            self.reach.set(reach_of(
+                self.border_rect().translate(-origin),
+                &self.children,
+            ));
+            self.reach_is_up_to_date.store(true, Ordering::Release);
+        }
+        self.reach.get().translate(origin)
     }
 
     #[inline]
