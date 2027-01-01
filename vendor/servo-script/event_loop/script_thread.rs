@@ -104,7 +104,7 @@ use servo_constellation_traits::{
     HistoryTraversalSource, SessionHistoryTraversalRequest, TraversalDirection,
 };
 use servo_constellation_traits::{
-    FIND, LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation,
+    FIND, LoadData, LoadOrigin, NavigationHistoryBehavior, PaintMetricEvent, RemoteFocusOperation, SAVE_ALL,
     ScreenshotReadinessResponse, ScriptToConstellationChan, ScriptToConstellationMessage,
     ScrollStateUpdate, ServiceWorkerState, StructuredSerializedData, TargetSnapshotParams,
     WindowSizeType,
@@ -174,6 +174,7 @@ use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoin
 use crate::runtime::script_runtime::{
     IntroductionType, Runtime, ScriptThreadEventCategory, ThreadSafeJSContext, get_reports,
 };
+use crate::saving;
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions, forget_compiled_scripts};
 use crate::tasks::task_queue::TaskQueue;
@@ -4786,6 +4787,10 @@ impl ScriptThread {
             return;
         }
 
+        let (saves_all, script) = match script.strip_prefix(SAVE_ALL) {
+            Some(script) => (true, script.to_owned()),
+            None => (false, script),
+        };
         rooted!(&in(cx) let mut return_value = UndefinedValue());
         if let Err(err) = global_scope.evaluate_js_on_global(
             cx,
@@ -4803,6 +4808,15 @@ impl ScriptThread {
         };
 
         let result = jsval_to_webdriver(cx, global_scope, return_value.handle());
+        if saves_all && let Ok(JSValue::String(said)) = &result {
+            let answer = saving::Answer {
+                webview_id,
+                page: pipeline_id,
+                id: evaluation_id,
+                sender: self.senders.pipeline_to_constellation_sender.clone(),
+            };
+            return saving::start(&window, said, answer);
+        }
         let _ = self.senders.pipeline_to_constellation_sender.send((
             webview_id,
             pipeline_id,

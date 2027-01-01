@@ -5743,6 +5743,7 @@ dependencies = [
  "bytes",
  "content-security-policy",
  "crossbeam-channel",
+ "cssparser",
  "egui",
  "egui-winit",
  "env_logger",

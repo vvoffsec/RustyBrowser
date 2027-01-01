@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use constellation::FAILED;
 use constellation::connections::{self, Connection};
 use constellation::dates;
-use constellation::downloads::NewFile;
+use constellation::downloads::{End, NewFile, Part as FilePart};
 use constellation::icons;
 use constellation::logins::{Field as LoginField, field_in, fill};
 use constellation::permissions::{self, Asked};
@@ -35,7 +35,7 @@ use servo::{
     ServoBuilder, SiteData, StorageType, Theme, UrlRequest, WebView, WebViewBuilder,
     WebViewDelegate, WebViewId, WheelEvent, WindowRenderingContext,
 };
-use servo_constellation_traits::{FIND, Permission};
+use servo_constellation_traits::{FIND, Permission, SAVE_ALL};
 use url::Url;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
@@ -228,6 +228,8 @@ const READ: &str = concat!(
     include_str!("reading.js"),
     "})()"
 );
+/// Says what there is in a page, so that it can be saved with everything that it shows.
+const SAVE_PAGE: &str = concat!("(() => {", include_str!("saving.js"), "})()");
 /// How the note about an open question of the vault begins.
 const VAULT_ASKS: &str = "The vault has a question";
 const SEARCH_WAITS: &str = "The search starts once your system has opened the settings.";
@@ -1410,11 +1412,7 @@ impl Browser {
                     return self.carry_out(Order::Reload);
                 }
             }
-            (Order::Save, Some(page)) => {
-                if let Some(url) = page.url() {
-                    self.fetch(&page, by_person(url));
-                }
-            }
+            (Order::Save, Some(page)) => self.save_page(&page),
             (Order::Print, _) => self.print(),
             (Order::Read, Some(page)) => self.read(&page),
             (Order::ShowSource, Some(page)) => self.show_source(&page),
@@ -1636,6 +1634,43 @@ impl Browser {
             Print::No => page.evaluate_javascript(printing::DONE, |_| {}),
             Print::Part => self.tell("Only whole pages can be printed so far.".into(), LONG),
         }
+    }
+
+    /// Saves the page with its pictures, styles and fonts in one file. If it has none of that, such as a
+    /// picture, or if it can't tell, the server is asked for it again.
+    fn save_page(&self, page: &WebView) {
+        let Some(url) = page.url() else { return };
+        let title = page.page_title().unwrap_or_default();
+        let title = if title.trim().is_empty() {
+            Address::of(&url).site
+        } else {
+            title.replace(['/', '\\'], "_")
+        };
+        self.tell("Saving the page…".into(), LONG);
+        let (this, tab) = (self.this.clone(), page.clone());
+        let script = format!("{SAVE_ALL}{SAVE_PAGE}");
+        page.evaluate_javascript(script, move |answer| {
+            let Some(this) = this.upgrade() else { return };
+            let Ok(JSValue::String(text)) = answer else {
+                return this.fetch(&tab, by_person(url));
+            };
+            let (feed, parts, stop) = constellation::downloads::channel();
+            let size = text.len() as u64;
+            feed.send(FilePart::Bytes(text.into_bytes()));
+            feed.send(FilePart::End(End::Whole));
+            let file = NewFile {
+                starter: None,
+                name: Some(format!("{title}.html")),
+                size: Some(size),
+                kind: Some("text/html".into()),
+                tab: Some(tab.id()),
+                was_chosen: true,
+                url: url.into(),
+                parts,
+                stop,
+            };
+            this.save_file(file, Some(tab), true);
+        });
     }
 
     /// Gets the file at this address for the person. Its server doesn't hear which page it was on.

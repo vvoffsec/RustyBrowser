@@ -49,6 +49,10 @@ use webrender_api::{ExternalScrollId, ImageKey};
 /// colon and the words. The answer is a text such as "1/4".
 pub const FIND: &str = "find:";
 
+/// What the window puts before a script that says what there is in the page, to get the page with all
+/// that it shows as one text. See `saving.rs` in `servo-script`.
+pub const SAVE_ALL: &str = "save:";
+
 /// Messages to the Constellation from the embedding layer, whether from `ServoRenderer` or
 /// from `libservo` itself.
 #[derive(IntoStaticStr)]

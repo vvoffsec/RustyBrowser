@@ -1,5 +1,7 @@
 //! Opens a real page in the browser and lets the page report what works.
 
+use base64::Engine;
+use base64::prelude::BASE64_STANDARD;
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -9381,11 +9383,77 @@ fn the_person_can_save_pages_and_pictures() {
         wait_for_files(&folder, &["picture.svg"]);
         // It needs the focus.
         type_keys(browser, &[]);
-        for expected in [&["picture.svg"][..], &["download.html", "picture.svg"]] {
+        for expected in [&["picture.svg"][..], &["picture.svg", "ready.html"]] {
             press_with_control(browser, KEY_S);
             std::thread::sleep(Duration::from_secs(1));
             wait_for_files(&folder, expected);
         }
+    });
+}
+
+/// Also what other sites have, which the scripts of the page can't read.
+#[test]
+#[ignore = "opens a browser window"]
+#[cfg(target_os = "linux")]
+fn a_saved_page_has_everything_in_one_file() {
+    const SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"/>"#;
+    let pages = &[
+        (
+            "/",
+            "Content-Type: text/html",
+            r##"<!DOCTYPE html><title>Notes 1/2</title><link rel="stylesheet" href="FAR/all.css">
+            <style id="filled"></style><p id="host"></p><p style="mask: url(/own.svg)">kept</p>
+            <picture><source srcset="/wide.svg 2x"><img src="/narrow.svg"></picture>
+            <a href="next">next</a><a href="#here">here</a><input type="password" value="typed">
+            <canvas width="2" height="2"></canvas><img src="/missing.svg">
+            <script>SAY
+            filled.sheet.insertRule("p { color: rgb(1, 2, 3) }");
+            host.attachShadow({ mode: "open" }).innerHTML = "<b>inside</b>";
+            onload = () => say("end");</script>"##,
+        ),
+        (
+            "/all.css",
+            "Content-Type: text/css",
+            "@import 'deep/more.css'; i { top: 1px }
+            @font-face { font-family: a; src: url(unused.woff2); unicode-range: U+1F600 }",
+        ),
+        (
+            "/deep/more.css",
+            "Content-Type: text/css",
+            "u { background: url(far.svg#part) }",
+        ),
+        ("/deep/far.svg", "Content-Type: image/svg+xml", SVG),
+        ("/own.svg", "Content-Type: image/svg+xml", SVG),
+        ("/unused.woff2", "Content-Type: font/woff2", "font"),
+        ("/wide.svg", "Content-Type: image/svg+xml", SVG),
+        ("/narrow.svg", "Content-Type: image/svg+xml", SVG),
+    ];
+    say_and_look("save-all", pages, |browser| {
+        let folder = browser.2.join("downloads");
+        Titles::new(browser).wait_for(|title| title.contains("Notes"));
+        type_keys(browser, &[]);
+        press_with_control(browser, KEY_S);
+        wait_for_files(&folder, &["Notes 1_2.html"]);
+        let saved = std::fs::read_to_string(folder.join("Notes 1_2.html")).unwrap();
+        let has = |text: &str| assert!(saved.contains(text), "no {text} in {saved}");
+        let lacks = |text: &str| assert!(!saved.contains(text), "{text} in {saved}");
+        let svg = format!("data:image/svg+xml;base64,{}", BASE64_STANDARD.encode(SVG));
+        has("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">");
+        has("script-src 'none'");
+        has(&format!("<img srcset=\"{svg} 2x\">"));
+        has(&format!("mask: url(&quot;{svg}&quot;)"));
+        has("color: rgb(1, 2, 3)");
+        has("<template shadowrootmode=\"open\"><b>inside</b></template>");
+        has("i { top: 1px }");
+        has("/next\">next</a><a href=\"#here\">");
+        has("background: url(&quot;data:image/png;base64,");
+        has("/missing.svg\">");
+        has("/unused.woff2");
+        ["<script", "<source", "typed"].into_iter().for_each(lacks);
+        let import = saved.split("@import url(\"data:text/css;charset=utf-8;base64,");
+        let import = import.last().unwrap().split('"').next().unwrap();
+        let import = String::from_utf8(BASE64_STANDARD.decode(import).unwrap()).unwrap();
+        assert_eq!(import, format!("u {{ background: url(\"{svg}#part\") }}"));
     });
 }
 
