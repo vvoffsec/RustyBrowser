@@ -90,6 +90,11 @@ impl<'dom> ServoDangerousStyleDocument<'dom> {
         self.document.shared_style_locks()
     }
 
+    /// A number that grows with each change of the nodes or attributes in this document.
+    pub fn version(&self) -> u64 {
+        self.document.version_for_layout()
+    }
+
     /// The encoding that was used to decode the document.
     pub fn encoding(&self) -> &'static Encoding {
         self.document.encoding_for_layout()

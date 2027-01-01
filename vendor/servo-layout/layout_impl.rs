@@ -85,7 +85,7 @@ use style::servo::media_features::PointerCapabilities;
 use style::shared_lock::{SharedRwLock, StylesheetGuards};
 use style::stylesheets::{DocumentStyleSheet, Origin, Stylesheet};
 use style::stylist::Stylist;
-use style::traversal::DomTraversal;
+use style::traversal::{DomTraversal, UndisplayedStyleCache};
 use style::traversal_flags::TraversalFlags;
 use style::values::computed::font::GenericFontFamily;
 use style::values::computed::{CSSPixelLength, FontSize, Length, NonNegativeLength};
@@ -219,6 +219,10 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// The styles of elements without boxes that a script has asked for, and the version of the
+    /// document that they belong to. A restyle clears them too.
+    undisplayed_styles: RefCell<(u64, UndisplayedStyleCache)>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -648,12 +652,20 @@ impl Layout for LayoutThread {
                 .as_ref()
                 .map(|fragment_tree| &fragment_tree.initial_containing_block);
 
+            // Changes in a hidden part of the page don't cause a restyle.
+            let (version, undisplayed_styles) = &mut *self.undisplayed_styles.borrow_mut();
+            if *version != document.version() {
+                *version = document.version();
+                undisplayed_styles.clear();
+            }
+
             process_resolved_style_request(
                 &shared_style_context,
                 initial_containing_block,
                 node,
                 &pseudo,
                 &property_id,
+                undisplayed_styles,
             )
         })
     }
@@ -923,6 +935,7 @@ impl Layout for LayoutThread {
 
     /// <https://drafts.css-houdini.org/css-properties-values-api-1/#the-registerproperty-function>
     fn stylist_mut(&mut self) -> &mut Stylist {
+        self.undisplayed_styles.get_mut().1.clear();
         &mut self.stylist
     }
 
@@ -1041,6 +1054,7 @@ impl LayoutThread {
             drawn_scroll_offset: Cell::default(),
             held_scroll_offset: Cell::default(),
             need_new_stacking_context_tree: Cell::new(false),
+            undisplayed_styles: Default::default(),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -1248,6 +1262,10 @@ impl LayoutThread {
                     reflow_phases_run: ReflowPhasesRun::UpdatedScrollNodeOffset,
                     ..Default::default()
                 });
+        }
+
+        if reflow_request.restyle.is_some() {
+            self.undisplayed_styles.get_mut().1.clear();
         }
 
         let document = unsafe { ServoLayoutNode::new(&reflow_request.document) };

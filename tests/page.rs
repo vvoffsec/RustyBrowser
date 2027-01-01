@@ -6725,6 +6725,54 @@ var onceNarrow = new Promise(done => onresize = () => {
     );
 }
 
+/// The styles of elements without boxes are kept, but only until something changes them.
+#[test]
+#[ignore = "opens a browser window"]
+fn styles_of_hidden_elements_are_quick_and_right() {
+    let pages = &[(
+        "/",
+        "Content-Type: text/html",
+        r#"<!DOCTYPE html><style id="sheet">
+.outer { color: rgb(0, 0, 1) } .inner { color: rgb(0, 0, 2) } .inner:first-child { color: rgb(0, 0, 3) }
+:checked + .inner { color: rgb(0, 0, 4) } [data-x] .inner { color: rgb(0, 0, 5) !important }
+</style><body><div id="hidden" style="display: none"><div id="outer"><p id="inner">Text</p></div></div>
+<div id="deep" style="display: none"></div><script>SAY
+const seen = [], look = () => seen.push(getComputedStyle(inner).color.match(/(\d+)\)/)[1]);
+onload = () => {
+    look(); look();
+    outer.className = "outer"; look();
+    inner.className = "inner"; look();
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    inner.before(box); look();
+    box.checked = true; look();
+    box.remove(); look();
+    hidden.dataset.x = ""; look();
+    delete hidden.dataset.x; look();
+    sheet.sheet.insertRule('#inner { color: rgb(0, 0, 6) }'); look();
+    inner.style.color = "rgb(0, 0, 7)"; look();
+    inner.style.color = ""; look();
+    hidden.style.display = "block"; look();
+    hidden.style.display = "none"; look();
+    sheet.disabled = true; look();
+    say(seen.join("-"));
+
+    let last = deep;
+    for (let i = 0; i < 300; i++) last = last.appendChild(document.createElement("div"));
+    const start = performance.now();
+    for (let i = 0; i < 1000; i++) getComputedStyle(last).color;
+    const time = performance.now() - start;
+    say(time < 500 ? "quick" : `${time} ms`);
+    say("end");
+};
+</script>"#,
+    )];
+    assert_eq!(
+        say_in_order("hidden-styles", pages),
+        ["0-0-1-3-2-4-3-5-3-6-7-6-6-6-0", "quick"]
+    );
+}
+
 #[test]
 #[ignore = "opens a browser window"]
 fn new_style_sheets_leave_the_rest_of_the_page_alone() {

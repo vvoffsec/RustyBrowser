@@ -4371,6 +4371,13 @@ impl<'dom> LayoutDom<'dom, Document> {
     }
 
     #[inline]
+    pub(crate) fn version_for_layout(&self) -> u64 {
+        self.unsafe_get()
+            .upcast::<Node>()
+            .inclusive_descendants_version()
+    }
+
+    #[inline]
     pub(crate) fn encoding_for_layout(&self) -> &'static Encoding {
         self.unsafe_get().encoding.get()
     }

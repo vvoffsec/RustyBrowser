@@ -20,6 +20,7 @@ use layout_api::{
 };
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
+use selectors::Element as _;
 use servo_arc::Arc as ServoArc;
 use servo_base::text::Utf32CodeUnits;
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
@@ -41,7 +42,7 @@ use style::selector_parser::PseudoElement;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::{CssRuleType, Origin, UrlExtraData};
 use style::stylist::RuleInclusion;
-use style::traversal::resolve_style;
+use style::traversal::{UndisplayedStyleCache, resolve_style};
 use style::values::computed::transform::Matrix3D;
 use style::values::computed::{Float, Size};
 use style::values::generics::font::LineHeight;
@@ -219,12 +220,19 @@ pub fn process_resolved_style_request(
     node: ServoLayoutNode<'_>,
     pseudo: &Option<PseudoElement>,
     property: &PropertyId,
+    undisplayed_styles: &mut UndisplayedStyleCache,
 ) -> String {
     if node
         .as_element()
         .is_none_or(|element| element.style_data().is_none())
     {
-        return process_resolved_style_request_for_unstyled_node(context, node, pseudo, property);
+        return process_resolved_style_request_for_unstyled_node(
+            context,
+            node,
+            pseudo,
+            property,
+            undisplayed_styles,
+        );
     }
 
     // We call process_resolved_style_request after performing a whole-document
@@ -513,6 +521,7 @@ pub fn process_resolved_style_request_for_unstyled_node(
     node: ServoLayoutNode<'_>,
     pseudo: &Option<PseudoElement>,
     property: &PropertyId,
+    undisplayed_styles: &mut UndisplayedStyleCache,
 ) -> String {
     // In a display: none subtree. No pseudo-element exists.
     if pseudo.is_some() {
@@ -525,15 +534,19 @@ pub fn process_resolved_style_request_for_unstyled_node(
         thread_local: &mut tlc,
     };
 
-    let element = node.as_element().unwrap();
-    let styles = resolve_style(
-        &mut context,
-        unsafe { element.dangerous_style_element() },
-        RuleInclusion::All,
-        pseudo.as_ref(),
-        None,
-    );
-    let style = styles.primary();
+    let element = unsafe { node.as_element().unwrap().dangerous_style_element() };
+    let known_style = undisplayed_styles.get(&element.opaque()).cloned();
+    let style = &*known_style.unwrap_or_else(|| {
+        resolve_style(
+            &mut context,
+            element,
+            RuleInclusion::All,
+            pseudo.as_ref(),
+            Some(undisplayed_styles),
+        )
+        .primary()
+        .clone()
+    });
     let longhand_id = match *property {
         PropertyId::NonCustom(id) => match id.longhand_or_shorthand() {
             Ok(longhand_id) => longhand_id,
