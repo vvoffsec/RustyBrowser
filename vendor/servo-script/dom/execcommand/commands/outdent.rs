@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 use html5ever::local_name;
 use js::context::JSContext;
@@ -197,11 +197,14 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
 
         // Step 12.3. Let target be the child of current ancestor that is equal to either node or
         //            the last member of ancestor list.
-        let target = current_ancestor_ref
+        let Some(target) = current_ancestor_ref
             .expect("Must always have an ancestor here.")
             .children()
             .find(|child| **child == *node || Some(child) == ancestor_list.last())
-            .expect("Must be able to find a target here.");
+        else {
+            // Indenting what is around it has moved it.
+            break;
+        };
 
         // Step 12.4. If target is an inline node that is not a br, and its nextSibling is a br,
         //            remove target's nextSibling from its parent.
@@ -215,7 +218,9 @@ pub(crate) fn outdent(cx: &mut JSContext, context_object: &Document, node: &Node
 
         // Step 12.5. Let preceding siblings be the precedings siblings of target, and let
         //            following siblings be the followings siblings of target.
-        let preceding_siblings = target.preceding_siblings().collect();
+        let mut preceding_siblings: VecDeque<_> = target.preceding_siblings().collect();
+        // The nearest one comes first there.
+        preceding_siblings.make_contiguous().reverse();
         let following_siblings = target.following_siblings().collect();
 
         // Step 12.6. Indent preceding siblings.

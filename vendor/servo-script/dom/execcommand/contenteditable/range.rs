@@ -14,7 +14,7 @@ use crate::dom::document::Document;
 use crate::dom::execcommand::basecommand::{
     BoolOrOptionalString, CommandName, RecordedStateOfCommand,
 };
-use crate::dom::execcommand::commands::fontsize::legacy_font_size_for;
+use crate::dom::execcommand::commands::fontsize::maybe_normalize_pixels;
 use crate::dom::html::htmllielement::HTMLLIElement;
 use crate::dom::iterators::{ShadowIncluding, TreeIterator};
 use crate::dom::node::Node;
@@ -344,9 +344,12 @@ impl Range {
                             // or there is no value override for "createLink" and node's effective command value
                             // for "createLink" is not equal to override: take the action for "createLink", with value equal to override.
                             CommandName::CreateLink => {
-                                let value_override =
-                                    context_object.value_override(&CommandName::CreateLink);
-                                if value_override != optional_string {
+                                let value = context_object
+                                    .value_override(&CommandName::CreateLink)
+                                    .or_else(|| {
+                                        node.effective_command_value(cx, &CommandName::CreateLink)
+                                    });
+                                if value != optional_string {
                                     CommandName::CreateLink.execute(
                                         cx,
                                         context_object,
@@ -360,33 +363,29 @@ impl Range {
                             // or there is no value override for "fontSize" and node's effective command value for "fontSize"
                             // is not loosely equivalent to override:
                             CommandName::FontSize => {
-                                let value_override =
-                                    context_object.value_override(&CommandName::FontSize);
-                                if value_override != optional_string ||
-                                    (value_override.is_none() &&
-                                        !CommandName::FontSize.are_loosely_equivalent_values(
-                                            node.effective_command_value(
-                                                cx,
-                                                &CommandName::FontSize,
-                                            )
-                                            .as_ref(),
-                                            optional_string.as_ref(),
-                                        ))
+                                let is_equal = match context_object
+                                    .value_override(&CommandName::FontSize)
                                 {
-                                    // Step 2.5. Convert override to an integer number of pixels,
-                                    // and set override to the legacy font size for the result.
-                                    let pixels = optional_string
-                                        .and_then(|value| value.parse::<i32>().ok())
-                                        .map(|value| {
-                                            legacy_font_size_for(value as f32, context_object)
-                                        })
-                                        .unwrap_or(DOMString::from_static("7"));
+                                    Some(value) => Some(value) == optional_string,
+                                    None => CommandName::FontSize.are_loosely_equivalent_values(
+                                        node.effective_command_value(cx, &CommandName::FontSize)
+                                            .as_ref(),
+                                        optional_string.as_ref(),
+                                    ),
+                                };
+                                // Step 2.5. Convert override to an integer number of pixels,
+                                // and set override to the legacy font size for the result.
+                                if !is_equal &&
+                                    let Some(size) = optional_string.and_then(|value| {
+                                        maybe_normalize_pixels(&value, context_object)
+                                    })
+                                {
                                     // Step 2.6. Take the action for "fontSize", with value equal to override.
                                     CommandName::FontSize.execute(
                                         cx,
                                         context_object,
                                         selection,
-                                        pixels,
+                                        size,
                                     );
                                 }
                             },

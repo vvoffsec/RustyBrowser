@@ -10,7 +10,8 @@ use app_units::Au;
 use embedder_traits::{
     ClipboardAction, ContextMenuAction, ContextMenuElementInformation,
     ContextMenuElementInformationFlags, ContextMenuItem, ContextMenuRequest, EmbedderControlId,
-    EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, PipelineRect, TooltipRequest,
+    EmbedderControlRequest, EmbedderControlResponse, EmbedderMsg, InputMethodRequest,
+    InputMethodType, PipelineRect, TooltipRequest,
 };
 use euclid::{Point2D, Rect, Size2D};
 use js::context::JSContext;
@@ -145,6 +146,25 @@ impl DocumentEmbedderControls {
         };
         self.send_embedder_control_request(request, id, rect);
         id
+    }
+
+    /// Lets an input method write into an editing host that gets the focus, as into a text field.
+    pub(crate) fn show_input_method_for_host(&self, cx: &mut JSContext, host: &Element) {
+        let Some(host) = host.downcast() else {
+            return;
+        };
+        self.show_embedder_control(
+            cx,
+            ControlElement::Ime(Dom::from_ref(host)),
+            EmbedderControlRequest::InputMethod(InputMethodRequest {
+                input_method_type: InputMethodType::Text,
+                text: String::new(),
+                insertion_point: None,
+                multiline: true,
+                allow_virtual_keyboard: self.window.has_sticky_activation(),
+            }),
+            None,
+        );
     }
 
     fn send_embedder_control_request(

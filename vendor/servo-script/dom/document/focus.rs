@@ -573,6 +573,10 @@ impl DocumentFocusHandler {
             // Note: We always send focus and blur events for `<iframe>` elements, but other
             // browsers only seem to do that conditionally. This needs a bit more research.
             let blur_event_target = entry.event_target(&self.window);
+            if let Some(host) = entry.element().filter(|it| it.upcast::<Node>().is_editing_host()) {
+                let document = self.window.Document();
+                document.embedder_controls().hide_embedder_control_for_element(host);
+            }
 
             // Step 2.3: If entry is the last entry in old chain, and entry is an Element, and
             // the last entry in new chain is also an Element, then let related blur target be
@@ -656,6 +660,10 @@ impl DocumentFocusHandler {
             // Note: We always send focus and blur events for `<iframe>` elements, but other
             // browsers only seem to do that conditionally. This needs a bit more research.
             let focus_event_target = entry.event_target(&self.window);
+            if let Some(host) = entry.element().filter(|it| it.upcast::<Node>().is_editing_host()) {
+                let document = self.window.Document();
+                document.embedder_controls().show_input_method_for_host(cx, host);
+            }
 
             // Step 4.3: If entry is the last entry in new chain, and entry is an Element, and
             // the last entry in old chain is also an Element, then let related focus target be

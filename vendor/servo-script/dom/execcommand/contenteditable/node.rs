@@ -937,15 +937,36 @@ impl HTMLBRElement {
         let node = self.upcast::<Node>();
         // > An extraneous line break is a br that has no visual effect, in that removing it from the DOM would not change layout,
         // except that a br that is the sole child of an li is not extraneous.
-        if node
-            .GetParentNode()
-            .filter(|parent| parent.is::<HTMLLIElement>())
-            .is_some_and(|li| li.children_count() == 1)
-        {
-            return false;
+        //
+        // This is one that ends the last line of a block, if the line has something else in it.
+        let block_of = |cx: &mut JSContext, node: &Node| {
+            node.ancestors().find(|ancestor| ancestor.is_block_node(cx))
+        };
+        let is_content = |cx: &mut JSContext, node: &Node| {
+            node.is::<HTMLImageElement>() ||
+                node.downcast::<Text>()
+                    .is_some_and(|text| !text.is_whitespace_node(cx))
+        };
+        let Some(block) = block_of(cx, node) else {
+            return true;
+        };
+        for next in node.following_nodes(&block, ShadowIncluding::No) {
+            if next.is_block_node(cx) {
+                break;
+            }
+            if next.is::<HTMLBRElement>() || is_content(cx, &next) {
+                return false;
+            }
         }
-        // TODO: Figure out what this actually makes it have no visual effect
-        !node.is_block_node(cx)
+        for previous in node.preceding_nodes(&block) {
+            if previous.is_block_node(cx) || previous.is::<HTMLBRElement>() {
+                return false;
+            }
+            if is_content(cx, &previous) {
+                return block_of(cx, &previous).is_some_and(|it| it == block);
+            }
+        }
+        false
     }
 }
 
@@ -2030,6 +2051,7 @@ impl Node {
             {
                 start_offset = start_node.index();
                 start_node = parent;
+                continue;
             }
             // Step 3.3. Otherwise, if start node is a Text node and its parent's resolved
             // value for "white-space" is neither "pre" nor "pre-wrap" and start offset is not zero
@@ -2045,6 +2067,7 @@ impl Node {
                 })
             {
                 start_offset -= 1;
+                continue;
             }
             // Step 3.4. Otherwise, break from this loop.
             break;
@@ -2300,10 +2323,14 @@ impl Node {
                 .is_some_and(|br| br.is_extraneous_line_break(cx))
         {
             // Step 4.1. While ref's parent is editable and invisible, set ref to its parent.
+            // Note: A hidden one with some text stays.
             loop {
                 if let Some(parent) = ref_.GetParentNode() &&
                     parent.is_editable(cx) &&
-                    parent.is_invisible(cx)
+                    parent.is_invisible(cx) &&
+                    parent
+                        .GetTextContent()
+                        .is_none_or(|text| text.str().trim().is_empty())
                 {
                     ref_ = parent;
                     continue;
@@ -2484,7 +2511,10 @@ impl Node {
         //
         // Only in the case that a `<br>` is followed by nothing (whitespace or no nodes) leading immediately
         // to a block node, it is considered collapsed.
-        let editing_host = self.editing_host_of().expect("Must always be editable");
+        let Some(editing_host) = self.editing_host_of() else {
+            // It's behind the part that can be edited.
+            return false;
+        };
         let root = self
             .block_node_of(cx)
             // It could be that all ancestors up to and including the editing host are all inline. In that case

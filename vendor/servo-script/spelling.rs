@@ -7,15 +7,18 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use euclid::Point2D;
 use html5ever::local_name;
-use js::context::JSContext;
+use js::context::{JSContext, NoGC};
 use layout_api::QueryMsg;
+use rustc_hash::FxHasher;
 use script_bindings::codegen::GenericBindings::DocumentBinding::DocumentMethods;
+use script_bindings::codegen::GenericBindings::NodeBinding::NodeMethods;
 use script_bindings::codegen::GenericBindings::SelectionBinding::SelectionMethods;
 use script_bindings::inheritance::Castable;
 use script_bindings::root::DomRoot;
@@ -27,7 +30,7 @@ use servo_constellation_traits::spelling::WrongWord;
 use spellbook::Dictionary;
 use style_traits::CSSPixel;
 
-use self::words::{words_in, written_place};
+use self::words::{shown_before, words_in, written_place};
 use crate::dom::bindings::root::MutNullableDom;
 use crate::dom::characterdata::CharacterData;
 use crate::dom::document::Document;
@@ -40,7 +43,7 @@ use crate::dom::iterators::ShadowIncluding;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::types::{HTMLInputElement, HTMLTextAreaElement};
 use crate::event_loop::script_thread::ScriptThread;
-use crate::finding::{Mark, Marks, Part, in_page, place, runs_of, shown_text};
+use crate::finding::{Mark, Marks, Part, Run, in_page, place, runs_of, shown_text};
 
 mod words;
 
@@ -68,8 +71,13 @@ pub fn forget(page: PipelineId) {
     wrong.remove(&page);
 }
 
-/// The text node and the letter where the person writes. Fields have only one node.
-type Caret = (Option<usize>, u32);
+/// Where the person writes.
+enum Caret {
+    /// In letters.
+    Control(usize),
+    /// In this text node, in UTF-16.
+    Host(usize, usize),
+}
 
 /// What the person has opened the menu on.
 struct Chosen {
@@ -90,8 +98,8 @@ pub(crate) struct Spelling {
     /// Whether the person has done something since the last look. Otherwise, a page could find out
     /// their own words by the time that it takes to check what it writes itself.
     is_due: Cell<bool>,
-    /// The version of the text at the last look.
-    seen: Cell<u64>,
+    /// The version of the field at the last look, and a number for its text.
+    seen: Cell<(u64, u64)>,
     #[no_trace]
     #[ignore_malloc_size_of = "Small"]
     chosen: RefCell<Option<Chosen>>,
@@ -120,12 +128,27 @@ fn is_english(word: &str) -> bool {
     ENGLISH.as_ref().is_none_or(|english| english.check(word))
 }
 
-/// Changes with the text of a field.
+/// Changes with the text of a field. That of an editing host also does with its attributes.
 fn version(field: &Element) -> u64 {
     match as_control(field) {
         Some(control) => control.text_input().version(),
         None => field.upcast::<Node>().inclusive_descendants_version(),
     }
+}
+
+/// Only changes with the text of a field and the nodes that it's in, which the marks belong to.
+fn number_of_text(no_gc: &NoGC, field: &Element) -> u64 {
+    if as_control(field).is_some() {
+        return version(field);
+    }
+    let mut number = FxHasher::default();
+    let nodes = field.upcast::<Node>();
+    for node in nodes.traverse_preorder_unrooted(no_gc, ShadowIncluding::No) {
+        if let Some(text) = node.downcast::<CharacterData>() {
+            (node.to_opaque().0, &*text.data()).hash(&mut number);
+        }
+    }
+    number.finish()
 }
 
 /// The field around this element, if its text can be checked.
@@ -181,7 +204,13 @@ impl Document {
         let Some(field) = spelling.field.get() else {
             return;
         };
+        let last = spelling.seen.get();
         let version = version(&field);
+        if !is_due && last.0 == version {
+            return;
+        }
+        let text = number_of_text(cx.no_gc(), &field);
+        spelling.seen.set((version, text));
         let mut marks = Marks::default();
         if is_due {
             let caret = self.caret_in(cx, &field);
@@ -191,11 +220,10 @@ impl Document {
                     marks.add(node.to_opaque(), Mark { part, is_current });
                 }
             }
-        } else if spelling.seen.get() == version {
+        } else if last.1 == text {
             return;
         }
-        // The page has changed the text itself, so the marks may not fit it anymore.
-        spelling.seen.set(version);
+        // Otherwise the page has changed the text itself, so the marks may not fit it anymore.
         let window = self.window();
         let mut all = WRONG.lock().unwrap_or_else(PoisonError::into_inner);
         let page = window.pipeline_id();
@@ -236,15 +264,21 @@ impl Document {
             return None;
         }
         if let Some(control) = as_control(field) {
-            return control.text_input().caret().map(|at| (None, at.0));
+            let caret = control.text_input().caret();
+            return caret.map(|at| Caret::Control(at.0 as usize));
         }
         let selection = self.selection().filter(|it| it.collapsed())?;
-        let node = selection.GetFocusNode(cx)?;
-        let offset = selection.FocusOffset(cx) as usize;
-        let text = node.downcast::<CharacterData>()?;
-        let before = text.data().encode_utf16().take(offset).collect::<Vec<_>>();
-        let letters = char::decode_utf16(before).count();
-        Some((Some(node.to_opaque().0), letters as u32))
+        let mut node = selection.GetFocusNode(cx)?;
+        let mut offset = selection.FocusOffset(cx) as usize;
+        if !node.is::<CharacterData>() {
+            // It's behind the text that ends there.
+            node = node.children().nth(offset.checked_sub(1)?)?;
+            while let Some(last) = node.GetLastChild() {
+                node = last;
+            }
+            offset = node.is::<CharacterData>().then(|| node.len())? as usize;
+        }
+        Some(Caret::Host(node.to_opaque().0, offset))
     }
 
     /// The wrong words in this field, except for the one that the person is writing.
@@ -270,12 +304,31 @@ impl Document {
         if text.len() > LONGEST_TEXT {
             return Vec::new();
         }
-        let writes_at = caret.and_then(|(node, at)| {
-            let mut runs = runs.iter();
-            let run = runs.find(|run| node.is_none_or(|node| run.node.to_opaque().0 == node))?;
-            Some(run.range.start + at as usize)
+        let writes_at = caret.and_then(|caret| match caret {
+            Caret::Control(at) => Some(runs.first()?.range.start + at),
+            Caret::Host(node, at) => {
+                let run = runs.iter().find(|run| run.node.to_opaque().0 == node)?;
+                let written = run.node.downcast::<CharacterData>()?.data();
+                let shown = text[run.range.clone()].iter().copied();
+                Some(run.range.start + shown_before(&written, shown, at)?)
+            },
         });
-        let words = words_in(&text);
+        let is_host = as_control(field).is_none();
+        let unchecked: Vec<Run<()>> = runs
+            .iter()
+            .filter(|run| {
+                let element = run.node.GetParentElement();
+                is_host &&
+                    !(run.node.is_editable_or_editing_host() &&
+                        element.is_some_and(|element| wants_checks(&element)))
+            })
+            .map(|run| Run {
+                range: run.range.clone(),
+                node: (),
+            })
+            .collect();
+        let mut words = words_in(&text);
+        words.retain(|word| runs_of(&unchecked, word).next().is_none());
         let count = words.len();
         // By the dictionary alone: that a text has no marks must say nothing about their own words.
         let mut foreign = 0;

@@ -11,6 +11,7 @@ use style::properties::{LonghandId, PropertyDeclaration, PropertyDeclarationId, 
 use style::values::specified::TextDecorationLine;
 use style::values::specified::box_::DisplayOutside;
 
+use crate::dom::bindings::codegen::Bindings::HTMLFontElementBinding::HTMLFontElementMethods;
 use crate::dom::bindings::codegen::Bindings::NodeBinding::NodeMethods;
 use crate::dom::bindings::inheritance::{ElementTypeId, HTMLElementTypeId, NodeTypeId};
 use crate::dom::bindings::root::DomRoot;
@@ -117,18 +118,24 @@ impl Element {
         }
         // Step 11. If element is a font element that has an attribute whose effect is to create a presentational hint for property,
         // return the value that the hint sets property to. (For a size of 7, this will be the non-CSS value "xxx-large".)
-        if self.is::<HTMLFontElement>() &&
-            let Some(font_size) = self
-                .with_attribute(&ns!(), &local_name!("size"), |attribute| {
-                    if let AttrValue::UInt(_, value) = *attribute.value() {
-                        Some(value)
-                    } else {
-                        None
-                    }
-                })
-                .flatten()
-        {
-            return Some(font_size_to_css_font(&font_size).into());
+        if let Some(font) = self.downcast::<HTMLFontElement>() {
+            let hint = match property {
+                CssPropertyName::Color => Some(font.Color()),
+                CssPropertyName::FontFamily => Some(font.Face()),
+                CssPropertyName::FontSize => self
+                    .with_attribute(&ns!(), &local_name!("size"), |attribute| {
+                        if let AttrValue::UInt(_, value) = *attribute.value() {
+                            Some(font_size_to_css_font(&value).into())
+                        } else {
+                            None
+                        }
+                    })
+                    .flatten(),
+                _ => None,
+            };
+            if hint.as_ref().is_some_and(|hint| !hint.is_empty()) {
+                return hint;
+            }
         }
 
         // Step 12. If element is in the following list, and property is equal to the CSS property name listed for it,
@@ -217,10 +224,10 @@ impl Element {
     // <https://w3c.github.io/editing/docs/execCommand/#indentation-element>
     pub(crate) fn is_indentation_element(&self) -> bool {
         // > An indentation element is either a blockquote, or a div
-        if !matches!(
-            *self.local_name(),
-            local_name!("blockquote") | local_name!("div")
-        ) {
+        if *self.local_name() == local_name!("blockquote") {
+            return true;
+        }
+        if *self.local_name() != local_name!("div") {
             return false;
         }
 

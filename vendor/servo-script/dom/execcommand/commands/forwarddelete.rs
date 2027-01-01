@@ -80,6 +80,17 @@ pub(crate) fn execute_forward_delete_command(
             continue;
         }
 
+        // As for the delete command.
+        if let Some(child) = node.children().nth(offset as usize) &&
+            !child.is_editable_or_editing_host() &&
+            node.is_editable_or_editing_host()
+        {
+            child.remove_self(cx);
+            let _ = selection.Collapse(cx, Some(&node), offset);
+            node.canonicalize_whitespace(cx, offset, false);
+            return true;
+        }
+
         // Step 4.4. Otherwise, if node has a child with index offset and that child is neither a block node nor a br
         //           nor an img nor a collapsed block prop, set node to that child, then set offset to zero.
         if let Some(child) = node.children().nth(offset as usize) &&

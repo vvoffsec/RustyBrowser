@@ -30,7 +30,10 @@ pub(super) fn words_in(text: &[char]) -> Vec<Range<usize>> {
         if piece.iter().any(is_technical) || piece.windows(3).any(is_address) {
             continue;
         }
-        let is_in_word = |letter: char| letter.is_alphabetic() || is_apostrophe(letter);
+        // Accents can also come as letters of their own, which the dictionary doesn't know.
+        let is_accent = |letter: char| ('\u{300}'..='\u{36f}').contains(&letter);
+        let is_in_word =
+            |letter: char| letter.is_alphabetic() || is_apostrophe(letter) || is_accent(letter);
         let mut from = 0;
         for word in piece.chunk_by(|a, b| is_in_word(*a) == is_in_word(*b)) {
             let first = word.iter().position(|letter| !is_apostrophe(*letter));
@@ -50,6 +53,27 @@ pub(super) fn words_in(text: &[char]) -> Vec<Range<usize>> {
         }
     }
     words
+}
+
+/// How many letters are shown of what is before this place, which is counted in UTF-16. Nothing if the
+/// last of them isn't shown, such as a space at the end of a line.
+pub(super) fn shown_before(
+    written: &str,
+    shown: impl Iterator<Item = char>,
+    at: usize,
+) -> Option<usize> {
+    let mut shown = shown.peekable();
+    let (mut place, mut count, mut is_shown) = (0, 0, true);
+    for letter in written.chars() {
+        if place >= at {
+            break;
+        }
+        place += letter.len_utf16();
+        // A style can make other letters of them, such as capital ones.
+        is_shown = (shown.next_if(|it| it.is_whitespace() == letter.is_whitespace())).is_some();
+        count += usize::from(is_shown);
+    }
+    is_shown.then_some(count)
 }
 
 /// Where a letter of the shown text is in the written one, which can have more white space. Counted
@@ -85,6 +109,24 @@ pub(super) fn written_place(written: &str, shown: &str, at: usize) -> Option<u32
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_caret_is_found_in_what_is_shown() {
+        for (written, shown, at, before) in [
+            ("teh cat", "teh cat", 3, Some(3)),
+            ("\n  teh  cat", "teh cat", 6, Some(3)),
+            ("teh ", "teh", 4, None),
+            ("😀 teh", "😀 teh", 6, Some(5)),
+            ("teh", "Teh", 3, Some(3)),
+            ("", "", 0, Some(0)),
+        ] {
+            assert_eq!(
+                shown_before(written, shown.chars(), at),
+                before,
+                "{written:?}"
+            );
+        }
+    }
+
     fn words(text: &str) -> Vec<String> {
         let text: Vec<char> = text.chars().collect();
         let words = words_in(&text).into_iter();
@@ -99,6 +141,7 @@ mod tests {
             ["well", "known", "don't", "don’t"]
         );
         assert_eq!(words("naïve Über"), ["naïve", "Über"]);
+        assert_eq!(words("cafe\u{301}s are nai\u{308}ve"), ["are"]);
         assert_eq!(words("a b ab. cd"), ["ab", "cd"]);
         for none in [
             "",

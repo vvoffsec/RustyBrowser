@@ -219,10 +219,11 @@ impl HTMLElement {
                         });
                     if !is_pre_formatted_text_node {
                         // If it isn't pre-formatted, then we should instead select the
-                        // first non-whitespace character.
+                        // first character after the whitespace that isn't shown. All of that
+                        // is ASCII, so this also is the number of UTF-16 code units.
                         selected_offset = text
                             .data()
-                            .find(|c: char| !c.is_whitespace())
+                            .find(|c: char| !c.is_ascii_whitespace())
                             .unwrap_or_default() as u32;
                     }
                     selected_node = child;

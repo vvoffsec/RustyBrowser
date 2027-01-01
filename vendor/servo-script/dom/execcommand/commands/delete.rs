@@ -100,6 +100,14 @@ pub(crate) fn execute_delete_command(
                     child.remove_preserving_its_descendants(cx);
                     return true;
                 }
+                // What can't be edited, such as the name of somebody, goes as a whole. The
+                // specification would put the caret into it.
+                if !child.is_editable_or_editing_host() && node.is_editable_or_editing_host() {
+                    child.remove_self(cx);
+                    let _ = selection.Collapse(cx, Some(&node), offset - 1);
+                    node.canonicalize_whitespace(cx, offset - 1, false);
+                    return true;
+                }
                 // Step 4.5. Otherwise, if node has a child with index offset − 1 and that child is not a block node or a br or an img,
                 // set node to that child, then set offset to the length of node.
                 if !(child.is_block_node(cx) ||

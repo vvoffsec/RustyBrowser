@@ -14779,6 +14779,8 @@ fn wrong_words_are_underlined_and_corrected() {
             border: 0; padding: 0; outline: 0; font: 20px/40px sans-serif; caret-color: black }
         </style><textarea></textarea><div contenteditable></div><textarea spellcheck="false"></textarea>
         <input value="teh old cat" readonly>
+        <div contenteditable><code spellcheck="false">blorfi</code> <i contenteditable="false">blorfe</i>
+            te</div>
         <script>SAY
         let number = 0;
         for (const type of ["beforeinput", "input"]) addEventListener(type, event => {
@@ -14788,6 +14790,10 @@ fn wrong_words_are_underlined_and_corrected() {
         });
         const [area, edited, plain] = document.body.children;
         addEventListener("keydown", event => {
+            if (event.key == "Insert") {
+                edited.style.color = "navy";
+                setTimeout(() => { document.title = `${++number}: styled`; }, 300);
+            }
             if (event.key == "F2") setTimeout(() => { area.value = "teh cat"; say("set"); }, 300);
         });
         say(`checks_${area.spellcheck}_${plain.spellcheck}`);
@@ -14798,6 +14804,7 @@ fn wrong_words_are_underlined_and_corrected() {
         const DOWN: u8 = 116;
         const ENTER: u8 = 36;
         const F2: u8 = 68;
+        const INSERT: u8 = 118;
         /// Whether something in this field is red, which nothing else there is.
         fn has_line(browser: &Browser, field: i16) -> bool {
             let (display, root) = browser.1.connect();
@@ -14846,7 +14853,12 @@ fn wrong_words_are_underlined_and_corrected() {
         wait_for_line(1, true);
         menu_at_start(1);
         type_keys(browser, &[DOWN, ENTER]);
-        next("input insertText null in the blorfo cat");
+        next("input insertText the in the blorfo cat");
+        rests();
+        assert!(has_line(browser, 1));
+        // Only an attribute changes.
+        type_keys(browser, &[INSERT]);
+        next("styled");
         rests();
         assert!(has_line(browser, 1));
         click_with(browser, 3, 60, 84 + 120);
@@ -14860,6 +14872,16 @@ fn wrong_words_are_underlined_and_corrected() {
         go_to(3);
         rests();
         assert!(!has_line(browser, 2) && !has_line(browser, 3));
+        // Parts that shouldn't be checked, and a word that is still written behind spaces that
+        // aren't shown.
+        go_to(4);
+        rests();
+        assert!(!has_line(browser, 4));
+        write(browser, &[], "h");
+        rests();
+        assert!(!has_line(browser, 4));
+        write(browser, &[], " cat");
+        wait_for_line(4, true);
         // The word from before is right everywhere.
         go_to(0);
         write(browser, &[], " blorfo is");
@@ -14889,18 +14911,19 @@ fn editing_commands_keep_the_text() {
         const edit = (html, command, value) => {
             host.innerHTML = html;
             const texts = document.createTreeWalker(host, NodeFilter.SHOW_TEXT);
-            while (texts.nextNode()) {
-                const at = texts.currentNode.data.indexOf("|");
+            const ends = [];
+            while (texts.nextNode()) for (const sign of ["~", "|"]) {
+                const at = texts.currentNode.data.indexOf(sign);
                 if (at < 0) continue;
                 texts.currentNode.deleteData(at, 1);
-                getSelection().collapse(texts.currentNode, at);
-                break;
+                ends.push(texts.currentNode, at);
             }
+            getSelection().setBaseAndExtent(...ends, ...(ends.length == 2 ? ends : []));
             document.execCommand(command, false, value);
             return host.innerHTML.replaceAll("&nbsp;", "_");
         };
         onload = () => {
-            const list = "<ul><li>one</li><li>two</li></ul>";
+            const list = "<ul><li>one</li><li>two</li></ul>", red = '#ff0000';
             for (const [expected, ...rest] of [
                 ["😀hix there", "😀hi|&nbsp;there", "insertText", "x"],
                 ["😀h there", "😀hi|&nbsp;there", "delete"],
@@ -14914,6 +14937,24 @@ fn editing_commands_keep_the_text() {
                     "<ul><li>one<ul><li>|two</li></ul>three</li></ul>", "delete"],
                 ["a", "|a", "fontSize", ".5"],
                 ["a", "|a", "fontSize", "3000000000"],
+                // Line breaks, double spaces, and what can't be edited.
+                ["onetwo", "one<br>|two", "delete"],
+                ["onetwo", "one|<br>two", "forwardDelete"],
+                ["<p>one</p><p><br></p><p><br></p>", "<p>one</p><p>|<br></p>", "insertParagraph"],
+                ["a_ xb", "a&nbsp; |b", "insertText", "x"],
+                ["a _ b", "a&nbsp; |b", "insertText", " "],
+                ["a_ b", `a <i contenteditable="false">@name</i>| b`, "delete"],
+                ["a_ b", `a |<i contenteditable="false">@name</i> b`, "forwardDelete"],
+                // Sizes stay.
+                [`<b><font size="5">one</font></b>`, `<font size="5">~one|</font>`, "bold"],
+                [`<font size="5"><font color="${red}">one</font></font>`,
+                    `<font size="5"><font color="blue">~one|</font></font>`, "foreColor", red],
+                // In the order that they had.
+                ["<blockquote><p>1</p><p>2</p></blockquote><p>3</p><blockquote><p>4</p><p>5</p></blockquote>",
+                    "<blockquote><p>1</p><p>2</p><p>|3</p><p>4</p><p>5</p></blockquote>", "outdent"],
+                // What is hidden stays.
+                [`<blockquote><p>1</p><i hidden="">2</i></blockquote><p>3</p>`,
+                    `<blockquote><p>1</p><i hidden>2<br></i><p>|3</p></blockquote>`, "outdent"],
             ]) {
                 const edited = edit(...rest);
                 if (edited != expected) say(`${rest} makes ${edited}`);
@@ -14939,11 +14980,28 @@ fn editing_commands_keep_the_text() {
             getSelection().collapse(host, 1);
             document.execCommand("insertParagraph");
             say(host.textContent.replaceAll("\n", ""));
+            // Behind everything, and before it.
+            host.innerHTML = "one";
+            for (const at of [1, 0]) {
+                getSelection().collapse(host, at);
+                say(`${document.execCommand("delete")}_${host.textContent}`);
+            }
+            // The part that can be edited ends before the line does.
+            host.contentEditable = "inherit";
+            host.innerHTML = "<span contenteditable>one</span><br>";
+            getSelection().collapse(host.firstChild.firstChild, 3);
+            document.execCommand("forwardDelete");
+            say(host.textContent);
+            // The caret starts before a wide space, which is shown.
+            host.innerHTML = "<p contenteditable>\n \u3000one</p>";
+            getSelection().removeAllRanges();
+            host.firstChild.focus();
+            say(getSelection().focusOffset);
             say("end");
         };
         </script>"#;
     let said = say_and_look("editing", &[("/", "Content-Type: text/html", PAGE)], |_| ()).0;
-    assert_eq!(said, ["onwo", "onetwo"]);
+    assert_eq!(said, ["onwo", "onetwo", "true_on", "false_on", "one", "2"]);
 }
 
 /// Also in frames, of the same and of other sites. The pages around them move there, too.
