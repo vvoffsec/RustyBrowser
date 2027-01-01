@@ -121,4 +121,4 @@ The key at the right end of the bar shows its window, where you make a vault fir
 
 ## License
 
-[MPL-2.0](https://www.mozilla.org/MPL/2.0/), the same as Servo. The filter lists in `lists` are by [The EasyList authors](https://easylist.to/), under the [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). [More about them](lists/README.md).
+[MPL-2.0](https://www.mozilla.org/MPL/2.0/), the same as Servo. The licenses of all other code in the programs are in `licenses.txt`, in the folder that you download. The filter lists in `lists` are by [The EasyList authors](https://easylist.to/), under the [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). [More about them](lists/README.md).
