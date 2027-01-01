@@ -19,7 +19,7 @@ use crate::model::{About, Address, Item, ItemId, Login, Matching, Summary, now};
 use crate::passkeys;
 use crate::passwords;
 use crate::presence::{Method, Sealed};
-use crate::protocol::{Answer, Offer, Origins, PasskeyOffer, Reason, Request, decode, encode};
+use crate::protocol::{Answer, Offer, Origins, Reason, Request, decode, encode};
 use crate::secret::{Key, SecretString};
 use crate::setup::{self, Notices, Places};
 use crate::sign_ins::{SignIns, might_have};
@@ -707,7 +707,6 @@ impl<S: Surroundings> Session<S> {
                 Ok(Answer::MaySaveLogin(self.never_save(&page)?.is_none()))
             }
             request @ Request::CreatePasskey { .. } => self.create_passkey(request),
-            Request::FindPasskeys { page, rp_id } => self.find_passkeys(&page, &rp_id),
             Request::SignWithPasskey {
                 page,
                 challenge,
@@ -1194,27 +1193,6 @@ impl<S: Surroundings> Session<S> {
         })
     }
 
-    fn find_passkeys(&mut self, page: &Origins, rp_id: &str) -> Outcome<Answer> {
-        let page = parse(page)?;
-        if !sites::rp_id_allowed(&page, rp_id) {
-            return Err(Reason::NotAllowed);
-        }
-        self.search(&page, false)?;
-        let found = self.passkeys(rp_id)?;
-        let more = found.len() > MOST_OFFERS;
-        let choices = choices(&found);
-        let offers = found.iter().zip(choices).take(MOST_OFFERS);
-        let offers = offers.map(|(passkey, choice)| PasskeyOffer {
-            credential_id: passkey.credential_id.clone(),
-            username: choice.user_name.text().to_owned(),
-            is_replaced: choice.replaced,
-        });
-        Ok(Answer::Passkeys {
-            offers: offers.collect(),
-            more,
-        })
-    }
-
     fn sign_with_passkey(
         &mut self,
         page: &Origins,
@@ -1239,7 +1217,14 @@ impl<S: Surroundings> Session<S> {
             .filter(|passkey| allowed.is_empty() || is_allowed(passkey))
             .collect();
         let chosen = if fitting.len() > 1 {
-            let choices = choices(fitting.iter().copied());
+            let mut accounts = HashSet::new();
+            let choices: Vec<Choice> = (fitting.iter())
+                .map(|passkey| Choice {
+                    user_name: passkey.user_name.clone(),
+                    // The newest of each account comes first.
+                    replaced: !accounts.insert(&passkey.user_handle),
+                })
+                .collect();
             self.may_ask(&page)?;
             self.clicked(|person, limit| person.choose(&shown, &choices, limit))
                 .and_then(|choice| fitting.get(choice))
@@ -1881,17 +1866,6 @@ struct StoredPasskey {
     credential_id: Vec<u8>,
     user_handle: Vec<u8>,
     user_name: Name,
-}
-
-/// How to show these passkeys, the newest first.
-fn choices<'a>(passkeys: impl IntoIterator<Item = &'a StoredPasskey>) -> Vec<Choice> {
-    let mut accounts = HashSet::new();
-    (passkeys.into_iter())
-        .map(|passkey| Choice {
-            user_name: passkey.user_name.clone(),
-            replaced: !accounts.insert(&passkey.user_handle),
-        })
-        .collect()
 }
 
 /// A new login for this page.

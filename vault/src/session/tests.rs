@@ -1507,58 +1507,6 @@ fn an_old_passkey_stays() {
 }
 
 #[test]
-fn passkeys_can_be_listed_for_a_login_field() {
-    let mut setup = setup();
-    let old = setup.create_passkey_for(1);
-    let new = setup.create_passkey_for(1);
-    let other = setup.create_passkey_for(2);
-    setup.questions();
-    let mut find = |url: &str, rp_id: &str| {
-        let answer = setup.session.handle(Request::FindPasskeys {
-            page: page(url),
-            rp_id: rp_id.into(),
-        });
-        match answer {
-            Answer::Passkeys { offers, more } => {
-                assert!(!more);
-                Ok(offers)
-            }
-            Answer::Refused(reason) => Err(reason),
-            answer => panic!("{answer:?}"),
-        }
-    };
-    let offer = |credential_id: &Vec<u8>, account, is_replaced| PasskeyOffer {
-        credential_id: credential_id.clone(),
-        username: format!("account {account}"),
-        is_replaced,
-    };
-    let all = [
-        offer(&other, 2, false),
-        offer(&new, 1, false),
-        offer(&old, 1, true),
-    ];
-    assert_eq!(find(SITE, "example.com").unwrap(), all);
-    assert_eq!(
-        find("https://login.example.com", "example.com").unwrap(),
-        all
-    );
-    // Another website gets none, whatever it says that it is.
-    assert_eq!(find("https://evil.net", "evil.net").unwrap(), []);
-    for url in ["https://evil.net", "http://example.com"] {
-        assert_eq!(find(url, "example.com"), Err(Reason::NotAllowed), "{url}");
-    }
-
-    setup.session.handle(Request::Lock);
-    let locked = Request::FindPasskeys {
-        page: page(SITE),
-        rp_id: "example.com".into(),
-    };
-    let answer = setup.session.handle(locked);
-    assert_eq!(answer, Answer::Refused(Reason::Locked));
-    assert_eq!(setup.questions(), 0);
-}
-
-#[test]
 fn replacing_a_passkey_is_visible() {
     let mut setup = setup();
     let mut replaces = |handle| {
@@ -1713,10 +1661,6 @@ fn lookups(host: &str) -> Vec<Request> {
             password: "new".into(),
         },
         Request::MaySaveLogin { page: page(&url) },
-        Request::FindPasskeys {
-            page: page(&url),
-            rp_id: host.into(),
-        },
         Request::SignWithPasskey {
             page: page(&url),
             challenge: "AQID".into(),
@@ -1788,10 +1732,6 @@ fn all_requests_share_the_limit_of_sites() {
                 ask: false,
             },
             Request::MaySaveLogin { page: page() },
-            Request::FindPasskeys {
-                page: page(),
-                rp_id: host.into(),
-            },
             Request::NameLogin {
                 page: page(),
                 username: "someone".into(),
