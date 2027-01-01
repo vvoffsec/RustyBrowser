@@ -13804,8 +13804,9 @@ fn fonts_load_when_a_letter_needs_them() {
     assert_eq!(said, expected);
 }
 
-/// Only drawings name these fonts, and the second one comes after its drawing. Their A is a full rectangle, and that of other fonts is empty at
-/// the place that the test looks at. Both drawings keep their text while fonts come and colors change.
+/// Only drawings name these fonts, and the second one comes after its drawing. Their A is a full
+/// rectangle, and that of other fonts is empty at the place that the test looks at. Both drawings
+/// keep their text while fonts come and colors change.
 #[test]
 #[ignore = "opens a browser window"]
 #[cfg(target_os = "linux")]
