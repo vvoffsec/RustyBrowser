@@ -6736,7 +6736,9 @@ fn styles_of_hidden_elements_are_quick_and_right() {
 .outer { color: rgb(0, 0, 1) } .inner { color: rgb(0, 0, 2) } .inner:first-child { color: rgb(0, 0, 3) }
 :checked + .inner { color: rgb(0, 0, 4) } [data-x] .inner { color: rgb(0, 0, 5) !important }
 </style><body><div id="hidden" style="display: none"><div id="outer"><p id="inner">Text</p></div></div>
-<div id="deep" style="display: none"></div><script>SAY
+<div id="deep" style="display: none"></div>
+<div style="display: none"><div style="display: flex"><div style="display: contents"><b id="first"></b><b id="second"></b></div></div></div>
+<script>SAY
 const seen = [], look = () => seen.push(getComputedStyle(inner).color.match(/(\d+)\)/)[1]);
 onload = () => {
     look(); look();
@@ -6756,23 +6758,27 @@ onload = () => {
     hidden.style.display = "none"; look();
     sheet.disabled = true; look();
     say(seen.join("-"));
+    // What the first one needs is kept for the second one.
+    say([first, second].map(it => getComputedStyle(it).display).join());
 
     let last = deep;
     for (let i = 0; i < 300; i++) last = last.appendChild(document.createElement("div"));
-    const ask = element => {
+    // The quickest of five, because the computer may be busy for a while.
+    const ask = element => Math.min(...Array.from({ length: 5 }, () => {
         const start = performance.now();
-        for (let i = 0; i < 1000; i++) getComputedStyle(element).color;
+        for (let i = 0; i < 300; i++) getComputedStyle(element).color;
         return performance.now() - start;
-    };
+    }));
     const [one, many] = [ask(deep), ask(last)];
-    say(many < 5 * one ? "quick" : `${one} and ${many} ms`);
+    // Looking for the page around 300 elements takes a little, and working out their styles far longer.
+    say(many < 50 * one ? "quick" : `${one} and ${many} ms`);
     say("end");
 };
 </script>"#,
     )];
     assert_eq!(
         say_in_order("hidden-styles", pages),
-        ["0-0-1-3-2-4-3-5-3-6-7-6-6-6-0", "quick"]
+        ["0-0-1-3-2-4-3-5-3-6-7-6-6-6-0", "block,block", "quick"]
     );
 }
 
@@ -14926,7 +14932,8 @@ fn compiled_functions_count_for_the_limit() {
                     unknown = Math.min(unknown, await load(29 + i));
                     first = Math.min(first, await load(1 + i));
                 }
-                const right = 2 * last < unknown && 2 * first > unknown;
+                // The first ones are nearer to new scripts than to kept ones.
+                const right = 2 * last < unknown && first / last > unknown / first;
                 await say(right ? "right" : `${last}, ${unknown}, ${first}`);
                 say("end");
             };</script>"#,

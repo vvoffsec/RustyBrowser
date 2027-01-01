@@ -284,8 +284,11 @@ where
         }
 
         ancestor = ancestor.unwrap().traversal_parent();
-        layout_parent_style =
-            ancestor.and_then(|a| a.borrow_data().map(|data| data.styles.primary().clone()));
+        // A parent without a box has its style in the cache, if at all.
+        layout_parent_style = ancestor.and_then(|a| {
+            let shown = a.borrow_data().and_then(|data| data.styles.get_primary().cloned());
+            shown.or_else(|| undisplayed_style_cache.as_deref()?.get(&a.opaque()).cloned())
+        });
     }
 
     for ancestor in ancestors_requiring_style_resolution.iter().rev() {

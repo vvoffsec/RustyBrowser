@@ -166,6 +166,23 @@ impl Answers {
         self.stopped_pages.retain(|(stopped, ..)| *stopped != page);
     }
 
+    fn allowed_captures(
+        &self,
+        tab: WebViewId,
+        page: PipelineId,
+        origin: &str,
+    ) -> BTreeSet<Permission> {
+        let allowed = CAPTURES.into_iter();
+        // An empty page has the origin of the page that opened it, which its address doesn't say.
+        let is_for_now = |permission| {
+            let mut now = self.for_now.iter();
+            now.any(|(asker, _, allowed)| *asker == page && *allowed == permission)
+        };
+        allowed
+            .filter(|it| is_for_now(*it) || self.of(tab, page, origin, *it) == Some(true))
+            .collect()
+    }
+
     fn of(
         &self,
         tab: WebViewId,
@@ -209,10 +226,10 @@ pub fn allow_for_now(asked: Asked) {
 
 /// Which of the camera and the microphone the page in this tab may use, whether it does that or not.
 pub fn allowed_captures(tab: WebViewId, origin: &str) -> BTreeSet<Permission> {
-    let allowed = CAPTURES.into_iter();
-    allowed
-        .filter(|permission| of(tab, origin, *permission) == Some(true))
-        .collect()
+    let Some(page) = questions::shown_page(tab) else {
+        return BTreeSet::new();
+    };
+    answers().allowed_captures(tab, page.main_page, origin)
 }
 
 /// Ends all use of the camera and the microphone in this tab, which shows a page with this origin. The
@@ -317,7 +334,9 @@ mod tests {
         ] {
             answers.allow(tab, page, origin, permission);
         }
+        assert_eq!(answers.allowed_captures(tab, page, "null"), CAPTURES.into());
         answers.stop(tab, page, BTreeSet::new());
+        assert!(answers.allowed_captures(tab, page, HERE).is_empty());
         for (origin, permission) in [(HERE, LOOK), (HERE, HEAR), (FRAME, HEAR)] {
             assert_eq!(answers.of(tab, page, origin, permission), None);
         }
@@ -346,6 +365,7 @@ mod tests {
         // A page can stay for long after the person has typed another address.
         let mut later = Answers::new();
         later.choose(chosen(&[(HERE, HEAR, true)]));
+        assert_eq!(later.allowed_captures(tab, page, HERE), [HEAR].into());
         later.stop(tab, page, [HERE.to_owned()].into());
         later.start_over(tab, Some(page));
         assert_eq!(later.of(tab, page, HERE, HEAR), Some(false));
