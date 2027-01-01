@@ -406,13 +406,6 @@ impl FontFace {
         self.css_font_face_rule.borrow()
     }
 
-    /// The next [`GlobalScope::load_needed_web_fonts`] loads the font, if a style sheet names it.
-    pub(super) fn need_css_font(&self) {
-        if let Some(rule) = self.css_font_face_rule().as_ref() {
-            self.global().font_context().need_web_font(rule);
-        }
-    }
-
     /// Return true if the `FontFace` is [css-connected] *and* was created by the provided
     /// `@font-face` rule.
     ///
@@ -658,11 +651,6 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
 
     /// <https://drafts.csswg.org/css-font-loading/#dom-fontface-status>
     fn Status(&self) -> FontFaceLoadStatus {
-        if let Some(rule) = self.css_font_face_rule().as_ref() &&
-            !self.global().font_context().is_web_font_needed(rule)
-        {
-            return FontFaceLoadStatus::Unloaded;
-        }
         self.status.get()
     }
 
@@ -671,9 +659,6 @@ impl FontFaceMethods<crate::DomTypeHolder> for FontFace {
     /// loaded, it does nothing.
     /// <https://drafts.csswg.org/css-font-loading/#font-face-load>
     fn Load(&self, cx: &mut JSContext) -> RootedPromise {
-        self.need_css_font();
-        self.global().load_needed_web_fonts(cx);
-
         // Step 2. If font face’s [[Urls]] slot is null, or its status attribute is anything
         // other than "unloaded", return font face’s [[FontStatusPromise]] and abort these
         // steps.

@@ -408,8 +408,7 @@ impl FetchResponseListener for ClassicContext {
         // Step 5.5. Let sourceText be the result of decoding bodyBytes to Unicode, using encoding as the fallback encoding.
         let (mut source_text, _, _) = encoding.decode(&self.data);
 
-        let global = elem.global();
-
+        // This is not always the window of `elem`, which another one can have made.
         if let Some(window) = global.downcast::<Window>() &&
             let Some(script_source) = window.local_script_source()
         {
@@ -429,7 +428,7 @@ impl FetchResponseListener for ClassicContext {
             source_text.len() >= COMPILE_BESIDE_FROM && global.unminified_js_dir().is_none();
         let key = if is_long {
             ScriptKey::new(
-                &global,
+                global,
                 &final_url,
                 script_options,
                 Some(IntroductionType::SRC_SCRIPT),

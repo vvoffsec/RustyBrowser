@@ -445,7 +445,7 @@ impl FontContext {
 
     /// Try to find matching templates in this [`FontContext`], first looking in the list of web fonts and
     /// falling back to asking the [`super::SystemFontService`] for a matching system font. `None` if
-    /// there was no answer.
+    /// there was no answer, or if a web font of this family still has to load.
     pub fn matching_templates(
         &self,
         descriptor_to_match: &FontDescriptor,
@@ -453,6 +453,12 @@ impl FontContext {
     ) -> Option<Vec<FontTemplateRef>> {
         self.matching_web_font_templates(&self.web_fonts, descriptor_to_match, family_descriptor)
             .or_else(|| {
+                if !self
+                    .matching_named_web_fonts(descriptor_to_match, family_descriptor)
+                    .is_empty()
+                {
+                    return None;
+                }
                 self.system_font_service_proxy.find_matching_font_templates(
                     Some(descriptor_to_match),
                     &family_descriptor.family,
@@ -476,7 +482,7 @@ impl FontContext {
 
     /// The next [`FontContextWebFontMethods::load_needed_web_fonts`] loads the font of this rule,
     /// unless an earlier one did.
-    pub fn need_web_font(&self, font_face_rule: &ServoArc<FontFaceRuleInfo>) {
+    pub(crate) fn need_web_font(&self, font_face_rule: &ServoArc<FontFaceRuleInfo>) {
         let rules = &mut *self.known_font_face_rules.lock();
         let rule = rules
             .contents
@@ -488,15 +494,6 @@ impl FontContext {
         {
             rules.needed.push(font_face_rule.clone());
         }
-    }
-
-    pub fn is_web_font_needed(&self, font_face_rule: &ServoArc<FontFaceRuleInfo>) -> bool {
-        self.known_font_face_rules
-            .lock()
-            .contents
-            .values()
-            .flatten()
-            .any(|rule| rule.needed && ServoArc::ptr_eq(&rule.font_face_rule_entry, font_face_rule))
     }
 
     /// Create a `Font` for use in layout calculations, from a `FontTemplateData` returned by the

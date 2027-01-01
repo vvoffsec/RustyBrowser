@@ -13395,7 +13395,7 @@ fn files_can_be_dropped_on_pages() {
 /// Pages are left while their long scripts are being compiled.
 #[test]
 #[ignore = "opens a browser window"]
-fn long_scripts_of_a_page_that_is_left_never_come() {
+fn pages_can_be_left_while_their_scripts_compile() {
     let large = format!(
         "parent.postMessage('ran', '*'); if (self.never) {{ {} }}",
         "x = x * 3 + 1; ".repeat(100_000)
@@ -13432,12 +13432,37 @@ fn long_scripts_of_a_page_that_is_left_never_come() {
                         document.querySelectorAll("iframe").forEach(frame => frame.remove());
                         await say(`${kind}-${before > 0}`);
                     }
+                    // The page makes these for a frame.
+                    const add = source => {
+                        const frame = document.createElement("iframe");
+                        document.body.append(frame);
+                        const script = document.createElement("script");
+                        script.src = source;
+                        frame.contentDocument.body.append(script);
+                        return [frame, script];
+                    };
+                    const [frame, script] = add("/whose");
+                    await new Promise(done => script.onload = done);
+                    await say(`whose-${frame.contentWindow.whose === frame.contentWindow}-${self.whose}`);
+                    for (let time = 0; time < 200; time += 10) {
+                        const [frame] = add("/large");
+                        setTimeout(() => {
+                            if (time % 20) frame.contentWindow.stop();
+                            else frame.remove();
+                        }, time);
+                    }
+                    await wait(1500);
                     say("end");
                 };</script>"#,
         ),
         ("/now", html, "<script src=/large></script>"),
         ("/async", html, "<script src=/large async></script>"),
         ("/defer", html, "<script src=/large defer></script>"),
+        (
+            "/whose",
+            "Content-Type: text/javascript",
+            format!("var whose = self; // {}", "x".repeat(10_000)).leak(),
+        ),
         (
             "/large",
             "Content-Type: text/javascript",
@@ -13446,7 +13471,12 @@ fn long_scripts_of_a_page_that_is_left_never_come() {
     ]));
     assert_eq!(
         say_in_order("left-scripts", pages),
-        ["now-true", "async-true", "defer-true"]
+        [
+            "now-true",
+            "async-true",
+            "defer-true",
+            "whose-true-undefined"
+        ]
     );
 }
 
@@ -13724,7 +13754,8 @@ fn fonts_load_when_a_letter_needs_them() {
                     await document.fonts.ready;
                     await say("ready-" + used.getBoundingClientRect().width);
                     add(["late", "late"]);
-                    await width(late);
+                    await document.fonts.ready;
+                    await say(late.getBoundingClientRect().width);
                     used.style.fontWeight = 700;
                     await document.fonts.ready;
                     await say("bold-" + used.getBoundingClientRect().width);
